@@ -7,7 +7,8 @@ use plug_core::paths::DAEMON_LABEL;
 use serde::Serialize;
 
 use crate::OutputFormat;
-use crate::install::{VerifiedAppInstallation, paths_match};
+use crate::install::VerifiedAppInstallation;
+use crate::process_util::paths_match;
 use crate::service::{LaunchdJobRecord, LaunchdProgramOwnership, ServiceOwnership};
 use crate::ui::{print_info_line, print_success_line};
 

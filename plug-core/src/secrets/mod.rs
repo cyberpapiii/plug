@@ -227,13 +227,12 @@ pub struct Keychain;
 
 impl Keychain {
     fn entry(name: &str) -> Result<platform_keyring::Entry, SecretError> {
-        let unavailable = |reason: String| SecretError::Unavailable {
-            store: KEYCHAIN.to_string(),
-            reason,
-        };
-        crate::oauth::initialize_platform_keyring().map_err(unavailable)?;
-        platform_keyring::Entry::new(crate::paths::KEYCHAIN_SERVICE, &format!("secret:{name}"))
-            .map_err(|error| unavailable(error.to_string()))
+        crate::keychain::entry(&format!("secret:{name}")).map_err(|reason| {
+            SecretError::Unavailable {
+                store: KEYCHAIN.to_string(),
+                reason,
+            }
+        })
     }
 
     fn unavailable(error: platform_keyring::Error) -> SecretError {

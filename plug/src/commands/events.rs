@@ -86,7 +86,7 @@ pub(crate) async fn cmd_event_watch(
     };
     let event = watch.event_name();
     let every = watch.every_secs;
-    crate::commands::servers::apply_server_mutation(
+    crate::commands::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::AddWatch { watch },
     )
@@ -103,7 +103,7 @@ pub(crate) async fn cmd_event_unwatch(
     config_path: Option<&PathBuf>,
     event: String,
 ) -> anyhow::Result<()> {
-    crate::commands::servers::apply_server_mutation(
+    crate::commands::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::RemoveWatch {
             event: event.clone(),

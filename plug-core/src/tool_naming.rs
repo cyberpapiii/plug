@@ -63,7 +63,6 @@ pub fn sanitize_tool_name(name: &str) -> String {
         }
     }
 
-    // Trim trailing underscore
     if collapsed.ends_with('_') {
         collapsed.pop();
     }
@@ -186,11 +185,9 @@ pub fn strip_keyword(tool_name: &str, keyword: &str) -> String {
     let kw_words: Vec<&str> = keyword.split('_').filter(|w| !w.is_empty()).collect();
     let kw_len = kw_words.len();
 
-    // Find a contiguous run of words matching the keyword words
     if words.len() >= kw_len {
         for start in 0..=(words.len() - kw_len) {
             if words[start..start + kw_len] == kw_words[..] {
-                // Found a match — remove these words
                 let mut remaining: Vec<&str> = Vec::new();
                 remaining.extend_from_slice(&words[..start]);
                 remaining.extend_from_slice(&words[start + kw_len..]);

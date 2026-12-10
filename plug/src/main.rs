@@ -16,6 +16,7 @@ mod ipc_client;
 mod ipc_proxy;
 mod legacy_programs;
 mod operator_http;
+mod process_util;
 mod runtime;
 mod service;
 mod ui;

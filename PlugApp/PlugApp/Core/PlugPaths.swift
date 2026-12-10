@@ -1,4 +1,5 @@
 import Foundation
+import PlugIPC
 
 /// The `plug` binary shipped inside the app bundle.
 ///
@@ -7,6 +8,10 @@ import Foundation
 /// URL as an injectable initializer default, which is what lets tests point a
 /// service at a stub binary.
 enum BundledPlug {
+    static let clientVersion = PlugIPCClient.clientVersion(
+        from: Bundle.main.infoDictionary ?? [:]
+    )
+
     static var executable: URL? {
         Bundle.main.url(forResource: "plug", withExtension: nil)
     }

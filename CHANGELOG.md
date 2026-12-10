@@ -5,6 +5,35 @@ All notable changes to plug are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Browser sign-in now completes for servers such as Parallel that require their identity to be checked during the token exchange. The browser no longer claims sign-in succeeded before Plug finishes connecting.
+- The Clients view no longer polls `plug clients` twice in parallel, the menu bar panel now closes for every window-opening action, and `plug secret move` moves plaintext keys to the Keychain atomically through the daemon.
+
+### Added
+
+- Settings has an Advanced page. Other Devices sets the address a tunnel gives Plug and how devices sign in: Automatic, Passkey, or Key. Passkeys lists the passkeys that approve new devices, adds one in the browser, and removes one. Keys moves every key still written in the settings file to the Keychain at once. Experimental lets clients, and servers apart, use the July 2026 version of MCP.
+- Each client's page has a Tools choice: all at once, search when needed, or the client's own way where it has one. Automatic says what it picks for that client.
+- A change that waits for Plug to restart says so with a Restart button, on the page where it was made and on the Advanced page's line in Settings. This covers settings changed by hand in the file too.
+
+### Changed
+
+- Settings is now part of Plug's window instead of a separate one. Plug at the top of the sidebar opens it, and it still opens with Command-comma and from the menu bar. Its pages are General, Permissions and Checkup, and a page that needs you is marked in the list. General starts with Plug itself: how long it has been running, Restart, and Turn Off…, then startup, notifications, updates, and the settings file and logs. Plug's status shows once in the sidebar and once on General, not a third time in the list. A checkup's result stays put while you look elsewhere.
+- The sidebar and the Settings list mark each place with a coloured tile, as System Settings does, and the top of a server's or client's page shows its icon larger.
+- The window reads more like a native Mac app. Group names on each page are bold. Tool names are plain text rather than boxed code. The Clients list drops its row switches, as the Servers list has none: each client's switch is at the top of its page and in the row's right-click menu. The list column no longer shrinks below its minimum width, so client names stay on one line. Search is dimmed in a section with nothing in it. A server's page no longer shows Edit… twice. Watch a Tool uses a switch like the rest of its form, and the Add Client sheet is named the same as its menu item.
+- VoiceOver says a failed action as it appears, reads each client as one line, and finds every page's title as a heading. A tool's switch keeps a visible edge when off and a stronger one with Increase Contrast, and the last few animations follow Reduce Motion. When Plug is off, its Settings page offers Turn On.
+- A client's page shows its icon in colour, puts the rename pencil next to the name, and explains what "Include new servers" does. Servers that are off in Plug are listed last as "Off in Plug" instead of with a switch that does nothing.
+- Activity's list shows each tool's whole name. In the narrow list column, names such as `auth_status` came out as four letters. The tool now has the first line to itself, and the server's icon carries the client's on its corner.
+- The menu bar's server shelf drops the green dot from servers that are running. The section's line already counts them, so only a server still starting or needing you keeps a dot, as in the window's list.
+- A client that Plug is not set up in no longer points to network access "above" that isn't there.
+- The window takes its measurements and patterns from Rex. Back and Forward (Command-[ and Command-]) lead each page and walk the places you went. The sidebar is 215 points wide with 20-point tiles, and sets the open section in bold. Plug's on-off switch is in the menu bar and on General. General has an ⓘ beside its status for version, servers, tools and connected clients, a red Turn Off… beside Restart that asks first, and the address for clients without a switch here, with Copy. Buttons on a page are capsules. Checkup results, permissions and Activity's call outcome are coloured discs; each permission has its own tile. Row labels are sentence case, as in Rex and System Settings: "Open at login", "Runs on", "Show notifications".
+- Small touches, as in Rex. A section with something that needs you shows an orange dot on its sidebar tile instead of a number. Status lines and counts roll to their new value instead of swapping, and a status disc gives a small pop when it changes; both follow Reduce Motion. Plug's character cheers when a restart finishes and when a checkup comes back clean. Sheets use capsule buttons like the rest of the window, Turn Off… is the same height as Restart, and every page's first card is the same height. Descriptions and notes are shorter. Plug's character is drawn as one shape, so where it is grey, as on an empty page, its prongs no longer show darker where they meet its body. Buttons at the top of a page keep their full width when the line beside them is long; Run Checkup had shrunk to one letter.
+- The menu bar panel opens with Plug's own row, as Rex and other menu bar apps show themselves: Plug's character, its name, and its status beside a coloured dot, with a chevron into Settings. The on/off switch is gone from the panel; while Plug is off the row offers Turn On, and Turn Off is in Settings. The Settings and Quit buttons now name their shortcuts.
+- The window's columns have one width each, as in Rex: the sidebar is 215 points and the list 270, and the page takes the rest. The sidebar always shows: its toggle button, View > Hide Sidebar and its shortcut are gone, and neither divider can be dragged. A section's count always shows under its title, which now lines up with the rows under it. A new window opens at 1000 by 730 points.
+- Icons come in three sizes instead of nine: 20 points at the start of every row (sidebar, servers, clients, Activity, Settings, and rows inside a page), 16 inside a line of text, and 32 at the top of a page or sheet. Before, a server was 18 points in its list, 22 in Activity, and 26 to 40 in the add and edit sheets.
+
 ## [0.12.2] - 2026-11-08
 
 ### Fixed

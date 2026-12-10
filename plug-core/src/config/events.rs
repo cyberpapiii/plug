@@ -109,15 +109,16 @@ pub struct SlackEventsConfig {
     pub owner_proof_until: Option<u64>,
 }
 
+pub(crate) fn is_valid_slack_id(value: &str, prefix: char) -> bool {
+    value.starts_with(prefix)
+        && value.len() > 1
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
 impl SlackEventsConfig {
     pub fn validate(&self) -> Vec<String> {
-        let valid_id = |value: &str, prefix| {
-            value.starts_with(prefix)
-                && value.len() > 1
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        };
         let mut errors = Vec::new();
         for (name, value, prefix) in [
             ("team_id", &self.team_id, 'T'),
@@ -125,7 +126,7 @@ impl SlackEventsConfig {
             ("owner_user_id", &self.owner_user_id, 'U'),
             ("dot_user_id", &self.dot_user_id, 'U'),
         ] {
-            if !valid_id(value, prefix) {
+            if !is_valid_slack_id(value, prefix) {
                 errors.push(format!("http.slack_events.{name} is invalid"));
             }
         }
@@ -192,8 +193,14 @@ impl Config {
                 errors.push("http.slack_events requires the enabled slack upstream".into());
             }
         }
-        errors.extend(self.events.validate());
+        errors.extend(self.validate_watches());
+        errors
+    }
+
+    pub fn validate_watches(&self) -> Vec<String> {
+        let mut errors = self.events.validate();
         if !self.events.watch.is_empty() {
+            let events_missing = events_missing(&self.http);
             errors.extend(
                 events_missing
                     .iter()

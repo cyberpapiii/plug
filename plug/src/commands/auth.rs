@@ -783,9 +783,8 @@ impl SignIn {
 
     /// Check the callback came from the verified authority, trade the code
     /// for a token, and tell the running daemon.
-    async fn finish(
+    async fn exchange_callback(
         self,
-        server_name: &str,
         code: &str,
         csrf_state: &str,
         callback_issuer: Option<&str>,
@@ -795,9 +794,21 @@ impl SignIn {
             .map_err(|e| anyhow::anyhow!("OAuth callback issuer validation failed: {e}"))?;
         ui::print_info_line("Exchanging authorization code for token...");
         self.manager
-            .exchange_code_for_token(code, csrf_state)
+            .exchange_code_for_token_with_issuer(code, csrf_state, callback_issuer)
             .await
             .map_err(|e| anyhow::anyhow!("token exchange failed: {e}"))?;
+        Ok(())
+    }
+
+    async fn finish(
+        self,
+        server_name: &str,
+        code: &str,
+        csrf_state: &str,
+        callback_issuer: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.exchange_callback(code, csrf_state, callback_issuer)
+            .await?;
         ui::print_success_line(format!("Successfully authenticated server '{server_name}'"));
         report_live_refresh(server_name, "Credentials were saved").await;
         Ok(())
@@ -1046,7 +1057,6 @@ async fn inject_credentials(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    // Build a synthetic OAuthTokenResponse via StandardTokenResponse.
     let mut token = oauth2::StandardTokenResponse::<VendorExtraTokenFields, BasicTokenType>::new(
         AccessToken::new(access_token.to_string()),
         BasicTokenType::Bearer,
@@ -1125,6 +1135,60 @@ async fn cmd_auth_inject(
     Ok(())
 }
 
+struct AuthServerRow {
+    url: Option<String>,
+    authenticated: bool,
+    health: Option<plug_core::types::ServerHealth>,
+    scopes: Option<Vec<String>>,
+    token_expires_in_secs: Option<u64>,
+    warnings: Vec<String>,
+    recovery_hint: String,
+    from_live_daemon: bool,
+}
+
+fn resolve_auth_server_row(
+    name: &str,
+    sc: &plug_core::config::ServerConfig,
+    live: Option<&plug_core::ipc::IpcAuthServerInfo>,
+) -> AuthServerRow {
+    let snapshot = if live.is_none() {
+        Some(oauth::get_or_create_store(name).fallback_auth_snapshot())
+    } else {
+        None
+    };
+    let authenticated = live.map(|live| live.authenticated).unwrap_or_else(|| {
+        snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.credentials.as_ref())
+            .is_some()
+    });
+    let health = live.map(|s| s.health);
+    let url = live.and_then(|s| s.url.clone()).or_else(|| sc.url.clone());
+    let scopes = live
+        .and_then(|s| s.scopes.clone())
+        .or_else(|| sc.oauth_scopes.clone());
+    let token_expires_in_secs = live
+        .and_then(|s| s.token_expires_in_secs)
+        .or_else(|| snapshot.as_ref().and_then(|s| s.token_expires_in_secs));
+    let warnings = live.map(|s| s.warnings.clone()).unwrap_or_else(|| {
+        snapshot
+            .as_ref()
+            .map(|s| s.warnings.clone())
+            .unwrap_or_default()
+    });
+    let recovery_hint = auth_recovery_hint(name, authenticated, health);
+    AuthServerRow {
+        url,
+        authenticated,
+        health,
+        scopes,
+        token_expires_in_secs,
+        warnings,
+        recovery_hint,
+        from_live_daemon: live.is_some(),
+    }
+}
+
 async fn cmd_auth_status(
     config_path: Option<&PathBuf>,
     output: &OutputFormat,
@@ -1196,22 +1260,13 @@ async fn cmd_auth_status(
                     println!();
                     continue;
                 }
-                let live = live_auth_status.as_ref().and_then(|m| m.get(*name));
-                let snapshot = if live.is_none() {
-                    Some(oauth::get_or_create_store(name).fallback_auth_snapshot())
-                } else {
-                    None
-                };
-                let has_creds = live.map(|live| live.authenticated).unwrap_or_else(|| {
-                    snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.credentials.as_ref())
-                        .is_some()
-                });
+                let row = resolve_auth_server_row(
+                    name,
+                    sc,
+                    live_auth_status.as_ref().and_then(|m| m.get(*name)),
+                );
 
-                let health = live.map(|s| s.health);
-
-                let status = match (has_creds, health) {
+                let status = match (row.authenticated, row.health) {
                     (false, _) => style("not authenticated").red(),
                     (true, Some(plug_core::types::ServerHealth::AuthRequired)) => {
                         style("credentials present, re-auth required").yellow()
@@ -1230,46 +1285,35 @@ async fn cmd_auth_status(
 
                 println!(
                     "  {} {} ({})",
-                    ui::status_marker(&health.unwrap_or(plug_core::types::ServerHealth::Degraded)),
+                    ui::status_marker(
+                        &row.health
+                            .unwrap_or(plug_core::types::ServerHealth::Degraded)
+                    ),
                     style(name).bold(),
                     status,
                 );
 
-                if let Some(ref url) = sc.url {
+                if let Some(ref url) = row.url {
                     println!("    URL: {url}");
                 }
-                if let Some(scopes) = live
-                    .and_then(|s| s.scopes.clone())
-                    .or_else(|| sc.oauth_scopes.clone())
+                if let Some(ref scopes) = row.scopes
                     && !scopes.is_empty()
                 {
                     println!("    Scopes: {}", scopes.join(", "));
                 }
 
-                if let Some(remaining) = live.and_then(|s| s.token_expires_in_secs) {
+                if let Some(remaining) = row.token_expires_in_secs {
                     println!("    Token expires in: {}", ui::format_duration(remaining));
-                } else if let Some(remaining) = snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.token_expires_in_secs)
-                {
-                    println!("    Token expires in: {}", ui::format_duration(remaining));
-                } else if has_creds {
+                } else if row.authenticated {
                     println!("    Token: expired (refresh pending)");
                 }
 
-                let warnings = live.map(|s| s.warnings.clone()).unwrap_or_else(|| {
-                    snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.warnings.clone())
-                        .unwrap_or_default()
-                });
-                for warning in warnings {
+                for warning in row.warnings {
                     ui::print_warning_line(format!("{name}: {warning}"));
                 }
 
-                let hint = auth_recovery_hint(name, has_creds, health);
-                if !hint.is_empty() {
-                    println!("    {hint}");
+                if !row.recovery_hint.is_empty() {
+                    println!("    {}", row.recovery_hint);
                 }
                 println!();
             }
@@ -1286,34 +1330,21 @@ async fn cmd_auth_status(
                     }));
                     continue;
                 }
-                let live = live_auth_status.as_ref().and_then(|m| m.get(*name));
-                let snapshot = if live.is_none() {
-                    Some(oauth::get_or_create_store(name).fallback_auth_snapshot())
-                } else {
-                    None
-                };
-                let has_creds = live.map(|live| live.authenticated).unwrap_or_else(|| {
-                    snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.credentials.as_ref())
-                        .is_some()
-                });
-                let health = live.map(|s| s.health);
-
+                let row = resolve_auth_server_row(
+                    name,
+                    sc,
+                    live_auth_status.as_ref().and_then(|m| m.get(*name)),
+                );
                 servers.push(serde_json::json!({
                     "name": name,
-                    "url": live.and_then(|s| s.url.clone()).or_else(|| sc.url.clone()),
-                    "authenticated": has_creds,
-                    "health": health.map(|value| format!("{value:?}")),
-                    "scopes": live.and_then(|s| s.scopes.clone()).or_else(|| sc.oauth_scopes.clone()),
-                    "token_expires_in_secs": live
-                        .and_then(|s| s.token_expires_in_secs)
-                        .or_else(|| snapshot.as_ref().and_then(|snapshot| snapshot.token_expires_in_secs)),
-                    "warnings": live
-                        .map(|s| s.warnings.clone())
-                        .unwrap_or_else(|| snapshot.as_ref().map(|snapshot| snapshot.warnings.clone()).unwrap_or_default()),
-                    "recovery_hint": auth_recovery_hint(name, has_creds, health),
-                    "status_source": auth_status_source(live.is_some()),
+                    "url": row.url,
+                    "authenticated": row.authenticated,
+                    "health": row.health.map(|value| format!("{value:?}")),
+                    "scopes": row.scopes,
+                    "token_expires_in_secs": row.token_expires_in_secs,
+                    "warnings": row.warnings,
+                    "recovery_hint": row.recovery_hint,
+                    "status_source": auth_status_source(row.from_live_daemon),
                 }));
             }
             println!(
@@ -1426,11 +1457,11 @@ async fn await_oauth_callback_inner(
         .to_string();
     let issuer = params.get("iss").cloned();
 
-    let success_html = callback_page(
-        "Authentication successful",
-        "<p>You can close this tab and return to the terminal.</p>",
+    let received_html = callback_page(
+        "Response received",
+        "<p>Return to Plug to see whether sign-in completes. You can close this tab.</p>",
     );
-    let _ = stream.write_all(success_html.as_bytes()).await;
+    let _ = stream.write_all(received_html.as_bytes()).await;
     let _ = stream.shutdown().await;
 
     Ok((code, state, issuer))
@@ -1484,6 +1515,76 @@ async fn cmd_auth_logout(server_name: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn issuer_required_callback_reaches_token_endpoint_only_for_correct_issuer() {
+        use axum::{Json, Router, routing::post};
+        use rmcp::transport::auth::{AuthorizationMetadata, OAuthClientConfig};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", socket.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let hits = count.clone();
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Json(serde_json::json!({"access_token":"test-only","token_type":"Bearer"}))
+                }
+            }),
+        );
+        let serving = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let issuer = format!("{origin}/issuer");
+        let resource = format!("{origin}/mcp");
+        for (received, expected_success) in [
+            (Some(issuer.as_str()), true),
+            (None, false),
+            (Some("https://different.example"), false),
+        ] {
+            let mut manager = plug_core::upstream_http::authorization_manager(&resource)
+                .await
+                .unwrap();
+            let metadata: AuthorizationMetadata = serde_json::from_value(serde_json::json!({
+                "issuer":issuer,"authorization_endpoint":format!("{origin}/authorize"),
+                "token_endpoint":format!("{origin}/token"),
+                "authorization_response_iss_parameter_supported":true
+            }))
+            .unwrap();
+            let authority = oauth::VerifiedOAuthAuthority::verify(&resource, &metadata).unwrap();
+            manager.set_metadata(metadata);
+            manager
+                .configure_client(OAuthClientConfig::new(
+                    "fixture",
+                    format!("{origin}/callback"),
+                ))
+                .unwrap();
+            let url =
+                reqwest::Url::parse(&manager.get_authorization_url(&["search"]).await.unwrap())
+                    .unwrap();
+            let state = url
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            let session = SignIn {
+                manager,
+                authority,
+                credentials: oauth::CompositeCredentialStore::new("in-memory-issuer-test".into()),
+            };
+            let result = session
+                .exchange_callback("fixture-code", &state, received)
+                .await;
+            assert_eq!(result.is_ok(), expected_success, "{result:?}");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        serving.abort();
+    }
 
     #[test]
     fn slack_events_secret_entry_requires_terminal_without_accessing_credentials() {
@@ -1825,6 +1926,12 @@ mod tests {
         assert_eq!(code, "abc123");
         assert_eq!(state, "xyz789");
         assert_eq!(issuer.as_deref(), Some("https://auth.example"));
+        let mut response = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut client, &mut response)
+            .await
+            .unwrap();
+        assert!(response.contains("Response received"));
+        assert!(!response.contains("Authentication successful"));
     }
 
     /// token exchange.

@@ -26,7 +26,7 @@ struct ImportServersView: View {
     var body: some View {
         SheetFrame(
             title: "Import Servers",
-            subtitle: "Servers already set up in other clients on this Mac. Their settings are left as they are.",
+            subtitle: "Servers from other clients on this Mac. Their settings stay unchanged.",
             failure: scanFailed ? nil : failure,
             busy: importing,
             // With nothing to import there is nothing to confirm, only Done.
@@ -65,7 +65,7 @@ struct ImportServersView: View {
                 ContentUnavailableView {
                     PlugCharacterLabel(title: "Nothing New to Import", mood: .happy)
                 } description: {
-                    Text("Every server your other clients use is already in Plug.")
+                    Text("Your other clients' servers are all in Plug.")
                 }
             } else {
                 found(scan)
@@ -86,7 +86,7 @@ struct ImportServersView: View {
 
             if !scan.unreadable.isEmpty {
                 InlineWarning(
-                    "Plug could not read \(scan.unreadable.joined(separator: ", ")), so anything set up there is not listed."
+                    "Could not read \(scan.unreadable.joined(separator: ", ")), so its servers are not listed."
                 )
                 .font(PanelType.small)
             }
@@ -101,7 +101,7 @@ struct ImportServersView: View {
             ForEach(order, id: \.self) { source in
                 let name = sourceName(source, in: scan)
                 HStack(spacing: Metric.tight) {
-                    AppGlyph(target: source, name: name, size: 22)
+                    AppGlyph(target: source, name: name, size: Metric.rowGlyph)
                     SectionLabel(text: name)
                 }
                 .padding(.top, source == order.first ? 0 : Metric.regular)

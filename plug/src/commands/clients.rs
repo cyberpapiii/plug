@@ -156,7 +156,7 @@ pub(crate) async fn cmd_client_rename(
 ) -> anyhow::Result<()> {
     let key = resolve_client_key(&client, &connected_clients(config_path).await)?;
     let name = name.trim().to_string();
-    crate::commands::servers::apply_server_mutation(
+    crate::commands::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::RenameClient {
             key: key.clone(),
@@ -179,7 +179,7 @@ pub(crate) async fn cmd_client_place(
 ) -> anyhow::Result<()> {
     let key = resolve_client_key(&client, &connected_clients(config_path).await)?;
     let place = place.trim().to_string();
-    crate::commands::servers::apply_server_mutation(
+    crate::commands::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::SetClientPlace {
             key: key.clone(),
@@ -215,7 +215,7 @@ pub(crate) async fn cmd_client_block(
         .map(|server| (ClientBlockKind::Server, server))
         .chain(tools.into_iter().map(|tool| (ClientBlockKind::Tool, tool)));
     for (kind, target) in targets {
-        crate::commands::servers::apply_server_mutation(
+        crate::commands::apply_operator_mutation(
             config_path,
             plug_core::operator::OperatorMutation::SetClientBlock {
                 key: key.clone(),
@@ -267,7 +267,7 @@ pub(crate) async fn cmd_client_only(
             .collect()
     };
     for (kind, target) in targets {
-        crate::commands::servers::apply_server_mutation(
+        crate::commands::apply_operator_mutation(
             config_path,
             plug_core::operator::OperatorMutation::SetClientBlock {
                 key: key.clone(),
@@ -844,7 +844,7 @@ async fn prompt_lazy_tool_mode(config_path: Option<&PathBuf>) -> anyhow::Result<
         return Ok(());
     };
 
-    crate::commands::servers::apply_server_mutation(
+    crate::commands::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::SetLazyTools {
             client: slug.to_string(),
@@ -861,9 +861,10 @@ async fn prompt_lazy_tool_mode(config_path: Option<&PathBuf>) -> anyhow::Result<
         policy.mode.label(),
         policy.origin.label()
     ));
-    print_warning_line(
-        "Restart the plug daemon before relying on this lazy tool mode in live client sessions.",
-    );
+    print_warning_line(format!(
+        "Lazy tool mode applies on the next restart. {}",
+        crate::runtime::restart_advice()
+    ));
     Ok(())
 }
 
@@ -912,20 +913,25 @@ pub(crate) async fn cmd_client_list(
     let interactive = matches!(output, OutputFormat::Text) && can_prompt_interactively();
 
     loop {
-        let daemon_error = if crate::ipc_client::daemon_running().await {
-            None
-        } else if crate::ipc_client::daemon_starting() {
-            Some("daemon is starting".to_string())
-        } else {
-            Some("daemon not running".to_string())
-        };
-        let live = crate::ipc_client::live_sessions().await;
+        let (daemon_error, live, grants) =
+            match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await {
+                Ok(plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot }) => {
+                    (None, snapshot.live_sessions, snapshot.downstream_clients)
+                }
+                _ => {
+                    let err = if crate::ipc_client::daemon_starting() {
+                        "daemon is starting".to_string()
+                    } else {
+                        "daemon not running".to_string()
+                    };
+                    (Some(err), Vec::new(), Vec::new())
+                }
+            };
         let inventory = crate::views::live::inventory(&live);
         let config_result = plug_core::config::load_config(config_path);
         let config_error = config_result.as_ref().err().map(|error| error.to_string());
         let config = config_result.ok();
         let clients = client_views(&live, config.as_ref());
-        let grants = downstream_grants().await;
         let live_sessions = live_session_views(&live, config.as_ref(), &grants);
 
         if matches!(output, OutputFormat::Json) {

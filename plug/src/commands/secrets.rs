@@ -66,50 +66,36 @@ fn place(store: &str) -> &'static str {
     }
 }
 
-/// Hand each server that has a key in the clear back to the service, which
-/// stores the key and writes a reference, the same as when a key is typed.
+/// Ask the running daemon to move every plaintext key in `config.toml` into
+/// the Keychain atomically and replace it with a reference.
 async fn move_keys(
     config_path: Option<&std::path::PathBuf>,
-    stores: &Stores,
+    _stores: &Stores,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         config_path.is_none(),
         "`plug secret move` works on the config Plug is running, not on --config"
     );
-    let (path, config) = super::config::load_editable_config(None)?;
-    let mut servers: Vec<_> = config
-        .servers
-        .into_iter()
-        .filter(|(_, server)| !stores.plaintext(server).is_empty())
-        .collect();
-    servers.sort_by(|a, b| a.0.cmp(&b.0));
-    if servers.is_empty() {
+    crate::runtime::ensure_daemon_with_feedback(None, false).await?;
+    let (moved, left) =
+        match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::MoveKeysToKeychain)
+            .await?
+        {
+            plug_core::ipc::IpcResponse::KeysMoved { moved, left } => (moved, left),
+            plug_core::ipc::IpcResponse::Error { message, .. } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        };
+    if moved.is_empty() && left.is_empty() {
         ui::print_info_line("No keys are written in the config file.");
         return Ok(());
     }
-    for (name, server) in servers {
-        let fields = stores.plaintext(&server).join(", ");
-        super::servers::apply_server_mutation(
-            None,
-            plug_core::operator::OperatorMutation::UpdateServer {
-                name: name.clone(),
-                server,
-            },
-        )
-        .await?;
-        let left = plug_core::config::load_editable_config(&path)?
-            .servers
-            .get(&name)
-            .map(|server| stores.plaintext(server))
-            .unwrap_or_default();
-        if left.is_empty() {
-            ui::print_success_line(format!("{name}: moved {fields} to the Keychain."));
-        } else {
-            ui::print_warning_line(format!(
-                "{name}: the Keychain did not take {}; left in the config file.",
-                left.join(", ")
-            ));
-        }
+    for name in moved {
+        ui::print_success_line(format!("{name}: moved keys to the Keychain."));
+    }
+    for name in left {
+        ui::print_warning_line(format!(
+            "{name}: the Keychain did not take all keys; left in the config file."
+        ));
     }
     Ok(())
 }

@@ -39,7 +39,7 @@ struct FirstRunGuide: Equatable, Sendable {
             switch self {
             case .server: "Connect a client and it can use these tools."
             case .client: "It can use every server in Plug."
-            case .activity: "Plug is all set. You will find it in the menu bar."
+            case .activity: "All set. Plug lives in the menu bar."
             }
         }
     }

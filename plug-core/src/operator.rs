@@ -51,6 +51,18 @@ pub enum OperatorMutation {
         client: String,
         setting: crate::types::LazyToolSetting,
     },
+    /// The address a tunnel gives Plug and how clients on other devices
+    /// sign in. An empty address removes it.
+    SetRemoteAccess {
+        #[serde(default)]
+        public_base_url: Option<String>,
+        auth_mode: crate::config::DownstreamAuthMode,
+    },
+    /// Whether clients and servers may use the MCP 2026-07-28 lifecycle.
+    SetModernProtocol {
+        clients: bool,
+        servers: bool,
+    },
     /// Give a client a name of the owner's choosing. An empty name removes it.
     RenameClient {
         key: String,
@@ -300,6 +312,21 @@ pub fn apply_operator_mutation_knowing(
             set_lazy_tools(&mut config, &client, setting)?;
             OperatorMutationResult::server(None)
         }
+        OperatorMutation::SetRemoteAccess {
+            public_base_url,
+            auth_mode,
+        } => {
+            config.http.public_base_url = public_base_url
+                .map(|url| url.trim().trim_end_matches('/').to_string())
+                .filter(|url| !url.is_empty());
+            config.http.auth_mode = auth_mode;
+            OperatorMutationResult::server(None)
+        }
+        OperatorMutation::SetModernProtocol { clients, servers } => {
+            config.http.modern_downstream_enabled = clients;
+            config.modern_upstream_enabled = servers;
+            OperatorMutationResult::server(None)
+        }
         OperatorMutation::RenameClient { key, name } => {
             label_client(&mut config, &key, &name, ClientLabel::Name)?;
             OperatorMutationResult::server(None)
@@ -323,11 +350,7 @@ pub fn apply_operator_mutation_knowing(
         }
         OperatorMutation::AddWatch { watch } => {
             config.events.watch.push(watch);
-            // Only the event rules: the rest of the file was already accepted.
-            let errors: Vec<String> = crate::config::validate_config(&config)
-                .into_iter()
-                .filter(|error| error.starts_with("events.watch"))
-                .collect();
+            let errors = config.validate_watches();
             if !errors.is_empty() {
                 anyhow::bail!(errors.join("; "));
             }
@@ -1186,6 +1209,49 @@ API_KEY = "sk-live-123"
             },
         );
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn remote_access_is_saved_tidy_and_an_empty_address_removes_it() {
+        use crate::config::DownstreamAuthMode;
+        let path = fixture_path();
+        let set = |url: &str, auth_mode| {
+            apply_operator_mutation(
+                &path,
+                OperatorMutation::SetRemoteAccess {
+                    public_base_url: Some(url.to_string()),
+                    auth_mode,
+                },
+            )
+            .map(|(config, _)| config.http)
+        };
+
+        let http = set(" https://plug.example.com/ ", DownstreamAuthMode::Oauth).unwrap();
+        assert_eq!(
+            http.public_base_url.as_deref(),
+            Some("https://plug.example.com")
+        );
+        assert_eq!(http.auth_mode, DownstreamAuthMode::Oauth);
+        // Passkey sign-in needs an address, so taking it away is refused.
+        assert!(set("", DownstreamAuthMode::Oauth).is_err());
+        let http = set("", DownstreamAuthMode::Auto).unwrap();
+        assert_eq!(http.public_base_url, None);
+        assert_eq!(http.auth_mode, DownstreamAuthMode::Auto);
+    }
+
+    #[test]
+    fn the_newer_mcp_version_is_let_in_for_clients_and_servers_apart() {
+        let path = fixture_path();
+        let (config, _) = apply_operator_mutation(
+            &path,
+            OperatorMutation::SetModernProtocol {
+                clients: true,
+                servers: false,
+            },
+        )
+        .unwrap();
+        assert!(config.http.modern_downstream_enabled);
+        assert!(!config.modern_upstream_enabled);
     }
 
     #[test]

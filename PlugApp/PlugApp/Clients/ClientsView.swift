@@ -1,11 +1,10 @@
 import PlugIPC
 import SwiftUI
 
-/// Who can use Plug. Every client is one row with one switch: on, it can use
-/// Plug; off, it cannot. Everything else about a client, its servers, its
-/// name, what it has open, is beside the list when the row is selected, so
-/// the list answers "who reaches my tools, and how do I cut them off?" at a
-/// glance.
+/// Who can use Plug. Every client is one row: its icon, its name, and a mark
+/// when it is connected or needs you. Its switch and everything else about
+/// it, its servers, its name, what it has open, is beside the list when the
+/// row is selected, as it is for a server.
 struct ClientsView: View {
     let model: AppModel
     @Bindable var router: Router
@@ -104,6 +103,16 @@ struct ClientsView: View {
         return access(key: app.target, name: names.name(forKey: app.target) ?? app.name)
     }
 
+    /// How the kind of client behind `entry` is given its tools. Plug picks
+    /// it by the kind of client, on this Mac or over the network alike; a
+    /// client of a kind Plug does not know has none.
+    static func toolLoading(for entry: ClientEntry, in snapshot: OperatorSnapshot) -> ClientToolLoading? {
+        let target = switch entry.glyph {
+        case let .app(target, _, _), let .grant(target, _): target
+        }
+        return snapshot.toolLoading?.first { $0.target == target }
+    }
+
     var body: some View {
         let apps = allApps
         let roster = self.roster(of: apps)
@@ -132,7 +141,7 @@ struct ClientsView: View {
             } else if search.trimmingCharacters(in: .whitespaces).isEmpty {
                 EmptyPage(
                     title: "No Clients",
-                    message: "A client is an app that uses your servers, such as Claude or Cursor. When Plug finds one on this Mac, it shows here with a switch.",
+                    message: "Apps that use your servers, like Claude or Cursor, appear here when Plug finds them.",
                     actionTitle: "Add Client…",
                     actionIntent: .addClient,
                     secondaryTitle: "How Plug Works",
@@ -160,6 +169,8 @@ struct ClientsView: View {
                         tools: model.toolCatalog,
                         places: names.ownerPlaces,
                         canMutate: model.canMutate,
+                        toolLoading: Self.toolLoading(for: selected, in: model.snapshot),
+                        toolLoadingWaits: (model.snapshot.restartPending ?? []).contains("lazy_tools"),
                         run: run
                     )
                         .id(selected.id)
@@ -182,7 +193,7 @@ struct ClientsView: View {
                 }
             }
         }
-        .onChange(of: entries.map(\.id), initial: true) { _, ids in keepSelectionVisible(ids) }
+        .keepSelectionVisible(in: entries.map(\.id), selection: $router.selectedClient)
         .confirmationDialog(
             "Remove \(revoking?.name ?? "")'s access?",
             isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }),
@@ -192,27 +203,18 @@ struct ClientsView: View {
             Button("Remove Access", role: .destructive) { run(.revokeClient(id: client.id)) }
             Button("Cancel", role: .cancel) { }
         } message: { _ in
-            Text("It can no longer use Plug and leaves this list. To come back, it has to ask you again.")
+            Text("It loses access and has to ask you again to come back.")
         }
         // Links change outside the app too (`plug link`, another tool editing
         // a client's settings), so the list is read again while it is shown.
-        // Not while the window is covered or minimized: no one is reading it.
-        .task(id: windowSeen) {
-            guard windowSeen else { return }
+        // Not while the window is covered or minimized, and only in the list
+        // pane so split columns never poll twice.
+        .task(id: pane == .detail ? nil : windowSeen) {
+            guard pane != .detail, windowSeen else { return }
             while !Task.isCancelled {
                 await model.actions.loadConnectableApps()
                 try? await Task.sleep(for: .seconds(5), tolerance: .seconds(1))
             }
-        }
-    }
-
-    /// NSTableView is still finishing its own update when the list changes, so
-    /// the selection moves on the next main-actor turn.
-    private func keepSelectionVisible(_ ids: [String]) {
-        if let current = router.selectedClient, ids.contains(current) { return }
-        Task { @MainActor in
-            await Task.yield()
-            router.selectedClient = ids.first
         }
     }
 
@@ -301,11 +303,11 @@ struct ClientsView: View {
         let access = access(to: app, sessions: sessions)
         let known = app.detected || app.linked
         let about = if !app.detected {
-            "Plug cannot find this client on this Mac."
+            "Not found on this Mac."
         } else if app.linked {
-            "Plug is in this client's settings. Restart the client after changing this."
+            "In this client's settings. Restart the client after a change."
         } else {
-            "No direct Plug entry in this client's local settings. A hosted connector may already provide access; see its network authorization above."
+            "Not in this client's settings. It may still be listed under Over the Network."
         }
         return ClientEntry(
             id: "app:\(app.target)",
@@ -358,7 +360,7 @@ struct ClientsView: View {
             switchLabel: "",
             isOn: nil,
             setOn: { _ in },
-            about: "Plug does not recognize this client, so it has no switch. It shows here while it is connected.",
+            about: "Plug does not recognize this client, so it has no switch. Shown while connected.",
             access: choices,
             renameKey: first.key,
             placeKey: first.key,
@@ -394,7 +396,7 @@ struct ClientsView: View {
             switchLabel: "",
             isOn: nil,
             setOn: { _ in },
-            about: "Not connected now. This client connects when it has something to do and leaves when it is done, so Plug lists it by its last call. It stays here while that call is in Activity.",
+            about: "Not connected. It connects only when it has work, so it is listed by its last call while that call is in Activity.",
             access: choices,
             // Named and placed under the key its calls carry, as the row of
             // the same client is while it is connected.
@@ -487,7 +489,7 @@ struct ClientsView: View {
             switchLabel: "Access",
             isOn: nil,
             setOn: { _ in },
-            about: "Something asked to use Plug under this name, and the sign-in was never finished. It cannot use anything. Plug forgets it at \(until).",
+            about: "A sign-in under this name was never finished, so it has no access. Plug forgets it at \(until).",
             access: nil,
             renameKey: nil,
             placeKey: nil,

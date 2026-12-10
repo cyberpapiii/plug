@@ -8,19 +8,79 @@ extension AppSection {
         case .clients: .clients
         case .events: .events
         case .activity: .activity
+        case .settings: .settings
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .servers: TileColor.servers
+        case .clients: TileColor.clients
+        case .events: TileColor.events
+        case .activity: TileColor.activity
+        case .settings: TileColor.settings
         }
     }
 }
 
+/// A section in the sidebar: its tile and its name, and an orange dot on
+/// the tile's corner when something in it needs the person, as Rex marks a
+/// tab with news. The number is in the list's own header, not here.
+private struct SidebarItem: View {
+    let section: AppSection
+    /// Rex sets the open place's name in bold, so where you are reads even
+    /// when the list does not have the focus and its highlight is grey.
+    let selected: Bool
+    var needsYou = 0
+
+    private static let dot: CGFloat = 8
+
+    var body: some View {
+        Label {
+            Text(section.rawValue)
+                .fontWeight(selected ? .semibold : .regular)
+        } icon: {
+            PlaceTile(section.icon, color: section.tint, size: Metric.rowGlyph)
+                // The gap around the dot is cut out of the tile, so it is
+                // right on any sidebar background.
+                .mask {
+                    Rectangle()
+                        .overlay(alignment: .topTrailing) {
+                            if needsYou > 0 {
+                                Circle()
+                                    .frame(width: Self.dot + 3, height: Self.dot + 3)
+                                    .offset(x: 4, y: -4)
+                                    .blendMode(.destinationOut)
+                            }
+                        }
+                        .compositingGroup()
+                }
+                .overlay(alignment: .topTrailing) {
+                    if needsYou > 0 {
+                        Circle()
+                            .fill(StatusColor.needsYou.gradient)
+                            .frame(width: Self.dot, height: Self.dot)
+                            .offset(x: 2.5, y: -2.5)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(needsYou > 0 ? "\(section.rawValue), \(needsYou) need you" : section.rawValue)
+        .help(needsYou > 0 ? "\(section.rawValue): \(needsYou) need you" : "")
+    }
+}
+
 /// The window, laid out the way a Mac window is: the sections down a sidebar,
-/// and each section a list beside the row that is selected. Settings is its
-/// own window, opened the way every Mac app opens it.
+/// and each section a list beside the row that is selected. Settings is the
+/// last section, apart from the others, and still opens on Command-comma.
 struct RootView: View {
     let model: AppModel
     @Bindable var router: Router
     let run: (PlugIntent) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var search = ""
+    let settings: SettingsState
     @AppStorage(RootView.guideSeenKey) private var guideSeen = false
 
     static let guideSeenKey = "guideSeen"
@@ -30,70 +90,31 @@ struct RootView: View {
     /// Goes up each time something is added, so the character cheers.
     @State private var cheers = 0
 
-    @State private var columns = NavigationSplitViewVisibility.all
     /// Whether the window is on screen, and whether the model was told so.
     @State private var windowSeen = false
     @State private var isWatching = false
-    /// Follows the sidebar, but late on the way back: a second line under
-    /// the title while the sidebar is still sliding in does not fit, and the
-    /// bar folds its buttons into a "more" button until it does.
-    @State private var showsSubtitle = true
     @State private var subtitle: String?
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columns) {
+        // The sidebar always shows: it is four places and Plug, and the
+        // window has room for it. Nothing can hide it, not even dragging
+        // the divider.
+        NavigationSplitView(columnVisibility: .constant(.all)) {
             List(selection: sidebarSelection) {
-                ForEach(AppSection.allCases) { section in
-                    Label(section.rawValue, icon: section.icon)
-                        .badge(badge(for: section))
+                ForEach(AppSection.content) { section in
+                    SidebarItem(section: section, selected: router.section == section, needsYou: badge(for: section))
                         .tag(section)
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) { sidebarTop }
-            .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 240)
-            // The bar's own button lives over the sidebar. While the sidebar
-            // slides back in there is no room for it there, so it vanished
-            // behind a "more" button and then jumped back. Plug's own sits
-            // over the list and moves with it.
+            .navigationSplitViewColumnWidth(ColumnPin.sidebar)
             .toolbar(removing: .sidebarToggle)
         } content: {
             section
                 .environment(\.splitPane, .list)
-                // One width whether the sidebar shows or not: a column that
-                // resizes while the sidebar slides makes the slide stutter.
-                // Without the sidebar the window's buttons sit over this
-                // column, so the title drops its second line to fit.
-                .environment(\.showsPageSubtitle, showsSubtitle)
-                .task(id: columns == .all) {
-                    // From macOS 15 the title keeps this time itself. Set
-                    // here, it changed the whole window while the sidebar
-                    // was still sliding, and the slide jumped to its end.
-                    if #available(macOS 15.0, *) { return }
-                    guard columns == .all else {
-                        showsSubtitle = false
-                        return
-                    }
-                    try? await Task.sleep(for: .milliseconds(450))
-                    if !Task.isCancelled { showsSubtitle = true }
-                }
-                .navigationSplitViewColumnWidth(min: 240, ideal: Metric.listWidth, max: 420)
+                .navigationSplitViewColumnWidth(ColumnPin.list)
                 .navigationTitle(router.section.rawValue)
-                .toolbar {
-                    ToolbarItem(placement: .navigation) {
-                        Button {
-                            // The system's own slide. Changing the columns from
-                            // here in an animation ran half of it and then
-                            // jumped to the end.
-                            if !SidebarToggle.perform() {
-                                withAnimation { columns = columns == .all ? .doubleColumn : .all }
-                            }
-                        } label: {
-                            Label(columns == .all ? "Hide Sidebar" : "Show Sidebar", systemImage: "sidebar.leading")
-                        }
-                        .help(columns == .all ? "Hide Sidebar" : "Show Sidebar")
-                    }
-                    titleItem
-                }
+                .toolbar { titleItem }
                 // The bar's own title keeps room for a second line it is not
                 // showing. With the sidebar hidden that pushed the divider
                 // between the columns out into the bar, away from the columns.
@@ -103,8 +124,32 @@ struct RootView: View {
             section
                 .environment(\.splitPane, .detail)
                 .toolbar {
+                    // Back and Forward lead the page, as in Rex's settings.
+                    // Before the flexible space, so they sit at the page's
+                    // leading edge; the list's title owns the bar's navigation
+                    // slot and draws its second line past its own width.
+                    ToolbarItem(placement: .automatic) {
+                        ControlGroup {
+                            Button { router.goBack() } label: {
+                                Label("Back", systemImage: "chevron.left")
+                            }
+                            .help("Back")
+                            .keyboardShortcut("[", modifiers: .command)
+                            .disabled(!router.canGoBack)
+                            Button { router.goForward() } label: {
+                                Label("Forward", systemImage: "chevron.right")
+                            }
+                            .help("Forward")
+                            .keyboardShortcut("]", modifiers: .command)
+                            .disabled(!router.canGoForward)
+                        }
+                        .controlGroupStyle(.navigation)
+                    }
                     trailingSpace
-                    searchItem
+                    // Settings has four pages and nothing to search.
+                    if router.section != .settings {
+                        searchItem
+                    }
                 }
             .topBanner(
                 isShown: showsBanner,
@@ -136,6 +181,8 @@ struct RootView: View {
         .onChange(of: router.section) {
             search = ""
         }
+        .onChange(of: router.place) { old, new in router.didMove(from: old, to: new) }
+        .background(ColumnPin())
         // The window shows one sheet at a time. Setting another replaces it.
         .sheet(item: $router.sheet) { sheet in
             switch sheet {
@@ -172,6 +219,14 @@ struct RootView: View {
             // The first look is not an addition.
             if let earlier, let now, now.grew(from: earlier) { cheers += 1 }
         }
+        // The character also cheers the two other good moments the person
+        // waits for: Plug back up after a restart, and a clean checkup.
+        .onChange(of: model.situation.runtime) { earlier, now in
+            if earlier == .restarting, now == .running { cheers += 1 }
+        }
+        .onChange(of: settings.checking) { wasChecking, checking in
+            if wasChecking, !checking, settings.checkup?.troubled.isEmpty == true { cheers += 1 }
+        }
         .task { await model.actions.loadConnectableApps() }
         .background(WindowSeenReader(seen: $windowSeen))
         .environment(\.windowSeen, windowSeen)
@@ -188,7 +243,7 @@ struct RootView: View {
     }
 
     private var pageTitle: some View {
-        PageTitle(title: router.section.rawValue, subtitle: subtitle, sidebarShown: columns == .all)
+        PageTitle(title: router.section.rawValue, subtitle: subtitle)
     }
 
     /// The page's title, beside the sidebar button, with no glass behind it.
@@ -228,46 +283,60 @@ struct RootView: View {
         if #available(macOS 26.0, *) {
             ToolbarItem(placement: .primaryAction) {
                 SearchControl(text: $search, prompt: searchPrompt)
+                    .disabled(nothingToSearch && search.isEmpty)
             }
             .sharedBackgroundVisibility(.hidden)
         } else {
             ToolbarItem(placement: .primaryAction) {
                 SearchControl(text: $search, prompt: searchPrompt)
+                    .disabled(nothingToSearch && search.isEmpty)
             }
         }
 #else
         ToolbarItem(placement: .primaryAction) {
             SearchControl(text: $search, prompt: searchPrompt)
+                .disabled(nothingToSearch && search.isEmpty)
         }
 #endif
     }
 
-    /// Plug itself at the top of the sidebar: the character, the switch, and
-    /// the one line the menu bar panel says.
+    /// Plug itself at the top of the sidebar, as Rex puts its server at the
+    /// top of its settings: the character, the name over the one line Plug
+    /// says about itself. It is the way into Settings, and stays highlighted
+    /// while Settings is open, so Plug is named once here and once on its
+    /// page, never a third time in between.
     private var sidebarTop: some View {
         let verdict = model.verdict
-        return VStack(alignment: .leading, spacing: Metric.tight) {
-            HStack(spacing: Metric.tight) {
+        let selected = router.section == .settings
+        return Button {
+            if !selected { router.settingsPage = .general }
+            router.section = .settings
+        } label: {
+            HStack(alignment: .center, spacing: Metric.snug) {
                 PlugCharacter(mood: verdict.mood, cheers: cheers, mark: verdict.markColor)
                     .foregroundStyle(.tint)
-                    .frame(width: 30, height: 30)
-                Text("Plug")
-                    .font(PanelType.title)
-                Spacer(minLength: Metric.tight)
-                ServicePowerToggle(model: model, run: run)
-                    .labelsHidden()
-                    .controlSize(.small)
+                    .frame(width: 28, height: 28)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Plug")
+                        .fontWeight(.semibold)
+                    Text(verdict.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
             }
-            Text(verdict.title)
-                .font(PanelType.small)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, Metric.panelInset)
-        .padding(.top, Metric.rowGap)
-        .padding(.bottom, Metric.snug)
-        .accessibilityElement(children: .contain)
+        .buttonStyle(SidebarHeadStyle(selected: selected))
+        .help("Plug's status and settings (⌘,)")
+        .accessibilityLabel("Plug, \(verdict.title)")
+        .accessibilityHint("Opens Settings")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        // The highlight has the edges of the sidebar's own selection, and the
+        // character lines up with the section tiles under it.
+        .padding(.horizontal, 9)
+        .padding(.bottom, Metric.tight)
     }
 
     /// The section in view. The window draws it in two columns, the rows in
@@ -283,6 +352,8 @@ struct RootView: View {
             EventsView(model: model, router: router, search: $search, run: run)
         case .activity:
             ActivityView(model: model, router: router, search: $search, run: run)
+        case .settings:
+            SettingsView(model: model, router: router, settings: settings, run: run)
         }
     }
 
@@ -297,8 +368,24 @@ struct RootView: View {
     }
 
     /// The sidebar always has one section selected.
+    /// Settings is opened from Plug at the top, so no row of the list is
+    /// selected while it is open.
     private var sidebarSelection: Binding<AppSection?> {
-        Binding(get: { router.section }, set: { if let section = $0 { router.section = section } })
+        Binding(
+            get: { router.section == .settings ? nil : router.section },
+            set: { if let section = $0 { router.section = section } }
+        )
+    }
+
+    /// A section with no rows has nothing to search, so its search is
+    /// dimmed, as its filter is.
+    private var nothingToSearch: Bool {
+        switch router.section {
+        case .servers: model.situation.servers.isEmpty
+        case .events: (model.snapshot.events ?? []).isEmpty
+        case .activity: model.activities.isEmpty
+        case .clients, .settings: false
+        }
     }
 
     /// The one number worth carrying in the sidebar: servers that need the
@@ -340,6 +427,7 @@ struct RootView: View {
         case .clients: "Search clients"
         case .events: "Search events"
         case .activity: "Search activity"
+        case .settings: "Search"
         }
     }
 }
@@ -467,74 +555,135 @@ private struct ClickAwayAnchor: NSViewRepresentable {
 }
 
 
-/// Asks the window's split view to hide or show its sidebar, the way the
-/// system's own sidebar button does.
-@MainActor
-private enum SidebarToggle {
-    static func perform() -> Bool {
-        guard let content = (NSApp.keyWindow ?? NSApp.mainWindow)?.contentView else { return false }
+/// Holds the sidebar and the list at one width each, as Rex holds its
+/// sidebar: nothing to drag, nothing to fold away, and the page takes what
+/// the window has left. SwiftUI's fixed widths alone did not hold: a drag on
+/// a divider still folded the sidebar or pushed it past its width, and a
+/// width saved by an older build won over the one asked for. So the split
+/// view is told directly, and told again after every resize, since SwiftUI
+/// sets its columns up afresh. A press on a divider is not passed on: with
+/// the widths held, a drag there widened the whole window instead.
+private struct ColumnPin: NSViewRepresentable {
+    static let sidebar: CGFloat = 215
+    static let list: CGFloat = Metric.listWidth
+
+    func makeNSView(context: Context) -> ColumnPinView { ColumnPinView() }
+    func updateNSView(_ view: ColumnPinView, context: Context) { view.pin() }
+}
+
+private final class ColumnPinView: NSView {
+    private weak var split: NSSplitView?
+    private var pressWatch: Any?
+    /// How far either side of a divider a press is held back, about the
+    /// reach AppKit gives a thin divider.
+    private static let reach: CGFloat = 3
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil, let pressWatch {
+            NSEvent.removeMonitor(pressWatch)
+            self.pressWatch = nil
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        // The split view finishes setting up after this view arrives.
+        DispatchQueue.main.async { [weak self] in self?.pin() }
+    }
+
+    func pin() {
+        guard let split = split ?? findSplit() else { return }
+        if pressWatch == nil {
+            pressWatch = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self, self.isOnDivider(event) else { return event }
+                return nil
+            }
+        }
+        if self.split !== split {
+            self.split = split
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(splitResized),
+                name: NSSplitView.didResizeSubviewsNotification, object: split
+            )
+        }
+        hold(split)
+    }
+
+    @objc private func splitResized(_ note: Notification) {
+        guard let split else { return }
+        hold(split)
+    }
+
+    private func hold(_ split: NSSplitView) {
+        guard let items = (split.delegate as? NSSplitViewController)?.splitViewItems,
+              items.count == 3, items[0].behavior == .sidebar
+        else { return }
+        fix(items[0], at: ColumnPin.sidebar)
+        fix(items[1], at: ColumnPin.list)
+    }
+
+    private func fix(_ item: NSSplitViewItem, at width: CGFloat) {
+        item.canCollapse = false
+        item.canCollapseFromWindowResize = false
+        if item.minimumThickness != width { item.minimumThickness = width }
+        if item.maximumThickness != width { item.maximumThickness = width }
+        if item.isCollapsed { item.isCollapsed = false }
+    }
+
+    private func isOnDivider(_ event: NSEvent) -> Bool {
+        guard let split, event.window === split.window else { return false }
+        let point = split.convert(event.locationInWindow, from: nil)
+        guard split.bounds.contains(point) else { return false }
+        // Each column but the last ends at a divider. From macOS 26 the
+        // sidebar floats over the list, whose frame starts under it, so the
+        // edge is the column's own end, not the gap before the next one.
+        return split.arrangedSubviews.dropLast().contains { pane in
+            abs(point.x - pane.frame.maxX) <= Self.reach
+        }
+    }
+
+    /// The window's split view: the one whose first column is a sidebar.
+    private func findSplit() -> NSSplitView? {
+        guard let content = window?.contentView else { return nil }
         var queue: [NSView] = [content]
         while !queue.isEmpty {
             let view = queue.removeFirst()
-            if let split = view as? NSSplitView, let controller = split.delegate as? NSSplitViewController {
-                controller.toggleSidebar(nil)
-                return true
+            if let split = view as? NSSplitView,
+               let controller = split.delegate as? NSSplitViewController,
+               controller.splitViewItems.first?.behavior == .sidebar {
+                return split
             }
             queue.append(contentsOf: view.subviews)
         }
-        return false
+        return nil
     }
 }
 
-/// The page's title in the window's bar, with the count under it while the
-/// sidebar shows. The count follows the sidebar late on the way back: with
-/// the sidebar hidden the window's buttons sit over this column, and the
-/// second line does not fit until the slide is over.
+/// The page's title in the window's bar, with the count under it.
 private struct PageTitle: View {
     let title: String
     let subtitle: String?
-    let sidebarShown: Bool
-    @State private var showsSubtitle = true
 
     var body: some View {
-        // The bar gives the title the room of its first line and no more, so
-        // that room never changes and the bar never moves the title. The
-        // second line is drawn over the empty bar beside it: it fades in and
-        // the title glides up to make room. Swapped in one step, the title
-        // jumped while the sidebar was still moving.
-        Text(title)
-            .font(.headline)
-            .lineLimit(1)
-            .fixedSize()
-            .hidden()
-            .overlay(alignment: .leading) {
-                lines.animation(.smooth(duration: 0.25), value: showsSubtitle)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-            .task(id: sidebarShown) {
-                guard sidebarShown else {
-                    showsSubtitle = false
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(450))
-                if !Task.isCancelled { showsSubtitle = true }
-            }
-    }
-
-    private var lines: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(title)
                 .font(.headline)
-            if showsSubtitle, let subtitle, !subtitle.isEmpty {
+            if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .transition(.opacity)
             }
         }
         .lineLimit(1)
         .fixedSize()
+        // In line with the rows of the list under it.
+        .padding(.leading, Metric.snug + 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -612,5 +761,29 @@ private extension View {
                 .transition(transition)
             }
         }
+    }
+}
+
+/// Plug at the top of the sidebar, drawn as a sidebar row: a quiet fill under
+/// the pointer, and the sidebar's own grey selection while Settings is open.
+private struct SidebarHeadStyle: ButtonStyle {
+    let selected: Bool
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Metric.smallCorner + 2, style: .continuous)
+        configuration.label
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 7)
+            .padding(.vertical, Metric.tight)
+            .background {
+                if selected {
+                    shape.fill(Color(nsColor: .unemphasizedSelectedContentBackgroundColor))
+                } else {
+                    shape.fill(Color.primary.opacity(configuration.isPressed ? 0.12 : (hovering ? 0.06 : 0)))
+                }
+            }
+            .contentShape(shape)
+            .onHover { hovering = $0 }
     }
 }

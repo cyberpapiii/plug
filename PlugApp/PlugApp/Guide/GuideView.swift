@@ -21,7 +21,7 @@ struct GuideView: View {
     var body: some View {
         SheetFrame(
             title: "How Plug Works",
-            subtitle: "One place on your Mac that holds every tool you have and gives it to every client you use."
+            subtitle: "Every tool you have, in one place, for every client you use."
         ) {
             VStack(alignment: .leading, spacing: Metric.regular) {
                 sides

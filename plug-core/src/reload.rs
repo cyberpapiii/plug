@@ -139,8 +139,12 @@ pub(crate) fn diff_configs(old: &Config, new: &Config) -> ConfigDiff {
         }
     }
 
-    let (restart_required, live_settings_changed) = settings_changes(old, new);
-    let settings_changed = !restart_required.is_empty() || live_settings_changed;
+    let (restart_only, live_settings_changed) = settings_changes(old, new);
+    let settings_changed = !restart_only.is_empty() || live_settings_changed;
+    let restart_required = restart_only
+        .into_iter()
+        .map(|setting| format!("{setting} changed (restart required)"))
+        .collect();
 
     ConfigDiff {
         added,
@@ -168,7 +172,7 @@ fn changed_stores<'a>(old: &'a Config, new: &'a Config) -> Vec<&'a str> {
 /// names every field of [`Config`] and [`HttpConfig`], so a field added to
 /// either does not compile until it is classified here as live or
 /// restart-only.
-fn settings_changes(old: &Config, new: &Config) -> (Vec<String>, bool) {
+fn settings_changes(old: &Config, new: &Config) -> (Vec<&'static str>, bool) {
     let Config {
         log_level,
         prefix_delimiter,
@@ -271,9 +275,17 @@ fn settings_changes(old: &Config, new: &Config) -> (Vec<String>, bool) {
     ]
     .into_iter()
     .filter(|(_, changed)| *changed)
-    .map(|(setting, _)| format!("{setting} changed (restart required)"))
+    .map(|(setting, _)| setting)
     .collect();
     (restart, live)
+}
+
+/// The settings outside `servers` that differ between `old` and `new` and
+/// take effect only when Plug starts again, by their names in the config
+/// file. Asked of the config Plug started with and the one on disk, it says
+/// whether a restart would change anything.
+pub fn restart_only_changes(old: &Config, new: &Config) -> Vec<&'static str> {
+    settings_changes(old, new).0
 }
 
 /// Report of what happened during a reload.
@@ -292,6 +304,25 @@ pub struct ReloadReport {
 mod tests {
     use super::*;
     use crate::config::{Config, ServerConfig};
+
+    #[test]
+    fn only_settings_read_at_start_wait_for_a_restart() {
+        let old = Config::default();
+        let mut new = old.clone();
+        new.lazy_tools.clients.insert(
+            "codex-cli".to_string(),
+            crate::types::LazyToolSetting::Bridge,
+        );
+        new.http.public_base_url = Some("https://plug.example.com".to_string());
+        // These two apply at once.
+        new.http.modern_downstream_enabled = true;
+        new.modern_upstream_enabled = true;
+        assert_eq!(
+            restart_only_changes(&old, &new),
+            ["http.public_base_url", "lazy_tools"]
+        );
+        assert!(restart_only_changes(&new, &new).is_empty());
+    }
 
     fn make_server(command: &str) -> ServerConfig {
         ServerConfig {

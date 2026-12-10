@@ -30,7 +30,7 @@ struct ActivityView: View {
         ) {
             EmptyPage(
                 title: "No Activity",
-                message: "Each time a client uses a tool, it shows here with the client, the server, the time, and whether it worked."
+                message: "Every tool call a client makes shows up here."
             )
         } noMatches: {
             if scope == .problems, search.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -85,22 +85,11 @@ struct ActivityView: View {
                 }
             }
         }
-        .onChange(of: visible.first?.sequence, initial: true) { keepSelectionVisible() }
-        .onChange(of: scope) { keepSelectionVisible() }
+        .keepSelectionVisible(in: visible.map(\.sequence), selection: $router.selectedCall)
     }
 
     private var selected: ActivityEvent? {
         visible.first { $0.sequence == router.selectedCall }
-    }
-
-    /// The newest call is selected until the owner picks one, so the right
-    /// side is never an empty placeholder.
-    private func keepSelectionVisible() {
-        if selected != nil { return }
-        Task { @MainActor in
-            await Task.yield()
-            router.selectedCall = visible.first?.sequence
-        }
     }
 
     private var serverNames: Set<String> { Set(model.situation.servers.map(\.name)) }
@@ -150,39 +139,53 @@ private struct ActivityRow: View, Equatable {
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.call == rhs.call }
 
+    /// The tool has the first line to itself, in the same face as the
+    /// detail's title; where it ran, who asked and when go under it. The list
+    /// column can be 200 points wide, and a name set in code type beside the
+    /// time came out as four letters.
     var body: some View {
-        HStack(spacing: Metric.tight) {
-            // Who called what, as two pictures: the client's icon, then
-            // the server's. A long list can be scanned without reading it.
-            HStack(spacing: Metric.hairline) {
-                AppGlyph(target: call.callerTarget, name: call.caller)
+        HStack(alignment: .top, spacing: Metric.tight) {
+            // Who called what, as two pictures: the server's icon, with the
+            // client's on its corner. A long list can be scanned without
+            // reading it.
+            ZStack(alignment: .bottomTrailing) {
                 if let server = call.server {
-                    Image(systemName: "chevron.compact.right")
-                        .font(PanelType.small)
-                        .foregroundStyle(.tertiary)
-                    ServerGlyph(name: server)
+                    ServerGlyph(name: server, size: Metric.rowGlyph)
+                    AppGlyph(target: call.callerTarget, name: call.caller, size: Metric.rowGlyph * 0.6)
+                        .offset(x: 4, y: 4)
+                } else {
+                    AppGlyph(target: call.callerTarget, name: call.caller, size: Metric.rowGlyph)
                 }
             }
+            .frame(width: Metric.rowGlyph + 4, height: Metric.rowGlyph + 4, alignment: .topLeading)
+            .padding(.top, 1)
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Metric.hairline) {
-                ToolName(call.tool)
-                Text(context)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                Text(call.tool)
+                    .foregroundStyle(call.failed ? AnyShapeStyle(StatusColor.stopped) : AnyShapeStyle(.primary))
                     .lineLimit(1)
-            }
-            Spacer(minLength: Metric.tight)
-            // A failure is marked beside the time, so it shows at a glance.
-            // A call the client stopped is not a failure.
-            if call.failed {
-                PlugIcon(.stopped)
-                    .foregroundStyle(StatusColor.stopped)
-            }
-            Text(time)
-                .font(.callout.monospacedDigit())
+                    .truncationMode(.middle)
+                HStack(alignment: .firstTextBaseline, spacing: Metric.tight) {
+                    Text(context)
+                        .lineLimit(1)
+                        // Or the stack shares the room with the spacer.
+                        .layoutPriority(1)
+                    Spacer(minLength: Metric.tight)
+                    // A failure is marked beside the time, so it shows at a
+                    // glance. A call the client stopped is not a failure.
+                    if call.failed {
+                        PlugIcon(.stopped, size: 12)
+                            .foregroundStyle(StatusColor.stopped)
+                    }
+                    Text(time)
+                        .monospacedDigit()
+                        .fixedSize()
+                }
+                .font(.callout)
                 .foregroundStyle(.secondary)
-                .layoutPriority(1)
+            }
         }
+        .padding(.vertical, Metric.hairline)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
             "\(call.result). \(call.tool)\(call.server.map { ", \($0)" } ?? ""), \(call.caller), \(time), \(call.spokenDuration)"
@@ -211,8 +214,6 @@ private struct CallDetail: View {
             Section {
                 DetailHeader(title: call.tool, subtitle: call.result) {
                     glyph
-                        .font(.title2)
-                        .symbolRenderingMode(.hierarchical)
                         .accessibilityHidden(true)
                 } controls: {
                     EmptyView()
@@ -233,14 +234,14 @@ private struct CallDetail: View {
             Section(heading: "Details") {
                 LabeledContent("Client") {
                     HStack(spacing: Metric.tight) {
-                        AppGlyph(target: call.callerTarget, name: call.caller, size: 16)
+                        AppGlyph(target: call.callerTarget, name: call.caller, size: Metric.inlineGlyph)
                         Text(call.callerAndPlace).textSelection(.enabled)
                     }
                 }
                 if let server = call.server {
                     LabeledContent("Server") {
                         HStack(spacing: Metric.tight) {
-                            ServerGlyph(name: server, size: 16)
+                            ServerGlyph(name: server, size: Metric.inlineGlyph)
                             Text(server).textSelection(.enabled)
                             if canShowServer {
                                 Button { run(.reveal(server: server)) } label: {
@@ -256,7 +257,7 @@ private struct CallDetail: View {
                 }
                 LabeledContent("Time", value: call.date.formatted(date: .abbreviated, time: .standard))
                 LabeledContent("Duration", value: call.duration)
-                LabeledContent("Full Name") {
+                LabeledContent("Full name") {
                     Text(fullName)
                         .font(.body.monospaced())
                         .textSelection(.enabled)
@@ -272,12 +273,13 @@ private struct CallDetail: View {
     }
 
     @ViewBuilder private var glyph: some View {
+        // The call's outcome as a state disc, the size of any header's picture.
         if call.succeeded {
-            PlugIcon(.worked).foregroundStyle(StatusColor.working)
+            StatusDisc(.worked, color: StatusColor.working, size: Metric.glyphSlot)
         } else if call.cancelled {
-            PlugIcon(.skipped).foregroundStyle(StatusColor.quiet)
+            StatusDisc(.skipped, color: .gray, size: Metric.glyphSlot)
         } else {
-            PlugIcon(.stopped).foregroundStyle(StatusColor.stopped)
+            StatusDisc(.stopped, color: StatusColor.stopped, size: Metric.glyphSlot)
         }
     }
 }

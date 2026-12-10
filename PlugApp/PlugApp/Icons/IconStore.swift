@@ -122,8 +122,12 @@ final class IconStore {
     @discardableResult
     func setChosenIcon(_ data: Data, for key: String) -> Bool {
         guard let png = IconTile.png(from: data), let image = NSImage(data: png) else { return false }
-        try? FileManager.default.createDirectory(at: chosenDirectory, withIntermediateDirectories: true)
-        try? png.write(to: chosenDirectory.appending(path: "\(key).png"), options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: chosenDirectory, withIntermediateDirectories: true)
+            try png.write(to: chosenDirectory.appending(path: "\(key).png"), options: .atomic)
+        } catch {
+            return false
+        }
         chosen[key] = image
         return true
     }

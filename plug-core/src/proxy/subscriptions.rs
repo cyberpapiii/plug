@@ -37,12 +37,24 @@ use tokio_util::task::TaskTracker;
 /// - Every MCP `resources/subscribe` and `resources/unsubscribe` call in
 ///   this crate goes through this registry — no other module is allowed to
 ///   call `Peer::subscribe`/`Peer::unsubscribe` directly.
+struct TransitionLockGuard<'a> {
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    registry: &'a SubscriptionRegistry,
+    uri: String,
+}
+
+impl Drop for TransitionLockGuard<'_> {
+    fn drop(&mut self) {
+        self._guard.take();
+        self.registry
+            .transition_locks
+            .remove_if(&self.uri, |_, lock| Arc::strong_count(lock) == 1);
+    }
+}
+
 pub(super) struct SubscriptionRegistry {
     entries: DashMap<String, Entry>,
-    /// Persistent per-URI async mutex serializing upstream transitions,
-    /// each bounded by its server's call timeout. Entries are never pruned:
-    /// there is one per distinct URI ever subscribed to, and removing one
-    /// safely would need its own generation-matched protocol.
+    /// Per-URI async mutex serializing upstream transitions, pruned once idle.
     transition_locks: DashMap<String, Arc<Mutex<()>>>,
     next_generation: AtomicU64,
     /// Where transitions are spawned, so shutdown waits for them.
@@ -410,6 +422,15 @@ impl SubscriptionRegistry {
             .clone()
     }
 
+    async fn lock_transition<'a>(&'a self, uri: &str) -> TransitionLockGuard<'a> {
+        let guard = self.transition_lock(uri).lock_owned().await;
+        TransitionLockGuard {
+            _guard: Some(guard),
+            registry: self,
+            uri: uri.to_string(),
+        }
+    }
+
     fn spawn_detached<F>(&self, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -619,10 +640,9 @@ impl SubscriptionRegistry {
         upstream: Arc<dyn UpstreamResourceOps>,
         tx: watch::Sender<TransitionSignal>,
     ) {
-        let lock = self.transition_lock(&uri);
         // Hold the per-URI transition mutex across the upstream RTT on purpose:
         // it serializes subscribe/drain/rebind for one URI (see module invariants).
-        let _guard = lock.lock().await;
+        let _guard = self.lock_transition(&uri).await;
 
         // We superseded a drain, so that drain will find its generation
         // replaced and make no upstream call. If it was draining a *different*
@@ -818,8 +838,7 @@ impl SubscriptionRegistry {
         origin: DrainOrigin,
         tx: watch::Sender<TransitionSignal>,
     ) {
-        let lock = self.transition_lock(&uri);
-        let _guard = lock.lock().await;
+        let _guard = self.lock_transition(&uri).await;
 
         // `Some(owner)` iff the entry still exists on this drain's
         // generation. The recorded owner is read here — under the
@@ -1194,8 +1213,7 @@ impl SubscriptionRegistry {
         release_old_owner: bool,
         tx: watch::Sender<TransitionSignal>,
     ) {
-        let lock = self.transition_lock(&uri);
-        let _guard = lock.lock().await;
+        let _guard = self.lock_transition(&uri).await;
 
         // `Some(owner)` iff the entry still exists on this rebind's
         // generation. The rebind's synchronous mutation left the recorded

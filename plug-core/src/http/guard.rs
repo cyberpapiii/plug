@@ -1,8 +1,7 @@
 use super::error::HttpError;
 use super::identity::AuthStatus;
-use super::oauth::protected_resource_metadata_url;
 use super::server::{HttpAuth, HttpState};
-use crate::downstream_oauth::resource_scopes;
+use crate::downstream_oauth::{paths, resource_scopes};
 use axum::extract::Request;
 use axum::extract::State;
 use axum::http::{HeaderMap, header};
@@ -10,12 +9,15 @@ use axum::middleware::Next;
 use axum::response::Response;
 use std::sync::Arc;
 
-pub(super) fn check_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|token| crate::auth::verify_auth_token(token, expected))
+}
+
+pub(super) fn check_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
+    bearer_token(headers).is_some_and(|token| crate::auth::verify_auth_token(token, expected))
 }
 
 /// Settle who the caller is under the listener's [`HttpAuth`] and record it
@@ -35,12 +37,7 @@ pub(super) async fn validate_bearer_auth(
             AuthStatus::Authenticated(None)
         }
         HttpAuth::Oauth(manager) => {
-            let token = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "));
-            let claims = match token {
+            let claims = match bearer_token(req.headers()) {
                 Some(token) => {
                     manager
                         .validate_access_token_for(token, &manager.resource())
@@ -51,7 +48,7 @@ pub(super) async fn validate_bearer_auth(
             let Some(claims) = claims else {
                 let advertised_scopes = resource_scopes(manager.scopes());
                 return Err(HttpError::UnauthorizedWithMetadata {
-                    metadata_url: protected_resource_metadata_url(manager),
+                    metadata_url: manager.url(paths::PROTECTED_RESOURCE_METADATA),
                     scope: (!advertised_scopes.is_empty()).then(|| advertised_scopes.join(" ")),
                 });
             };

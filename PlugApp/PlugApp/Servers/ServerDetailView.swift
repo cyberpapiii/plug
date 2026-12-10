@@ -58,7 +58,7 @@ struct ServerDetailView: View {
             Button("Sign Out", role: .destructive) { run(.signOut(server: server.name)) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Plug forgets the stored account. The server stops working until you sign in again.")
+            Text("The server stops working until you sign in again.")
         }
     }
 
@@ -127,7 +127,7 @@ struct ServerDetailView: View {
             }
         } else {
             ProblemNote(
-                title: "Sign in to your account to use this server.",
+                title: "Sign in to use this server.",
                 actionTitle: "Sign In",
                 action: { run(.signIn(server: server.name)) }
             )
@@ -147,8 +147,10 @@ struct ServerDetailView: View {
                         Text(settingsPlace.label())
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Button(settingsPlace.actionTitle) {
-                            if settingsPlace == .plug { run(.editServer(server.name)) } else { settingsPlace.open() }
+                        // Settings kept in Plug open from Edit… at the top of
+                        // the page; a second Edit… here said it twice.
+                        if settingsPlace != .plug {
+                            Button(settingsPlace.actionTitle) { settingsPlace.open() }
                         }
                     }
                 }
@@ -157,7 +159,7 @@ struct ServerDetailView: View {
                 LabeledContent("Account", value: accountLabel)
             }
             if groups.count > 1 {
-                LabeledContent("Clients See") {
+                LabeledContent("Clients see") {
                     Text(groups.joined(separator: ", "))
                         .multilineTextAlignment(.trailing)
                 }
@@ -299,10 +301,12 @@ private struct ServerTools: View, Equatable {
                 }
             }
         } header: {
-            HStack(spacing: Metric.snug) {
+            HStack(alignment: .firstTextBaseline, spacing: Metric.snug) {
+                // In the one heading style, as every other group's name.
                 Text("Tools")
-                    .font(PanelType.small.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .accessibilityAddTraits(.isHeader)
                 if let summary = summary(total: all.count, shown: shown.count, off: all.lazy.filter { !$0.isOn }.count) {
                     Text(summary)
                         .font(PanelType.small.monospacedDigit())
@@ -334,7 +338,7 @@ private struct ServerTools: View, Equatable {
     private var noToolsShown: String {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         if !showsOffOnly { return "No tools match “\(trimmed)”." }
-        return trimmed.isEmpty ? "No tools are off." : "No tools that are off match this search."
+        return trimmed.isEmpty ? "No tools are off." : "No tools that are off match."
     }
 }
 

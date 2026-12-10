@@ -48,7 +48,7 @@ struct EventsView: View {
         ) {
             EmptyPage(
                 title: "No Events",
-                message: "Plug can watch a tool and tell a client when its result changes.",
+                message: "Watch a tool and tell clients when its result changes.",
                 actionTitle: model.canMutate ? "Watch a Tool…" : nil,
                 actionIntent: model.canMutate ? .addWatch : nil,
                 run: run
@@ -105,12 +105,12 @@ struct EventsView: View {
                     Button { run(.addWatch) } label: {
                         Label("Watch a Tool", icon: .add)
                     }
-                    .help("Watch a tool and send an event when its result changes")
+                    .help("Send an event when a tool's result changes")
                     .disabled(!model.canMutate)
                 }
             }
         }
-        .onChange(of: events.map(\.name), initial: true) { _, names in keepSelectionVisible(names) }
+        .keepSelectionVisible(in: events.map(\.name), selection: $router.selectedEvent)
         .confirmationDialog(
             "Stop watching \(stoppingName)?",
             isPresented: Binding(get: { stopping != nil }, set: { if !$0 { stopping = nil } }),
@@ -120,21 +120,13 @@ struct EventsView: View {
             Button("Stop Watching", role: .destructive) { run(.removeWatch(event: event.name)) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("Plug stops calling the tool, and listening clients stop getting this event.")
+            Text("Plug stops calling the tool and sending this event.")
         }
     }
 
     private func askToStop(_ event: EventFacts) {
         stoppingName = event.name
         stopping = event
-    }
-
-    private func keepSelectionVisible(_ names: [String]) {
-        if let current = router.selectedEvent, names.contains(current) { return }
-        Task { @MainActor in
-            await Task.yield()
-            router.selectedEvent = names.first
-        }
     }
 
     private func copy(_ text: String) {
@@ -159,7 +151,7 @@ private struct EventGlyph: View {
                 PlugIcon(.working, size: size).foregroundStyle(StatusColor.working)
             }
         }
-        .frame(width: large ? Metric.glyphSlot : 18, height: large ? Metric.glyphSlot : 18)
+        .frame(width: large ? Metric.glyphSlot : Metric.rowGlyph, height: large ? Metric.glyphSlot : Metric.rowGlyph)
         .accessibilityHidden(true)
     }
 
@@ -208,7 +200,7 @@ private struct EventDetail: View {
                     EventGlyph(health: event.health, large: true)
                 } controls: {
                     if event.canRemove {
-                        Button("Stop Watching…", action: stop)
+                        Button("Stop Watching…", role: .destructive, action: stop)
                             .disabled(!canMutate)
                     }
                 }
@@ -218,9 +210,9 @@ private struct EventDetail: View {
             }
             if event.tool != nil, !event.health.needsAttention {
                 Section {
-                    LabeledContent("Last Checked", value: EventFacts.ago(event.lastChecked, now: now).capitalizedFirst)
+                    LabeledContent("Last checked", value: EventFacts.ago(event.lastChecked, now: now).capitalizedFirst)
                     LabeledContent(
-                        "Last Changed",
+                        "Last changed",
                         value: event.lastChanged == nil
                             ? "Not yet"
                             : EventFacts.ago(event.lastChanged, now: now).capitalizedFirst
@@ -249,7 +241,7 @@ private struct EventDetail: View {
                     LabeledContent("Checks", value: EventFacts.interval(everySecs).capitalizedFirst)
                 }
                 LabeledContent("Clients", value: event.listenerLine)
-                LabeledContent("Full Name") {
+                LabeledContent("Full name") {
                     Text(event.name)
                         .font(.body.monospaced())
                         .textSelection(.enabled)
@@ -257,7 +249,7 @@ private struct EventDetail: View {
             } header: {
                 SectionLabel(text: "Details")
             } footer: {
-                Text("Clients connected over the network can listen for this event. Plug sends the new result each time it changes.")
+                Text("Network clients can listen for this event and get each new result.")
             }
         }
     }

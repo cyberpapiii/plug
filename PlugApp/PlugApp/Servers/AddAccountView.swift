@@ -28,8 +28,8 @@ struct AddAccountView: View {
     var body: some View {
         SheetFrame(
             title: "Add Another Account",
-            subtitle: "Plug adds \(server) again under its own name.",
-            icon: AnyView(ServerGlyph(name: server, size: 36)),
+            subtitle: "Adds \(server) again under a new name.",
+            icon: AnyView(ServerGlyph(name: server, size: Metric.glyphSlot)),
             failure: failure,
             busy: saving,
             confirmTitle: "Add",
@@ -58,14 +58,14 @@ struct AddAccountView: View {
             } else {
                 Text(
                     usesOAuth
-                        ? "The new server is named \(name). It starts signed out."
-                        : "The new server is named \(name). It starts with the same key; edit it to use the other account."
+                        ? "Named \(name). Starts signed out."
+                        : "Named \(name). Starts with the same key; edit it to switch accounts."
                 )
             }
         } else if typed.isEmpty {
             Text("Lowercase letters and digits.")
         } else {
-            InlineWarning("Use lowercase letters and digits, starting with a letter, at most \(AccountDraft.longest).")
+            InlineWarning("Lowercase letters and digits, starting with a letter, up to \(AccountDraft.longest).")
         }
     }
 

@@ -36,10 +36,10 @@ struct ToolRow: View {
     /// not shift.
     @ViewBuilder private var trailing: some View {
         if let pattern = tool.lockedByPattern {
-            Label("Off by Rule", icon: .locked)
+            Label("Off by rule", icon: .locked)
                 .font(.callout)
                 .foregroundStyle(.secondary)
-                .help("A rule in the settings file (\(pattern)) keeps this tool off. Remove the rule to turn it back on.")
+                .help("The settings rule \(pattern) keeps this tool off. Remove it to turn the tool on.")
         } else {
             Toggle(
                 "On",
@@ -60,6 +60,8 @@ struct ToolRow: View {
 /// and to scroll. This one is the same size and moves the same way.
 private struct RowSwitchStyle: ToggleStyle {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         Button {
@@ -74,7 +76,17 @@ private struct RowSwitchStyle: ToggleStyle {
                         .frame(width: 21, height: 13)
                         .padding(.horizontal, 1.5)
                 }
-                .animation(.snappy(duration: 0.2), value: configuration.isOn)
+                .overlay {
+                    // The off track was a faint grey on a grey row. An edge
+                    // keeps it, and Increase Contrast darkens the edge.
+                    if !configuration.isOn {
+                        Capsule().strokeBorder(
+                            contrast == .increased ? AnyShapeStyle(.secondary) : AnyShapeStyle(.separator),
+                            lineWidth: contrast == .increased ? 1 : 0.5
+                        )
+                    }
+                }
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: configuration.isOn)
                 .opacity(isEnabled ? 1 : 0.5)
                 .contentShape(Capsule())
         }

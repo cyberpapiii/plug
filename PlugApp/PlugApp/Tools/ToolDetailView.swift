@@ -32,7 +32,7 @@ struct ToolDetailView: View {
                 .font(.headline)
                 .textSelection(.enabled)
             HStack(spacing: Metric.rowGap) {
-                ServerGlyph(name: tool.server, size: 16)
+                ServerGlyph(name: tool.server, size: Metric.inlineGlyph)
                 Text(tool.server).font(.callout).foregroundStyle(.secondary)
             }
         }
@@ -48,7 +48,7 @@ struct ToolDetailView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let pattern = tool.lockedByPattern {
-                Text("A rule in the settings file (\(pattern)) keeps this tool off. Remove the rule to turn it back on.")
+                Text("The settings rule \(pattern) keeps this tool off. Remove it to turn the tool on.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -94,7 +94,7 @@ struct ToolDetailView: View {
             // The merged name is what a client actually sends, so it is the
             // value worth copying out of this panel.
             VStack(alignment: .leading, spacing: Metric.hairline) {
-                Text("Full Name")
+                Text("Full name")
                     .font(PanelType.small)
                     .foregroundStyle(.secondary)
                 Text(tool.name)

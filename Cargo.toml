@@ -8,7 +8,6 @@ edition = "2024"
 rust-version = "1.88.0"
 license = "Apache-2.0"
 repository = "https://github.com/cyberpapiii/plug"
-homepage = "https://github.com/cyberpapiii/plug"
 
 [workspace.dependencies]
 # MCP SDK. Exact pin: rmcp releases can change model types, negotiated
@@ -78,7 +77,6 @@ ed25519-dalek = "2"
 filetime = "0.2"
 
 # Paths
-directories = "6"
 dirs = "6"
 
 # TOML parsing (import/export)

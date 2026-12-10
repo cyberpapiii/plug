@@ -19,8 +19,8 @@ struct EditServerView: View {
     var body: some View {
         SheetFrame(
             title: "Edit \(name)",
-            subtitle: form != nil ? "Changes take effect as soon as you save." : nil,
-            icon: AnyView(ServerGlyph(name: name, size: 36)),
+            subtitle: form != nil ? "Changes apply when you save." : nil,
+            icon: AnyView(ServerGlyph(name: name, size: Metric.glyphSlot)),
             failure: form == nil ? nil : failure,
             busy: saving,
             // With no settings to edit there is nothing to save, only Done.

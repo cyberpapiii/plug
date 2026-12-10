@@ -527,13 +527,13 @@ pub(super) fn validate_modern_request_metadata(value: &serde_json::Value) -> Res
 pub(super) fn extract_trace_id(headers: &HeaderMap) -> String {
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
     if let Some(trace_id) = header(TRACEPARENT_HEADER)
-        .filter(|value| crate::types::valid_traceparent(value))
+        .filter(|value| crate::extension_envelope::valid_traceparent(value))
         .and_then(|value| value.split('-').nth(1))
     {
         return trace_id.to_string();
     }
-    if let Some(trace_id) =
-        header(PLUG_TRACE_ID_HEADER).filter(|value| crate::types::valid_trace_id(value))
+    if let Some(trace_id) = header(PLUG_TRACE_ID_HEADER)
+        .filter(|value| crate::extension_envelope::valid_trace_id(value))
     {
         return trace_id.to_ascii_lowercase();
     }

@@ -96,7 +96,7 @@ pub fn classify_plug_client_command(
     }
 
     let command_path = Path::new(command);
-    if crate::install::paths_match(command_path, canonical) {
+    if crate::process_util::paths_match(command_path, canonical) {
         return PlugLinkDisposition::Canonical;
     }
 
@@ -361,7 +361,7 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
     if !snapshot
         .shell_resolution
         .as_ref()
-        .is_some_and(|path| crate::install::paths_match(path, &app.executable_path))
+        .is_some_and(|path| crate::process_util::paths_match(path, &app.executable_path))
     {
         drift.push(format!(
             "shell resolves {} instead of {}",
@@ -382,7 +382,7 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
     if !snapshot
         .daemon_executable
         .as_ref()
-        .is_some_and(|path| crate::install::paths_match(path, &app.executable_path))
+        .is_some_and(|path| crate::process_util::paths_match(path, &app.executable_path))
     {
         drift.push(format!(
             "daemon executable is {} instead of {}",
@@ -398,7 +398,7 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
     }
     let expected_service_present = snapshot.launchd_jobs.iter().any(|job| {
         job.label == plug_core::paths::DAEMON_LABEL
-            && crate::install::paths_match(&job.program, &app.executable_path)
+            && crate::process_util::paths_match(&job.program, &app.executable_path)
     });
     if !expected_service_present {
         drift.push("expected app service is absent".to_string());
@@ -450,7 +450,7 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
     let mut unknown_launchd_jobs = Vec::new();
     for job in &snapshot.launchd_jobs {
         let is_expected_current = job.label == plug_core::paths::DAEMON_LABEL
-            && crate::install::paths_match(&job.program, app_executable);
+            && crate::process_util::paths_match(&job.program, app_executable);
         if is_expected_current {
             continue;
         }
@@ -624,7 +624,7 @@ async fn unified_install_snapshot(plug: &plug_core::config::HttpConfig) -> Unifi
         Some(app)
             if launchd_jobs.iter().any(|job| {
                 job.label == plug_core::paths::DAEMON_LABEL
-                    && crate::install::paths_match(&job.program, &app.executable_path)
+                    && crate::process_util::paths_match(&job.program, &app.executable_path)
             }) =>
         {
             match crate::service::inspect() {

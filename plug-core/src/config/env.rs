@@ -118,7 +118,6 @@ pub fn parse_dotenv(content: &str) -> HashMap<String, String> {
             continue;
         }
 
-        // Strip matching quotes from value
         if ((value.starts_with('"') && value.ends_with('"'))
             || (value.starts_with('\'') && value.ends_with('\'')))
             && value.len() >= 2

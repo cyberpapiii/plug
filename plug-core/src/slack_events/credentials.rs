@@ -24,9 +24,7 @@ pub trait SigningSecretBackend {
 pub struct KeychainSigningSecrets;
 impl KeychainSigningSecrets {
     fn entry(account: &str) -> Result<platform_keyring::Entry, CredentialError> {
-        crate::oauth::initialize_platform_keyring().map_err(|_| CredentialError::Unavailable)?;
-        platform_keyring::Entry::new(crate::paths::KEYCHAIN_SERVICE, account)
-            .map_err(|_| CredentialError::Unavailable)
+        crate::keychain::entry(account).map_err(|_| CredentialError::Unavailable)
     }
 }
 impl SigningSecretBackend for KeychainSigningSecrets {
@@ -55,14 +53,9 @@ pub struct SigningCredential {
 }
 impl SigningCredential {
     pub fn new(team_id: &str, app_id: &str) -> Result<Self, CredentialError> {
-        let valid = |id: &str, prefix| {
-            id.starts_with(prefix)
-                && id.len() > 1
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        };
-        if !valid(team_id, 'T') || !valid(app_id, 'A') {
+        if !crate::config::is_valid_slack_id(team_id, 'T')
+            || !crate::config::is_valid_slack_id(app_id, 'A')
+        {
             return Err(CredentialError::InvalidIdentity);
         }
         Ok(Self {

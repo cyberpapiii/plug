@@ -355,6 +355,19 @@ public struct OperatorSnapshot: Codable, Equatable, Sendable {
     /// What joins a server's prefix to a tool's name in the names clients
     /// call: `Server__tool` by default, as the config sets it.
     public var prefixDelimiter: String
+    /// The settings changed in the file that wait for Plug to start again.
+    /// Absent when nothing waits.
+    public var restartPending: [String]?
+    /// How each kind of client Plug can link is given its tools.
+    public var toolLoading: [ClientToolLoading]?
+    /// How clients on other devices reach Plug and sign in.
+    public var remote: RemoteAccess?
+    /// Whether clients and servers may use the newer MCP version.
+    public var modernProtocol: ModernProtocol?
+    /// Servers whose keys are written in the settings file itself.
+    public var keysInFile: [String]?
+    /// The passkeys that approve each sign-in from another device.
+    public var ownerPasskeys: [OwnerPasskey]?
 
     /// Before the first read nothing is known, so no name is split.
     public static let empty = OperatorSnapshot(
@@ -362,6 +375,68 @@ public struct OperatorSnapshot: Codable, Equatable, Sendable {
         configuredServers: [], servers: [], liveSessions: [],
         upstreamAuth: [], downstreamClients: [], prefixDelimiter: ""
     )
+}
+
+/// How one kind of client is given its tools. Each value is one of the
+/// daemon's words: `auto`, `standard`, `native` or `bridge`.
+public struct ClientToolLoading: Codable, Equatable, Sendable {
+    /// The client's slug, as `plug link` takes it.
+    public let target: String
+    /// What the file sets for it; `auto` when nothing is.
+    public let setting: String
+    /// What `auto` gives it: `standard`, `native` or `bridge`.
+    public let automatic: String
+
+    public init(target: String, setting: String, automatic: String) {
+        self.target = target
+        self.setting = setting
+        self.automatic = automatic
+    }
+}
+
+/// How clients on other devices reach Plug and sign in, as the file says.
+public struct RemoteAccess: Codable, Equatable, Sendable {
+    /// The address a tunnel gives Plug.
+    public let publicBaseUrl: String?
+    /// `auto`, `none`, `bearer` or `oauth`.
+    public let authMode: String
+    /// What a client on another device has to show once `auto` is worked
+    /// out: `none`, `bearer` or `oauth`.
+    public let signIn: String
+
+    public init(publicBaseUrl: String?, authMode: String, signIn: String) {
+        self.publicBaseUrl = publicBaseUrl
+        self.authMode = authMode
+        self.signIn = signIn
+    }
+}
+
+/// Whether clients and servers may use the MCP 2026-07-28 lifecycle.
+public struct ModernProtocol: Codable, Equatable, Sendable {
+    public let clients: Bool
+    public let servers: Bool
+
+    public init(clients: Bool, servers: Bool) {
+        self.clients = clients
+        self.servers = servers
+    }
+}
+
+/// One passkey that approves sign-ins from other devices.
+public struct OwnerPasskey: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { credentialId }
+    public let credentialId: String
+    public let label: String
+    /// Seconds since 1970.
+    public let createdAt: UInt64
+    public let lastUsedAt: UInt64?
+
+    public init(credentialId: String, label: String, createdAt: UInt64, lastUsedAt: UInt64?) {
+        self.credentialId = credentialId
+        self.label = label
+        self.createdAt = createdAt
+        self.lastUsedAt = lastUsedAt
+    }
 }
 
 public extension OperatorSnapshot {
@@ -701,11 +776,17 @@ public enum OperatorRequest: Encodable, Equatable, Sendable {
     case restartServer(serverID: String)
     case reload
     case revokeClient(clientID: String)
+    /// Move every key written in the settings file to the Keychain.
+    case moveKeysToKeychain
+    /// The address where a new owner passkey is added.
+    case enrollOwnerPasskey
+    /// Removing the last passkey needs `allowLast`.
+    case removeOwnerPasskey(credentialID: String, allowLast: Bool)
     case shutdown
 
     private enum CodingKeys: String, CodingKey {
         case type, afterSequence, limit, failuresOnly, name, server, replacing, spec, mutation, secretStore
-        case serverID, clientID
+        case serverID, clientID, credentialID, allowLast
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -734,6 +815,13 @@ public enum OperatorRequest: Encodable, Equatable, Sendable {
             try c.encode("Reload", forKey: .type)
         case let .revokeClient(clientID):
             try c.encode("RevokeDownstreamClient", forKey: .type); try c.encode(clientID, forKey: .clientID)
+        case .moveKeysToKeychain:
+            try c.encode("MoveKeysToKeychain", forKey: .type)
+        case .enrollOwnerPasskey:
+            try c.encode("EnrollOwnerPasskey", forKey: .type)
+        case let .removeOwnerPasskey(credentialID, allowLast):
+            try c.encode("RemoveOwnerPasskey", forKey: .type)
+            try c.encode(credentialID, forKey: .credentialID); try c.encode(allowLast, forKey: .allowLast)
         case .shutdown:
             try c.encode("Shutdown", forKey: .type)
         }
@@ -764,10 +852,18 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
     /// Start watching a tool. The daemon checks the tool before it saves.
     case addWatch(WatchConfig)
     case removeWatch(event: String)
+    /// How a kind of client is given its tools, by its slug. `auto` removes
+    /// the client's own setting.
+    case setToolLoading(client: String, setting: String)
+    /// The address a tunnel gives Plug, nil for none, and how clients on
+    /// other devices sign in.
+    case setRemoteAccess(publicBaseURL: String?, authMode: String)
+    /// Whether clients and servers may use the newer MCP version.
+    case setModernProtocol(clients: Bool, servers: Bool)
 
     private enum CodingKeys: String, CodingKey {
         case type, name, server, enabled, tool, key, kind, target, blocked, place, watch, event
-        case account, from, to, servers
+        case account, from, to, servers, client, setting, publicBaseURL, authMode, clients
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -809,6 +905,15 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
             try c.encode("AddWatch", forKey: .type); try c.encode(watch, forKey: .watch)
         case let .removeWatch(event):
             try c.encode("RemoveWatch", forKey: .type); try c.encode(event, forKey: .event)
+        case let .setToolLoading(client, setting):
+            try c.encode("SetLazyTools", forKey: .type)
+            try c.encode(client, forKey: .client); try c.encode(setting, forKey: .setting)
+        case let .setRemoteAccess(url, authMode):
+            try c.encode("SetRemoteAccess", forKey: .type)
+            try c.encodeIfPresent(url, forKey: .publicBaseURL); try c.encode(authMode, forKey: .authMode)
+        case let .setModernProtocol(clients, servers):
+            try c.encode("SetModernProtocol", forKey: .type)
+            try c.encode(clients, forKey: .clients); try c.encode(servers, forKey: .servers)
         }
     }
 }
@@ -851,13 +956,18 @@ public enum IPCResponse: Decodable, Sendable {
     /// it, and the names the servers of an import went in under.
     case mutation(server: String?, imported: [String])
     case revoked(String)
+    /// The servers whose keys went to the Keychain, and those whose keys
+    /// stayed in the file.
+    case keysMoved(moved: [String], left: [String])
+    /// Where to add an owner passkey.
+    case ownerEnrollment(url: String)
     case reloaded
     case ok
     case error(code: String, message: String)
 
     private enum CodingKeys: String, CodingKey {
         case type, handshake, snapshot, events, tools, clientId, code, message, name, server
-        case api, servers, result
+        case api, servers, result, moved, left, url
     }
 
     public init(from decoder: Decoder) throws {
@@ -884,6 +994,11 @@ public enum IPCResponse: Decodable, Sendable {
             let result = try c.decodeIfPresent(Result.self, forKey: .result)
             self = .mutation(server: result?.server?.name, imported: result?.imported?.map(\.name) ?? [])
         case "DownstreamClientRevoked": self = .revoked(try c.decode(String.self, forKey: .clientId))
+        case "KeysMoved": self = .keysMoved(
+            moved: try c.decode([String].self, forKey: .moved),
+            left: try c.decode([String].self, forKey: .left)
+        )
+        case "OwnerEnrollment": self = .ownerEnrollment(url: try c.decode(String.self, forKey: .url))
         case "Reloaded": self = .reloaded
         case "Ok": self = .ok
         case "Error": self = .error(code: try c.decode(String.self, forKey: .code), message: try c.decode(String.self, forKey: .message))

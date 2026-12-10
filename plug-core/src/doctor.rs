@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde::Serialize;
@@ -343,10 +342,10 @@ async fn check_config_permissions(config_path: &Path) -> CheckResult {
     {
         match std::fs::metadata(config_path) {
             Ok(meta) => {
-                let mode = meta.permissions().mode() & 0o777;
+                let mode = crate::fs_perm::file_mode_bits(&meta);
                 let has_secrets = !keys_written(config_path).is_empty();
 
-                if has_secrets && (mode & 0o077) != 0 {
+                if has_secrets && !crate::fs_perm::is_private_mode(&meta) {
                     CheckResult {
                         name,
                         status: CheckStatus::Warn,
@@ -778,7 +777,6 @@ async fn check_server_connectivity(config: &Config) -> CheckResult {
 /// Try to connect to an HTTP URL to verify basic reachability.
 async fn check_http_reachable(url: &str) -> Result<(), String> {
     let is_https = url.starts_with("https://");
-    // Parse URL to extract host:port
     let url = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -790,7 +788,6 @@ async fn check_http_reachable(url: &str) -> Result<(), String> {
         format!("{host_port}:{}", if is_https { 443 } else { 80 })
     };
 
-    // DNS resolution + TCP connect with timeout
     let socket_addrs: Vec<_> = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::net::lookup_host(&addr),
@@ -994,7 +991,7 @@ async fn check_http_auth(config: &Config) -> CheckResult {
 
             {
                 if let Ok(meta) = std::fs::metadata(&token_path) {
-                    let mode = meta.permissions().mode() & 0o777;
+                    let mode = crate::fs_perm::file_mode_bits(&meta);
                     if mode != 0o600 {
                         return CheckResult {
                             name,
@@ -1028,8 +1025,9 @@ async fn check_http_auth(config: &Config) -> CheckResult {
 /// here instead of as a failed sign-in in some other app.
 async fn check_oauth_metadata_reachable(base_url: &str) -> Result<(), String> {
     let url = format!(
-        "{}/.well-known/oauth-authorization-server",
-        base_url.trim_end_matches('/')
+        "{}{}",
+        base_url.trim_end_matches('/'),
+        crate::downstream_oauth::paths::AUTHORIZATION_SERVER_METADATA
     );
     let client = crate::tls::http_client_builder()
         .timeout(std::time::Duration::from_secs(5))
@@ -1128,7 +1126,7 @@ async fn check_oauth_tokens(config: &Config) -> CheckResult {
             continue;
         };
         signed_in += 1;
-        if metadata.permissions().mode() & 0o077 != 0 {
+        if !crate::fs_perm::is_private_mode(&metadata) {
             exposed.push(format!(
                 "server '{server_name}': token file {} is readable by other users",
                 token_file.display()
@@ -1252,6 +1250,7 @@ fn self_is_adhoc_or_unsigned() -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
     #[test]
     fn only_a_duplicate_plug_link_can_clear_is_reported() {
         use crate::clients::{ClientTarget, Scope};

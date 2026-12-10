@@ -18,7 +18,7 @@ pub(crate) async fn add_servers(
     config_path: Option<&std::path::PathBuf>,
     servers: &[DiscoveredServer],
 ) -> anyhow::Result<()> {
-    let result = crate::commands::servers::apply_server_mutation(
+    let result = crate::commands::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::ImportServers {
             servers: servers.iter().map(Into::into).collect(),

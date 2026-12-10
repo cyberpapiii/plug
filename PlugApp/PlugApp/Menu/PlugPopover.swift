@@ -33,7 +33,6 @@ struct PlugPopover: View {
                 callID: latest?.sequence
             ),
             error: model.actions.actionError,
-            power: ServicePowerToggle(model: model, run: run).labelsHidden(),
             send: send,
             quit: { run(.quit) }
         )
@@ -55,14 +54,15 @@ struct PlugPopover: View {
     /// Window-opening actions close the menu panel first. Otherwise its
     /// floating window can remain above the sheet or inspector it opened.
     private func send(_ intent: PlugIntent) {
-        switch intent {
-        case .addServer, .addClient, .importServers, .editServer, .openWindow, .openSettings, .checkup,
-             .openCurrentWindow, .reveal, .showRepairLog, .signIn:
+        if intent.opensWindow || intent == .showRepairLog || isSignIn(intent) {
             dismiss()
-        default:
-            break
         }
         run(intent)
+    }
+
+    private func isSignIn(_ intent: PlugIntent) -> Bool {
+        if case .signIn = intent { return true }
+        return false
     }
 }
 
@@ -82,10 +82,9 @@ struct PanelFacts: Equatable {
     var verdict: Verdict { PlugVerdict.verdict(for: situation) }
 }
 
-struct PanelView<Power: View>: View {
+struct PanelView: View {
     let facts: PanelFacts
     var error: ActionError?
-    let power: Power
     let send: (PlugIntent) -> Void
     let quit: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -141,38 +140,80 @@ struct PanelView<Power: View>: View {
 
     // MARK: - Header
 
-    /// The character is always Plug blue. Its face says how Plug is, and the
-    /// small mark beside it takes the verdict's colour, as in the window.
+    /// Plug's own row, as a Mac app's menu bar extra shows itself: Plug, its
+    /// name, and how it is beside a coloured dot. The row is one button
+    /// into Settings, as Plug is at the top of the window's sidebar. Turned
+    /// off, the row offers to turn Plug on instead of the chevron.
     private func header(_ trouble: PanelTrouble?) -> some View {
         let verdict = facts.verdict
-        return HStack(spacing: Metric.panelGap) {
+        let more = showsBody || trouble != nil || error != nil
+        return VStack(spacing: 0) {
+            HStack(spacing: Metric.tight) {
+                Button { send(.openSettings) } label: {
+                    headerLabel(verdict)
+                }
+                .buttonStyle(QuietRowButtonStyle())
+                .help("Open Settings")
+                .accessibilityLabel("Plug, \(verdict.title)")
+                .accessibilityHint("Opens Plug's settings")
+                if !facts.serviceEnabled {
+                    Button("Turn On") { send(.setServiceEnabled(true)) }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .padding(.trailing, Metric.snug)
+                }
+            }
+            // The row's own padding holds its hover fill, so the icon and the
+            // chevron line up with the sections under them.
+            .padding(.horizontal, Metric.panelInset - Metric.snug)
+            .padding(.top, Metric.tight)
+            .padding(.bottom, more ? Metric.rowGap : Metric.tight)
+            if more {
+                Divider()
+                    .padding(.horizontal, Metric.panelInset)
+                    .padding(.bottom, Metric.tight)
+            }
+        }
+    }
+
+    private func headerLabel(_ verdict: Verdict) -> some View {
+        HStack(spacing: Metric.snug) {
             PlugCharacter(mood: verdict.mood, mark: verdict.markColor)
                 .foregroundStyle(.tint)
                 .frame(width: characterSize, height: characterSize)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Metric.hairline) {
-                Text(verdict.title)
+                Text("Plug")
                     .font(PanelType.title)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: Metric.rowGap + 1) {
+                    Circle()
+                        .fill(verdict.tone.color)
+                        .frame(width: 8, height: 8)
+                    Text(verdict.title)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .contentTransition(.numericText())
+                }
+                .font(PanelType.line)
+                .foregroundStyle(.secondary)
                 if let detail = headerDetail {
                     Text(detail)
                         .font(PanelType.small)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.tertiary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
             Spacer(minLength: Metric.tight)
-            power
+            if facts.serviceEnabled {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
         }
-        .padding(.horizontal, Metric.panelInset)
-        .padding(.top, Metric.panelInset)
-        .padding(.bottom, trouble == nil && !showsBody ? Metric.panelInset : Metric.regular)
     }
 
-    private var characterSize: CGFloat { 44 }
+    private var characterSize: CGFloat { 32 }
 
     /// A second line only while Plug itself is on its way up. Trouble says
     /// more in its card, and all-is-well needs no more said.
@@ -300,13 +341,13 @@ struct PanelView<Power: View>: View {
             }
             .labelStyle(.iconOnly)
             .keyboardShortcut(",", modifiers: .command)
-            .help("Settings")
+            .help("Settings (⌘,)")
             Button(action: quit) {
                 Label("Quit Plug", icon: .quit)
             }
             .labelStyle(.iconOnly)
             .keyboardShortcut("q", modifiers: .command)
-            .help("Quit Plug")
+            .help("Quit Plug (⌘Q)")
         }
         .buttonStyle(.accessoryBar)
         .font(PanelType.line)
@@ -540,14 +581,16 @@ private struct PanelSection<Content: View>: View {
 
 // MARK: - Lines
 
-/// One server on the shelf. Off is the same tile with the colour and the dot
-/// taken away.
+/// One server on the shelf. Off is the same tile with the colour taken away.
+/// The section's line already says how many are running, so only a server
+/// still on its way up carries a dot, as in the window's list.
 private struct ShelfTile: View {
     let server: ServerFacts
 
     var body: some View {
         ServerGlyph(
-            name: server.name, size: Metric.panelTile, status: server.enabled ? server.health.color : nil
+            name: server.name, size: Metric.panelTile,
+            status: server.enabled && server.health != .working ? server.health.color : nil
         )
         .saturation(server.enabled ? 1 : 0)
         .opacity(server.enabled ? (server.health == .working ? 1 : 0.5) : 0.45)
@@ -574,7 +617,7 @@ private struct LatestCallLine: View {
                 .frame(width: 8, height: 8)
                 .frame(width: AppIconStack.size)
             if let call {
-                ToolName(call.tool, failed: call.failed)
+                ToolName(call.tool, failed: call.failed, boxed: true)
                 if let server = call.server {
                     Text(server)
                         .font(PanelType.small)

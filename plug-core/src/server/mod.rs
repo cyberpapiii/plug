@@ -522,9 +522,7 @@ pub trait UpstreamEvents: Send + Sync {
         request_id: RequestId,
         request: CreateMessageRequestParams,
     ) -> Result<CreateMessageResult, McpError>;
-    fn tools_changed(self: Arc<Self>);
-    fn resources_changed(self: Arc<Self>);
-    fn prompts_changed(self: Arc<Self>);
+    fn catalog_changed(self: Arc<Self>);
     fn progress(&self, server: &str, params: ProgressNotificationParam);
     fn cancelled(&self, server: &str, params: CancelledNotificationParam);
     fn resource_updated(&self, server: &str, params: ResourceUpdatedNotificationParam);
@@ -559,13 +557,7 @@ pub(crate) fn no_events() -> Weak<dyn UpstreamEvents> {
         ) -> Result<CreateMessageResult, McpError> {
             match *self {}
         }
-        fn tools_changed(self: Arc<Self>) {
-            match *self {}
-        }
-        fn resources_changed(self: Arc<Self>) {
-            match *self {}
-        }
-        fn prompts_changed(self: Arc<Self>) {
+        fn catalog_changed(self: Arc<Self>) {
             match *self {}
         }
         fn progress(&self, _: &str, _: ProgressNotificationParam) {
@@ -753,7 +745,7 @@ impl ClientHandler for UpstreamClientHandler {
                     tools.store(Arc::new(fresh_tools));
 
                     if let Some(events) = events.upgrade() {
-                        events.tools_changed();
+                        events.catalog_changed();
                     }
                 }
                 Ok(Err(error)) => {
@@ -786,7 +778,7 @@ impl ClientHandler for UpstreamClientHandler {
                     server = %server_id,
                     "received resources/list_changed from upstream"
                 );
-                events.resources_changed();
+                events.catalog_changed();
             }
         }
     }
@@ -803,7 +795,7 @@ impl ClientHandler for UpstreamClientHandler {
                     server = %server_id,
                     "received prompts/list_changed from upstream"
                 );
-                events.prompts_changed();
+                events.catalog_changed();
             }
         }
     }
@@ -998,7 +990,7 @@ fn on_upstream_session_replaced(
 ) {
     connection.advance();
     if let Some(events) = events.upgrade() {
-        events.resources_changed();
+        events.catalog_changed();
     }
 }
 
@@ -1409,10 +1401,10 @@ impl ServerManager {
         }
     }
 
-    /// Tell the downstream side the merged tool list may have changed.
-    pub(crate) fn tools_changed(&self) {
+    /// Tell the downstream side the merged catalog may have changed.
+    pub(crate) fn catalog_changed(&self) {
         if let Some(events) = self.events.upgrade() {
-            events.tools_changed();
+            events.catalog_changed();
         }
     }
 
@@ -1617,9 +1609,6 @@ impl ServerManager {
         protocol_gate: ProtocolGate,
     ) -> Result<UpstreamServer, anyhow::Error> {
         let Reporting { events, check_now } = reporting;
-        if name == "plug" {
-            anyhow::bail!("recursion shield: ignoring upstream server named 'plug'");
-        }
 
         let timeout_duration = Duration::from_secs(config.timeout_secs);
         let effective_protocol_mode =
@@ -2501,14 +2490,14 @@ impl ServerManager {
         self.health.remove(name);
         self.configured_auth.remove(name);
         self.settings.remove(name);
+        self.circuit_breakers.remove(name);
+        self.metrics.remove(name);
+        self.last_resources.remove(name);
+        self.last_resource_templates.remove(name);
+        self.last_prompts.remove(name);
+        self.availability.remove(name);
+        self.semaphores.remove(name);
         if let Some(upstream_arc) = self.remove_upstream(name) {
-            self.circuit_breakers.remove(name);
-            self.metrics.remove(name);
-            self.last_resources.remove(name);
-            self.last_resource_templates.remove(name);
-            self.last_prompts.remove(name);
-            self.availability.remove(name);
-            self.semaphores.remove(name);
             retire_upstream_owned(name.to_string(), upstream_arc, "stop").await;
         }
     }

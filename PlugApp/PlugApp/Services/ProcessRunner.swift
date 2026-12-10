@@ -62,6 +62,8 @@ private final class ProcessExecution: @unchecked Sendable {
     private var status: Int32?
     private var timedOut = false
     private var cancelled = false
+    private var timeoutTask: Task<Void, Never>?
+    private var killTask: Task<Void, Never>?
 
     init(executable: URL, arguments: [String]) {
         self.executable = executable
@@ -102,10 +104,18 @@ private final class ProcessExecution: @unchecked Sendable {
         }
 
         if cancelledDuringSpawn { terminate(group) }
-        Task.detached { [weak self] in
+        let timer = Task.detached { [weak self] in
             try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
             self?.expire()
         }
+        lock.lock()
+        if continuation != nil {
+            timeoutTask = timer
+        } else {
+            timer.cancel()
+        }
+        lock.unlock()
     }
 
     func cancel() {
@@ -129,10 +139,19 @@ private final class ProcessExecution: @unchecked Sendable {
 
     private func terminate(_ processGroup: pid_t) {
         _ = Darwin.kill(-processGroup, SIGTERM)
-        Task.detached { [weak self] in
+        let killer = Task.detached { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
             self?.forceTerminateIfNeeded()
         }
+        lock.lock()
+        if continuation != nil {
+            killTask?.cancel()
+            killTask = killer
+        } else {
+            killer.cancel()
+        }
+        lock.unlock()
     }
 
     private func forceTerminateIfNeeded() {
@@ -232,6 +251,10 @@ private final class ProcessExecution: @unchecked Sendable {
     private func takeCompletionIfReady() -> Completion? {
         guard let continuation, let stdout, let stderr, let status else { return nil }
         self.continuation = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        killTask?.cancel()
+        killTask = nil
         if cancelled {
             return Completion(continuation: continuation, result: .failure(CancellationError()))
         }
@@ -248,6 +271,10 @@ private final class ProcessExecution: @unchecked Sendable {
         lock.lock()
         let continuation = self.continuation
         self.continuation = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        killTask?.cancel()
+        killTask = nil
         lock.unlock()
         continuation?.resume(throwing: error)
     }

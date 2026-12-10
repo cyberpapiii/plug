@@ -108,35 +108,65 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(TestHost.isActive)
     }
 
-    /// Settings is its own window, so asking for it must not pull the main
-    /// window forward or move its section.
-    @MainActor func testSettingsOpensItsOwnWindow() {
+    /// Settings is a section of the window: asking for it from the menu bar
+    /// or Command-comma brings the window forward on that section.
+    @MainActor func testSettingsOpensAsASectionOfTheWindow() {
         let router = Router()
         router.section = .clients
-        var windows = 0, settings = 0
+        var windows = 0
         let runner = PlugIntentRunner(
-            model: AppModel(home: makeTestHome()), router: router,
-            showWindow: { windows += 1 }, showSettings: { settings += 1 }
+            model: AppModel(home: makeTestHome()), router: router, showWindow: { windows += 1 }
         )
         runner.run(.openSettings)
-        XCTAssertEqual(settings, 1)
-        XCTAssertEqual(windows, 0)
-        XCTAssertEqual(router.section, .clients)
-        XCTAssertEqual(router.checkupRequests, 0)
+        XCTAssertEqual(windows, 1)
+        XCTAssertEqual(router.section, .settings)
     }
 
-    /// A checkup asked for from a menu opens Settings and tells it to run one.
-    @MainActor func testACheckupOpensSettingsAndAsksForARun() {
+    /// Back and Forward walk the places the person went, and a section
+    /// filling in its own first selection is not a step of its own.
+    @MainActor func testBackAndForwardWalkWhereThePersonWent() {
         let router = Router()
-        var windows = 0, settings = 0
+        func move(_ change: () -> Void) {
+            let old = router.place
+            change()
+            router.didMove(from: old, to: router.place)
+        }
+        move { router.selectedServer = "notion" }
+        move { router.section = .clients }
+        move { router.selectedClient = "app:claude" }
+        XCTAssertTrue(router.canGoBack)
+
+        let back = router.place
+        router.goBack()
+        router.didMove(from: back, to: router.place)
+        XCTAssertEqual(router.section, .servers)
+        XCTAssertEqual(router.selectedServer, "notion")
+        XCTAssertTrue(router.canGoForward)
+
+        let forward = router.place
+        router.goForward()
+        router.didMove(from: forward, to: router.place)
+        XCTAssertEqual(router.section, .clients)
+        XCTAssertEqual(router.selectedClient, "app:claude")
+
+        move { router.section = .events }
+        XCTAssertFalse(router.canGoForward, "A new move drops what was ahead")
+    }
+
+    /// A checkup asked for from a menu opens the Checkup page and starts one
+    /// apart from the page, so moving away does not cancel it.
+    @MainActor func testACheckupOpensItsPageAndAsksForARun() {
+        let router = Router()
+        var windows = 0, checkups = 0
         let runner = PlugIntentRunner(
             model: AppModel(home: makeTestHome()), router: router,
-            showWindow: { windows += 1 }, showSettings: { settings += 1 }
+            showWindow: { windows += 1 }, startCheckup: { checkups += 1 }
         )
         runner.run(.checkup)
-        XCTAssertEqual(router.checkupRequests, 1)
-        XCTAssertEqual(settings, 1)
-        XCTAssertEqual(windows, 0)
+        XCTAssertEqual(windows, 1)
+        XCTAssertEqual(checkups, 1)
+        XCTAssertEqual(router.section, .settings)
+        XCTAssertEqual(router.settingsPage, .checkup)
     }
 
     @MainActor

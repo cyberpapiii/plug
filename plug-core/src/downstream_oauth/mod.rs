@@ -28,8 +28,6 @@ use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
 use crate::config::HttpConfig;
 
 const STATE_VERSION: u8 = 3;
@@ -2362,7 +2360,7 @@ pub(crate) fn owner_enrollment_state_path_in_dir(
 /// Whether only its owner can read or write the state file. Anyone else
 /// who could write it could have enrolled an owner credential of their own.
 fn state_file_is_private(file: &std::fs::File) -> std::io::Result<bool> {
-    Ok(file.metadata()?.permissions().mode() & 0o077 == 0)
+    Ok(crate::fs_perm::is_private_mode(&file.metadata()?))
 }
 
 enum StateFileError {
@@ -2460,19 +2458,8 @@ fn acquire_state_lock_waiting(
     path: &std::path::Path,
     mut on_wait: impl FnMut(),
 ) -> Result<std::fs::File, DownstreamOauthError> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| DownstreamOauthError::Persistence("invalid state path".to_string()))?;
-    crate::fs_perm::ensure_dir_0700(dir)
-        .map_err(|error| DownstreamOauthError::Persistence(error.to_string()))?;
     let lock_path = path.with_extension("lock");
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true);
-    options.mode(0o600);
-    let file = options
-        .open(&lock_path)
-        .map_err(|error| DownstreamOauthError::Persistence(error.to_string()))?;
-    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
+    let file = crate::fs_perm::open_private_lock_file(&lock_path)
         .map_err(|error| DownstreamOauthError::Persistence(error.to_string()))?;
     // A restart that races the previous writer's exit is not a second writer.
     // The old process can still be closing its descriptor when the new one asks,
@@ -2511,6 +2498,7 @@ mod tests {
     use super::*;
     use crate::downstream_oauth::test_owner::{self, BrowserAuthenticator};
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt as _;
 
     fn temp_state_path() -> PathBuf {
         crate::paths::test::scratch("downstream-oauth").join("state.json")

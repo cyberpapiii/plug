@@ -7,7 +7,7 @@ struct ClientGlyph: View {
     var large = false
 
     var body: some View {
-        let size = large ? Metric.glyphSlot : 18
+        let size = large ? Metric.glyphSlot : Metric.rowGlyph
         switch glyph {
         case let .app(target, name, appPath):
             AppGlyph(target: target, name: name, appPath: appPath, size: size)
@@ -17,8 +17,9 @@ struct ClientGlyph: View {
     }
 }
 
-/// One client: its icon, its name, and one switch. The switch works without
-/// selecting the row. Equal while what it shows is the same, so one client
+/// One client: its icon, its name, and how it stands. The list is for finding
+/// a client, as the server list is; its switch is at the top of its page and
+/// in the row's menu. Equal while what it shows is the same, so one client
 /// changing does not redraw every row.
 struct ClientRow: View, Equatable {
     let entry: ClientEntry
@@ -27,21 +28,23 @@ struct ClientRow: View, Equatable {
     let canMutate: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.face == rhs.face && lhs.canMutate == rhs.canMutate
+        lhs.face == rhs.face && lhs.entry.group == rhs.entry.group && lhs.canMutate == rhs.canMutate
     }
 
     private static let liveDot: CGFloat = 7
 
     var body: some View {
         HStack(spacing: Metric.tight) {
+            // A client that is not using Plug is drawn like a server that is
+            // off: its picture faded, its name still easy to read.
             ClientGlyph(glyph: entry.glyph)
-                .opacity(entry.dimmed ? 0.4 : 1)
+                .opacity(entry.dimmed || entry.group == .notUsing ? 0.4 : 1)
             Text(entry.name)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(entry.name)
                 .foregroundStyle(entry.dimmed ? .secondary : .primary)
                 .layoutPriority(1)
-                .accessibilityLabel("\(entry.name), \(entry.status.text)")
             if let disambiguator = entry.disambiguator {
                 Text(disambiguator)
                     .font(.callout)
@@ -54,7 +57,6 @@ struct ClientRow: View, Equatable {
                     .font(PanelType.small.weight(.medium))
                     .padding(.horizontal, Metric.tight)
                     .background(.tint.opacity(0.2), in: Capsule())
-                    .accessibilityLabel("New sign-in")
             }
             if let note = entry.note {
                 Text(note)
@@ -66,16 +68,17 @@ struct ClientRow: View, Equatable {
                 PlugIcon(.needsYou)
                     .foregroundStyle(StatusColor.needsYou)
                     .help("Needs sign-in")
-                    .accessibilityLabel("Needs sign-in")
             }
             if entry.isLive {
                 Circle()
                     .fill(StatusColor.working)
                     .frame(width: Self.liveDot, height: Self.liveDot)
-                    .accessibilityLabel("Connected")
             }
-            ClientSwitch(entry: entry, canMutate: canMutate, size: .mini)
         }
+        // Read as one line, as a server's row is. The status already says
+        // connected or needs sign-in, so the marks are not said again.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spoken)
         .contextMenu {
             if entry.grantID == nil, let isOn = entry.isOn, !entry.isBusy {
                 Button(isOn ? "Turn Off" : "Turn On") { entry.setOn(!isOn) }
@@ -90,6 +93,20 @@ struct ClientRow: View, Equatable {
                 Button("Remove Access…", role: .destructive) { entry.setOn(false) }
             }
         }
+    }
+}
+
+extension ClientRow {
+    fileprivate var spoken: String {
+        [
+            entry.name,
+            entry.disambiguator,
+            entry.asking != nil ? "New sign-in" : nil,
+            entry.status.text,
+            entry.note,
+        ]
+        .compactMap { $0 }
+        .joined(separator: ", ")
     }
 }
 

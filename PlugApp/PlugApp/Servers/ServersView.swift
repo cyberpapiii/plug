@@ -25,7 +25,7 @@ struct ServersView: View {
         ) {
             EmptyPage(
                 title: "No Servers",
-                message: "Add one and every client connected to Plug can use it right away.",
+                message: "Add one and every connected client can use it.",
                 actionTitle: "Add Server…",
                 actionIntent: .addServer,
                 secondaryTitle: "Import Servers…",
@@ -50,7 +50,7 @@ struct ServersView: View {
                 }
             }
         }
-        .onChange(of: visibleNames, initial: true) { keepSelectionVisible() }
+        .keepSelectionVisible(in: visibleNames, selection: $router.selectedServer)
         .confirmationDialog(
             "Remove \(removingName)?",
             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -60,7 +60,7 @@ struct ServersView: View {
             Button("Remove", role: .destructive) { run(.removeServer(name)) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("Your clients stop seeing its tools. To get it back, add the server again.")
+            Text("Your clients lose its tools. Add it again to get them back.")
         }
     }
 
@@ -108,17 +108,6 @@ struct ServersView: View {
             + matching(startingServers)
             + matching(runningServers)
             + matching(offServers)).map(\.name)
-    }
-
-    /// NSTableView is still finishing its own update when the list changes, so
-    /// the selection moves on the next main-actor turn.
-    private func keepSelectionVisible() {
-        let names = visibleNames
-        if let current = router.selectedServer, names.contains(current) { return }
-        Task { @MainActor in
-            await Task.yield()
-            router.selectedServer = names.first
-        }
     }
 
     @ViewBuilder

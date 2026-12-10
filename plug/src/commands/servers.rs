@@ -313,29 +313,6 @@ pub(crate) async fn cmd_server_command(
     }
 }
 
-pub(crate) async fn apply_server_mutation(
-    config_path: Option<&std::path::PathBuf>,
-    mutation: plug_core::operator::OperatorMutation,
-) -> anyhow::Result<plug_core::operator::OperatorMutationResult> {
-    // An explicit --config path is an offline configuration document, not the
-    // live daemon's configuration. Keep it isolated while using the exact same
-    // validated atomic mutation primitive as the daemon.
-    if let Some(path) = config_path {
-        return Ok(plug_core::operator::apply_operator_mutation(path, mutation)?.1);
-    }
-
-    crate::runtime::ensure_daemon_with_feedback(None, false).await?;
-    let request = plug_core::ipc::OperatorRequest::Mutate {
-        mutation: Box::new(mutation),
-        secret_store: None,
-    };
-    match crate::ipc_client::operator(request).await? {
-        plug_core::ipc::IpcResponse::OperatorMutation { result, .. } => Ok(result),
-        plug_core::ipc::IpcResponse::Error { message, .. } => anyhow::bail!(message),
-        other => anyhow::bail!("unexpected daemon response: {other:?}"),
-    }
-}
-
 #[allow(clippy::too_many_arguments)] // one per CLI flag
 pub(crate) async fn cmd_server_add(
     config_path: Option<&std::path::PathBuf>,
@@ -535,7 +512,7 @@ pub(crate) async fn cmd_server_add(
     };
 
     let oauth_enabled = server.is_oauth();
-    apply_server_mutation(
+    super::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::AddServer {
             name: name.clone(),
@@ -590,7 +567,7 @@ pub(crate) async fn cmd_server_remove(
         return Ok(());
     }
 
-    apply_server_mutation(
+    super::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::RemoveServer { name: name.clone() },
     )
@@ -604,7 +581,7 @@ pub(crate) async fn cmd_server_add_account(
     server: String,
     account: String,
 ) -> anyhow::Result<()> {
-    let result = apply_server_mutation(
+    let result = super::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::AddAccount {
             server: server.clone(),
@@ -850,7 +827,7 @@ pub(crate) async fn cmd_server_edit(
         .get(&name)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("unknown server `{name}`"))?;
-    apply_server_mutation(
+    super::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::UpdateServer {
             name: name.clone(),
@@ -914,7 +891,7 @@ pub(crate) async fn cmd_server_set_enabled(
     if !config.servers.contains_key(&name) {
         anyhow::bail!("unknown server `{name}`");
     }
-    apply_server_mutation(
+    super::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::SetServerEnabled {
             name: name.clone(),
