@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "plug-core"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "plug-mcp"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "plug-test-harness"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
