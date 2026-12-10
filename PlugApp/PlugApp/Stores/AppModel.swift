@@ -10,7 +10,7 @@ final class AppModel {
     /// `reconnecting` is a working connection that just dropped. A daemon swap
     /// looks exactly like that for about a second, so it is not called
     /// stopped until the drop outlasts `reconnectGrace`.
-    enum ConnectionState: Equatable { case disconnected, connecting, reconnecting, incompatible, ready }
+    enum ConnectionState: Equatable { case disconnected, unresponsive, connecting, reconnecting, incompatible, ready }
 
     static let defaultClientVersion = BundledPlug.clientVersion
 
@@ -248,6 +248,7 @@ final class AppModel {
         case .connecting: return .starting
         case .reconnecting: return .reconnecting
         case .incompatible: return .versionMismatch
+        case .unresponsive: return .unresponsive
         case .disconnected: return .stopped
         }
     }
@@ -461,14 +462,15 @@ final class AppModel {
         // would draw every view again for nothing.
         let message = error.localizedDescription
         if connectionError != message { connectionError = message }
+        let nextState: ConnectionState = (error as? PlugIPCError == .timedOut) ? .unresponsive : .disconnected
         guard connectionState == .ready || connectionState == .reconnecting else {
-            if connectionState != .disconnected { connectionState = .disconnected }
+            if connectionState != nextState { connectionState = nextState }
             return
         }
         let now = ContinuousClock.now
         let since = connectionLostAt ?? now
         guard now - since < reconnectGrace else {
-            connectionState = .disconnected
+            connectionState = nextState
             connectionLostAt = nil
             return
         }

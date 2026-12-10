@@ -697,8 +697,9 @@ pub(super) async fn handle_request(
 
     if matches!(req.request, ClientRequest::CallToolRequest(_)) {
         // A call through a tunnel dies if nothing is sent for too long. A
-        // client that reads event streams gets one once the call runs long,
-        // kept open until the answer is ready.
+        let downstream = crate::dispatch::DownstreamContext::downstream_call_context(&ctx);
+        // Any dropped HTTP POST or kept-open SSE stream cancels the upstream
+        // call it carried.
         if !modern
             && headers
                 .get(header::ACCEPT)
@@ -707,20 +708,23 @@ pub(super) async fn handle_request(
         {
             let router = Arc::clone(&state.router);
             let call = async move {
+                let mut cancellation_guard = HttpRequestCancellationGuard {
+                    router: Arc::clone(&router),
+                    context: downstream,
+                    armed: true,
+                };
                 let outcome = crate::dispatch::handle(&router, &ctx, &method, params).await;
+                cancellation_guard.disarm();
                 dispatch_message(outcome, request_id)
             };
             return answer_or_keep_open(call, LONG_CALL_AFTER).await;
         }
-        let downstream = crate::dispatch::DownstreamContext::downstream_call_context(&ctx);
         let downstream_target = downstream.notification_target();
         let mut modern_notifications = modern.then(|| state.router.subscribe_notifications());
-        // Streamable HTTP has no other channel to say a modern caller went
-        // away: a dropped POST cancels the call it carried.
         let mut cancellation_guard = HttpRequestCancellationGuard {
             router: Arc::clone(&state.router),
             context: downstream,
-            armed: modern,
+            armed: true,
         };
         let message = dispatch_message(
             crate::dispatch::handle(&state.router, &ctx, &method, params).await,

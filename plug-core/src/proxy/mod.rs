@@ -2134,6 +2134,24 @@ impl ToolRouter {
         }
     }
 
+    /// Cancel every active call owned by `session_id` and forward each
+    /// cancellation to the upstream server running it.
+    pub fn cancel_calls_for_session(&self, session_id: &str, reason: Option<String>) {
+        let contexts: Vec<DownstreamCallContext> = self
+            .active_calls
+            .iter()
+            .filter(|entry| {
+                let downstream = &entry.value().downstream;
+                downstream.transport == DownstreamTransport::Ipc
+                    && downstream.client_id.as_ref() == session_id
+            })
+            .map(|entry| entry.value().downstream.clone())
+            .collect();
+        for context in contexts {
+            self.cancel_downstream_request(&context, reason.clone());
+        }
+    }
+
     /// Cancel the active call `context` names, and pass the cancel on to the
     /// server running it.
     pub fn cancel_downstream_request(
@@ -4720,6 +4738,41 @@ mod lifecycle_regression_tests {
         router.remove_active_call(winner);
         assert!(!router.active_call_lookup.contains_key(&key));
         assert!(router.active_calls.is_empty());
+    }
+
+    #[test]
+    fn cancel_calls_for_session_cancels_only_that_sessions_calls() {
+        let router = ToolRouter::new(Arc::new(ServerManager::new()), RouterConfig::default());
+        let make = |session_id: &str, id: i64| {
+            let downstream = DownstreamCallContext::ipc(
+                session_id,
+                RequestId::from(NumberOrString::Number(id)),
+                crate::types::ClientType::ClaudeCode,
+                None,
+            );
+            let token = downstream.cancellation.clone();
+            let record = ActiveCallRecord {
+                downstream,
+                upstream_server_id: "upstream".to_string(),
+                upstream_request_id: None,
+                downstream_progress_token: None,
+                upstream_progress_token: None,
+                pending_cancel_reason: None,
+            };
+            (token, record)
+        };
+        let (a1, rec_a1) = make("session-a", 1);
+        let (a2, rec_a2) = make("session-a", 2);
+        let (b1, rec_b1) = make("session-b", 1);
+        router.register_active_call(1, rec_a1).unwrap();
+        router.register_active_call(2, rec_a2).unwrap();
+        router.register_active_call(3, rec_b1).unwrap();
+
+        router.cancel_calls_for_session("session-a", Some("client dropped".to_string()));
+
+        assert!(a1.is_cancelled());
+        assert!(a2.is_cancelled());
+        assert!(!b1.is_cancelled());
     }
 
     /// Two stateless callers under one principal, such as two clients on an

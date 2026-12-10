@@ -190,6 +190,8 @@ struct PlugSituation: Equatable, Sendable {
         case reconnecting
         /// The person asked for a restart and it is under way.
         case restarting
+        /// The daemon socket did not answer before the read timed out.
+        case unresponsive
         case stopped
         case off
         case versionMismatch
@@ -494,6 +496,15 @@ enum PlugVerdict {
                 tone: .busy,
                 title: "Restarting…",
                 detail: "Connected clients pick Plug back up on their own."
+            )
+        case .unresponsive:
+            return Verdict(
+                tone: .blocked,
+                mood: .worried,
+                title: "Plug is not responding",
+                detail: "The background service is still running, but stopped answering.",
+                primary: .init("Restart Plug", .restartService),
+                secondary: .init("Try Again", .reconnect)
             )
         case .stopped:
             return Verdict(

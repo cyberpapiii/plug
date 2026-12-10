@@ -43,10 +43,9 @@ Amp, OpenClaw, LM Studio, or Muse Code on a real install.
 
 ## Open
 
-- Reliability audit #351: its later comment closes or defers most original
-  findings. Still open: detecting a wedged daemon without interrupting live
-  calls, and cancelling an upstream call when its client disconnects. A real
-  mid-call lid-close or network-loss test remains untried in that comment.
+- Reliability audit #351: code fixes are in (including upstream cancellation on
+  client disconnect and unresponsive-daemon detection in Plug.app). Only a real
+  mid-call lid-close or network-loss test remains untried.
 - General events: the core, watching a tool for change, `plug events`, and
   the Events tab are in. Left: relaying events a server emits itself, and
   receivers other than a remote client that signs in. Unproven: a watch
