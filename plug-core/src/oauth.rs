@@ -6,8 +6,10 @@
 //! `CredentialStore` and `StateStore` traits.
 
 use std::path::PathBuf;
+#[cfg(any(test, feature = "test-helpers"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -1652,15 +1654,6 @@ mod tests {
         for handle in handles {
             assert!(handle.join().expect("keyring thread panicked"));
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_keyring_store_preserves_v3_description_prefix() {
-        let store = linux_keyring_store().expect("linux keyutils store");
-        assert_eq!(store.delimiters[0], LINUX_KEYRING_PREFIX);
-        assert_eq!(store.delimiters[1], "@");
-        assert_eq!(store.delimiters[2], "");
     }
 
     #[test]

@@ -54,3 +54,16 @@ pub(crate) fn entry(account: &str) -> Result<platform_keyring::Entry, String> {
     platform_keyring::Entry::new(crate::paths::KEYCHAIN_SERVICE, account)
         .map_err(|error| error.to_string())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{LINUX_KEYRING_PREFIX, linux_keyring_store};
+
+    #[test]
+    fn linux_keyring_store_preserves_v3_description_prefix() {
+        let store = linux_keyring_store().expect("linux keyutils store");
+        assert_eq!(store.delimiters[0], LINUX_KEYRING_PREFIX);
+        assert_eq!(store.delimiters[1], "@");
+        assert_eq!(store.delimiters[2], "");
+    }
+}
