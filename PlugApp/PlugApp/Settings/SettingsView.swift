@@ -155,6 +155,7 @@ enum PlugStatusLine {
         case .reconnecting: "Reconnecting"
         case .restarting: "Restarting"
         case .versionMismatch: "Restart needed"
+        case .unresponsive: "Not responding"
         case .stopped: "Not running"
         case .off: "Off"
         }
@@ -337,7 +338,7 @@ private struct ServiceHero: View {
     private static func isSettling(_ runtime: PlugSituation.Runtime) -> Bool {
         switch runtime {
         case .starting, .reconnecting, .restarting: true
-        case .running, .versionMismatch, .stopped, .off: false
+        case .running, .versionMismatch, .unresponsive, .stopped, .off: false
         }
     }
 }

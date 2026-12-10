@@ -11,6 +11,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - Browser sign-in now completes for servers such as Parallel that require their identity to be checked during the token exchange. The browser no longer claims sign-in succeeded before Plug finishes connecting.
 - The Clients view no longer polls `plug clients` twice in parallel, the menu bar panel now closes for every window-opening action, and `plug secret move` moves plaintext keys to the Keychain atomically through the daemon.
+- Disconnecting a local or HTTP client mid-call now cancels its in-flight upstream tool call, and Plug.app distinguishes an unresponsive daemon from a stopped one with a Restart button instead of claiming it is not running.
 
 ### Added
 

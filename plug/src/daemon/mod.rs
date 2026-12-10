@@ -501,12 +501,19 @@ async fn handle_ipc_connection(
 
     let result = handle_ipc_loop(&mut reader, &mut writer, &mut ctx, &mut in_flight).await;
 
-    // Requests still dispatching have nowhere to send a reply. Let them
-    // finish before the cleanup below, which is the order serial dispatch
-    // gave. Dropping the reverse-request receiver first makes any elicitation
-    // or sampling they start fail at once instead of waiting on a proxy that
-    // is gone. On daemon shutdown they are aborted instead.
+    // Requests still dispatching have nowhere to send a reply. Cancel any
+    // upstream calls owned by this session so dropping a local client stops
+    // upstream work instead of waiting for its full timeout, then drain the
+    // tasks before releasing the session. Dropping the reverse-request receiver
+    // first makes any elicitation or sampling they start fail at once instead
+    // of waiting on a proxy that is gone. On daemon shutdown they are aborted.
     ctx.reverse_request_rx = None;
+    if let Some(session_id) = ctx.session_id.as_deref() {
+        ctx.engine.tool_router().cancel_calls_for_session(
+            session_id,
+            Some("downstream IPC client disconnected".to_string()),
+        );
+    }
     loop {
         tokio::select! {
             biased;

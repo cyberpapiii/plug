@@ -449,4 +449,12 @@ final class PlugVerdictTests: XCTestCase {
         XCTAssertEqual(PlugSituation.eventsSummary(count: 3, failing: 1), "3 events · 1 needs attention")
         XCTAssertEqual(PlugSituation.eventsSummary(count: 3, failing: 2), "3 events · 2 need attention")
     }
+
+    func testUnresponsiveDaemonOffersRestartWithoutClaimingItStopped() {
+        let verdict = PlugVerdict.verdict(for: PlugSituation(runtime: .unresponsive))
+        XCTAssertEqual(verdict.tone, .blocked)
+        XCTAssertEqual(verdict.title, "Plug is not responding")
+        XCTAssertEqual(verdict.primary?.intent, .restartService)
+        XCTAssertEqual(verdict.secondary?.intent, .reconnect)
+    }
 }
