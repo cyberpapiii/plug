@@ -310,7 +310,31 @@ pub(crate) async fn cmd_server_command(
         }
         ServerCommands::Enable { name } => cmd_server_set_enabled(config_path, name, true).await,
         ServerCommands::Disable { name } => cmd_server_set_enabled(config_path, name, false).await,
+        ServerCommands::Rename { old_name, new_name } => {
+            cmd_server_rename(config_path, old_name, new_name).await
+        }
     }
+}
+
+async fn cmd_server_rename(
+    config_path: Option<&std::path::PathBuf>,
+    old_name: String,
+    new_name: String,
+) -> anyhow::Result<()> {
+    let result = super::apply_operator_mutation(
+        config_path,
+        plug_core::operator::OperatorMutation::RenameServer {
+            old_name: old_name.clone(),
+            new_name: new_name.clone(),
+        },
+    )
+    .await?;
+    let final_name = result
+        .server
+        .map(|s| s.name)
+        .unwrap_or_else(|| new_name.trim().to_string());
+    print_success_line(format!("Renamed server `{old_name}` to `{final_name}`."));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // one per CLI flag

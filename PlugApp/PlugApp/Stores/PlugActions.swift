@@ -140,6 +140,20 @@ final class PlugActions {
         return name
     }
 
+    /// Renames a server in the daemon and returns its settled name.
+    func renameServer(from oldName: String, to newName: String) async throws -> String {
+        var name = ""
+        try await change { daemon in
+            guard case let .mutation(renamed?, _) = try await daemon.send(
+                .mutate(.renameServer(oldName: oldName, newName: newName))
+            ) else {
+                throw PlugIPCError.unexpectedResponse("OperatorMutation")
+            }
+            name = renamed
+        }
+        return name
+    }
+
     func addWatch(_ watch: WatchConfig) async throws {
         try await change { _ = try await $0.send(.mutate(.addWatch(watch))) }
     }

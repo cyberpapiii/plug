@@ -26,6 +26,12 @@ pub enum OperatorMutation {
     RemoveServer {
         name: String,
     },
+    /// Rename a configured server and update every config reference to it
+    /// (client blocks, allow lists, disabled/priority tools, and watches).
+    RenameServer {
+        old_name: String,
+        new_name: String,
+    },
     /// Add servers found in other clients' settings, all or none, under the
     /// names [`crate::import::settle_names`] gives them.
     ImportServers {
@@ -266,6 +272,10 @@ pub fn apply_operator_mutation_knowing(
                 settings.allowed_tools.retain(|tool| tool.server != name);
             }
             OperatorMutationResult::server(None)
+        }
+        OperatorMutation::RenameServer { old_name, new_name } => {
+            let summary = rename_server(&mut config, &old_name, &new_name)?;
+            OperatorMutationResult::server(Some(summary))
         }
         OperatorMutation::ImportServers { mut servers } => {
             for imported in &mut servers {
@@ -690,6 +700,103 @@ fn set_client_block(
         config.clients.remove(key);
     }
     Ok(())
+}
+
+fn rewrite_prefixed_tool(name: &mut String, old_prefix: &str, new_prefix: &str) {
+    if let Some(rest) = name.strip_prefix(old_prefix) {
+        *name = format!("{new_prefix}{rest}");
+    }
+}
+
+fn rename_server(
+    config: &mut Config,
+    old_name: &str,
+    new_name: &str,
+) -> anyhow::Result<OperatorServerSummary> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        anyhow::bail!("new server name cannot be empty");
+    }
+    if new_name == "plug" {
+        anyhow::bail!("a server cannot be named `plug`");
+    }
+    crate::config::sanitize_server_name_for_path(new_name)
+        .map_err(|error| anyhow::anyhow!("invalid server name `{new_name}`: {error}"))?;
+    if !config.servers.contains_key(old_name) {
+        anyhow::bail!("unknown server `{old_name}`");
+    }
+    if new_name == old_name {
+        let server = &config.servers[old_name];
+        return Ok(OperatorServerSummary::from_config(
+            old_name.to_string(),
+            server,
+        ));
+    }
+    NameTaken::check(config, new_name)?;
+    let server = config
+        .servers
+        .get(old_name)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("unknown server `{old_name}`"))?;
+    config.http.refuse_plug_itself(new_name, &server)?;
+
+    config.servers.remove(old_name);
+    let summary = OperatorServerSummary::from_config(new_name.to_string(), &server);
+    config.servers.insert(new_name.to_string(), server);
+
+    let old_prefix = format!("{old_name}{}", config.prefix_delimiter);
+    let new_prefix = format!("{new_name}{}", config.prefix_delimiter);
+    for tool in &mut config.disabled_tools {
+        rewrite_prefixed_tool(tool, &old_prefix, &new_prefix);
+    }
+    for tool in &mut config.priority_tools {
+        rewrite_prefixed_tool(tool, &old_prefix, &new_prefix);
+    }
+    for settings in config.clients.values_mut() {
+        for server in &mut settings.blocked_servers {
+            if server == old_name {
+                *server = new_name.to_string();
+            }
+        }
+        settings.blocked_servers.sort();
+        settings.blocked_servers.dedup();
+
+        for server in &mut settings.allowed_servers {
+            if server == old_name {
+                *server = new_name.to_string();
+            }
+        }
+        settings.allowed_servers.sort();
+        settings.allowed_servers.dedup();
+
+        for tool in &mut settings.allowed_tools {
+            if tool.server == old_name {
+                tool.server = new_name.to_string();
+            }
+        }
+        settings.allowed_tools.sort();
+        settings.allowed_tools.dedup();
+
+        for block in &mut settings.blocked_tools {
+            match block {
+                ToolBlock::Of { server, .. } if server == old_name => {
+                    *server = new_name.to_string();
+                }
+                ToolBlock::Of { .. } => {}
+                ToolBlock::Named(pattern) => {
+                    rewrite_prefixed_tool(pattern, &old_prefix, &new_prefix);
+                }
+            }
+        }
+        settings.blocked_tools.sort();
+        settings.blocked_tools.dedup();
+    }
+    for watch in &mut config.events.watch {
+        if watch.server == old_name {
+            watch.server = new_name.to_string();
+        }
+    }
+    Ok(summary)
 }
 
 /// `block` by server and tool, when it is a plain listed name and a tool is
@@ -1676,5 +1783,116 @@ command = "mail-mcp"
         assert!(remove("mail.other").is_err());
         let (config, _) = remove("mail.inbox").unwrap();
         assert!(config.events.is_empty());
+    }
+
+    #[test]
+    fn renaming_a_server_carries_its_rules_tools_and_watches() {
+        let dir = crate::paths::test::scratch("rename-server");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+disabled_tools = ["parallel-mcp__slow_search", "other__tool"]
+priority_tools = ["parallel-mcp__quick_search"]
+
+[http]
+bind_address = "127.0.0.1"
+port = 3282
+auth_mode = "oauth"
+modern_downstream_enabled = true
+public_base_url = "https://plug.example.com"
+oauth_scopes = ["tools:read", "events:subscribe"]
+
+[servers.parallel-mcp]
+transport = "http"
+url = "https://mcp.parallel.ai/mcp"
+auth = "oauth"
+
+[servers.other]
+command = "echo"
+
+[clients.cursor]
+blocked_servers = ["parallel-mcp"]
+allowed_servers = ["parallel-mcp", "other"]
+blocked_tools = [{ server = "parallel-mcp", tool = "delete" }, "parallel-mcp__bulk_*"]
+allowed_tools = [{ server = "parallel-mcp", tool = "search" }]
+
+[[events.watch]]
+name = "updates"
+server = "parallel-mcp"
+tool = "search"
+every_secs = 60
+"#,
+        )
+        .unwrap();
+
+        let (config, result) = apply_operator_mutation(
+            &path,
+            OperatorMutation::RenameServer {
+                old_name: "parallel-mcp".to_string(),
+                new_name: "parallel".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(result.server.unwrap().name, "parallel");
+        assert!(!config.servers.contains_key("parallel-mcp"));
+        assert!(config.servers.contains_key("parallel"));
+        assert_eq!(
+            config.disabled_tools,
+            vec!["parallel__slow_search", "other__tool"]
+        );
+        assert_eq!(config.priority_tools, vec!["parallel__quick_search"]);
+        let cursor = &config.clients["cursor"];
+        assert_eq!(cursor.blocked_servers, vec!["parallel"]);
+        assert_eq!(cursor.allowed_servers, vec!["other", "parallel"]);
+        assert_eq!(
+            cursor.allowed_tools,
+            vec![crate::config::AllowedTool {
+                server: "parallel".to_string(),
+                tool: "search".to_string(),
+            }]
+        );
+        assert!(cursor.blocked_tools.contains(&ToolBlock::Of {
+            server: "parallel".to_string(),
+            tool: "delete".to_string(),
+        }));
+        assert!(
+            cursor
+                .blocked_tools
+                .contains(&ToolBlock::Named("parallel__bulk_*".to_string()))
+        );
+        assert_eq!(config.events.watch[0].server, "parallel");
+
+        // Refuses taken, unknown, and reserved names.
+        assert!(
+            apply_operator_mutation(
+                &path,
+                OperatorMutation::RenameServer {
+                    old_name: "parallel".to_string(),
+                    new_name: "other".to_string(),
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            apply_operator_mutation(
+                &path,
+                OperatorMutation::RenameServer {
+                    old_name: "parallel".to_string(),
+                    new_name: "plug".to_string(),
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            apply_operator_mutation(
+                &path,
+                OperatorMutation::RenameServer {
+                    old_name: "missing".to_string(),
+                    new_name: "renamed".to_string(),
+                },
+            )
+            .is_err()
+        );
     }
 }

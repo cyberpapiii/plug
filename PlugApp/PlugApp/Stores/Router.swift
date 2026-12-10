@@ -38,6 +38,8 @@ final class Router {
         case addWatch
         /// A server's settings, open for editing.
         case editServer(String)
+        /// A server getting a new name.
+        case renameServer(String)
         /// A server getting a second account.
         case addAccount(String)
 
@@ -49,6 +51,7 @@ final class Router {
             case .importServers: "importServers"
             case .addWatch: "addWatch"
             case let .editServer(name): "editServer:\(name)"
+            case let .renameServer(name): "renameServer:\(name)"
             case let .addAccount(server): "addAccount:\(server)"
             }
         }
@@ -182,6 +185,9 @@ struct PlugIntentRunner {
         case let .editServer(name):
             router.reveal(server: name)
             router.sheet = .editServer(name)
+        case let .renameServer(name):
+            router.reveal(server: name)
+            router.sheet = .renameServer(name)
         case let .addAccount(server):
             router.reveal(server: server)
             router.sheet = .addAccount(server)

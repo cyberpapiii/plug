@@ -562,6 +562,12 @@ impl Engine {
             let (mutation, kept_for, before, staged) = self
                 .keep_typed_secrets(config_path, mutation, store.to_string())
                 .await?;
+            let renamed_from = match &mutation {
+                crate::operator::OperatorMutation::RenameServer { old_name, .. } => {
+                    Some(old_name.clone())
+                }
+                _ => None,
+            };
             let result = match crate::operator::apply_operator_mutation_knowing(
                 config_path,
                 mutation,
@@ -598,6 +604,19 @@ impl Engine {
                     )));
                 }
             };
+            if let Some(old_name) = renamed_from
+                && let Some(new_name) = result.server.as_ref().map(|s| s.name.as_str())
+                && old_name != new_name
+                && let Err(error) =
+                    crate::oauth::rename_stored_credentials(&old_name, new_name).await
+            {
+                tracing::warn!(
+                    old = %old_name,
+                    new = %new_name,
+                    %error,
+                    "could not move stored OAuth credentials to renamed server"
+                );
+            }
             // The mutation persists the raw file, `$VAR` refs and all. Reload what the
             // daemon would load at startup, or every env-ref server looks changed.
             let config = crate::config::load_config(Some(&config_path.to_path_buf()))?;

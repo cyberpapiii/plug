@@ -203,6 +203,8 @@ struct RootView: View {
                 AddWatchView(model: model)
             case let .editServer(name):
                 EditServerView(model: model, name: name)
+            case let .renameServer(name):
+                RenameServerView(model: model, router: router, server: name)
             case let .addAccount(server):
                 AddAccountView(model: model, router: router, server: server)
             }

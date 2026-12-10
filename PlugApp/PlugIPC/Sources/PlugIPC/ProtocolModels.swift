@@ -837,6 +837,7 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
     case importServers([ImportedServer])
     case updateServer(name: String, server: ServerConfig)
     case removeServer(name: String)
+    case renameServer(oldName: String, newName: String)
     /// Add a configured server again as `<server>-<account>`.
     case addAccount(server: String, account: String)
     case setServerEnabled(name: String, enabled: Bool)
@@ -864,6 +865,7 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type, name, server, enabled, tool, key, kind, target, blocked, place, watch, event
         case account, from, to, servers, client, setting, publicBaseURL, authMode, clients
+        case oldName, newName
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -879,6 +881,9 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
             try c.encode(name, forKey: .name); try c.encode(server, forKey: .server)
         case let .removeServer(name):
             try c.encode("RemoveServer", forKey: .type); try c.encode(name, forKey: .name)
+        case let .renameServer(oldName, newName):
+            try c.encode("RenameServer", forKey: .type)
+            try c.encode(oldName, forKey: .oldName); try c.encode(newName, forKey: .newName)
         case let .addAccount(server, account):
             try c.encode("AddAccount", forKey: .type)
             try c.encode(server, forKey: .server); try c.encode(account, forKey: .account)

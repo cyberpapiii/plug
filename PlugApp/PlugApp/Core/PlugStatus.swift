@@ -307,6 +307,7 @@ enum PlugIntent: Equatable, Sendable {
     case restartServer(String)
     case setServerEnabled(String, Bool)
     case editServer(String)
+    case renameServer(String)
     case removeServer(String)
     /// Open the sheet that adds a server again for a second account.
     case addAccount(server: String)
@@ -366,7 +367,7 @@ enum PlugIntent: Equatable, Sendable {
     /// Whether running this intent brings the main window to the front.
     var opensWindow: Bool {
         switch self {
-        case .addServer, .addClient, .addWatch, .importServers, .editServer, .addAccount,
+        case .addServer, .addClient, .addWatch, .importServers, .editServer, .renameServer, .addAccount,
              .openWindow, .openSettings, .showGuide, .checkup, .openCurrentWindow,
              .reveal, .revealClient:
             true

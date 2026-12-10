@@ -85,3 +85,82 @@ struct EditServerView: View {
         }
     }
 }
+
+/// Rename an existing server while preserving its OAuth credentials, client
+/// rules, disabled tools, watches, and custom icon.
+struct RenameServerView: View {
+    let model: AppModel
+    let router: Router
+    let server: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var typed: String
+    @State private var saving = false
+    @State private var failure: SheetFailure?
+
+    init(model: AppModel, router: Router, server: String) {
+        self.model = model
+        self.router = router
+        self.server = server
+        _typed = State(initialValue: server)
+    }
+
+    private var trimmed: String { typed.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var taken: Bool {
+        !trimmed.isEmpty && trimmed != server
+            && model.situation.servers.contains { $0.name == trimmed }
+    }
+
+    private var canSave: Bool {
+        !trimmed.isEmpty && trimmed != server && trimmed != "plug" && !taken && !saving
+    }
+
+    var body: some View {
+        SheetFrame(
+            title: "Rename \(server)",
+            subtitle: "Sign-ins, client rules, and watches move with it.",
+            icon: AnyView(ServerGlyph(name: server, size: Metric.glyphSlot)),
+            failure: failure,
+            busy: saving,
+            confirmTitle: "Rename",
+            confirmDisabled: !canSave,
+            confirm: rename
+        ) {
+            Form {
+                Section {
+                    TextField("Name", text: $typed, prompt: Text(server))
+                } footer: {
+                    if taken {
+                        InlineWarning("\(trimmed) already exists.")
+                    } else if trimmed == "plug" {
+                        InlineWarning("A server cannot be named plug.")
+                    } else {
+                        Text("Tools from this server will use the new name as their prefix.")
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        }
+    }
+
+    private func rename() {
+        let target = trimmed
+        saving = true
+        failure = nil
+        Task {
+            do {
+                let renamed = try await model.actions.renameServer(from: server, to: target)
+                IconStore.shared.renameChosenIcon(
+                    from: IconStore.key(server: server),
+                    to: IconStore.key(server: renamed)
+                )
+                saving = false
+                router.reveal(server: renamed)
+                dismiss()
+            } catch {
+                failure = SheetFailure(error)
+                saving = false
+            }
+        }
+    }
+}
