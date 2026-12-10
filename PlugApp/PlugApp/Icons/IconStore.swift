@@ -137,6 +137,19 @@ final class IconStore {
         chosen[key] = nil
     }
 
+    func renameChosenIcon(from oldKey: String, to newKey: String) {
+        guard oldKey != newKey else { return }
+        let source = chosenDirectory.appending(path: "\(oldKey).png")
+        let destination = chosenDirectory.appending(path: "\(newKey).png")
+        if FileManager.default.fileExists(atPath: source.path) {
+            try? FileManager.default.removeItem(at: destination)
+            try? FileManager.default.moveItem(at: source, to: destination)
+        }
+        if let image = chosen.removeValue(forKey: oldKey) {
+            chosen[newKey] = image
+        }
+    }
+
     // MARK: Finding
 
     /// Look for icons whenever the set of servers, or their health, changes.

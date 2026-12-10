@@ -87,6 +87,7 @@ final class GoldenPayloadTests: XCTestCase {
                 server: .command("npx", args: ["-y", "github-mcp"])
             )])),
             "remove_server": mutate(.removeServer(name: "workspace")),
+            "rename_server": mutate(.renameServer(oldName: "parallel-mcp", newName: "parallel")),
             "add_account": mutate(.addAccount(server: "workspace", account: "work")),
             "set_server_enabled": mutate(.setServerEnabled(name: "workspace", enabled: false)),
             "set_tool_enabled": mutate(.setToolEnabled(tool: "Gmail__send", enabled: true)),

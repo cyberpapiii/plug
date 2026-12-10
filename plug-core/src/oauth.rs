@@ -148,6 +148,34 @@ pub fn get_or_create_store(server_name: &str) -> Arc<CompositeCredentialStore> {
         .clone()
 }
 
+/// Move stored OAuth credentials and any dynamic client registration from
+/// `old_name` to `new_name`. Returns `Ok(true)` when credentials were moved.
+pub async fn rename_stored_credentials(old_name: &str, new_name: &str) -> Result<bool, AuthError> {
+    if old_name == new_name {
+        return Ok(false);
+    }
+    let old_store = get_or_create_store(old_name);
+    let new_store = get_or_create_store(new_name);
+    let binding = old_store.binding.load_full();
+    let registration = old_store.dynamic_client_registration();
+    let credentials = CredentialStore::load(&*old_store).await?;
+
+    if binding.is_some() {
+        new_store.binding.store(binding);
+    }
+    if let Some(reg) = registration {
+        let _ = new_store.registration_save(&reg);
+    }
+    let moved = if let Some(creds) = credentials {
+        CredentialStore::save(&*new_store, creds).await?;
+        true
+    } else {
+        false
+    };
+    let _ = CredentialStore::clear(&*old_store).await;
+    Ok(moved)
+}
+
 /// The file a server's sign-in is mirrored to.
 pub fn token_file_path(server_name: &str) -> Result<PathBuf, String> {
     let safe = config::sanitize_server_name_for_path(server_name)?;

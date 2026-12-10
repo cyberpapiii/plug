@@ -374,6 +374,13 @@ pub(crate) enum ServerCommands {
     /// Switch a server off; it stays in the settings file
     #[command(name = "off", alias = "disable")]
     Disable { name: Option<String> },
+    /// Rename a server (carries over OAuth credentials, client rules, and watches)
+    Rename {
+        /// Current server name
+        old_name: String,
+        /// New server name
+        new_name: String,
+    },
 }
 
 #[derive(Subcommand)]

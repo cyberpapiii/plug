@@ -125,6 +125,7 @@ struct ServersView: View {
                         IconMenu(key: IconStore.key(server: server.name))
                         if model.canMutate {
                             Divider()
+                            Button("Rename…") { run(.renameServer(server.name)) }
                             Button("Remove Server…", role: .destructive) { askToRemove(server.name) }
                         }
                     }

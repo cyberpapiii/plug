@@ -79,6 +79,7 @@ struct ServerDetailView: View {
                     Button("Restart") { run(.restartServer(server.name)) }
                     Divider()
                 }
+                Button("Rename…") { run(.renameServer(server.name)) }
                 Button("Add Another Account…") { run(.addAccount(server: server.name)) }
                 if server.usesOAuth, server.health != .signInNeeded {
                     Button("Sign Out…") { confirmSignOut = true }

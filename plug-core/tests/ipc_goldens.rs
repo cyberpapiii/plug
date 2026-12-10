@@ -238,6 +238,13 @@ fn requests() -> BTreeMap<&'static str, IpcRequest> {
             }),
         ),
         (
+            "rename_server",
+            mutate(OperatorMutation::RenameServer {
+                old_name: "parallel-mcp".to_string(),
+                new_name: "parallel".to_string(),
+            }),
+        ),
+        (
             "import_servers",
             mutate(OperatorMutation::ImportServers {
                 servers: vec![plug_core::import::ImportedServer {

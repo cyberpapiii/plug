@@ -343,6 +343,18 @@
       }
     }
   },
+  "rename_server": {
+    "type": "Operator",
+    "auth_token": "golden-auth-token",
+    "request": {
+      "type": "Mutate",
+      "mutation": {
+        "type": "RenameServer",
+        "old_name": "parallel-mcp",
+        "new_name": "parallel"
+      }
+    }
+  },
   "restart_server": {
     "type": "Operator",
     "auth_token": "golden-auth-token",

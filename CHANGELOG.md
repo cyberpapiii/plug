@@ -5,6 +5,12 @@ All notable changes to plug are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Servers can now be renamed from Plug.app (`More → Rename…` or right-clicking a server in the list) and the CLI (`plug server rename <old> <new>`), carrying over OAuth sign-ins, client blocks and allow lists, disabled tools, watches, and custom icons automatically.
+
 ## [0.13.0] - 2026-12-10
 
 ### Fixed
