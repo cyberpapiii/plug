@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Core library for plug MCP multiplexer"
 
 [dependencies]
@@ -24,7 +23,6 @@ hmac.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 url.workspace = true
 passkey-auth.workspace = true
-directories.workspace = true
 dashmap.workspace = true
 futures.workspace = true
 rustls.workspace = true

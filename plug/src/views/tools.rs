@@ -8,17 +8,19 @@ use crate::ui::{
     terminal_width,
 };
 
-pub(crate) type ToolInventoryGroup = Vec<(
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<Vec<rmcp::model::Icon>>,
-    plug_core::ipc::IpcToolRiskInfo,
-    Option<plug_core::ipc::IpcServerSourceInfo>,
-    Option<plug_core::types::UpstreamServerMetadata>,
-    plug_core::ipc::IpcTrustInfo,
-)>;
+pub(crate) struct ToolInventoryItem {
+    pub name: String,
+    pub server_id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub icons: Option<Vec<rmcp::model::Icon>>,
+    pub risk: plug_core::ipc::IpcToolRiskInfo,
+    pub source: Option<plug_core::ipc::IpcServerSourceInfo>,
+    pub upstream: Option<plug_core::types::UpstreamServerMetadata>,
+    pub trust: plug_core::ipc::IpcTrustInfo,
+}
+
+pub(crate) type ToolInventoryGroup = Vec<ToolInventoryItem>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolInventoryEmptyState {
@@ -69,7 +71,7 @@ fn server_tool_summaries(
     let mut summaries: BTreeMap<&str, ServerToolSummary<'_>> = BTreeMap::new();
     for (prefix, tools) in tools_by_prefix {
         for tool in tools {
-            let server = tool.1.as_str();
+            let server = tool.server_id.as_str();
             let summary = summaries
                 .entry(server)
                 .or_insert_with(|| ServerToolSummary {
@@ -129,21 +131,19 @@ pub(crate) fn tools_json(
         .map(|(prefix, tools)| {
             let entries: Vec<serde_json::Value> = tools
                 .iter()
-                .map(
-                    |(name, server_id, title, desc, icons, risk, source, upstream, trust)| {
-                        serde_json::json!({
-                            "name": name,
-                            "server_id": server_id,
-                            "title": title,
-                            "description": desc,
-                            "icons": icons,
-                            "risk": risk,
-                            "source": source,
-                            "upstream": upstream,
-                            "trust": trust,
-                        })
-                    },
-                )
+                .map(|tool| {
+                    serde_json::json!({
+                        "name": tool.name,
+                        "server_id": tool.server_id,
+                        "title": tool.title,
+                        "description": tool.description,
+                        "icons": tool.icons,
+                        "risk": tool.risk,
+                        "source": tool.source,
+                        "upstream": tool.upstream,
+                        "trust": tool.trust,
+                    })
+                })
                 .collect();
             (prefix.clone(), entries)
         })
@@ -243,8 +243,8 @@ pub(crate) fn print_tool_inventory(
     } else {
         print_heading("Inventory");
         for (prefix, mut tools) in tools_by_prefix {
-            tools.sort_by(|a, b| a.0.cmp(&b.0));
-            let server_id = &tools[0].1;
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+            let server_id = &tools[0].server_id;
             let annotation = if !server_id.eq_ignore_ascii_case(&prefix) {
                 format!(" {}", style(format!("[{}]", server_id)).dim())
             } else {
@@ -257,10 +257,9 @@ pub(crate) fn print_tool_inventory(
                 style(format!("{} tools", tools.len())).dim(),
                 annotation
             );
-            for (name, _server_id, title, desc, _icons, _risk, _source, _upstream, _trust) in &tools
-            {
-                let name_styled = style(format!("  │ {:<28}", name)).cyan();
-                let display_text = title.as_deref().or(desc.as_deref());
+            for tool in &tools {
+                let name_styled = style(format!("  │ {:<28}", tool.name)).cyan();
+                let display_text = tool.title.as_deref().or(tool.description.as_deref());
                 if let Some(text) = display_text {
                     let cleaned = text.replace('\n', " ").replace('\r', "");
                     let short = crate::ui::truncate_tail(&cleaned, available_width);
@@ -337,17 +336,20 @@ mod tests {
     fn inventory(entries: &[(&str, &str)]) -> BTreeMap<String, ToolInventoryGroup> {
         let mut groups: BTreeMap<String, ToolInventoryGroup> = BTreeMap::new();
         for (index, (prefix, server)) in entries.iter().enumerate() {
-            groups.entry(prefix.to_string()).or_default().push((
-                format!("tool{index}"),
-                server.to_string(),
-                None,
-                None,
-                None,
-                Default::default(),
-                None,
-                None,
-                Default::default(),
-            ));
+            groups
+                .entry(prefix.to_string())
+                .or_default()
+                .push(ToolInventoryItem {
+                    name: format!("tool{index}"),
+                    server_id: server.to_string(),
+                    title: None,
+                    description: None,
+                    icons: None,
+                    risk: Default::default(),
+                    source: None,
+                    upstream: None,
+                    trust: Default::default(),
+                });
         }
         groups
     }

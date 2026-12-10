@@ -212,6 +212,13 @@
       "spec": "https://example.com/openapi.json"
     }
   },
+  "enroll_owner_passkey": {
+    "type": "Operator",
+    "auth_token": "golden-auth-token",
+    "request": {
+      "type": "EnrollOwnerPasskey"
+    }
+  },
   "get_server_config": {
     "type": "Operator",
     "auth_token": "golden-auth-token",
@@ -279,11 +286,27 @@
       }
     }
   },
+  "move_keys_to_keychain": {
+    "type": "Operator",
+    "auth_token": "golden-auth-token",
+    "request": {
+      "type": "MoveKeysToKeychain"
+    }
+  },
   "reload": {
     "type": "Operator",
     "auth_token": "golden-auth-token",
     "request": {
       "type": "Reload"
+    }
+  },
+  "remove_owner_passkey": {
+    "type": "Operator",
+    "auth_token": "golden-auth-token",
+    "request": {
+      "type": "RemoveOwnerPasskey",
+      "credential_id": "cred-1",
+      "allow_last": true
     }
   },
   "remove_server": {
@@ -348,6 +371,30 @@
       }
     }
   },
+  "set_modern_protocol": {
+    "type": "Operator",
+    "auth_token": "golden-auth-token",
+    "request": {
+      "type": "Mutate",
+      "mutation": {
+        "type": "SetModernProtocol",
+        "clients": true,
+        "servers": false
+      }
+    }
+  },
+  "set_remote_access": {
+    "type": "Operator",
+    "auth_token": "golden-auth-token",
+    "request": {
+      "type": "Mutate",
+      "mutation": {
+        "type": "SetRemoteAccess",
+        "public_base_url": "https://plug.example.com",
+        "auth_mode": "oauth"
+      }
+    }
+  },
   "set_server_enabled": {
     "type": "Operator",
     "auth_token": "golden-auth-token",
@@ -369,6 +416,18 @@
         "type": "SetToolEnabled",
         "tool": "Gmail__send",
         "enabled": true
+      }
+    }
+  },
+  "set_tool_loading": {
+    "type": "Operator",
+    "auth_token": "golden-auth-token",
+    "request": {
+      "type": "Mutate",
+      "mutation": {
+        "type": "SetLazyTools",
+        "client": "codex-cli",
+        "setting": "bridge"
       }
     }
   },

@@ -203,19 +203,17 @@ pub(crate) fn print_overview(
                 }
                 acc
             });
-    let downstream_auth_mode = config.http.auth_mode.label();
-    let downstream_http_endpoint = config.http.mcp_url();
+    let (downstream_auth_mode, downstream_auth_detail, _, downstream_http_endpoint) =
+        downstream_auth_info(config);
     let downstream_auth_summary = match config.http.auth_mode {
         plug_core::config::DownstreamAuthMode::Auto => {
-            if config.http.requires_bearer() {
-                "auto (reachable off this Mac => bearer)"
-            } else {
-                "auto (loopback => no auth)"
-            }
+            format!("auto ({downstream_auth_detail})")
         }
-        plug_core::config::DownstreamAuthMode::None => "explicit none",
-        plug_core::config::DownstreamAuthMode::Bearer => "explicit bearer",
-        plug_core::config::DownstreamAuthMode::Oauth => "oauth (authorization-code + PKCE)",
+        plug_core::config::DownstreamAuthMode::Oauth => {
+            format!("oauth ({downstream_auth_detail})")
+        }
+        plug_core::config::DownstreamAuthMode::None
+        | plug_core::config::DownstreamAuthMode::Bearer => downstream_auth_detail,
     };
 
     print_heading("Overview");

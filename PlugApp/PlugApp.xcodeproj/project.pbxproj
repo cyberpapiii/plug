@@ -30,6 +30,7 @@
 		2262A73184055B0A85EBE4EE /* ToolRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5046B427725A1A125529AF2 /* ToolRow.swift */; };
 		22845982C468452F82B72E18 /* IconStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12395D0198EBE342D4747A7B /* IconStore.swift */; };
 		273D19A50B88F699E124420F /* ProcessRunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28E1C65673D42038754E140C /* ProcessRunnerTests.swift */; };
+		29AAEC81049EE125126CBE86 /* SettingsState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BC15560134785B91963D0E4 /* SettingsState.swift */; };
 		2BDB05EE41EE0B5B2AD98F97 /* PlugStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBC2D67DE9038B09D240E689 /* PlugStatus.swift */; };
 		2C730DB265AF0C768DE18BAF /* Router.swift in Sources */ = {isa = PBXBuildFile; fileRef = 246CCC51D3BBEE0246E4E96F /* Router.swift */; };
 		2EAA9E7402A70B152C0C8051 /* PlugIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F9B87F63F82D2FBB678B606 /* PlugIcon.swift */; };
@@ -167,6 +168,7 @@
 		64E2869334004AD1B34ADA93 /* InstallationState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallationState.swift; sourceTree = "<group>"; };
 		66F5C1631CDEC940569658B5 /* DaemonServiceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonServiceManager.swift; sourceTree = "<group>"; };
 		6904150E3E88BB44913F2231 /* AddAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddAccountView.swift; sourceTree = "<group>"; };
+		6BC15560134785B91963D0E4 /* SettingsState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsState.swift; sourceTree = "<group>"; };
 		6E5390A094EAB1E48AC50E51 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		6F245936AD61787A94D7680A /* ClientIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientIdentityTests.swift; sourceTree = "<group>"; };
 		6F5B09AFBCFD315B1AD3534C /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
@@ -315,6 +317,7 @@
 		3A6C0F880F7E22F45D385900 /* Settings */ = {
 			isa = PBXGroup;
 			children = (
+				6BC15560134785B91963D0E4 /* SettingsState.swift */,
 				9506B593C3A1BAAECD5ACB83 /* SettingsView.swift */,
 			);
 			path = Settings;
@@ -613,7 +616,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1430;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					319C8D464A5AE56B0CF6F0EB = {
 						DevelopmentTeam = HJF7LN64XX;
@@ -793,6 +796,7 @@
 				12F2AF20446996F31FA23F77 /* ServerSettingsPlace.swift in Sources */,
 				6C979F41AD0669EF1B229C11 /* ServersView.swift in Sources */,
 				03E03124F4FD470CB50D26D3 /* ServiceDisabledMarker.swift in Sources */,
+				29AAEC81049EE125126CBE86 /* SettingsState.swift in Sources */,
 				62FB2A2B8196D3C86DAF8E9E /* SettingsView.swift in Sources */,
 				439BBF5F8CD4BD5A46937D60 /* SheetFrame.swift in Sources */,
 				3D747D867506C1EEB0371353 /* SiteIcon.swift in Sources */,

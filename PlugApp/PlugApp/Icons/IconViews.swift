@@ -9,7 +9,7 @@ struct AppGlyph: View {
     let name: String
     /// The app bundle behind a client with no entry of its own.
     var appPath: String? = nil
-    var size: CGFloat = 18
+    var size: CGFloat = Metric.rowGlyph
 
     var body: some View {
         Group {
@@ -35,7 +35,7 @@ struct AppGlyph: View {
 /// with its first letter when it has none.
 struct ServerGlyph: View {
     let name: String
-    var size: CGFloat = 18
+    var size: CGFloat = Metric.rowGlyph
     /// The server's state as a dot on the corner of the icon, the way an
     /// app shows a contact's presence. Nil draws no dot.
     var status: Color?
@@ -87,7 +87,7 @@ struct MonogramTile: View {
     /// A symbol that says what kind of thing this is, shown instead of the
     /// letter on a neutral tile.
     var symbol: String?
-    var size: CGFloat = 18
+    var size: CGFloat = Metric.rowGlyph
 
     private nonisolated static let tints: [Color] = [.blue, .indigo, .purple, .pink, .orange, .teal, .green, .brown]
 

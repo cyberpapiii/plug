@@ -9,6 +9,9 @@ line here when it lands. Anything bigger than a line belongs in a GitHub issue.
   one Mac. Unproven: the dot answering a delivered event in the same thread,
   delivery from public channels the owner has not joined, and unattended
   renewal of the one-day subscription.
+  On 2026-10-03, Ditto replied to Rob's Plug test in the same Slack thread
+  and reported receiving the event. The reply alone does not independently
+  prove the transport path or later unattended renewal.
 
 ## Next, in order
 
@@ -40,6 +43,10 @@ Amp, OpenClaw, LM Studio, or Muse Code on a real install.
 
 ## Open
 
+- Reliability audit #351: its later comment closes or defers most original
+  findings. Still open: detecting a wedged daemon without interrupting live
+  calls, and cancelling an upstream call when its client disconnects. A real
+  mid-call lid-close or network-loss test remains untried in that comment.
 - General events: the core, watching a tool for change, `plug events`, and
   the Events tab are in. Left: relaying events a server emits itself, and
   receivers other than a remote client that signs in. Unproven: a watch
@@ -80,7 +87,7 @@ Amp, OpenClaw, LM Studio, or Muse Code on a real install.
 - Code identifiers still call clients apps (`connectableApps`, `AppLinkRow`,
   `connectedApps`, `busyApps`). Rename when touching those files.
 - The window was rebuilt on the standard Mac layout (sidebar, list and
-  detail, Settings window, menus) after the owner found #276 inconsistent.
+  detail, menus; Settings has since become the window's last section) after the owner found #276 inconsistent.
   Each screen was checked from the app's own drawing of itself in light and
   dark. Not seen: the menu bar panel, the sidebar's glass, and Events with a
   watch in it. Look at those once and file what reads wrong.

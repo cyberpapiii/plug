@@ -102,7 +102,7 @@ struct AddServerView: View {
                         ForEach(known) { server in
                             Button { start(server.draft) } label: {
                                 HStack(spacing: Metric.snug) {
-                                    ServerGlyph(name: server.id, size: 26)
+                                    ServerGlyph(name: server.id, size: Metric.rowGlyph)
                                     VStack(alignment: .leading, spacing: Metric.hairline) {
                                         Text(server.title).font(.body)
                                         Text(server.summary)
@@ -158,8 +158,8 @@ struct AddServerView: View {
                 Label {
                     Text(
                         draft.name.isEmpty
-                            ? "Plug read this. Continue to name it and check it."
-                            : "Plug read this as \(draft.name). Continue to check it."
+                            ? "Understood. Continue to name and check it."
+                            : "Understood as \(draft.name). Continue to check it."
                     )
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -224,7 +224,7 @@ struct AddServerView: View {
         } else {
             VStack(alignment: .leading, spacing: Metric.regular) {
                 HStack(alignment: .top, spacing: Metric.regular) {
-                    ServerGlyph(name: trimmedName, size: 40)
+                    ServerGlyph(name: trimmedName, size: Metric.glyphSlot)
                     VStack(alignment: .leading, spacing: Metric.tight) {
                         Text(trimmedName).font(.title3.weight(.semibold))
                         Grid(

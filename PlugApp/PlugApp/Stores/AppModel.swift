@@ -12,9 +12,7 @@ final class AppModel {
     /// stopped until the drop outlasts `reconnectGrace`.
     enum ConnectionState: Equatable { case disconnected, connecting, reconnecting, incompatible, ready }
 
-    static let defaultClientVersion = PlugIPCClient.clientVersion(
-        from: Bundle.main.infoDictionary ?? [:]
-    )
+    static let defaultClientVersion = BundledPlug.clientVersion
 
     struct ServerPresentation: Identifiable, Equatable {
         let configured: ConfiguredServer

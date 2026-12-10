@@ -12,3 +12,25 @@ pub(crate) mod servers;
 pub(crate) mod setup;
 pub(crate) mod tools;
 pub(crate) mod uninstall;
+
+/// Apply one validated operator mutation: directly to disk when `--config`
+/// points at an offline file, or through the running daemon over IPC.
+pub(crate) async fn apply_operator_mutation(
+    config_path: Option<&std::path::PathBuf>,
+    mutation: plug_core::operator::OperatorMutation,
+) -> anyhow::Result<plug_core::operator::OperatorMutationResult> {
+    if let Some(path) = config_path {
+        return Ok(plug_core::operator::apply_operator_mutation(path, mutation)?.1);
+    }
+
+    crate::runtime::ensure_daemon_with_feedback(None, false).await?;
+    let request = plug_core::ipc::OperatorRequest::Mutate {
+        mutation: Box::new(mutation),
+        secret_store: None,
+    };
+    match crate::ipc_client::operator(request).await? {
+        plug_core::ipc::IpcResponse::OperatorMutation { result, .. } => Ok(result),
+        plug_core::ipc::IpcResponse::Error { message, .. } => anyhow::bail!(message),
+        other => anyhow::bail!("unexpected daemon response: {other:?}"),
+    }
+}

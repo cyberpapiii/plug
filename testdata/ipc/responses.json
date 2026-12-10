@@ -154,6 +154,15 @@
       ]
     }
   },
+  "keys_moved": {
+    "type": "KeysMoved",
+    "moved": [
+      "pets"
+    ],
+    "left": [
+      "notes"
+    ]
+  },
   "mutation": {
     "type": "OperatorMutation",
     "result": {
@@ -191,6 +200,10 @@
   },
   "ok": {
     "type": "Ok"
+  },
+  "owner_enrollment": {
+    "type": "OwnerEnrollment",
+    "url": "https://plug.example.com/oauth/owner/enroll#bootstrap=abc"
   },
   "reloaded": {
     "type": "Reloaded",
@@ -590,7 +603,43 @@
         }
       ],
       "client_address": "https://plug.example.com/mcp",
-      "prefix_delimiter": "."
+      "prefix_delimiter": ".",
+      "restart_pending": [
+        "lazy_tools",
+        "http.public_base_url"
+      ],
+      "tool_loading": [
+        {
+          "target": "codex-cli",
+          "setting": "auto",
+          "automatic": "native"
+        },
+        {
+          "target": "opencode",
+          "setting": "standard",
+          "automatic": "bridge"
+        }
+      ],
+      "remote": {
+        "public_base_url": "https://plug.example.com",
+        "auth_mode": "oauth",
+        "sign_in": "oauth"
+      },
+      "modern_protocol": {
+        "clients": true,
+        "servers": false
+      },
+      "keys_in_file": [
+        "pets"
+      ],
+      "owner_passkeys": [
+        {
+          "credential_id": "cred-1",
+          "label": "Passkey 1",
+          "created_at": 1700000000,
+          "last_used_at": 1700000500
+        }
+      ]
     }
   },
   "status": {

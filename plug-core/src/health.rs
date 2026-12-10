@@ -193,7 +193,7 @@ impl Monitor {
             Some(upstream) if upstream.client.is_transport_closed() => {
                 tracing::warn!(server = %name, "server connection ended; reconnecting");
                 servers.mark_start_failure(name);
-                servers.tools_changed();
+                servers.catalog_changed();
                 self.start_recovery(name, false);
                 return;
             }
@@ -202,7 +202,7 @@ impl Monitor {
 
         if let Some((old, new)) = health_check_server(servers, name).await {
             tracing::info!(server = %name, ?old, ?new, "health state changed, refreshing tools");
-            servers.tools_changed();
+            servers.catalog_changed();
             if new == ServerHealth::Failed {
                 self.start_recovery(name, false);
             }
@@ -385,7 +385,7 @@ impl Monitor {
         let servers = Arc::clone(&self.servers);
         let cancel = self.cancel.clone();
         self.tracker.spawn(async move {
-            let mut address = outbound_address();
+            let mut address = outbound_address().await;
             loop {
                 let before = std::time::SystemTime::now();
                 tokio::select! {
@@ -394,7 +394,7 @@ impl Monitor {
                     _ = tokio::time::sleep(WAKE_WATCH_TICK) => {}
                 }
                 let wall_elapsed = before.elapsed().unwrap_or_default();
-                let address_now = outbound_address();
+                let address_now = outbound_address().await;
                 if slept_through(wall_elapsed) {
                     tracing::info!(
                         asleep_secs = wall_elapsed.as_secs(),
@@ -422,9 +422,9 @@ fn slept_through(wall_elapsed: Duration) -> bool {
 
 /// The address this Mac would reach the internet from, or `None` when it has
 /// no route out. Connecting a UDP socket picks the route and sends nothing.
-fn outbound_address() -> Option<std::net::IpAddr> {
-    let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
-    socket.connect(("1.1.1.1", 53)).ok()?;
+async fn outbound_address() -> Option<std::net::IpAddr> {
+    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await.ok()?;
+    socket.connect(("1.1.1.1", 53)).await.ok()?;
     Some(socket.local_addr().ok()?.ip())
 }
 

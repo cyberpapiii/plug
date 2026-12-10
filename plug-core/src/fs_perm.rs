@@ -5,6 +5,36 @@ use std::path::Path;
 
 pub const DIR_SYNC_ATTEMPTS: usize = 3;
 
+/// Permission bits (`0o777`) of `metadata`.
+pub fn file_mode_bits(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    metadata.permissions().mode() & 0o777
+}
+
+/// Whether `metadata` has no group or world permission bits (`mode & 0o077 == 0`).
+pub fn is_private_mode(metadata: &std::fs::Metadata) -> bool {
+    file_mode_bits(metadata) & 0o077 == 0
+}
+
+/// Open (creating if needed) a mode-0600 advisory lock file, ensuring its
+/// parent directory exists with mode 0700.
+pub fn open_private_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let dir = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "lock path has no parent")
+    })?;
+    ensure_dir_0700(dir)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
 /// Create `path` (and any missing parents) with mode 0700.
 ///
 /// Only directories this call actually creates get the restrictive mode

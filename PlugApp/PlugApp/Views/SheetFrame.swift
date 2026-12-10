@@ -84,6 +84,8 @@ struct SheetFrame<Content: View, Extra: View>: View {
         }
         .padding(.vertical, Metric.roomy)
         .frame(width: Self.width)
+        // Capsule buttons, as on every page.
+        .buttonBorderShape(.capsule)
         // What went wrong arrives and leaves; it does not pop.
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: failure)
         .interactiveDismissDisabled(busy)

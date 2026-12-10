@@ -150,7 +150,7 @@ struct ServerFormFields<Extra: View>: View {
                         TextField("Name", text: name)
                     }
                     if !form.isAPI {
-                        Picker("Where It Runs", selection: $form.isRemote) {
+                        Picker("Where it runs", selection: $form.isRemote) {
                             Text("On This Mac").tag(false)
                             Text("Over the Network").tag(true)
                         }
@@ -199,7 +199,7 @@ struct ServerFormFields<Extra: View>: View {
                     } else if name != nil {
                         Text("Plug asks you to sign in after you add it.")
                     } else {
-                        Text("You sign in to this server, so it has no key.")
+                        Text("This server uses sign-in, not a key.")
                     }
                 }
             }
@@ -216,18 +216,18 @@ struct ServerFormFields<Extra: View>: View {
                 if let problem = form.settingsProblem {
                     InlineWarning(problem)
                 } else {
-                    Text("Values the server's instructions ask for, such as API_KEY. Keys are kept out of the settings file.")
+                    Text("Values the server asks for, like API_KEY. Keys stay out of the settings file.")
                 }
             }
 
             Section {
-                Picker("Keep Keys In", selection: $form.keyStore) {
+                Picker("Keep keys in", selection: $form.keyStore) {
                     ForEach(KeyStore.allCases) { store in
                         Text(store.title).tag(store)
                     }
                 }
             } footer: {
-                Text("To use a key from 1Password, type where it is, such as op://vault/item/field, in place of the key.")
+                Text("For a 1Password key, enter its reference, like op://vault/item/field.")
             }
 
             extra

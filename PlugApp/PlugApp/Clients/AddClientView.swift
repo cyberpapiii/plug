@@ -2,7 +2,7 @@ import AppKit
 import PlugIPC
 import SwiftUI
 
-/// What the Add a Client sheet offers, apart from how it is drawn.
+/// What the Add Client sheet offers, apart from how it is drawn.
 enum AddClient {
     /// Which client is being added.
     enum Choice: Hashable {
@@ -23,8 +23,8 @@ enum AddClient {
 
         var caption: String {
             switch self {
-            case .onThisMac: "The client starts Plug's own command. Nothing to sign in to. Only for a client on this Mac."
-            case .network: "The client uses Plug's address, signs in, and you approve it. Works for a client anywhere."
+            case .onThisMac: "Runs Plug's command, with no sign-in. Clients on this Mac only."
+            case .network: "Uses Plug's address and a sign-in you approve. Works from anywhere."
             }
         }
     }
@@ -87,7 +87,7 @@ enum AddClient {
     /// What to do with the address.
     static func addressAdvice(_ address: String, name: String?) -> String {
         let place = name.map { "In \($0)" } ?? "In the client"
-        let reach = reachesBeyondThisMac(address) ? "" : " This address works only on this Mac."
+        let reach = reachesBeyondThisMac(address) ? "" : " It works only on this Mac."
         return "\(place), add a connector or MCP server and paste this address. Plug then opens a page asking you to approve it.\(reach)"
     }
 
@@ -149,9 +149,9 @@ enum ClientSignIn {
     }
 
     static func about(target: String, name: String) -> String {
-        "Its sign-in ended, so it cannot use Plug until it signs in again. "
+        "Its sign-in ended, so it cannot use Plug. "
             + (command(target: target) == nil ? steps(target: target, name: name) : "Press Sign In.")
-            + " Plug then asks you to approve it in your browser. Turn this off to remove it instead."
+            + " Then approve it in your browser, or turn this off to remove it."
     }
 }
 
@@ -190,8 +190,8 @@ struct AddClientView: View {
 
     var body: some View {
         SheetFrame(
-            title: "Add a Client",
-            subtitle: "A client is an app that uses your servers, such as Claude or Cursor.",
+            title: "Add Client",
+            subtitle: "An app that uses your servers, like Claude or Cursor.",
             failure: failure,
             extra: {
                 if choice != nil {
@@ -256,7 +256,7 @@ struct AddClientView: View {
                 .padding(.vertical, Metric.tight)
             Button { pick(.other) } label: {
                 HStack(spacing: Metric.snug) {
-                    PlugIcon(.add, size: 24).foregroundStyle(.secondary)
+                    PlugIcon(.add, size: Metric.rowGlyph).foregroundStyle(.secondary)
                     Text("Another Client")
                     Spacer(minLength: Metric.snug)
                     PlugIcon(.show).foregroundStyle(.tertiary)
@@ -281,7 +281,7 @@ struct AddClientView: View {
     ) -> some View {
         Button { pick(choice) } label: {
             HStack(spacing: Metric.snug) {
-                AppGlyph(target: target, name: name, size: 24)
+                AppGlyph(target: target, name: name, size: Metric.rowGlyph)
                 Text(name).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: Metric.snug)
                 if usesPlug {
@@ -308,13 +308,13 @@ struct AddClientView: View {
             HStack(spacing: Metric.snug) {
                 if chosen == .other {
                     if let customTarget {
-                        AppGlyph(target: customTarget, name: name, size: 32)
+                        AppGlyph(target: customTarget, name: name, size: Metric.glyphSlot)
                     } else {
-                        PlugIcon(.add, size: 32).foregroundStyle(.secondary)
+                        PlugIcon(.add, size: Metric.glyphSlot).foregroundStyle(.secondary)
                     }
                     Text("Another Client").font(.title3.weight(.semibold))
                 } else if let chosenName {
-                    AppGlyph(target: chosenTarget, name: chosenName, size: 32)
+                    AppGlyph(target: chosenTarget, name: chosenName, size: Metric.glyphSlot)
                     Text(chosenName)
                         .font(.title3.weight(.semibold))
                         .fixedSize(horizontal: false, vertical: true)
@@ -401,16 +401,16 @@ struct AddClientView: View {
                 paste(label: "Address", value: address, entry: AddClient.settingsEntry(address: address))
                 caption("\(notFoundNote)\(AddClient.addressAdvice(address, name: chosenName)) \(namingNote)")
             } else {
-                caption("Plug is not running, so it has no address to give. Start Plug and open this again.")
+                caption("Plug is not running. Start it, then open this again.")
             }
         case .unreachable:
-            caption("Plug has no address outside this Mac yet, so \(chosenName ?? "this client") cannot reach it. Set up remote access first.")
+            caption("\(chosenName ?? "This client") cannot reach Plug until you set up remote access.")
         }
     }
 
     /// Said for a client Plug knows and cannot find here.
     private var notFoundNote: String {
-        if case .app = chosen, let chosenName { return "Plug cannot find \(chosenName) on this Mac, so it cannot set it up for you. " }
+        if case .app = chosen, let chosenName { return "Plug cannot find \(chosenName) on this Mac, so set it up yourself. " }
         return ""
     }
 
@@ -423,8 +423,8 @@ struct AddClientView: View {
     private var namingNote: String {
         guard chosen == .other else { return "" }
         return customTarget == nil
-            ? "It shows in Clients the first time it connects, where you can name it and choose its icon."
-            : "It shows in Clients under that name and icon the first time it connects."
+            ? "Once it connects, name it and pick its icon in Clients."
+            : "It appears in Clients with that name and icon once it connects."
     }
 
     /// The name is stored when the command is copied, so the client has it

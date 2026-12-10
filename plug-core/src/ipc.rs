@@ -244,6 +244,60 @@ pub struct OperatorSnapshot {
     /// call (`prefix_delimiter` in the config).
     #[serde(default)]
     pub prefix_delimiter: String,
+    /// The settings in the file that differ from the ones Plug started with
+    /// and wait for a restart, by their names in the file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_pending: Vec<String>,
+    /// How each kind of client Plug can link is given its tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_loading: Vec<ClientToolLoading>,
+    /// How clients on other devices reach Plug and sign in.
+    #[serde(default)]
+    pub remote: RemoteAccess,
+    /// The newer MCP version, which clients and servers may use only once
+    /// the owner lets them.
+    #[serde(default)]
+    pub modern_protocol: ModernProtocol,
+    /// Servers whose keys are written in the settings file itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys_in_file: Vec<String>,
+    /// The owner's passkeys, which approve each sign-in from another device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_passkeys: Vec<crate::downstream_oauth::OwnerCredentialSummary>,
+}
+
+/// How one kind of client is given its tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientToolLoading {
+    /// The client's slug, as `plug link` takes it.
+    pub target: String,
+    /// What the file sets for it; `auto` when nothing is set.
+    pub setting: crate::types::LazyToolSetting,
+    /// What `auto` gives this client.
+    pub automatic: crate::types::LazyToolMode,
+}
+
+/// How clients on other devices reach Plug and sign in, as the file sets it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAccess {
+    /// The address a tunnel gives Plug, such as `https://plug.example.com`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+    #[serde(default)]
+    pub auth_mode: crate::config::DownstreamAuthMode,
+    /// What a client on another device has to show: `none`, `bearer`, or
+    /// `oauth`, once `auto` is worked out.
+    #[serde(default)]
+    pub sign_in: String,
+}
+
+/// Whether clients and servers may use the MCP 2026-07-28 lifecycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModernProtocol {
+    #[serde(default)]
+    pub clients: bool,
+    #[serde(default)]
+    pub servers: bool,
 }
 
 /// Requests sent to the daemon over its Unix socket.
@@ -372,6 +426,16 @@ pub enum OperatorRequest {
     },
     RevokeDownstreamClient {
         client_id: String,
+    },
+    /// Move every key written in the settings file to the Keychain.
+    MoveKeysToKeychain,
+    /// Start adding an owner passkey: the address to open in a browser.
+    EnrollOwnerPasskey,
+    /// Remove an owner passkey. Removing the last one needs `allow_last`.
+    RemoveOwnerPasskey {
+        credential_id: String,
+        #[serde(default)]
+        allow_last: bool,
     },
     /// Check a server before it is added, or before it replaces the server
     /// of that name when `replacing`.
@@ -672,6 +736,53 @@ pub struct IpcLiveSessionInfo {
     pub last_activity_secs: Option<u64>,
 }
 
+impl From<crate::session::DownstreamSessionSnapshot> for IpcLiveSessionInfo {
+    fn from(snapshot: crate::session::DownstreamSessionSnapshot) -> Self {
+        Self {
+            transport: LiveSessionTransport::Http,
+            client_id: None,
+            link_target: None,
+            session_id: snapshot.session_id,
+            client_type: snapshot.client_type,
+            client_info: None,
+            adapter_version: None,
+            host: None,
+            client_key: crate::downstream_identity::remote_client_key(
+                snapshot.grant.as_deref(),
+                snapshot.client_type,
+            ),
+            access_key: Some(crate::downstream_identity::remote_access_key(
+                snapshot.grant.as_deref(),
+            )),
+            target: crate::downstream_identity::client_target(None, snapshot.client_type),
+            grant: snapshot.grant,
+            connected_secs: snapshot.connected_seconds,
+            last_activity_secs: Some(snapshot.idle_seconds),
+        }
+    }
+}
+
+/// Every live downstream session: the daemon's local connectors and the HTTP
+/// sessions in `http`, local first, then by client type and session id.
+pub fn live_sessions(
+    local: Vec<IpcLiveSessionInfo>,
+    http: &crate::session::SessionStore,
+) -> Vec<IpcLiveSessionInfo> {
+    let transport_order = |transport: LiveSessionTransport| match transport {
+        LiveSessionTransport::DaemonProxy => 0,
+        LiveSessionTransport::Http => 1,
+    };
+    let mut sessions = local;
+    sessions.extend(http.snapshots().into_iter().map(Into::into));
+    sessions.sort_by(|a, b| {
+        transport_order(a.transport)
+            .cmp(&transport_order(b.transport))
+            .then(a.client_type.to_string().cmp(&b.client_type.to_string()))
+            .then(a.session_id.cmp(&b.session_id))
+    });
+    sessions
+}
+
 /// Per-server OAuth authentication info returned by `AuthStatus`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcAuthServerInfo {
@@ -704,6 +815,16 @@ pub enum IpcResponse {
     },
     DownstreamClientRevoked {
         client_id: String,
+    },
+    /// The servers whose keys went to the Keychain, and those whose keys
+    /// stayed in the file.
+    KeysMoved {
+        moved: Vec<String>,
+        left: Vec<String>,
+    },
+    /// Where to add an owner passkey.
+    OwnerEnrollment {
+        url: String,
     },
     ServerValidated {
         server: crate::operator::OperatorServerSummary,
@@ -919,6 +1040,8 @@ impl IpcResponse {
             | IpcResponse::OperatorSnapshot { .. }
             | IpcResponse::ServerConfig { .. }
             | IpcResponse::DownstreamClientRevoked { .. }
+            | IpcResponse::KeysMoved { .. }
+            | IpcResponse::OwnerEnrollment { .. }
             | IpcResponse::ServerValidated { .. }
             | IpcResponse::ApiDescribed { .. }
             | IpcResponse::OperatorMutation { .. }

@@ -82,45 +82,6 @@ pub fn reset_test_clock() {
     TEST_CLOCK_SKEW_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg(target_os = "linux")]
-const LINUX_KEYRING_PREFIX: &str = "keyring-rs:";
-
-#[cfg(target_os = "linux")]
-fn linux_keyring_store() -> platform_keyring::Result<Arc<linux_keyutils_keyring_store::Store>> {
-    linux_keyutils_keyring_store::Store::new_with_configuration(&std::collections::HashMap::from([
-        ("prefix", LINUX_KEYRING_PREFIX),
-    ]))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn initialize_platform_keyring() -> Result<(), String> {
-    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
-
-    INIT.get_or_init(|| {
-        let store = linux_keyring_store().map_err(|error| error.to_string())?;
-        platform_keyring::set_default_store(store);
-        Ok(())
-    })
-    .clone()
-}
-
-/// `keyring` installs its platform store on the first `Entry::new`, behind a
-/// flag it sets before the store exists. A second thread arriving in that
-/// window gets `NoDefaultStore`, which a read treats as a missing Keychain
-/// entry. Building the first entry under a `OnceLock` makes everyone else wait
-/// for the store. Constructing an entry does not touch the Keychain.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn initialize_platform_keyring() -> Result<(), String> {
-    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
-
-    INIT.get_or_init(|| {
-        platform_keyring::Entry::new(crate::paths::KEYCHAIN_SERVICE, "oauth:store-init")
-            .map(drop)
-            .map_err(|error| error.to_string())
-    })
-    .clone()
-}
-
 static STORES: LazyLock<DashMap<String, Arc<CompositeCredentialStore>>> =
     LazyLock::new(DashMap::new);
 
@@ -732,19 +693,9 @@ impl CompositeCredentialStore {
         operation: impl FnOnce() -> Result<T, AuthError>,
     ) -> Result<T, AuthError> {
         use fs4::FileExt;
-        use std::os::unix::fs::OpenOptionsExt;
 
         let path = self.credential_write_lock_path()?;
-        let dir = path.parent().ok_or_else(|| {
-            AuthError::InternalError("credential lock path has no parent".to_string())
-        })?;
-        crate::fs_perm::ensure_dir_0700(dir).map_err(|error| {
-            AuthError::InternalError(format!("failed to create tokens dir: {error}"))
-        })?;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true);
-        options.mode(0o600);
-        let file = options.open(&path).map_err(|error| {
+        let file = crate::fs_perm::open_private_lock_file(&path).map_err(|error| {
             AuthError::InternalError(format!("failed to open credential lock: {error}"))
         })?;
         <std::fs::File as FileExt>::lock(&file).map_err(|error| {
@@ -807,7 +758,7 @@ impl CompositeCredentialStore {
     }
 
     fn keyring_entry(&self) -> Option<platform_keyring::Entry> {
-        if let Err(error) = initialize_platform_keyring() {
+        if let Err(error) = crate::keychain::initialize() {
             debug!(server = %self.server_name, %error, "keyring initialization failed");
             return None;
         }

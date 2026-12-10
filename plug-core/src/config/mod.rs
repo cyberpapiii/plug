@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::types::LazyToolSetting;
+pub(crate) use events::is_valid_slack_id;
 pub use events::{
     EVENT_SCOPE, EventsConfig, MIN_WATCH_SECS, SLACK_EVENT_NAME, SLACK_SERVER, SlackEventsConfig,
     WatchConfig, events_missing, events_possible,
@@ -813,16 +814,13 @@ pub fn validate_config(config: &Config) -> Vec<String> {
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-
-                if let Ok(metadata) = std::fs::metadata(key) {
-                    let mode = metadata.permissions().mode();
-                    if mode & 0o077 != 0 {
-                        errors.push(format!(
-                            "http.tls_key_path '{}' must not be group/world readable",
-                            key.display()
-                        ));
-                    }
+                if let Ok(metadata) = std::fs::metadata(key)
+                    && !crate::fs_perm::is_private_mode(&metadata)
+                {
+                    errors.push(format!(
+                        "http.tls_key_path '{}' must not be group/world readable",
+                        key.display()
+                    ));
                 }
             }
         }

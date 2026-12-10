@@ -6,9 +6,14 @@ import SwiftUI
 struct ClientDetail: View {
     let entry: ClientEntry
     let tools: ToolCatalog
-    /// The places the Runs On menu offers.
+    /// The places the Runs on menu offers.
     let places: [String]
     let canMutate: Bool
+    /// How this kind of client is given its tools. Nil for a client Plug
+    /// cannot link, which gets every tool.
+    var toolLoading: ClientToolLoading?
+    /// A change to how clients get their tools waits for a restart.
+    var toolLoadingWaits = false
     let run: (PlugIntent) -> Void
     /// The name as it is being typed.
     @State private var draft: String
@@ -23,12 +28,16 @@ struct ClientDetail: View {
         tools: ToolCatalog,
         places: [String],
         canMutate: Bool,
+        toolLoading: ClientToolLoading? = nil,
+        toolLoadingWaits: Bool = false,
         run: @escaping (PlugIntent) -> Void
     ) {
         self.entry = entry
         self.tools = tools
         self.places = places
         self.canMutate = canMutate
+        self.toolLoading = toolLoading
+        self.toolLoadingWaits = toolLoadingWaits
         self.run = run
         _draft = State(initialValue: entry.name)
     }
@@ -54,16 +63,24 @@ struct ClientDetail: View {
                 if let key = entry.placeKey, entry.group != .notUsing {
                     runsOn(key: key)
                 }
+                if let toolLoading, entry.group != .notUsing {
+                    loadingPicker(toolLoading)
+                    if toolLoadingWaits {
+                        RestartNote(run: run)
+                            .disabled(!canMutate)
+                    }
+                }
                 if let access = entry.access, !access.servers.isEmpty {
-                    Toggle(
-                        "New Servers",
-                        isOn: Binding(
-                            get: { !access.onlyAllowed },
-                            set: { run(.setClientAllowList(key: access.key, on: !$0)) }
-                        )
-                    )
+                    Toggle(isOn: Binding(
+                        get: { !access.onlyAllowed },
+                        set: { run(.setClientAllowList(key: access.key, on: !$0)) }
+                    )) {
+                        Text("Include new servers")
+                        Text(access.onlyAllowed
+                            ? "New servers stay off for this client until you turn them on."
+                            : "New servers are on for this client right away.")
+                    }
                     .disabled(!canMutate)
-                    .help("When this is off, a server you add later stays off for this client until you turn it on below.")
                 }
                 if let forget = entry.forget {
                     Button("Forget Now", role: .destructive, action: forget)
@@ -78,7 +95,12 @@ struct ClientDetail: View {
                     if access.servers.isEmpty {
                         Text("No servers yet").foregroundStyle(.secondary)
                     } else {
-                        ForEach(access.servers) { server in
+                        // The servers this client can have first; the ones
+                        // turned off in Plug after them, since no client can.
+                        ForEach(access.servers.filter(\.enabled)) { server in
+                            serverRow(server, access: access)
+                        }
+                        ForEach(access.servers.filter { !$0.enabled }) { server in
                             serverRow(server, access: access)
                         }
                     }
@@ -100,7 +122,10 @@ struct ClientDetail: View {
             } label: {
                 ClientGlyph(glyph: entry.glyph, large: true)
             }
-            .menuStyle(.borderlessButton)
+            // A borderless menu draws its label as a template, and the icon
+            // came out as a grey letter. As a plain button it keeps its colour.
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
             .frame(width: Metric.glyphSlot, height: Metric.glyphSlot)
@@ -113,6 +138,8 @@ struct ClientDetail: View {
                             .textFieldStyle(.plain)
                             .labelsHidden()
                             .font(.title3.weight(.semibold))
+                            // As wide as the name, so the pencil sits beside it.
+                            .fixedSize()
                             .focused($naming)
                             .onSubmit { rename(key) }
                             .onChange(of: naming) { if !naming { rename(key) } }
@@ -127,9 +154,9 @@ struct ClientDetail: View {
                         .font(.title3.weight(.semibold))
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
                 }
                 Text(entry.status.text)
-                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -137,6 +164,7 @@ struct ClientDetail: View {
             Spacer(minLength: Metric.tight)
             ClientSwitch(entry: entry, canMutate: canMutate)
         }
+        .padding(.vertical, Metric.hairline)
     }
 
     /// An empty name, or the client's own, goes back to the client's own.
@@ -168,9 +196,48 @@ struct ClientDetail: View {
         }
     }
 
+    /// Whether the client gets every tool at once or finds them as it needs
+    /// them. Its own way is offered only to a client that has one.
+    private func loadingPicker(_ loading: ClientToolLoading) -> some View {
+        let now = loading.setting == "auto" ? loading.automatic : loading.setting
+        return Picker(selection: Binding(
+            get: { loading.setting },
+            set: { run(.setToolLoading(target: loading.target, setting: $0)) }
+        )) {
+            Text("Automatic (\(Self.loadingName(loading.automatic)))").tag("auto")
+            Divider()
+            Text(Self.loadingName("standard")).tag("standard")
+            Text(Self.loadingName("bridge")).tag("bridge")
+            if loading.automatic == "native" || loading.setting == "native" {
+                Text(Self.loadingName("native")).tag("native")
+            }
+        } label: {
+            Text("Tools")
+            Text(Self.loadingNote(now, client: entry.name))
+        }
+        .disabled(!canMutate)
+        .help("Applies to every connection from this kind of client.")
+    }
+
+    static func loadingName(_ mode: String) -> String {
+        switch mode {
+        case "bridge": "Search When Needed"
+        case "native": "Its Own Way"
+        default: "All at Once"
+        }
+    }
+
+    static func loadingNote(_ mode: String, client: String) -> String {
+        switch mode {
+        case "bridge": "Plug gives \(client) a search, and loads only the tools it asks for."
+        case "native": "\(client) loads the tools it needs by itself."
+        default: "Every tool is listed from the start."
+        }
+    }
+
     /// Where the client runs: the places already in use, or a new one.
     private func runsOn(key: String) -> some View {
-        LabeledContent("Runs On") {
+        LabeledContent("Runs on") {
             Menu(entry.hasOwnPlace ? entry.place : "Not Set") {
                 ForEach(places, id: \.self) { place in
                     Button(place) { run(.setClientPlace(key: key, place: place)) }
@@ -195,7 +262,7 @@ struct ClientDetail: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("A name for the computer this client runs on. Clients with a place are listed under it.")
+            Text("Clients are listed under the computer they run on.")
         }
     }
 
@@ -218,35 +285,28 @@ struct ClientDetail: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .opacity(server.enabled && serverOn && !own.isEmpty ? 1 : 0)
+            // Kept for its width, so names line up; with nothing to open it
+            // is not a control at all.
+            .disabled(!(server.enabled && serverOn && !own.isEmpty))
+            .accessibilityHidden(!(server.enabled && serverOn && !own.isEmpty))
             .accessibilityLabel(isOpen ? "Hide \(server.name) Tools" : "Show \(server.name) Tools")
             .help(isOpen ? "Hide Tools" : "Show Tools")
             ServerGlyph(name: server.name).opacity(server.enabled ? 1 : 0.4)
             Text(server.name)
             Spacer(minLength: Metric.tight)
             if !server.enabled {
-                // Off in Plug, so no client can use it.
-                Text("Off")
-            } else if serverOn, off > 0 {
-                Text(off == 1 ? "1 tool off" : "\(off) tools off")
+                // Off in Plug, so no client can use it, and a switch here
+                // would do nothing.
+                Text("Off in Plug")
                     .font(.callout)
+            } else {
+                if serverOn, off > 0 {
+                    Text(off == 1 ? "1 tool off" : "\(off) tools off")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                serverSwitch(server, isOn: serverOn, access: access)
             }
-            Toggle(
-                server.name,
-                isOn: Binding(
-                    get: { serverOn },
-                    set: {
-                        run(
-                            access.onlyAllowed
-                                ? .setClientServerAllowed(key: access.key, server: server.name, allowed: $0)
-                                : .setClientServerBlocked(key: access.key, server: server.name, blocked: !$0)
-                        )
-                    }
-                )
-            )
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .disabled(!canMutate || !server.enabled)
         }
         .foregroundStyle(server.enabled ? .primary : .secondary)
         if isOpen {
@@ -256,6 +316,26 @@ struct ClientDetail: View {
         }
     }
 
+    private func serverSwitch(_ server: ConfiguredServer, isOn serverOn: Bool, access: ClientAccess) -> some View {
+        Toggle(
+            server.name,
+            isOn: Binding(
+                get: { serverOn },
+                set: {
+                    run(
+                        access.onlyAllowed
+                            ? .setClientServerAllowed(key: access.key, server: server.name, allowed: $0)
+                            : .setClientServerBlocked(key: access.key, server: server.name, blocked: !$0)
+                    )
+                }
+            )
+        )
+        .labelsHidden()
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+        .disabled(!canMutate)
+    }
+
     private func toolRow(_ tool: ToolFacts, access: ClientAccess) -> some View {
         let state = access.state(of: tool)
         return HStack(spacing: Metric.tight) {
@@ -263,7 +343,7 @@ struct ClientDetail: View {
                 .help(tool.summary ?? tool.shortName)
             Spacer(minLength: Metric.tight)
             if case let .offByRule(rule) = state {
-                Label("Off by Rule", icon: .locked)
+                Label("Off by rule", icon: .locked)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .help("A rule in the settings file (\(rule)) keeps this tool from this client. Remove the rule to turn it back on.")
@@ -292,7 +372,7 @@ struct ClientDetail: View {
 
     static func note(for access: ClientAccess) -> String {
         access.isRemote
-            ? "Turn a server off to keep this client from using its tools. Open a server to turn off single tools."
-            : "Turn a server off to hide its tools from this client, or open it to hide single tools. This tidies the list; it is not a security lock."
+            ? "Turn off a server, or open it to turn off single tools."
+            : "Hides tools from this client's list. Not a security lock."
     }
 }

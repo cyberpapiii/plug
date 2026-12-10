@@ -15,13 +15,10 @@
 pub fn mock_server_bin() -> std::path::PathBuf {
     static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
-        // The test binary lives in `<target>/<profile>/deps/`.
-        let mut profile_dir = std::env::current_exe().expect("failed to get current exe path");
-        profile_dir.pop();
-        profile_dir.pop();
-        let release = profile_dir
-            .file_name()
-            .is_some_and(|name| name == "release");
+        let exe = std::env::current_exe().expect("failed to get current exe path");
+        let release = exe
+            .components()
+            .any(|component| component.as_os_str() == "release");
 
         let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -40,7 +37,13 @@ pub fn mock_server_bin() -> std::path::PathBuf {
         }
         let status = build.status().expect("build mock-mcp-server");
         assert!(status.success(), "mock-mcp-server build failed");
-        profile_dir.join("mock-mcp-server")
+
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| workspace_root.join("target"));
+        target_dir
+            .join(if release { "release" } else { "debug" })
+            .join("mock-mcp-server")
     })
     .clone()
 }

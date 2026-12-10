@@ -13,8 +13,6 @@ enum SplitPane {
 
 extension EnvironmentValues {
     @Entry var splitPane: SplitPane = .whole
-    /// False while the list column sits under the window's buttons.
-    @Entry var showsPageSubtitle = true
     /// False while the window is covered, minimized or on another desktop.
     @Entry var windowSeen = true
 }
@@ -24,22 +22,41 @@ extension View {
     func pageSubtitle(_ text: String?) -> some View {
         modifier(PageSubtitle(text: text))
     }
+
+    /// Keep `selection` pointing at one of `ids` (defaulting to the first).
+    /// Runs only in the list pane so split columns never compete, and yields
+    /// one main-actor turn because NSTableView is still finishing its update.
+    func keepSelectionVisible<ID: Equatable & Sendable>(
+        in ids: [ID],
+        selection: Binding<ID?>
+    ) -> some View {
+        modifier(KeepSelectionVisible(ids: ids, selection: selection))
+    }
+}
+
+private struct KeepSelectionVisible<ID: Equatable & Sendable>: ViewModifier {
+    let ids: [ID]
+    @Binding var selection: ID?
+    @Environment(\.splitPane) private var pane
+
+    func body(content: Content) -> some View {
+        content.onChange(of: ids, initial: true) { _, latest in
+            guard pane != .detail else { return }
+            if let current = selection, latest.contains(current) { return }
+            Task { @MainActor in
+                await Task.yield()
+                selection = latest.first
+            }
+        }
+    }
 }
 
 private struct PageSubtitle: ViewModifier {
     let text: String?
-    @Environment(\.showsPageSubtitle) private var shows
-
-    /// From macOS 15 the window draws the title itself and the bar's own is
-    /// gone. Changing the bar's hidden second line still lays the whole bar
-    /// out again, which made the sidebar jerk at the end of its slide.
-    private static var windowDrawsTitle: Bool {
-        if #available(macOS 15.0, *) { true } else { false }
-    }
 
     func body(content: Content) -> some View {
         content
-            .navigationSubtitle(shows || Self.windowDrawsTitle ? text ?? "" : "")
+            .navigationSubtitle(text ?? "")
             .preference(key: PageSubtitleKey.self, value: text)
     }
 }
@@ -139,6 +156,8 @@ struct DetailForm<Content: View>: View {
     var body: some View {
         Form { content }
             .formStyle(.grouped)
+            // Every button on a page is a capsule, as in Rex.
+            .buttonBorderShape(.capsule)
             .frame(maxWidth: Metric.detailMaxWidth)
             .frame(maxWidth: .infinity)
     }
@@ -151,6 +170,7 @@ struct DetailHeader<Glyph: View, Controls: View>: View {
     var subtitle: String?
     @ViewBuilder var glyph: Glyph
     @ViewBuilder var controls: Controls
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: Metric.snug) {
@@ -161,19 +181,27 @@ struct DetailHeader<Glyph: View, Controls: View>: View {
                     .font(.title3.weight(.semibold))
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
                     .textSelection(.enabled)
                     .help(title)
                 if let subtitle {
                     Text(subtitle)
-                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                        // A count or a state that changes rolls to its new
+                        // value instead of swapping.
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                        .animation(reduceMotion ? nil : .snappy, value: subtitle)
                 }
             }
             .layoutPriority(1)
             Spacer(minLength: Metric.tight)
+            // The buttons keep their width; a long subtitle wraps instead.
+            // Squeezed, Run Checkup came out as one letter.
             controls
+                .fixedSize()
         }
+        .padding(.vertical, Metric.hairline)
     }
 }
 
@@ -291,6 +319,11 @@ struct ErrorToast: View {
             .padding(.vertical, Metric.snug)
             .nativeGlassSurface(tint: StatusColor.stopped.opacity(0.08))
             .padding(Metric.regular)
+            // It appears away from where the person is working, so VoiceOver
+            // says it as it comes, as the first-moment toast does.
+            .task(id: error.id) {
+                AccessibilityNotification.Announcement("\(error.title). \(error.message)").post()
+            }
     }
 }
 
@@ -491,6 +524,7 @@ struct EmptyPage: View {
                     Button(secondaryTitle) { run(secondaryIntent) }
                 }
             }
+            .buttonBorderShape(.capsule)
         }
     }
 }

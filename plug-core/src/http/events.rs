@@ -1,9 +1,9 @@
 use super::error::HttpError;
 use super::identity::AuthStatus;
-use super::oauth::protected_resource_metadata_url;
 use super::response::json_response_for_era;
 use super::server::HttpState;
 use crate::downstream_oauth::AccessTokenClaims;
+use crate::downstream_oauth::paths;
 use crate::events::{EVENT_SCOPE, EventSource};
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
@@ -102,7 +102,7 @@ pub(super) async fn event_request(
             "MCP Events subscription refused"
         );
         return Err(HttpError::InsufficientScopeWithMetadata {
-            metadata_url: protected_resource_metadata_url(manager),
+            metadata_url: manager.url(paths::PROTECTED_RESOURCE_METADATA),
             scope: EVENT_SCOPE.to_string(),
         });
     }

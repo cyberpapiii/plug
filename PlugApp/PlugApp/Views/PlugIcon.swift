@@ -15,6 +15,8 @@ struct PlugIcon: View {
         case activity
         /// Two sliders.
         case settings
+        /// A flask: things for those who want more.
+        case advanced
 
         // Status
         case working
@@ -32,6 +34,14 @@ struct PlugIcon: View {
         case worked
         /// A call the client gave up on.
         case skipped
+
+        // Inside a status disc, where the disc is the ring
+        /// A tick on its own.
+        case check
+        /// An exclamation mark on its own.
+        case exclaim
+        /// A bar on its own.
+        case dash
 
         // Actions
         case add
@@ -99,6 +109,8 @@ struct PlugIcon: View {
                 for x in [3.6, 8, 12.4] { path.circle(x, 8, 1.3) }
             case .needsYou:
                 path.circle(8, 10.9, 0.9)
+            case .exclaim:
+                path.circle(8, 12.2, 1.15)
             case .more:
                 for x in [3.6, 8, 12.4] { path.circle(x, 8, 1.2) }
             default:
@@ -137,6 +149,14 @@ struct PlugIcon: View {
             case .settings:
                 path.line(2.5, 5.3, 13.5, 5.3)
                 path.line(2.5, 10.7, 13.5, 10.7)
+            case .advanced:
+                path.line(5.6, 2.2, 10.4, 2.2)
+                path.addLines([
+                    CGPoint(x: 6.5, y: 2.2), CGPoint(x: 6.5, y: 6.4), CGPoint(x: 2.9, y: 12.4),
+                    CGPoint(x: 3.6, y: 13.8), CGPoint(x: 12.4, y: 13.8), CGPoint(x: 13.1, y: 12.4),
+                    CGPoint(x: 9.5, y: 6.4), CGPoint(x: 9.5, y: 2.2),
+                ])
+                path.line(4.6, 9.8, 11.4, 9.8)
             case .working, .starting, .more:
                 break
             case .needsYou:
@@ -167,6 +187,12 @@ struct PlugIcon: View {
             case .skipped:
                 path.circle(8, 8, 5.6)
                 path.line(5.8, 8, 10.2, 8)
+            case .check:
+                path.addLines([CGPoint(x: 3.8, y: 8.4), CGPoint(x: 6.6, y: 11.2), CGPoint(x: 12.2, y: 5)])
+            case .exclaim:
+                path.line(8, 3.6, 8, 9.2)
+            case .dash:
+                path.line(4.2, 8, 11.8, 8)
             case .add:
                 path.line(8, 3.5, 8, 12.5)
                 path.line(3.5, 8, 12.5, 8)

@@ -4458,15 +4458,7 @@ impl crate::server::UpstreamEvents for ToolRouter {
             .await
     }
 
-    fn tools_changed(self: Arc<Self>) {
-        self.schedule_catalog_refresh();
-    }
-
-    fn resources_changed(self: Arc<Self>) {
-        self.schedule_catalog_refresh();
-    }
-
-    fn prompts_changed(self: Arc<Self>) {
+    fn catalog_changed(self: Arc<Self>) {
         self.schedule_catalog_refresh();
     }
 

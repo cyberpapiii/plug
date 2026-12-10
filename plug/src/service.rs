@@ -69,7 +69,7 @@ const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(5);
 fn login_user_id() -> anyhow::Result<String> {
     let mut command = Command::new("/usr/bin/id");
     command.arg("-u");
-    let output = crate::install::bounded_output(command, LAUNCHCTL_TIMEOUT)?;
+    let output = crate::process_util::bounded_output(command, LAUNCHCTL_TIMEOUT)?;
     if !output.status.success() {
         anyhow::bail!("unable to determine login user id");
     }
@@ -79,7 +79,7 @@ fn login_user_id() -> anyhow::Result<String> {
 fn launchctl_output(args: &[&str], timeout: Duration) -> anyhow::Result<std::process::Output> {
     let mut command = Command::new("/bin/launchctl");
     command.args(args);
-    crate::install::bounded_output(command, timeout)
+    crate::process_util::bounded_output(command, timeout)
 }
 
 fn launchctl(args: &[&str]) -> anyhow::Result<()> {
@@ -110,7 +110,7 @@ pub fn classify_launchd_program(
     current_app_executable: Option<&Path>,
 ) -> LaunchdProgramOwnership {
     if current_app_executable
-        .is_some_and(|current| crate::install::paths_match(&job.program, current))
+        .is_some_and(|current| crate::process_util::paths_match(&job.program, current))
     {
         LaunchdProgramOwnership::CurrentApp
     } else if is_recognized_legacy_program(&job.program) {

@@ -346,6 +346,42 @@ fn requests() -> BTreeMap<&'static str, IpcRequest> {
             }),
         ),
         ("shutdown", operator(OperatorRequest::Shutdown)),
+        (
+            "set_tool_loading",
+            mutate(OperatorMutation::SetLazyTools {
+                client: "codex-cli".to_string(),
+                setting: plug_core::types::LazyToolSetting::Bridge,
+            }),
+        ),
+        (
+            "set_remote_access",
+            mutate(OperatorMutation::SetRemoteAccess {
+                public_base_url: Some("https://plug.example.com".to_string()),
+                auth_mode: plug_core::config::DownstreamAuthMode::Oauth,
+            }),
+        ),
+        (
+            "set_modern_protocol",
+            mutate(OperatorMutation::SetModernProtocol {
+                clients: true,
+                servers: false,
+            }),
+        ),
+        (
+            "move_keys_to_keychain",
+            operator(OperatorRequest::MoveKeysToKeychain),
+        ),
+        (
+            "enroll_owner_passkey",
+            operator(OperatorRequest::EnrollOwnerPasskey),
+        ),
+        (
+            "remove_owner_passkey",
+            operator(OperatorRequest::RemoveOwnerPasskey {
+                credential_id: "cred-1".to_string(),
+                allow_last: true,
+            }),
+        ),
     ])
 }
 
@@ -557,6 +593,35 @@ fn snapshot() -> OperatorSnapshot {
         client_address: Some("https://plug.example.com/mcp".to_string()),
         // Not the default, so the app is seen reading it.
         prefix_delimiter: ".".to_string(),
+        restart_pending: vec!["lazy_tools".to_string(), "http.public_base_url".to_string()],
+        tool_loading: vec![
+            plug_core::ipc::ClientToolLoading {
+                target: "codex-cli".to_string(),
+                setting: plug_core::types::LazyToolSetting::Auto,
+                automatic: plug_core::types::LazyToolMode::Native,
+            },
+            plug_core::ipc::ClientToolLoading {
+                target: "opencode".to_string(),
+                setting: plug_core::types::LazyToolSetting::Standard,
+                automatic: plug_core::types::LazyToolMode::Bridge,
+            },
+        ],
+        remote: plug_core::ipc::RemoteAccess {
+            public_base_url: Some("https://plug.example.com".to_string()),
+            auth_mode: plug_core::config::DownstreamAuthMode::Oauth,
+            sign_in: "oauth".to_string(),
+        },
+        modern_protocol: plug_core::ipc::ModernProtocol {
+            clients: true,
+            servers: false,
+        },
+        keys_in_file: vec!["pets".to_string()],
+        owner_passkeys: vec![plug_core::downstream_oauth::OwnerCredentialSummary {
+            credential_id: "cred-1".to_string(),
+            label: "Passkey 1".to_string(),
+            created_at: 1_700_000_000,
+            last_used_at: Some(1_700_000_500),
+        }],
     }
 }
 
@@ -769,6 +834,19 @@ fn responses() -> BTreeMap<&'static str, IpcResponse> {
             },
         ),
         (
+            "keys_moved",
+            IpcResponse::KeysMoved {
+                moved: vec!["pets".to_string()],
+                left: vec!["notes".to_string()],
+            },
+        ),
+        (
+            "owner_enrollment",
+            IpcResponse::OwnerEnrollment {
+                url: "https://plug.example.com/oauth/owner/enroll#bootstrap=abc".to_string(),
+            },
+        ),
+        (
             "reloaded",
             IpcResponse::Reloaded {
                 report: reload_report(),
@@ -924,8 +1002,9 @@ const NOT_SENT_BY_THE_APP: &[&str] = &[
     "UpdateSession",
 ];
 
-/// Changes only the command line asks for.
-const MUTATIONS_NOT_SENT_BY_THE_APP: &[&str] = &["SetLazyTools"];
+/// Changes only the command line asks for. None now: the app sends every
+/// change the command line does.
+const MUTATIONS_NOT_SENT_BY_THE_APP: &[&str] = &[];
 
 /// Replies the app never reads: they answer `plug connect`, the command line,
 /// or a request the app does not send.

@@ -421,10 +421,7 @@ fn can_be_task(
     call: &DownstreamCallContext,
     tool: &str,
 ) -> bool {
-    ctx.modern_task_client()
-        .is_some_and(ClientCapabilities::supports_tasks)
-        && router.supports_tasks_for_client(call.client_type)
-        && call.policy_decision(MethodFamily::Tasks) == crate::admission::PolicyDecision::Allow
+    admit_modern_task(router, ctx, call).is_ok()
         && crate::proxy::PlugTool::named(tool).is_none()
         && router.task_can_carry_tool(tool)
 }

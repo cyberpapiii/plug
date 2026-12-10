@@ -8,7 +8,8 @@ use crate::ui::{
     print_success_line,
 };
 use crate::views::tools::{
-    ToolInventoryGroup, print_empty_tool_inventory, print_tool_inventory, tools_json,
+    ToolInventoryGroup, ToolInventoryItem, print_empty_tool_inventory, print_tool_inventory,
+    tools_json,
 };
 use crate::{OutputFormat, ToolCommands};
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,7 +144,7 @@ async fn set_patterns_enabled(
 ) -> anyhow::Result<Vec<String>> {
     let mut disabled = Vec::new();
     for pattern in patterns {
-        let result = crate::commands::servers::apply_server_mutation(
+        let result = crate::commands::apply_operator_mutation(
             config_path,
             plug_core::operator::OperatorMutation::SetToolEnabled {
                 tool: pattern.clone(),
@@ -367,21 +368,25 @@ pub(crate) async fn cmd_tool_list(
                 } else {
                     (t.server_id.clone(), t.name.clone())
                 };
-            tools_by_prefix.entry(prefix).or_default().push((
-                tool_name,
-                t.server_id.clone(),
-                t.title.clone(),
-                t.description.clone(),
-                t.icons.clone(),
-                t.risk.clone(),
-                t.source.clone(),
-                t.upstream.clone(),
-                t.trust.clone(),
-            ));
+            tools_by_prefix
+                .entry(prefix)
+                .or_default()
+                .push(ToolInventoryItem {
+                    name: tool_name,
+                    server_id: t.server_id.clone(),
+                    title: t.title.clone(),
+                    description: t.description.clone(),
+                    icons: t.icons.clone(),
+                    risk: t.risk.clone(),
+                    source: t.source.clone(),
+                    upstream: t.upstream.clone(),
+                    trust: t.trust.clone(),
+                });
         }
 
         if let Some(filter) = server {
-            tools_by_prefix.retain(|prefix, tools| group_matches(prefix, &tools[0].1, filter));
+            tools_by_prefix
+                .retain(|prefix, tools| group_matches(prefix, &tools[0].server_id, filter));
             if tools_by_prefix.is_empty() && inventory_available {
                 anyhow::bail!(
                     "no server or tool group named `{filter}`; run `plug tools` to see them"
@@ -391,7 +396,7 @@ pub(crate) async fn cmd_tool_list(
         let tool_count: usize = tools_by_prefix.values().map(Vec::len).sum();
         let server_count = tools_by_prefix
             .values()
-            .flat_map(|tools| tools.iter().map(|tool| tool.1.as_str()))
+            .flat_map(|tools| tools.iter().map(|tool| tool.server_id.as_str()))
             .collect::<BTreeSet<_>>()
             .len();
 

@@ -680,11 +680,6 @@ fn oauth_authorization_error_redirect(
     )
 }
 
-/// Where a client learns how to sign in to this resource.
-pub(super) fn protected_resource_metadata_url(manager: &DownstreamOauthManager) -> String {
-    manager.url(paths::PROTECTED_RESOURCE_METADATA)
-}
-
 /// The authorization server and sign-in pages. Served only when the
 /// listener signs clients in with OAuth.
 pub(super) fn router(manager: DownstreamOauthManager) -> Router {

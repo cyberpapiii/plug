@@ -1,53 +1,123 @@
 import SwiftUI
 
-/// One control and confirmation for the menu panel and service settings.
-struct ServicePowerToggle: View {
-    let model: AppModel
-    let run: (PlugIntent) -> Void
-    @State private var confirmingOff = false
+// MARK: - Tiles
+
+/// A place in the app as a small coloured tile with Plug's own glyph on it in
+/// white, the way the Mac's System Settings and Rex mark theirs. The colour
+/// tells the places apart before the name is read, and each colour means one
+/// place everywhere it appears.
+struct PlaceTile: View {
+    let kind: PlugIcon.Kind
+    let color: Color
+    var size: CGFloat = 20
+
+    init(_ kind: PlugIcon.Kind, color: Color, size: CGFloat = 20) {
+        self.kind = kind
+        self.color = color
+        self.size = size
+    }
 
     var body: some View {
-        Toggle("Plug", isOn: Binding(
-            get: { model.serviceEnabled },
-            set: { enabled in
-                if enabled { run(.setServiceEnabled(true)) }
-                else { confirmingOff = true }
-            }
-        ))
-        .toggleStyle(.switch)
-        .disabled(model.gate.isChangingService || model.gate.isRestartingService)
-        .accessibilityLabel("Plug")
-        .help(model.serviceEnabled ? "Turn Plug off" : "Turn Plug on")
-        .confirmationDialog("Turn off Plug?", isPresented: $confirmingOff, titleVisibility: .visible) {
-            Button("Turn Off", role: .destructive) { run(.setServiceEnabled(false)) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Connected clients lose access to every server until you turn Plug on again. Your settings stay saved.")
+        let shape = RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+        PlugIcon(kind, size: size * 0.68)
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(color.gradient, in: shape)
+            // A hairline of light along the edge, so a dark tile still reads
+            // against a dark sidebar.
+            .overlay(shape.strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+            .accessibilityHidden(true)
+    }
+}
+
+/// A state as a filled disc with a white glyph, the way Rex draws working,
+/// blocked, error and done. Bolder than a stroked icon, so a state reads at a
+/// glance beside a line of text, and never by colour alone: the glyph says it.
+struct StatusDisc: View {
+    let kind: PlugIcon.Kind
+    let color: Color
+    var size: CGFloat = Metric.rowGlyph
+
+    init(_ kind: PlugIcon.Kind, color: Color, size: CGFloat = Metric.rowGlyph) {
+        self.kind = kind
+        self.color = color
+        self.size = size
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        PlugIcon(Self.inner(kind), size: size * 0.62)
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(color.gradient, in: Circle())
+            .overlay(Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+            // A state that changes gives a small pop, so the change is seen
+            // without being read.
+            .phaseAnimator([1.0, 1.18, 1.0], trigger: kind) { disc, scale in
+                disc.scaleEffect(reduceMotion ? 1 : scale)
+            } animation: { _ in .snappy(duration: 0.16) }
+            .accessibilityHidden(true)
+    }
+
+    /// Plug's state icons carry their own ring. On a disc the ring is the
+    /// disc, so the glyph inside is drawn without one.
+    private static func inner(_ kind: PlugIcon.Kind) -> PlugIcon.Kind {
+        switch kind {
+        case .worked: .check
+        case .stopped: .dismiss
+        case .needsYou: .exclaim
+        case .skipped: .dash
+        default: kind
         }
     }
 }
 
-/// Plug's top row in Settings: the character with how Plug is on its face,
-/// one line that says it, and the switch. The menu bar panel and the
-/// window's sidebar lay out their own, from the same parts.
-struct PlugHeadline: View {
-    let model: AppModel
+/// A button that takes something away, drawn as Rex draws Stop Server: red
+/// words on a red wash, so it is plainly the one to think twice about.
+struct DestructiveCapsuleStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(StatusColor.stopped)
+            .padding(.horizontal, Metric.snug)
+            // The height of every other button on a page.
+            .frame(minHeight: 24)
+            .background(
+                StatusColor.stopped.opacity(configuration.isPressed ? 0.26 : 0.15),
+                in: Capsule()
+            )
+            .opacity(isEnabled ? 1 : 0.5)
+            .contentShape(Capsule())
+    }
+}
+
+/// The colour of each place's tile. Blue is Plug's own, so it marks servers,
+/// the thing Plug is for.
+enum TileColor {
+    static let servers = Color.blue
+    static let clients = Color.indigo
+    static let events = Color.red
+    static let activity = Color.green
+    static let settings = Color.gray
+    static let permissions = Color.blue
+    static let checkup = Color.teal
+    static let advanced = Color.orange
+}
+
+/// A line saying that a change waits for Plug to start again, with the
+/// button that does it. Shown wherever such a change is made.
+struct RestartNote: View {
     let run: (PlugIntent) -> Void
-    static let characterSize: CGFloat = 40
 
     var body: some View {
-        let verdict = model.verdict
-        HStack(spacing: Metric.panelGap) {
-            PlugCharacter(mood: verdict.mood, mark: verdict.markColor)
-                .foregroundStyle(.tint)
-                .frame(width: Self.characterSize, height: Self.characterSize)
-            Text(verdict.title)
-                .font(PanelType.title)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
+        HStack(spacing: Metric.snug) {
+            StatusDisc(.needsYou, color: StatusColor.needsYou, size: Metric.inlineGlyph)
+            Text("Restart Plug to use your changes.")
             Spacer(minLength: Metric.tight)
-            ServicePowerToggle(model: model, run: run).labelsHidden()
+            Button("Restart") { run(.restartService) }
+                .fixedSize()
         }
     }
 }
@@ -67,8 +137,16 @@ enum Metric {
     static let smallCorner: CGFloat = 7
     /// The one left edge every line of text in the menu bar panel shares.
     static let panelInset: CGFloat = tight + snug
-    /// The picture at the start of a detail header.
+    /// The picture at the start of a detail header, the size Rex gives its
+    /// server at the top of its page.
     static let glyphSlot: CGFloat = 32
+    /// The picture leading any row: a sidebar place, a server, a client, a
+    /// call, a permission, a check. One size everywhere, as Rex keeps it, so
+    /// the window's columns and cards line up.
+    static let rowGlyph: CGFloat = 20
+    /// A picture inside a line of words, and a small state mark at the end
+    /// of a row.
+    static let inlineGlyph: CGFloat = 16
     static let popoverWidth: CGFloat = 340
     /// The space between one group and the next in the menu bar panel.
     static let panelGap: CGFloat = 12
@@ -79,8 +157,6 @@ enum Metric {
     static let listWidth: CGFloat = 270
     /// A detail reads best as a column, not stretched across a wide window.
     static let detailMaxWidth: CGFloat = 680
-    static let settingsWidth: CGFloat = 520
-    static let settingsHeight: CGFloat = 520
     static let sheetWidth: CGFloat = 520
 }
 
@@ -160,28 +236,36 @@ extension ServerHealth {
 
 // MARK: - Small parts
 
-/// A tool's name, set the way code is in a message so it reads as a name and
-/// not as a sentence. `dimmed` is for a tool that is off.
+/// A tool's name. `dimmed` is for a tool that is off. In the window it is set like any other name, so a long list
+/// of tools reads as rows and not as a wall of boxes. The menu bar panel's
+/// small lines box it in code type, where it sits among words.
 struct ToolName: View {
     let name: String
     var failed = false
     var dimmed = false
+    var boxed = false
 
-    init(_ name: String, failed: Bool = false, dimmed: Bool = false) {
+    init(_ name: String, failed: Bool = false, dimmed: Bool = false, boxed: Bool = false) {
         self.name = name
         self.failed = failed
         self.dimmed = dimmed
+        self.boxed = boxed
     }
 
     var body: some View {
-        Text(name)
-            .font(PanelType.code)
+        let text = Text(name)
             .foregroundStyle(failed ? AnyShapeStyle(StatusColor.stopped) : AnyShapeStyle(dimmed ? .secondary : .primary))
             .lineLimit(1)
             .truncationMode(.middle)
-            .padding(.horizontal, Metric.tight)
-            .padding(.vertical, Metric.hairline)
-            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+        if boxed {
+            text
+                .font(PanelType.code)
+                .padding(.horizontal, Metric.tight)
+                .padding(.vertical, Metric.hairline)
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+        } else {
+            text
+        }
     }
 }
 
@@ -203,7 +287,7 @@ struct StatusGlyph: View {
                 mark
             }
         }
-        .frame(width: large ? Metric.glyphSlot : 18, height: large ? Metric.glyphSlot : 18)
+        .frame(width: large ? Metric.glyphSlot : Metric.rowGlyph, height: large ? Metric.glyphSlot : Metric.rowGlyph)
         .accessibilityLabel(health.label)
     }
 
@@ -213,16 +297,17 @@ struct StatusGlyph: View {
     }
 }
 
-/// A calm, readable section title shared by lists, inspectors, and history.
+/// A group's name over a form's rows: bold and in the text's own colour,
+/// so a page reads as a few named groups and not as one grey run.
 struct SectionLabel: View {
     let text: String
     var trailing: String?
 
     var body: some View {
-        HStack(spacing: Metric.tight) {
+        HStack(alignment: .firstTextBaseline, spacing: Metric.tight) {
             Text(text)
-                .font(PanelType.small.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .font(.headline)
+                .foregroundStyle(.primary)
             Spacer(minLength: 0)
             if let trailing {
                 Text(trailing)

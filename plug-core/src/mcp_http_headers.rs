@@ -134,7 +134,8 @@ pub(crate) fn inject_trace_context(
                 message: format!("{header_name} header is malformed"),
             });
         }
-        if header_name == TRACEPARENT_HEADER && !crate::types::valid_traceparent(value) {
+        if header_name == TRACEPARENT_HEADER && !crate::extension_envelope::valid_traceparent(value)
+        {
             return Err(HeaderMismatch {
                 message: "traceparent header is malformed".to_string(),
             });

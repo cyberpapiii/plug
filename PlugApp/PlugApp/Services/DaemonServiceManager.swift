@@ -545,7 +545,7 @@ private final class SystemDaemonServiceBackend: DaemonServiceBackend {
     func handshake() async throws -> OperatorHandshake {
         // Called several times a reconcile and every retry while a
         // replacement proves itself, so each probe closes its own socket.
-        try await PlugIPCClient(clientVersion: AppModel.defaultClientVersion).handshakeAndDisconnect()
+        try await PlugIPCClient(clientVersion: BundledPlug.clientVersion).handshakeAndDisconnect()
     }
 
     var now: ContinuousClock.Instant { .now }

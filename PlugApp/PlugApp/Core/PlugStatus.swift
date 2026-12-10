@@ -322,6 +322,17 @@ enum PlugIntent: Equatable, Sendable {
     case setClientServerAllowed(key: String, server: String, allowed: Bool)
     case setClientToolAllowed(key: String, tool: String, allowed: Bool)
     case setClientAllowList(key: String, on: Bool)
+    /// How a kind of client is given its tools: `auto`, `standard`,
+    /// `native` or `bridge`.
+    case setToolLoading(target: String, setting: String)
+    /// The address a tunnel gives Plug, nil for none, and how clients on
+    /// other devices sign in.
+    case setRemoteAccess(publicURL: String?, authMode: String)
+    case setModernProtocol(clients: Bool, servers: Bool)
+    case moveKeysToKeychain
+    /// Open the browser where a new owner passkey is made.
+    case addOwnerPasskey
+    case removeOwnerPasskey(id: String, last: Bool)
     case addServer
     case addClient
     case addWatch
@@ -349,6 +360,18 @@ enum PlugIntent: Equatable, Sendable {
     case openLogs
     case dismissActionError
     case quit
+
+    /// Whether running this intent brings the main window to the front.
+    var opensWindow: Bool {
+        switch self {
+        case .addServer, .addClient, .addWatch, .importServers, .editServer, .addAccount,
+             .openWindow, .openSettings, .showGuide, .checkup, .openCurrentWindow,
+             .reveal, .revealClient:
+            true
+        default:
+            false
+        }
+    }
 }
 
 // MARK: - Verdict

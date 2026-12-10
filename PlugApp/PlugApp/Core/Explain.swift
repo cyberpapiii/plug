@@ -51,7 +51,7 @@ enum Explain {
             return "Sign in to the server again, then try again."
         }
         if code(403) || has("forbidden", "not allowed", "permission") {
-            return "The account does not have access to this. Check it with whoever runs the server."
+            return "This account has no access. Ask whoever runs the server."
         }
         if has("timed out", "timeout", "deadline") {
             return "The server took too long to answer. Try again, or restart the server."
@@ -63,7 +63,7 @@ enum Explain {
             return "Check that the address is right and that the server is running."
         }
         if code(404) || has("not found", "unknown tool", "no such tool") {
-            return "The server no longer offers this. Restart the server to refresh its tools."
+            return "The server no longer offers this. Restart it to refresh its tools."
         }
         if code(429) || has("rate limit", "too many requests") {
             return "The server is asking for fewer requests. Wait a minute, then try again."

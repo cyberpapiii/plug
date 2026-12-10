@@ -208,7 +208,7 @@ fn validate_proxy_daemon_handshake(
                 .daemon_executable
                 .as_deref()
                 .is_some_and(|daemon_executable| {
-                    crate::install::paths_match(&client_executable, daemon_executable)
+                    crate::process_util::paths_match(&client_executable, daemon_executable)
                 })
         });
         return Err(anyhow::Error::new(DaemonVersionMismatch {
@@ -220,7 +220,7 @@ fn validate_proxy_daemon_handshake(
     let daemon_executable = handshake.daemon_executable.as_deref().ok_or_else(|| {
         anyhow::anyhow!("daemon did not report its executable; refusing an unverified session")
     })?;
-    if !crate::install::paths_match(daemon_executable, expected_executable) {
+    if !crate::process_util::paths_match(daemon_executable, expected_executable) {
         anyhow::bail!(
             "daemon executable mismatch: expected {}, got {}",
             expected_executable.display(),

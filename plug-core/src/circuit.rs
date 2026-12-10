@@ -113,7 +113,6 @@ impl CircuitBreaker {
                 let elapsed = Duration::from_nanos(now.saturating_sub(opened_at));
 
                 if elapsed >= self.config.open_duration {
-                    // Try to transition Open → HalfOpen.
                     if self
                         .state
                         .compare_exchange(

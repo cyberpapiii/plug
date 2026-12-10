@@ -49,6 +49,62 @@ final class CheckupTests: XCTestCase {
     func testAnEmptyCheckupSaysNothingWasChecked() {
         XCTAssertEqual(Checkup(checks: []).headline, "Nothing was checked")
     }
+
+    /// Settings says how long Plug has run in the fewest words, and nothing
+    /// while it is still settling.
+    func testUptimeIsSaidShortly() {
+        XCTAssertNil(Uptime.short(59))
+        XCTAssertEqual(Uptime.short(24 * 60), "24m")
+        XCTAssertEqual(Uptime.short(3 * 3_600), "3h")
+        XCTAssertEqual(Uptime.short(3 * 3_600 + 5 * 60), "3h 5m")
+        XCTAssertEqual(Uptime.short(2 * 86_400 + 4 * 3_600 + 59), "2d 4h")
+    }
+
+    /// The Settings list and the Plug page say how Plug is doing in the same
+    /// words, with how long it has run once there is a minute to say.
+    func testPlugsStatusLineCarriesItsUptime() {
+        XCTAssertEqual(PlugStatusLine.text(runtime: .running, uptime: 30), "Running")
+        XCTAssertEqual(PlugStatusLine.text(runtime: .running, uptime: 24 * 60), "Running for 24m")
+        XCTAssertEqual(PlugStatusLine.text(runtime: .restarting, uptime: 24 * 60), "Restarting")
+        XCTAssertEqual(PlugStatusLine.text(runtime: .off, uptime: 0), "Off")
+    }
+
+    /// A checkup started from a menu runs in Settings' own state, apart from
+    /// any page, and its answer is still there afterwards.
+    @MainActor func testACheckupRunsToTheEndAndIsKept() async {
+        struct Answers: CheckupRunning {
+            func run() async throws -> Checkup {
+                Checkup(checks: [Check(name: "a", result: .pass, message: ""), Check(name: "b", result: .warn, message: "")])
+            }
+            func configPath() async -> URL? { nil }
+        }
+        let settings = SettingsState(checkups: Answers())
+        await settings.runCheckup()
+        XCTAssertFalse(settings.checking)
+        XCTAssertNil(settings.checkupError)
+        XCTAssertEqual(settings.checkup?.troubled.map(\.name), ["b"])
+        XCTAssertEqual(settings.checkup?.passed.map(\.name), ["a"])
+    }
+
+    /// The Settings list marks Permissions for exactly what the page shows as
+    /// turned off. macOS reports the login item as turned off only while it
+    /// is not open at login, and that must still count.
+    @MainActor func testTheListCountsWhatThePermissionsPageShowsTurnedOff() {
+        let settings = SettingsState()
+        settings.loginItems = LoginItems(opensAtLogin: false, background: .turnedOff, login: .turnedOff)
+        settings.notifications = .turnedOff
+        let off = settings.permissions(serviceEnabled: false, notify: false)
+        XCTAssertNil(off.background, "Not needed while Plug is off")
+        XCTAssertEqual(off.login, .turnedOff)
+        XCTAssertEqual(off.notifications, .turnedOff)
+        XCTAssertEqual(settings.permissionsTurnedOff(serviceEnabled: false, notify: false), 2)
+        XCTAssertEqual(settings.permissionsTurnedOff(serviceEnabled: true, notify: false), 3)
+
+        settings.loginItems = LoginItems(opensAtLogin: false, background: .allowed, login: .notAsked)
+        settings.notifications = .notAsked
+        XCTAssertEqual(settings.permissions(serviceEnabled: true, notify: false).login, nil)
+        XCTAssertEqual(settings.permissionsTurnedOff(serviceEnabled: true, notify: false), 0)
+    }
 }
 
 /// Icons are the reason a row can be recognized before it is read, so the

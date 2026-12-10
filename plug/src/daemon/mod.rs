@@ -156,7 +156,6 @@ fn acquire_pid_lock(pid_path: &std::path::Path) -> anyhow::Result<std::fs::File>
 
     lock_with_retry(&file, pid_path, LOCK_CONTENTION_WINDOW)?;
 
-    // Write our PID
     use std::io::Write;
     let mut f = &file;
     f.set_len(0)?;
@@ -1223,6 +1222,61 @@ fn client_blocks(
         .collect()
 }
 
+/// How each kind of client the file knows is given its tools, and what
+/// `auto` would give it.
+fn tool_loading(config: &plug_core::config::Config) -> Vec<plug_core::ipc::ClientToolLoading> {
+    use plug_core::clients::ClientTarget;
+    let automatic = plug_core::config::LazyToolsConfig {
+        mode: config.lazy_tools.mode,
+        clients: Default::default(),
+    };
+    ClientTarget::listed()
+        .map(|target| {
+            let setting = config
+                .lazy_tools
+                .clients
+                .iter()
+                .find(|(key, _)| key.parse::<ClientTarget>().ok() == Some(target))
+                .map(|(_, setting)| *setting)
+                .unwrap_or_default();
+            plug_core::ipc::ClientToolLoading {
+                target: target.slug().to_string(),
+                setting,
+                automatic: plug_core::clients::lazy_tool_policy(
+                    config.meta_tool_mode,
+                    &automatic,
+                    target.slug(),
+                )
+                .mode,
+            }
+        })
+        .collect()
+}
+
+/// How clients on other devices reach Plug and sign in, `auto` worked out.
+fn remote_access(http: &plug_core::config::HttpConfig) -> plug_core::ipc::RemoteAccess {
+    let sign_in = if http.auth_mode == plug_core::config::DownstreamAuthMode::Oauth {
+        "oauth"
+    } else if http.requires_bearer() {
+        "bearer"
+    } else {
+        "none"
+    };
+    plug_core::ipc::RemoteAccess {
+        public_base_url: http.public_base_url.clone(),
+        auth_mode: http.auth_mode.clone(),
+        sign_in: sign_in.to_string(),
+    }
+}
+
+/// The answer to a passkey request while passkey sign-in is not running.
+fn passkeys_off() -> IpcResponse {
+    IpcResponse::Error {
+        code: "DOWNSTREAM_OAUTH_DISABLED".to_string(),
+        message: "Passkey sign-in is not on. Turn it on and restart Plug first.".to_string(),
+    }
+}
+
 /// Answer a request that came with the daemon token.
 async fn dispatch_operator(request: &OperatorRequest, ctx: &mut ConnectionContext) -> IpcResponse {
     match request {
@@ -1256,7 +1310,7 @@ async fn dispatch_operator(request: &OperatorRequest, ctx: &mut ConnectionContex
                 })
                 .collect::<Vec<_>>();
             configured_servers.sort_by(|a, b| a.name.cmp(&b.name));
-            let live_sessions = plug_core::session::live_sessions(
+            let live_sessions = plug_core::ipc::live_sessions(
                 ctx.client_registry.list_live_sessions(),
                 &ctx.http.sessions,
             );
@@ -1286,10 +1340,32 @@ async fn dispatch_operator(request: &OperatorRequest, ctx: &mut ConnectionContex
             let mut server_statuses = ctx.engine.server_manager().server_statuses();
             strip_upstream_icons(&mut server_statuses);
             let upstream_auth = auth_status_from_statuses(ctx, &server_statuses).await;
-            let downstream_clients = match ctx.http.downstream_oauth() {
-                Some(manager) => manager.list_clients().await,
-                None => Vec::new(),
+            let (downstream_clients, owner_passkeys) = match ctx.http.downstream_oauth() {
+                Some(manager) => (
+                    manager.list_clients().await,
+                    manager.list_owner_credentials().await,
+                ),
+                None => (Vec::new(), Vec::new()),
             };
+            // Compared as Plug loads it at start, so an environment override
+            // or a `$NAME` in the file does not look like a pending change.
+            let restart_pending = plug_core::config::load_config(Some(&ctx.config_path))
+                .map(|loaded| {
+                    ctx.engine
+                        .restart_pending(&loaded)
+                        .into_iter()
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let stores = ctx.engine.server_manager().secret_stores();
+            let mut keys_in_file: Vec<String> = config
+                .servers
+                .iter()
+                .filter(|(_, server)| !stores.plaintext(server).is_empty())
+                .map(|(name, _)| name.clone())
+                .collect();
+            keys_in_file.sort();
             IpcResponse::OperatorSnapshot {
                 snapshot: Box::new(plug_core::ipc::OperatorSnapshot {
                     runtime_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1308,6 +1384,15 @@ async fn dispatch_operator(request: &OperatorRequest, ctx: &mut ConnectionContex
                     events,
                     client_address: Some(config.http.mcp_url()),
                     prefix_delimiter: config.prefix_delimiter.clone(),
+                    restart_pending,
+                    tool_loading: tool_loading(&config),
+                    remote: remote_access(&config.http),
+                    modern_protocol: plug_core::ipc::ModernProtocol {
+                        clients: config.http.modern_downstream_enabled,
+                        servers: config.modern_upstream_enabled,
+                    },
+                    keys_in_file,
+                    owner_passkeys,
                 }),
             }
         }
@@ -1327,6 +1412,60 @@ async fn dispatch_operator(request: &OperatorRequest, ctx: &mut ConnectionContex
                 None => IpcResponse::Error {
                     code: "UNKNOWN_SERVER".to_string(),
                     message: format!("unknown server `{name}`"),
+                },
+            }
+        }
+        OperatorRequest::MoveKeysToKeychain => {
+            match ctx.engine.move_keys_to_keychain(&ctx.config_path).await {
+                Ok((moved, left)) => IpcResponse::KeysMoved { moved, left },
+                Err(error) => IpcResponse::Error {
+                    code: "KEY_MOVE_FAILED".to_string(),
+                    message: format!("{error:#}"),
+                },
+            }
+        }
+        OperatorRequest::EnrollOwnerPasskey => {
+            let Some(manager) = ctx.http.downstream_oauth() else {
+                return passkeys_off();
+            };
+            match manager.create_owner_bootstrap().await {
+                Ok(bootstrap) => IpcResponse::OwnerEnrollment {
+                    url: format!(
+                        "{}#bootstrap={bootstrap}",
+                        manager.url(plug_core::downstream_oauth::paths::OWNER_ENROLL)
+                    ),
+                },
+                Err(error) => IpcResponse::Error {
+                    code: "OWNER_ENROLL_FAILED".to_string(),
+                    message: error.to_string(),
+                },
+            }
+        }
+        OperatorRequest::RemoveOwnerPasskey {
+            credential_id,
+            allow_last,
+        } => {
+            let Some(manager) = ctx.http.downstream_oauth() else {
+                return passkeys_off();
+            };
+            use plug_core::downstream_oauth::RemoveOwnerCredentialOutcome as Outcome;
+            match manager
+                .remove_owner_credential(credential_id, *allow_last)
+                .await
+            {
+                Ok(Outcome::Removed) => IpcResponse::Ok,
+                Ok(Outcome::NotFound) => IpcResponse::Error {
+                    code: "UNKNOWN_OWNER_PASSKEY".to_string(),
+                    message: "That passkey is already gone.".to_string(),
+                },
+                Ok(Outcome::FinalCredentialConfirmationRequired) => IpcResponse::Error {
+                    code: "LAST_OWNER_PASSKEY".to_string(),
+                    message: "This is the last passkey. Without one, no other device can sign in."
+                        .to_string(),
+                },
+                Err(error) => IpcResponse::Error {
+                    code: "OWNER_PASSKEY_REMOVE_FAILED".to_string(),
+                    message: error.to_string(),
                 },
             }
         }
@@ -1373,14 +1512,6 @@ async fn dispatch_operator(request: &OperatorRequest, ctx: &mut ConnectionContex
             mutation,
             secret_store,
         } => {
-            if let plug_core::operator::OperatorMutation::AddWatch { watch } = &**mutation
-                && let Err(error) = ctx.engine.check_watch(watch)
-            {
-                return IpcResponse::Error {
-                    code: "OPERATOR_MUTATION_FAILED".to_string(),
-                    message: error.to_string(),
-                };
-            }
             match ctx
                 .engine
                 .apply_operator_mutation_keeping(
@@ -1614,7 +1745,7 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             IpcResponse::Tools { tools: ipc_tools }
         }
         IpcRequest::ListLiveSessions => IpcResponse::LiveSessions {
-            sessions: plug_core::session::live_sessions(
+            sessions: plug_core::ipc::live_sessions(
                 ctx.client_registry.list_live_sessions(),
                 &ctx.http.sessions,
             ),
@@ -2012,6 +2143,47 @@ impl std::io::Write for ReopeningLog {
 mod tests {
     use super::*;
     use plug_core::test_helpers::mock_server;
+
+    #[test]
+    fn a_device_signs_in_the_way_the_file_works_out() {
+        use plug_core::config::{DownstreamAuthMode, HttpConfig};
+        let mut http = HttpConfig::default();
+        assert_eq!(remote_access(&http).sign_in, "none");
+        // A public address makes Plug reachable, so Automatic asks for the key.
+        http.public_base_url = Some("https://plug.example.com".to_string());
+        assert_eq!(remote_access(&http).sign_in, "bearer");
+        http.auth_mode = DownstreamAuthMode::Oauth;
+        let remote = remote_access(&http);
+        assert_eq!(remote.sign_in, "oauth");
+        assert_eq!(
+            remote.public_base_url.as_deref(),
+            Some("https://plug.example.com")
+        );
+    }
+
+    #[test]
+    fn each_kind_of_client_says_what_automatic_gives_it() {
+        use plug_core::types::{LazyToolMode, LazyToolSetting};
+        let mut config = plug_core::config::Config::default();
+        // Set under an alias, as a hand-edited file may.
+        config
+            .lazy_tools
+            .clients
+            .insert("codex".to_string(), LazyToolSetting::Bridge);
+        let loading = tool_loading(&config);
+        let codex = loading
+            .iter()
+            .find(|client| client.target == "codex-cli")
+            .unwrap();
+        assert_eq!(codex.setting, LazyToolSetting::Bridge);
+        assert_eq!(codex.automatic, LazyToolMode::Native);
+        let opencode = loading
+            .iter()
+            .find(|client| client.target == "opencode")
+            .unwrap();
+        assert_eq!(opencode.setting, LazyToolSetting::Auto);
+        assert_eq!(opencode.automatic, LazyToolMode::Bridge);
+    }
 
     #[test]
     fn the_log_starts_a_new_file_when_its_folder_is_emptied() {

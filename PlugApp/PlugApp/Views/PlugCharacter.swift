@@ -650,11 +650,16 @@ enum PlugDrawing {
         let badge = CGPoint(x: 98, y: 38)
         let badgeSize = max(0, 10 * pose[.badge])
         whole.drawLayer { layer in
-            for part in parts(of: pose) {
-                layer.opacity = min(1, max(0, part.shown))
-                layer.fill(part.path, with: .foreground)
+            // The parts make one shape first, and the colour goes on once.
+            // Filled one by one, a see-through colour, such as the grey of
+            // an empty page, came out darker where the prongs meet the body.
+            layer.clipToLayer { shape in
+                for part in parts(of: pose) {
+                    shape.opacity = min(1, max(0, part.shown))
+                    shape.fill(part.path, with: .color(.black))
+                }
             }
-            layer.opacity = 1
+            layer.fill(Path(CGRect(x: -1_000, y: -1_000, width: 3_000, height: 3_000)), with: .foreground)
             layer.blendMode = .destinationOut
             // One at a time, so shapes that overlap never cancel out.
             for eye in eyes(of: pose, blink: frame.blink, time: frame.time) {

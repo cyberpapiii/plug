@@ -111,6 +111,12 @@ final class GoldenPayloadTests: XCTestCase {
             "reload": op(.reload),
             "revoke_client": op(.revokeClient(clientID: "abc")),
             "shutdown": op(.shutdown),
+            "set_tool_loading": mutate(.setToolLoading(client: "codex-cli", setting: "bridge")),
+            "set_remote_access": mutate(.setRemoteAccess(publicBaseURL: "https://plug.example.com", authMode: "oauth")),
+            "set_modern_protocol": mutate(.setModernProtocol(clients: true, servers: false)),
+            "move_keys_to_keychain": op(.moveKeysToKeychain),
+            "enroll_owner_passkey": op(.enrollOwnerPasskey),
+            "remove_owner_passkey": op(.removeOwnerPasskey(credentialID: "cred-1", allowLast: true)),
         ]
     }()
 
@@ -246,6 +252,21 @@ final class GoldenPayloadTests: XCTestCase {
         XCTAssertNil(events[6].tool)
         XCTAssertNil(events[6].everySecs)
         XCTAssertEqual(snapshot.clientAddress, "https://plug.example.com/mcp")
+
+        XCTAssertEqual(snapshot.restartPending, ["lazy_tools", "http.public_base_url"])
+        XCTAssertEqual(snapshot.toolLoading, [
+            ClientToolLoading(target: "codex-cli", setting: "auto", automatic: "native"),
+            ClientToolLoading(target: "opencode", setting: "standard", automatic: "bridge"),
+        ])
+        XCTAssertEqual(
+            snapshot.remote,
+            RemoteAccess(publicBaseUrl: "https://plug.example.com", authMode: "oauth", signIn: "oauth")
+        )
+        XCTAssertEqual(snapshot.modernProtocol, ModernProtocol(clients: true, servers: false))
+        XCTAssertEqual(snapshot.keysInFile, ["pets"])
+        XCTAssertEqual(snapshot.ownerPasskeys, [
+            OwnerPasskey(credentialId: "cred-1", label: "Passkey 1", createdAt: 1_700_000_000, lastUsedAt: 1_700_000_500),
+        ])
     }
 
     /// `registered_clients.json` holds what the daemon's `is_unactivated`
@@ -342,6 +363,11 @@ final class GoldenPayloadTests: XCTestCase {
         XCTAssertEqual(imported, ["github-cursor"])
         guard case let .revoked(id) = try response("revoked") else { return XCTFail() }
         XCTAssertEqual(id, "abc")
+        guard case let .keysMoved(moved, left) = try response("keys_moved") else { return XCTFail() }
+        XCTAssertEqual(moved, ["pets"])
+        XCTAssertEqual(left, ["notes"])
+        guard case let .ownerEnrollment(url) = try response("owner_enrollment") else { return XCTFail() }
+        XCTAssertEqual(url, "https://plug.example.com/oauth/owner/enroll#bootstrap=abc")
         guard case .reloaded = try response("reloaded") else { return XCTFail() }
         guard case .ok = try response("ok") else { return XCTFail() }
         guard case let .error(code, message) = try response("error") else { return XCTFail() }

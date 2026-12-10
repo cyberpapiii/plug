@@ -60,7 +60,7 @@ struct AddWatchView: View {
     var body: some View {
         SheetFrame(
             title: "Watch a Tool",
-            subtitle: "Plug calls the tool on a timer and sends an event when its result changes.",
+            subtitle: "Calls a tool on a timer and sends an event when its result changes.",
             failure: failure,
             busy: saving,
             confirmTitle: servers.isEmpty ? nil : "Start Watching",
@@ -74,7 +74,7 @@ struct AddWatchView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 52, height: 52)
                         .accessibilityHidden(true)
-                    Text("No server has tools right now. Add a server, or wait for one to start.")
+                    Text("No server has tools yet. Add one, or wait for one to start.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -122,18 +122,20 @@ struct AddWatchView: View {
                     if let summary = chosen?.summary?.split(whereSeparator: \.isNewline).first {
                         caption(String(summary))
                     } else if offered.isEmpty, !showsAllTools {
-                        caption("Every \(server) tool can change things. Turn on the option below to pick one.")
+                        caption("Every \(server) tool can change things. Show them below to pick one.")
                     }
                 }
                 // This decides what the Tool picker offers, so it sits right
                 // under it and not inside More Options.
-                VStack(alignment: .leading, spacing: Metric.rowGap) {
-                    Toggle("Show tools that can change things", isOn: $showsAllTools)
-                        .toggleStyle(.checkbox)
+                // A switch on the right like every other setting in the form,
+                // with what it means under its name.
+                Toggle(isOn: $showsAllTools) {
+                    Text("Show tools that can change things")
                     if showsAllTools {
-                        caption("Plug calls a watched tool again and again. Only pick one that is safe to repeat.")
+                        Text("Watched tools run again and again. Pick one that is safe to repeat.")
                     }
                 }
+                .toggleStyle(.switch)
                 Picker("Check", selection: $everySecs) {
                     ForEach(WatchDraft.intervals, id: \.self) { secs in
                         Text(EventFacts.interval(secs).capitalizedFirst).tag(secs)
@@ -174,7 +176,7 @@ struct AddWatchView: View {
                         // so the complaint waits until the field is left.
                         if !argumentsAreValid, !argumentsFocused {
                             Label {
-                                Text(#"Arguments have to be one JSON object, like { "query": "is:unread" }."#)
+                                Text(#"Use one JSON object, like { "query": "is:unread" }."#)
                                     .foregroundStyle(.secondary)
                             } icon: {
                                 PlugIcon(.needsYou)
@@ -182,7 +184,7 @@ struct AddWatchView: View {
                             }
                             .font(PanelType.small)
                         } else {
-                            caption("What the tool is called with, as JSON. Leave empty for none.")
+                            caption("JSON the tool is called with. Leave empty for none.")
                         }
                     }
                 }

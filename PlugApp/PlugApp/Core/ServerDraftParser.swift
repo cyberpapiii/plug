@@ -103,7 +103,7 @@ enum ServerDraftParser {
         if looksLikeServerBody(container) {
             let name = (container["name"] as? String) ?? ""
             guard let draft = draft(named: name, from: container) else {
-                return .unreadable("That block has no command or address, so there is nothing to connect to.")
+                return .unreadable("That block has no command or address to connect to.")
             }
             return isPlugItself(draft) ? .unreadable(plugItself) : .draft(draft)
         }

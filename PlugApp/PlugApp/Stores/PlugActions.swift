@@ -1,6 +1,14 @@
+import AppKit
 import Foundation
 import Observation
 import PlugIPC
+
+/// A refusal in Plug's own words, for when the daemon's answer is fine but
+/// not what was hoped for.
+private struct Refusal: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
 
 /// The changes a person asks Plug for, and what the interface shows while
 /// they run: which presses are busy, which sign-ins are open, and the press
@@ -50,6 +58,41 @@ final class PlugActions {
     /// failure names what was being attempted.
     func perform(_ doing: String, _ request: OperatorRequest) async {
         do { try await change { try await $0.send(request) } } catch { report(doing, error) }
+    }
+
+    /// Moves every key written in the settings file to the Keychain. A key
+    /// the Keychain would not take stays where it was, and is named.
+    func moveKeysToKeychain() async {
+        do {
+            try await change { daemon in
+                guard case let .keysMoved(_, left) = try await daemon.send(.moveKeysToKeychain) else {
+                    throw PlugIPCError.unexpectedResponse("KeysMoved")
+                }
+                if !left.isEmpty {
+                    throw Refusal(
+                        "The Keychain did not take the keys of \(ListFormatter.localizedString(byJoining: left))."
+                    )
+                }
+            }
+        } catch {
+            report("move every key to the Keychain", error)
+        }
+    }
+
+    /// Opens the page where a new owner passkey is made, in the browser.
+    func addOwnerPasskey() async {
+        do {
+            try await change { daemon in
+                guard case let .ownerEnrollment(address) = try await daemon.send(.enrollOwnerPasskey),
+                      let url = URL(string: address)
+                else {
+                    throw PlugIPCError.unexpectedResponse("OwnerEnrollment")
+                }
+                NSWorkspace.shared.open(url)
+            }
+        } catch {
+            report("add a passkey", error)
+        }
     }
 
     /// Checks a new server with the daemon before adding it, so a server that

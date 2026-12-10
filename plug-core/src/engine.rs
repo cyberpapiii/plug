@@ -34,6 +34,9 @@ pub struct Engine {
     cancel: CancellationToken,
     tracker: TaskTracker,
     started_at: Instant,
+    /// The config this engine started with. Settings read only at start keep
+    /// these values until Plug starts again, whatever the file says now.
+    started_with: Arc<Config>,
     supervision: Arc<Supervision>,
     health: Monitor,
     reload_lock: Mutex<()>,
@@ -80,6 +83,7 @@ impl Engine {
             });
             let server_manager = Arc::clone(tool_router.server_manager());
             apply_start_settings(&server_manager, &config);
+            let started_with = Arc::new(config.clone());
             tool_router.apply_config(&config);
             let config = Arc::new(ArcSwap::from_pointee(config));
             let supervision = Arc::new(Supervision::default());
@@ -99,6 +103,7 @@ impl Engine {
                 cancel,
                 tracker,
                 started_at: Instant::now(),
+                started_with,
                 supervision,
                 health,
                 reload_lock: Mutex::new(()),
@@ -194,6 +199,59 @@ impl Engine {
     }
 
     /// When this engine was created.
+    /// Move every key written in the settings file to the Keychain, one
+    /// server at a time, the way `plug secret move` does: each server is
+    /// saved again with its keys typed in, and the save keeps them in the
+    /// Keychain. Returns the servers whose keys moved and those whose keys
+    /// the Keychain did not take.
+    pub async fn move_keys_to_keychain(
+        self: &Arc<Self>,
+        config_path: &std::path::Path,
+    ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let stores = self.server_manager.secret_stores();
+        let written = |config: &Config, name: &str| {
+            config
+                .servers
+                .get(name)
+                .is_some_and(|server| !stores.plaintext(server).is_empty())
+        };
+        let config = crate::config::load_editable_config(config_path)?;
+        let mut names: Vec<String> = config
+            .servers
+            .keys()
+            .filter(|name| written(&config, name))
+            .cloned()
+            .collect();
+        names.sort();
+        let (mut moved, mut left) = (Vec::new(), Vec::new());
+        for name in names {
+            let Some(server) = config.servers.get(&name).cloned() else {
+                continue;
+            };
+            self.apply_operator_mutation_keeping(
+                config_path,
+                crate::operator::OperatorMutation::UpdateServer {
+                    name: name.clone(),
+                    server,
+                },
+                None,
+            )
+            .await?;
+            if written(&crate::config::load_editable_config(config_path)?, &name) {
+                left.push(name);
+            } else {
+                moved.push(name);
+            }
+        }
+        Ok((moved, left))
+    }
+
+    /// The settings in `config` that differ from the ones Plug started with
+    /// and wait for a restart to take effect.
+    pub fn restart_pending(&self, config: &Config) -> Vec<&'static str> {
+        crate::reload::restart_only_changes(&self.started_with, config)
+    }
+
     pub fn started_at(&self) -> Instant {
         self.started_at
     }
@@ -330,6 +388,9 @@ impl Engine {
             Err(error) => {
                 if crate::server::start_needs_sign_in(server_config, &error) {
                     mark_auth_required(self, server_id).await;
+                } else {
+                    self.server_manager
+                        .record_start_failure(server_id, server_config, &error);
                 }
                 return Err(error);
             }
@@ -483,6 +544,9 @@ impl Engine {
         mutation: crate::operator::OperatorMutation,
         secret_store: Option<&str>,
     ) -> anyhow::Result<(crate::operator::OperatorMutationResult, ReloadReport)> {
+        if let crate::operator::OperatorMutation::AddWatch { watch } = &mutation {
+            self.check_watch(watch)?;
+        }
         let store = secret_store.unwrap_or(crate::secrets::KEYCHAIN);
         if !crate::secrets::WRITABLE.contains(&store) {
             anyhow::bail!(

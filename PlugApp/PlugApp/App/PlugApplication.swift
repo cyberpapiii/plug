@@ -69,8 +69,10 @@ struct PlugApplication: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var model: AppModel
     @State private var router = Router()
+    /// Lives as long as the app, so a checkup's answer survives the window
+    /// closing, and macOS is asked about the login item once, not per window.
+    @State private var settings = SettingsState()
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
 
     init() {
         let model = AppModel(home: .standard)
@@ -107,18 +109,23 @@ struct PlugApplication: App {
         // The window is for the rare, deliberate work: adding a server,
         // auditing who is connected, reading history.
         Window("Plug", id: Self.windowID) {
-            RootView(model: model, router: router, run: runner.run)
+            RootView(model: model, router: router, run: runner.run, settings: settings)
                 .frame(minWidth: 860, minHeight: 520)
                 .task {
                     guard !TestHost.isActive else { return }
                     await model.start()
                 }
         }
-        .defaultSize(width: 980, height: 640)
+        .defaultSize(width: 1000, height: 730)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { runner.run(.checkForUpdates) }
+            }
+            // Settings is a section of the window, still on Command-comma.
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { runner.run(.openSettings) }
+                    .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .newItem) {
                 // One sheet at a time: these wait while another is open.
@@ -142,10 +149,8 @@ struct PlugApplication: App {
                 Button("Quit Plug") { runner.run(.quit) }
                     .keyboardShortcut("q", modifiers: .command)
             }
-            SidebarCommands()
             CommandGroup(after: .sidebar) {
-                Divider()
-                ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
+                ForEach(Array(AppSection.content.enumerated()), id: \.element) { index, section in
                     Button(section.rawValue) { runner.run(.openWindow(section)) }
                         .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
                 }
@@ -162,11 +167,6 @@ struct PlugApplication: App {
                 Button("Show Logs in Finder") { runner.run(.openLogs) }
             }
         }
-
-        // Settings is its own window, on Command-comma, like every Mac app.
-        Settings {
-            SettingsView(model: model, router: router, run: runner.run)
-        }
     }
 
     private static let windowID = "main"
@@ -179,9 +179,8 @@ struct PlugApplication: App {
                 openWindow(id: Self.windowID)
                 NSApp.activate(ignoringOtherApps: true)
             },
-            showSettings: {
-                openSettings()
-                NSApp.activate(ignoringOtherApps: true)
+            startCheckup: { [settings] in
+                Task { await settings.runCheckup() }
             }
         )
     }
