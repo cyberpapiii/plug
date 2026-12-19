@@ -18,7 +18,7 @@ enabling the gate adds the modern option instead of forcing a cutover.
 | Downstream client | Upstream server | Behavior |
 | --- | --- | --- |
 | Legacy | Legacy | Preserve the current `initialize`-based behavior. |
-| Legacy | Modern | Catalog negotiation can succeed, but `tools/call` is rejected before upstream effects because a legacy client cannot represent an unexpected modern input request. |
+| Legacy | Modern | Ordinary synchronous tools run with empty client capabilities. Unexpected input requests fail without replay or retained state. |
 | Modern | Legacy | Translate ordinary supported operations and local task wrapping; suppress modern multi-round continuation. |
 | Modern | Modern | Use discovery, modern transport semantics, and secure native synchronous multi-round continuations when policy admits them; task calls into modern upstreams remain suppressed. |
 
@@ -86,14 +86,14 @@ The client must request the modern protocol on its next connection.
 Existing legacy clients can continue to use their configured legacy servers.
 See [settings](../SETTINGS.md#opt-into-mcp-2026-07-28) for the exact keys.
 
-To test discovery upstream, choose an idle server whose callers all support
-modern MCP. Set `modern_upstream_enabled = true` at the top of the file
+To test discovery upstream, choose an idle server used for ordinary synchronous calls.
+Keep legacy task and interactive callback workloads on legacy. Set `modern_upstream_enabled = true` at the top of the file
 and `protocol = "auto"` in that server's table. Plug watches the settings
 file and may replace the affected connection. Leave other servers on legacy.
 
 Validate with `plug config check`. Inspect the selected protocol in
-`plug status --output json` after reload. Verify an ordinary read through a
-modern client before changing another upstream. A named server link uses
+`plug status --output json` after reload. Verify an ordinary read through each
+client protocol before changing another upstream. A named server link uses
 the same upstream connection and protocol as the combined endpoint.
 
 ## Rollback
@@ -193,8 +193,8 @@ does not advertise the Apps/UI capability and does not render applications.
   until they actually request the modern protocol.
 - Modern HTTP supports `subscriptions/listen` for catalog changes. Stdio
   and upstream subscription forwarding remain unavailable.
-- Legacy-downstream calls into modern upstream tools are rejected before
-  effects. Modern-downstream calls into legacy upstream multi-round tools and
+- Legacy callers can use synchronous tools on modern upstreams, including
+  through `plug__invoke_tool`. Mixed-era continuation requests and
   task-plus-modern-upstream calls are also suppressed. Only native synchronous
   modern-to-modern continuation is supported.
 - MCP Apps/UI capability advertisement is suppressed even when related metadata

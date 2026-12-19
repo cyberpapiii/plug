@@ -31,13 +31,17 @@ Start with only `http.modern_downstream_enabled` to let compatible clients
 request modern discovery over HTTP and stdio. Legacy clients keep their
 existing handshake. No upstream change is needed for ordinary tools.
 
-For a verified modern client, the global upstream switch allows individual
-servers to negotiate. `auto` tries discovery and can fall back to legacy
+The global upstream switch allows individual servers to negotiate.
+`auto` tries discovery and can fall back to legacy
 initialization. `modern` requires discovery. Omitted or `legacy` keeps the
 old handshake even when the global switch is on. Check the negotiated version
-in server status after reconnecting. A legacy caller cannot invoke tools
-on a modern upstream, so leave shared upstreams on legacy until every caller
-is ready. Apply upstream protocol changes when affected calls are idle.
+in server status after reconnecting. Legacy and modern clients can share
+ordinary synchronous tools. Keep servers on legacy if callers need background
+tasks or interactive callbacks through legacy clients. Only modern clients with
+`continuations:complete` can answer a modern input request. Existing grants
+with just `tools:read` can run ordinary calls without signing in again.
+Plug never retries a tool to switch protocols.
+Apply upstream protocol changes when affected calls are idle.
 
 ## Servers
 
