@@ -149,6 +149,10 @@ codegen-units = 1
 opt-level = "z"
 panic = "abort"
 
-[profile.ci]
+# Signed local installs keep release assertions, stripping and panic behavior.
+# Whole-program optimization belongs to the universal release build.
+[profile.dev-install]
 inherits = "release"
-lto = "thin"
+lto = false
+codegen-units = 16
+incremental = true

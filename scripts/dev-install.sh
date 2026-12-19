@@ -26,8 +26,9 @@ esac
 
 # shellcheck source=scripts/lib/install-app.sh
 source "$repo_root/scripts/lib/install-app.sh"
-# shellcheck source=scripts/lib/trim-build-cache.sh
-source "$repo_root/scripts/lib/trim-build-cache.sh"
+# shellcheck source=scripts/lib/app-build.sh
+source "$repo_root/scripts/lib/app-build.sh"
+lock_app_build
 trim_build_cache
 
 # The Developer ID certificate with the latest expiry. Naming it by title is
@@ -48,14 +49,12 @@ identity="${PLUG_SIGNING_IDENTITY:-$(pick_identity)}"
 
 command -v xcodegen >/dev/null || { echo "dev-install: brew install xcodegen" >&2; exit 1; }
 
-version="$(cargo metadata --no-deps --format-version 1 |
-  python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(p["version"] for p in d["packages"] if p["name"] == "plug-mcp"))')"
+prepare_app_build dev-install
 build="$(date +%s)"
 derived="PlugApp/.build"
 app="$derived/Build/Products/Release/Plug.app"
 
 echo "dev-install: building Plug.app $version (build $build)"
-xcodegen generate --spec PlugApp/project.yml --quiet
 log="$(mktemp -t plug-dev-install)"
 if ! xcodebuild build \
   -project PlugApp/PlugApp.xcodeproj \
@@ -64,10 +63,11 @@ if ! xcodebuild build \
   -destination 'platform=macOS' \
   -derivedDataPath "$derived" \
   -quiet \
+  PLUG_RELEASE_BINARY="$daemon" \
   CODE_SIGNING_ALLOWED=NO \
   MARKETING_VERSION="$version" \
   CURRENT_PROJECT_VERSION="$build" >"$log" 2>&1; then
-  grep -E 'error:|error\[|\*\* BUILD FAILED' "$log" | head -40 >&2
+  grep -E 'error:|error\[|\*\* BUILD FAILED' "$log" | head -40 >&2 || true
   echo "dev-install: build failed; full log: $log" >&2
   exit 1
 fi
