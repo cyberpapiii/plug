@@ -1,3 +1,4 @@
+mod discovery;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::future::Future;
@@ -884,6 +885,7 @@ pub struct UpstreamServer {
     /// Protocol era and version selected by this live connection.
     pub protocol_era: crate::protocol::ProtocolEra,
     pub selected_protocol_version: String,
+    pub(crate) protocol_note: Option<String>,
     /// The modern-upstream gate when this connection began. Commit
     /// validation uses it to reject a connection made stale by a concurrent
     /// gate flip.
@@ -943,6 +945,7 @@ impl UpstreamServer {
             capabilities: ServerCapabilities::default(),
             upstream: None,
             protocol_era: crate::protocol::ProtocolEra::Legacy,
+            protocol_note: None,
             selected_protocol_version: crate::protocol::SUPPORTED_PROTOCOL_VERSION.to_string(),
             protocol_gate: ProtocolGate::default(),
             connection: ConnectionGeneration::new(),
@@ -1650,6 +1653,7 @@ impl ServerManager {
         let Reporting { events, check_now } = reporting;
 
         let timeout_duration = Duration::from_secs(config.timeout_secs);
+        let discovery = discovery::Discovery::default();
         let effective_protocol_mode =
             effective_upstream_protocol_mode(config.protocol_mode, protocol_gate.enabled());
 
@@ -1712,7 +1716,7 @@ impl ServerManager {
 
                     let client: McpClient = handler
                         .serve_with_lifecycle(
-                            transport,
+                            discovery.observe(transport),
                             client_lifecycle_mode(effective_protocol_mode),
                         )
                         .await
@@ -1724,6 +1728,7 @@ impl ServerManager {
                         client,
                         tools,
                         "stdio upstream",
+                        discovery,
                         effective_protocol_mode,
                         protocol_gate,
                         ConnectionGeneration::new(),
@@ -1779,7 +1784,7 @@ impl ServerManager {
 
                     match handler
                         .serve_with_lifecycle(
-                            transport,
+                            discovery.observe(transport),
                             client_lifecycle_mode(effective_protocol_mode),
                         )
                         .await
@@ -1791,6 +1796,7 @@ impl ServerManager {
                                 client,
                                 tools,
                                 "HTTP upstream",
+                                discovery,
                                 effective_protocol_mode,
                                 protocol_gate,
                                 connection,
@@ -1867,6 +1873,7 @@ impl ServerManager {
                         client,
                         tools,
                         "OpenAPI upstream",
+                        discovery::Discovery::default(),
                         UpstreamProtocolMode::Legacy,
                         protocol_gate,
                         ConnectionGeneration::new(),
@@ -1962,6 +1969,7 @@ impl ServerManager {
             client,
             tools,
             "legacy SSE upstream",
+            discovery::Discovery::default(),
             UpstreamProtocolMode::Legacy,
             protocol_gate,
             connection,
@@ -1977,6 +1985,7 @@ impl ServerManager {
         client: McpClient,
         tools: Arc<ArcSwap<Vec<Tool>>>,
         transport_label: &str,
+        discovery: discovery::Discovery,
         effective_protocol_mode: UpstreamProtocolMode,
         protocol_gate: ProtocolGate,
         connection: ConnectionGeneration,
@@ -2043,6 +2052,15 @@ impl ServerManager {
             upstream,
             protocol_era,
             selected_protocol_version,
+            protocol_note: if !legacy {
+                None
+            } else if config.protocol_mode == UpstreamProtocolMode::Legacy {
+                Some("Configured for legacy MCP".into())
+            } else if !protocol_gate.enabled() {
+                Some("Modern upstream negotiation is disabled".into())
+            } else {
+                discovery.explanation()
+            },
             protocol_gate,
             connection,
             child_pid: None,
@@ -2306,6 +2324,7 @@ impl ServerManager {
                     upstream: upstream.upstream.clone(),
                     metrics: Some(self.metrics_snapshot_or_default(&upstream.name)),
                     availability: self.availability_for(&upstream.name, health),
+                    protocol_note: upstream.protocol_note.clone(),
                     selected_protocol_era: Some(upstream.protocol_era),
                     selected_protocol_version: Some(upstream.selected_protocol_version.clone()),
                     error: self.error_for(&upstream.name, health),
@@ -2332,6 +2351,7 @@ impl ServerManager {
                 upstream: None,
                 metrics: self.metrics_snapshot(entry.key()),
                 availability: self.availability_for(entry.key(), entry.health),
+                protocol_note: None,
                 selected_protocol_era: None,
                 selected_protocol_version: None,
                 error: self.error_for(entry.key(), entry.health),
@@ -5508,6 +5528,7 @@ mod tests {
             client,
             tools,
             "test upstream",
+            discovery::Discovery::default(),
             UpstreamProtocolMode::Legacy,
             ProtocolGate::default(),
             ConnectionGeneration::new(),

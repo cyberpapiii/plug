@@ -248,6 +248,7 @@ mod tests {
             upstream: None,
             metrics: None,
             availability: Availability::Degraded,
+            protocol_note: None,
             selected_protocol_era: None,
             selected_protocol_version: None,
             error: None,
@@ -557,6 +558,9 @@ pub struct ServerStatus {
     /// stays stable: an older daemon's JSON without the key deserializes as `healthy`.
     #[serde(default)]
     pub availability: Availability,
+    /// Explanation of a legacy selection, without server-provided error text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_note: Option<String>,
     /// Protocol selected by the current live upstream connection. Both values
     /// are absent when no connection exists, so configured intent is never
     /// mistaken for runtime truth.

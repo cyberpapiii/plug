@@ -288,6 +288,14 @@ final class GoldenPayloadTests: XCTestCase {
         XCTAssertEqual(servers.map(\.serverId), ["healthy"])
     }
 
+    func testNegotiationDetailsAreOptionalOnOlderDaemons() throws {
+        let data = Data(#"[{"server_id":"one","health":"Healthy","tool_count":1},{"server_id":"two","health":"Healthy","tool_count":2,"selected_protocol_version":"2025-11-25","protocol_note":"Discovery timed out"}]"#.utf8)
+        let servers = try decoder.decode([ServerStatus].self, from: data)
+        XCTAssertNil(servers[0].protocolNote)
+        XCTAssertEqual(servers[1].selectedProtocolVersion, "2025-11-25")
+        XCTAssertEqual(servers[1].protocolNote, "Discovery timed out")
+    }
+
     func testServerConfigs() throws {
         guard case let .serverConfig(name, server) = try response("server_config") else { return XCTFail() }
         XCTAssertEqual(name, "workspace")

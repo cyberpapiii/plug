@@ -67,6 +67,8 @@ public struct ServerStatus: Codable, Identifiable, Equatable, Sendable {
     public let error: String?
     /// What the server said about itself when it connected.
     public var upstream: UpstreamInfo?
+    public var selectedProtocolVersion: String?
+    public var protocolNote: String?
 }
 
 /// The part of a server's own description the app shows: where its maker

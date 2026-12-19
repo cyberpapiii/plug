@@ -43,6 +43,11 @@ with just `tools:read` can run ordinary calls without signing in again.
 Plug never retries a tool to switch protocols.
 Apply upstream protocol changes when affected calls are idle.
 
+Check `plug servers` or the server detail view for the negotiated revision.
+When available, `protocol_note` in the status JSON explains why a connection
+uses legacy MCP. It distinguishes configuration from discovery timeouts and
+rejections. Only the numeric error code is retained from a rejection.
+
 ## Servers
 
 A server is a command on this Mac or a remote service with an address.

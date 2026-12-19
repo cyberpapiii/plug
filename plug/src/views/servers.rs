@@ -22,6 +22,7 @@ pub(crate) fn live_servers_json(
                 "tool_count": server.tool_count,
                 "auth_status": server.auth_status,
                 "upstream": server.upstream,
+                "protocol_note": server.protocol_note,
                 "selected_protocol_era": server.selected_protocol_era,
                 "selected_protocol_version": server.selected_protocol_version,
                 "error": server.error,
@@ -87,6 +88,9 @@ pub(crate) fn print_live_servers(
                 s.tool_count,
                 protocol
             );
+            if let Some(note) = &s.protocol_note {
+                println!("    {note}");
+            }
             print_reason(s);
         }
         let auth_required_servers = servers

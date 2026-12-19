@@ -549,6 +549,7 @@ mod tests {
             }),
             metrics: None,
             availability: plug_core::types::Availability::Healthy,
+            protocol_note: None,
             selected_protocol_era: None,
             selected_protocol_version: None,
             error: None,

@@ -151,6 +151,12 @@ struct ServerDetailView: View {
         let groups = toolGroups
         return Section(heading: "Details") {
             LabeledContent("Runs", value: server.transportLabel)
+            if let version = server.selectedProtocolVersion {
+                LabeledContent("MCP version", value: version)
+                if let note = server.protocolNote {
+                    Text(note).font(.callout).foregroundStyle(.secondary)
+                }
+            }
             if let settingsPlace {
                 LabeledContent("Settings") {
                     HStack(spacing: Metric.snug) {

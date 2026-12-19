@@ -641,6 +641,10 @@ async fn upstream_lifecycle_modes_negotiate_independently_with_live_truth() {
         gated_status.selected_protocol_era,
         Some(plug_core::protocol::ProtocolEra::Legacy)
     );
+    assert_eq!(
+        gated_status.protocol_note.as_deref(),
+        Some("Modern upstream negotiation is disabled")
+    );
     let gated_sequence = lifecycle_sequence(&gated_log);
     assert_eq!(
         gated_sequence.first().map(String::as_str),
@@ -684,6 +688,10 @@ async fn upstream_lifecycle_modes_negotiate_independently_with_live_truth() {
         auto_status.selected_protocol_version.as_deref(),
         Some("2025-11-25")
     );
+    assert_eq!(
+        auto_status.protocol_note.as_deref(),
+        Some("Server does not recognize discovery (-32601)")
+    );
     auto_engine.shutdown().await;
 
     // Forced modern selects discovery, records live truth, and routes an
@@ -712,6 +720,7 @@ async fn upstream_lifecycle_modes_negotiate_independently_with_live_truth() {
         modern_status.selected_protocol_version.as_deref(),
         Some("2026-07-28")
     );
+    assert!(modern_status.protocol_note.is_none());
     let routed_tool = modern_engine
         .tool_router()
         .list_tools_for_client_session(plug_core::types::ClientType::Unknown, None, None)
