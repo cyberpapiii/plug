@@ -1431,6 +1431,27 @@ impl DaemonFrameDecoder {
 }
 
 fn decode_reply(bytes: &[u8], context: &str) -> Result<DaemonFrame, FrameDecodeError> {
+    // The internally tagged enum buffers the entire payload before decoding
+    // it, then FrameIds scans it again. Read ordinary MCP replies in one pass.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct McpReply<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        ipc_id: Option<u64>,
+        payload: serde_json::Value,
+    }
+    if let Ok(reply) = serde_json::from_slice::<McpReply>(bytes)
+        && reply.kind == "McpResponse"
+    {
+        return Ok(DaemonFrame::Reply {
+            ipc_id: reply.ipc_id,
+            response: IpcResponse::McpResponse {
+                payload: reply.payload,
+            },
+        });
+    }
+
     let response =
         serde_json::from_slice(bytes).map_err(|e| FrameDecodeError(format!("{context}: {e}")))?;
     Ok(DaemonFrame::Reply {
@@ -1535,8 +1556,16 @@ mod tests {
             },
         ] {
             let bytes = encode_tagged(Some(u64::MAX), &response).expect("encode response");
-            assert_eq!(FrameIds::peek(&bytes).ipc_id, Some(u64::MAX));
-            let decoded: IpcResponse = serde_json::from_slice(&bytes).expect("decode response");
+            let Some(DaemonFrame::Reply {
+                ipc_id,
+                response: decoded,
+            }) = DaemonFrameDecoder::default()
+                .decode(&bytes)
+                .expect("decode response")
+            else {
+                panic!("expected a correlated reply");
+            };
+            assert_eq!(ipc_id, Some(u64::MAX));
             assert_eq!(
                 serde_json::to_value(&decoded).unwrap(),
                 serde_json::to_value(&response).unwrap()
