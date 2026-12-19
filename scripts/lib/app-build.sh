@@ -24,12 +24,18 @@ data = json.load(sys.stdin)
 print(next(p["version"] for p in data["packages"] if p["name"] == "plug-mcp"))
 print(data["target_directory"])')"
   version="${metadata%%$'\n'*}"
-  directory="$profile"
-  [[ "$profile" != dev ]] || directory=debug
-  daemon="${metadata#*$'\n'}/$directory/plug"
-  echo "Building Plug $version ($profile)"
-  cargo build --locked --profile "$profile" -p plug-mcp
-  [[ -x "$daemon" ]] || { echo "Missing executable: $daemon" >&2; return 1; }
+  # GitHub restores dependencies built inside Xcode. Leave the override
+  # empty there so the existing bundle phase can reuse that cache.
+  if [[ "$profile" == dev && "${GITHUB_ACTIONS:-}" == true ]]; then
+    daemon=""
+  else
+    directory="$profile"
+    [[ "$profile" != dev ]] || directory=debug
+    daemon="${metadata#*$'\n'}/$directory/plug"
+    echo "Building Plug $version ($profile)"
+    cargo build --locked --profile "$profile" -p plug-mcp
+    [[ -x "$daemon" ]] || { echo "Missing executable: $daemon" >&2; return 1; }
+  fi
   xcodegen generate --spec PlugApp/project.yml --quiet
 }
 
