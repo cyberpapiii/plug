@@ -145,12 +145,7 @@ jobs:
         with:
           key: plug-app-macos-26
       - run: ./scripts/check-app-architecture.sh
-      - name: Test PlugIPC while installing XcodeGen
-        run: |
-          brew install xcodegen &
-          installer=$!
-          swift test --package-path PlugApp/PlugIPC
-          wait "$installer"
+      - run: brew install xcodegen
       # scripts/test-app.sh generates the project and runs the unit suite with
       # the workspace version the suite expects. It is the same script
       # scripts/dev.sh runs locally. --unsigned skips the signed fixture class,

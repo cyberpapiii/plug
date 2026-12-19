@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and test Plug.app the one correct way.
+# Build Plug.app and run its app and PlugIPC suites in one Xcode test action.
 #
 # One implementation, two callers: the CI `Test (Plug.app)` job and the local
 # `scripts/dev.sh` gate. This exists because the correct invocation used to live
@@ -89,8 +89,16 @@ run_xcodebuild "test" test \
   -scheme PlugApp \
   -destination 'platform=macOS' \
   -derivedDataPath PlugApp/.build/tests \
-  -only-testing:PlugAppTests \
   ${skip[@]+"${skip[@]}"} \
   "${test_settings[@]}"
 
-grep -E '^\s+Executed .* tests' "$log" | tail -1
+# Xcode can succeed when a target disappears from the shared scheme.
+for suite in PlugAppTests PlugIPCTests; do
+  if ! summary=$(grep -F -A1 "Test Suite '$suite.xctest' passed" "$log" |
+    grep -E 'Executed [1-9][0-9]* tests?'); then
+    echo "Missing $suite results. Check the PlugApp scheme. Full log: $log" >&2
+    trap - EXIT
+    exit 1
+  fi
+  echo "$suite: $summary"
+done
