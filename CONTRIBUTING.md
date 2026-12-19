@@ -58,8 +58,8 @@ printed PR link to confirm the merge. Fetch the latest main before starting
 dependent work. Local branches are yours to keep or remove.
 
 On main, the **Classify changes** summary links to a successful PR run
-when its tested merge has the same base and tree. A different base, missing
-evidence or dependency lockfile change runs the selected checks on main.
+when its tested merge has the same base and tree, including lockfiles.
+A different base or missing evidence runs the selected checks on main.
 Use **Re-run all jobs** on the main run to force fresh checks.
 
 ## Expectations

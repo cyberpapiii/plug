@@ -6,8 +6,6 @@ set -euo pipefail
 base="$1"
 head="$2"
 [[ "$(git show -s --format=%P "$head")" == "$base" ]]
-# PR caches are scoped to their refs. Seed shared dependencies on main.
-git diff --quiet "$base" "$head" -- Cargo.lock package-lock.json 'rust-toolchain*' .cargo
 tree="$(git rev-parse "$head^{tree}")"
 repo="repos/$GITHUB_REPOSITORY"
 
