@@ -16,7 +16,7 @@ plug-core = { path = "../plug-core" }
 rmcp.workspace = true
 tokio.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 clap.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

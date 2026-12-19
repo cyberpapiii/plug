@@ -3,6 +3,9 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, value::RawValue};
+
 use plug_core::protocol::{DeclaredVersions, MODERN_PROTOCOL_VERSION};
 
 #[derive(Default)]
@@ -68,6 +71,49 @@ impl StdioProtocolState {
             }
         }
         self.modern_confirmed
+    }
+}
+
+// Only the envelope and result metadata participate in protocol translation.
+// Keep the schema array borrowed from RMCP's line through the final write.
+#[derive(Deserialize, Serialize)]
+struct Catalog<'a> {
+    #[serde(borrow)]
+    result: CatalogPage<'a>,
+    #[serde(flatten)]
+    envelope: serde_json::Map<String, Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CatalogPage<'a> {
+    #[serde(borrow)]
+    tools: &'a RawValue,
+    #[serde(flatten)]
+    metadata: Value,
+}
+
+fn decode_outbound(line: &str) -> serde_json::Result<(Value, Option<&RawValue>)> {
+    if line.contains(r#""tools""#)
+        && let Ok(mut catalog) = serde_json::from_str::<Catalog>(line)
+    {
+        catalog
+            .envelope
+            .insert("result".into(), catalog.result.metadata);
+        return Ok((Value::Object(catalog.envelope), Some(catalog.result.tools)));
+    }
+    serde_json::from_str(line).map(|value| (value, None))
+}
+
+fn encode_outbound(value: Value, tools: Option<&RawValue>) -> serde_json::Result<Vec<u8>> {
+    match (tools, value) {
+        (Some(tools), Value::Object(mut envelope)) => {
+            let metadata = envelope.remove("result").unwrap_or_default();
+            serde_json::to_vec(&Catalog {
+                result: CatalogPage { tools, metadata },
+                envelope,
+            })
+        }
+        (_, value) => serde_json::to_vec(&value),
     }
 }
 
@@ -143,7 +189,7 @@ where
     tokio::spawn(async move {
         let mut lines = BufReader::new(bridge_read).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            let Ok((mut value, tools)) = decode_outbound(&line) else {
                 let _ = output.write_all(line.as_bytes()).await;
                 let _ = output.write_all(b"\n").await;
                 continue;
@@ -162,7 +208,7 @@ where
             } else {
                 plug_core::protocol::rewrite_legacy_response(&mut value, task_response);
             }
-            if let Ok(mut encoded) = serde_json::to_vec(&value) {
+            if let Ok(mut encoded) = encode_outbound(value, tools) {
                 encoded.push(b'\n');
                 if output.write_all(&encoded).await.is_err() {
                     break;
@@ -346,6 +392,43 @@ mod tests {
                 .expect("host read")
                 .expect("host line");
             serde_json::from_str(&line).expect("reply is JSON")
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_translation_only_changes_page_metadata() {
+        for modern in [false, true] {
+            let mut bridge = BridgeHarness::new(modern);
+            if modern {
+                bridge.round_trip(
+                    serde_json::json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}),
+                    serde_json::json!({"result":{"supportedVersions":["2026-07-28"]}}),
+                ).await;
+            }
+            let tools = serde_json::json!([{
+                "name":"example",
+                "inputSchema":{"type":"object","properties":{
+                    "ttlMs":{"type":"number"}, "resultType":{"const":"quoted \"tools\""}
+                }}
+            }]);
+            let mut page = serde_json::json!({
+                "tools":tools,"nextCursor":"page2","_meta":{"revision":3},
+                "resultType":"complete","ttlMs":0,"cacheScope":"private"
+            });
+            let reply = bridge.round_trip(
+                serde_json::json!({"jsonrpc":"2.0","id":"list","method":"tools/list","params":{}}),
+                serde_json::json!({"result":page,"extra":42}),
+            ).await;
+            if !modern {
+                let fields = page.as_object_mut().unwrap();
+                fields.remove("resultType");
+                fields.remove("ttlMs");
+                fields.remove("cacheScope");
+            }
+            assert_eq!(
+                reply,
+                serde_json::json!({"jsonrpc":"2.0","id":"list","result":page,"extra":42})
+            );
         }
     }
 
