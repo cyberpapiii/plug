@@ -17,6 +17,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - `plug connect` starts faster by looking up only the processes that launched it.
 
+### Fixed
+
+- Plug now checks that its HTTP port is available for restart even when a child process was launching during shutdown.
+
 ## [0.13.0] - 2026-12-10
 
 ### Fixed
