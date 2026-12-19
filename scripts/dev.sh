@@ -103,12 +103,11 @@ fi
 
 if [[ "$app" == true ]]; then
   step "PlugApp architecture" ./scripts/check-app-architecture.sh
-  [[ "$quick" == true ]] || step "PlugIPC tests" swift test --package-path PlugApp/PlugIPC
   if [[ "$quick" == false ]]; then
     if [[ "$unsigned" == true ]]; then
-      step "PlugApp tests (signed fixtures excluded)" ./scripts/test-app.sh --unsigned
+      step "PlugApp and PlugIPC tests (signed fixtures excluded)" ./scripts/test-app.sh --unsigned
     else
-      step "PlugApp tests" ./scripts/test-app.sh
+      step "PlugApp and PlugIPC tests" ./scripts/test-app.sh
     fi
   fi
 fi

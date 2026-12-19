@@ -65,6 +65,17 @@
                ReferencedContainer = "container:PlugApp.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "PlugIPCTests"
+               BuildableName = "PlugIPCTests"
+               BlueprintName = "PlugIPCTests"
+               ReferencedContainer = "container:PlugIPC">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>

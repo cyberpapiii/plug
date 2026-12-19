@@ -85,4 +85,6 @@ schemes:
         PlugApp: all
         PlugAppTests: [test]
     test:
-      targets: [PlugAppTests]
+      targets:
+        - PlugAppTests
+        - package: PlugIPC/PlugIPCTests
