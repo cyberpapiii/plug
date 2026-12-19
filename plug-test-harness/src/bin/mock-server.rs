@@ -388,6 +388,25 @@ impl ServerHandler for MockServer {
                 tokio::time::sleep(self.delay).await;
             }
 
+            if request.name == "delayed_write" {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            if request.name == "unknown_write" {
+                return Ok(CallToolResult::structured_error(serde_json::json!({
+                    "error": {"code":"outcome_unknown"}
+                }))
+                .into());
+            }
+            if request.name == "slack_auth_status" {
+                return Ok(CallToolResult::structured(serde_json::json!({"data":{
+                    "provider_identity":{"team_id":"T_MOCK","user_id":"U_MOCK"},
+                    "oauth_credential":{"state":"live"},
+                    "is_oauth":true, "is_bot_token":false,
+                    "cache_fully_ready":true, "browser_features_available":true
+                }}))
+                .into());
+            }
+
             if request.name == "structured" {
                 return Ok(CallToolResult::structured(serde_json::json!({
                     "tool": "structured",

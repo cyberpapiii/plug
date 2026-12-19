@@ -512,6 +512,8 @@ fn build_search_tools_meta_tool() -> Tool {
                         "type": "string",
                         "description": "Search query for tool name or description"
                     },
+                    "server_id": {"type":"string","minLength":1,"description":"Restrict discovery to one exact server ID."},
+                    "additional_queries": {"type":"array","maxItems":3,"items":{"type":"string","maxLength":256,"minLength":1},"description":"Load related tools in one search. Queries share the limit in round-robin order."},
                     "include_schemas": {
                         "type": "boolean",
                         "description": "Include full definitions if your client cannot refresh tools/list after loading."

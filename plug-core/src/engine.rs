@@ -396,6 +396,50 @@ impl Engine {
         Ok(outcome)
     }
 
+    /// Try a second copy of the configured Slack command, retaining the
+    /// current connection unless the candidate passes every check. Library
+    /// only. The caller must isolate any background writers (credentials,
+    /// caches) before starting a second process. No CLI or automatic use.
+    pub async fn promote_slack_candidate(&self) -> anyhow::Result<()> {
+        let _starting = self
+            .supervision
+            .starting
+            .claim("slack")
+            .ok_or_else(|| anyhow::anyhow!("Slack start already in progress"))?;
+        let snapshot = self.config.load_full();
+        let cfg = snapshot
+            .servers
+            .get("slack")
+            .ok_or_else(|| anyhow::anyhow!("Slack not configured"))?;
+        anyhow::ensure!(
+            cfg.enabled && cfg.transport == crate::config::TransportType::Stdio,
+            "Slack stdio required"
+        );
+        let manager = &self.server_manager;
+        let old = manager
+            .get_upstream("slack")
+            .ok_or_else(|| anyhow::anyhow!("Slack not running"))?;
+        let expected = old.generation();
+        manager.check_slack_idle()?;
+        let candidate = manager.stage_server("slack", cfg).await?;
+        let mut checks = old.verify_slack_candidate(&candidate).await;
+        drop(old);
+        let guard = self.reload_lock.lock().await;
+        if self.cancel.is_cancelled()
+            || !Arc::ptr_eq(&snapshot, &self.config.load_full())
+            || manager.protocol_gate() != candidate.protocol_gate
+        {
+            checks = Err(anyhow::anyhow!(
+                "Slack configuration changed or shutting down"
+            ));
+        }
+        manager.promote_slack(expected, candidate, checks).await?;
+        self.supervision.reconnected("slack");
+        drop(guard);
+        self.tool_router.refresh_tools().await;
+        Ok(())
+    }
+
     /// Restart a server for its owner. At most once per server every ten
     /// seconds, and never one that is off.
     pub async fn restart_server(self: &Arc<Self>, server_id: &str) -> Result<(), anyhow::Error> {
@@ -1209,6 +1253,150 @@ mod tests {
             .servers
             .insert(name.to_string(), mock_stdio_server_config(tools, 1));
         config
+    }
+
+    async fn promotion_fixture() -> Arc<Engine> {
+        let config = mock_stdio_config(
+            "slack",
+            "slack_auth_status,echo,delayed_write,unknown_write",
+        );
+        let engine = Engine::new(config.clone());
+        engine
+            .server_manager
+            .start_and_register("slack", &config.servers["slack"])
+            .await
+            .unwrap();
+        engine.tool_router.refresh_tools().await;
+        engine
+    }
+
+    #[tokio::test]
+    async fn slack_promotion_keeps_old_writer_until_idle() {
+        let engine = promotion_fixture().await;
+        let manager = engine.server_manager();
+        let old = manager.get_upstream("slack").unwrap();
+        let original = Arc::downgrade(&old);
+        let generation = old.generation();
+        drop(old);
+        let call = engine.tool_router.call_tool("slack__delayed_write", None);
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => panic!("write finished before promotion: {result:?}"),
+            () = async {
+                while manager.call_slots("slack").unwrap().available_permits() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        let error = engine.promote_slack_candidate().await.unwrap_err();
+        assert!(error.to_string().contains("unresolved"), "{error}");
+        assert!(!original.upgrade().unwrap().client.is_closed());
+        assert_eq!(
+            manager.get_upstream("slack").unwrap().generation(),
+            generation
+        );
+        assert_ne!(call.await.unwrap().is_error, Some(true));
+        engine
+            .tool_router
+            .call_tool("slack__echo", None)
+            .await
+            .unwrap();
+        engine.promote_slack_candidate().await.unwrap();
+        assert_ne!(
+            manager.get_upstream("slack").unwrap().generation(),
+            generation
+        );
+        assert!(original.upgrade().is_none());
+        engine
+            .tool_router
+            .call_tool("slack__echo", None)
+            .await
+            .unwrap();
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_promotion_requires_status_to_be_advertised() {
+        let engine = promotion_fixture().await;
+        let old = engine.server_manager.get_upstream("slack").unwrap();
+        let mut tools = (**old.tools.load()).clone();
+        tools.retain(|tool| tool.name == "echo");
+        old.tools.store(Arc::new(tools));
+        let error = engine.promote_slack_candidate().await.unwrap_err();
+        assert!(error.to_string().contains("not advertised"), "{error}");
+        assert!(Arc::ptr_eq(
+            &old,
+            &engine.server_manager.get_upstream("slack").unwrap()
+        ));
+        drop(old);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_promotion_rolls_back_catalog_drift() {
+        let engine = promotion_fixture().await;
+        let old = engine.server_manager.get_upstream("slack").unwrap();
+        let mut tools = (**old.tools.load()).clone();
+        tools[0].description = Some("drift".into());
+        old.tools.store(Arc::new(tools));
+        let error = engine.promote_slack_candidate().await.unwrap_err();
+        assert!(error.to_string().contains("catalog"), "{error}");
+        assert!(Arc::ptr_eq(
+            &old,
+            &engine.server_manager.get_upstream("slack").unwrap()
+        ));
+        assert!(!old.client.is_transport_closed());
+        engine
+            .tool_router
+            .call_tool("slack__echo", None)
+            .await
+            .unwrap();
+        drop(old);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_promotion_preserves_prepared_approvals() {
+        let engine = promotion_fixture().await;
+        let args = serde_json::json!({"action":" prepare "})
+            .as_object()
+            .unwrap()
+            .clone();
+        engine
+            .tool_router
+            .call_tool("slack__echo", Some(args))
+            .await
+            .unwrap();
+        let error = engine.promote_slack_candidate().await.unwrap_err();
+        assert!(error.to_string().contains("approval"), "{error}");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(301)).await;
+        tokio::time::resume();
+        engine.promote_slack_candidate().await.unwrap();
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_promotion_refuses_unknown_outcome() {
+        let engine = promotion_fixture().await;
+        let result = engine
+            .tool_router
+            .call_tool("slack__unknown_write", None)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content.unwrap()["error"]["code"],
+            "outcome_unknown"
+        );
+        let error = engine.promote_slack_candidate().await.unwrap_err();
+        assert!(error.to_string().contains("unresolved"), "{error}");
+        engine
+            .tool_router
+            .call_tool("slack__echo", None)
+            .await
+            .unwrap();
+        engine.shutdown().await;
     }
 
     /// Each healthy server's health task first waits a random 0-10 s so

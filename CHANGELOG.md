@@ -11,6 +11,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - Server details and `plug servers` show the negotiated MCP revision and explain legacy selection, including discovery timeouts and rejection codes.
 
+- Search up to four related tool queries together with `plug__search_tools`. Use `server_id` to narrow the results. Bridge clients receive bounded description previews and can request full schemas.
+
 - Existing OAuth grants with tool access can call modern servers without granting permission to answer follow-up questions.
 
 - Legacy and modern clients can share ordinary tool calls on a modern upstream. Plug disables interactive input for legacy calls and never replays a call if the server asks for input anyway.

@@ -4447,3 +4447,99 @@ async fn picked_server_http_preserves_one_connection_and_isolates_the_session() 
     drop(peer);
     engine.shutdown().await;
 }
+
+/// Exercise both gates against the signed Slack fork without inheriting
+/// Keychain account names, credentials, caches or a real workspace.
+#[tokio::test]
+#[ignore = "requires PLUG_DEMO_SLACK_BINARY pointing to a trusted Slack fork"]
+async fn slack_demo_rolls_back_both_gates() {
+    let home = tempfile::tempdir().unwrap();
+    let binary = std::fs::canonicalize(std::env::var("PLUG_DEMO_SLACK_BINARY").unwrap()).unwrap();
+    let mut config = Config {
+        modern_upstream_enabled: true,
+        ..Config::default()
+    };
+    config.http.modern_downstream_enabled = true;
+    config.servers.insert(
+        "slack".into(),
+        ServerConfig {
+            command: Some("/usr/bin/env".into()),
+            args: vec![
+                "-i".into(),
+                format!("HOME={}", home.path().display()),
+                "SLACK_MCP_XOXC_TOKEN=demo".into(),
+                "SLACK_MCP_XOXD_TOKEN=demo".into(),
+                "SLACK_MCP_LOG_LEVEL=error".into(),
+                binary.display().to_string(),
+                "--transport".into(),
+                "stdio".into(),
+            ],
+            protocol_mode: UpstreamProtocolMode::Auto,
+            transport: TransportType::Stdio,
+            ..Default::default()
+        },
+    );
+    let engine = Engine::new(config.clone());
+    engine.start().await;
+    for (i, modern) in [true, false, true].into_iter().enumerate() {
+        if i > 0 {
+            config.modern_upstream_enabled = modern;
+            config.http.modern_downstream_enabled = modern;
+            engine.reload_config(config.clone()).await;
+        }
+        let status = engine
+            .server_statuses()
+            .into_iter()
+            .find(|s| s.server_id == "slack")
+            .unwrap();
+        let expected = if modern { "2026-07-28" } else { "2025-11-25" };
+        assert_eq!(status.selected_protocol_version.as_deref(), Some(expected));
+        assert_eq!(engine.tool_router().modern_downstream_enabled(), modern);
+        let catalog = engine.tool_router().list_tools_for_client_session(
+            plug_core::types::ClientType::Unknown,
+            None,
+            None,
+        );
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|t| t.name.starts_with("Slack__"))
+                .count(),
+            73
+        );
+        let name = catalog
+            .iter()
+            .find(|t| t.name.ends_with("auth_status"))
+            .unwrap()
+            .name
+            .to_string();
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let e = engine.clone();
+            let tool = name.clone();
+            calls.spawn(async move {
+                let start = std::time::Instant::now();
+                let result = e.tool_router().call_tool(&tool, None).await.unwrap();
+                assert_ne!(result.is_error, Some(true));
+                assert_eq!(
+                    result.structured_content.unwrap()["data"]["capability_availability"]
+                        .as_object()
+                        .unwrap()
+                        .len(),
+                    73
+                );
+                start.elapsed().as_micros()
+            });
+        }
+        let mut timings = Vec::new();
+        while let Some(result) = calls.join_next().await {
+            timings.push(result.unwrap())
+        }
+        timings.sort_unstable();
+        eprintln!(
+            "revision={expected} n=32 p50={}us p95={}us",
+            timings[15], timings[30]
+        );
+    }
+    engine.shutdown().await;
+}
