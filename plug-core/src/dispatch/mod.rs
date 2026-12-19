@@ -14,9 +14,9 @@ use std::sync::Arc;
 use rmcp::ErrorData as McpError;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, CompleteRequestParams, DiscoverResult, ErrorCode,
-    GetPromptRequestParams, InitializeResult, PaginatedRequestParams, ReadResourceRequestParams,
-    RequestId, RequestParamsMeta, ServerCapabilities, SetLevelRequestParams,
-    SubscribeRequestParams, UnsubscribeRequestParams,
+    GetPromptRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, RequestId, RequestParamsMeta, ServerCapabilities,
+    SetLevelRequestParams, SubscribeRequestParams, UnsubscribeRequestParams,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -140,6 +140,25 @@ pub async fn handle(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, McpError> {
+    match handle_typed(router, ctx, method, params).await? {
+        Reply::Tools(page) => to_value(page),
+        Reply::Json(value) => Ok(value),
+    }
+}
+
+/// IPC can serialize the catalog straight from RMCP's page. HTTP still needs
+/// a JSON value to build its downstream envelope.
+pub enum Reply {
+    Tools(ListToolsResult),
+    Json(Value),
+}
+
+pub async fn handle_typed(
+    router: &Arc<ToolRouter>,
+    ctx: &dyn DownstreamContext,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Reply, McpError> {
     let call = ctx.downstream_call_context();
     let era = call.protocol_era;
     let _modern_request_lease = match era {
@@ -158,12 +177,30 @@ pub async fn handle(
         ProtocolEra::Legacy => method.strip_prefix(LEGACY_METHOD_PREFIX).unwrap_or(method),
         ProtocolEra::Modern => method,
     };
+    if method == "tools/list" {
+        call.authorize(MethodFamily::ToolsList)?;
+        let session_key = ctx
+            .session_bound()
+            .then(|| call.transport.lazy_session_key(&call.client_id));
+        let mut page = router.list_tools_page_for_client_session(
+            call.client_type,
+            session_key.as_deref(),
+            call.client_key.as_deref(),
+            optional_params::<PaginatedRequestParams>(params, method)?,
+        )?;
+        if era == ProtocolEra::Legacy {
+            page.result_type = None;
+            page.ttl_ms = None;
+            page.cache_scope = None;
+        }
+        return Ok(Reply::Tools(page));
+    }
     let mut result = route(router, ctx, call, method, params).await?;
     match era {
         ProtocolEra::Legacy => crate::protocol::rewrite_legacy_result(&mut result, false),
         ProtocolEra::Modern => crate::protocol::rewrite_modern_result(&mut result),
     }
-    Ok(result)
+    Ok(Reply::Json(result))
 }
 
 async fn route(
@@ -200,18 +237,6 @@ async fn route(
         "ping" => {
             legacy_only(era, method)?;
             Ok(serde_json::json!({}))
-        }
-        "tools/list" => {
-            call.authorize(MethodFamily::ToolsList)?;
-            let lazy_session_key = ctx
-                .session_bound()
-                .then(|| call.transport.lazy_session_key(&call.client_id));
-            to_value(router.list_tools_page_for_client_session(
-                call.client_type,
-                lazy_session_key.as_deref(),
-                client_key,
-                optional_params::<PaginatedRequestParams>(params, method)?,
-            )?)
         }
         "tools/call" => tools_call(router, ctx, call, params).await,
         "resources/list" => {

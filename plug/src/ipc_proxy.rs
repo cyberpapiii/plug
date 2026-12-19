@@ -811,14 +811,21 @@ impl IpcProxyHandler {
         params: Option<P>,
         context: &RequestContext<RoleServer>,
     ) -> Result<R, McpError> {
+        decode_mcp(self.forward_request(method, params, context).await?, method)
+    }
+
+    async fn forward_request<P: serde::Serialize>(
+        &self,
+        method: &str,
+        params: Option<P>,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<IpcResponse, McpError> {
         let params = params
             .map(serde_json::to_value)
             .transpose()
             .map_err(internal_error)?;
-        let response = self
-            .mcp_round_trip(RetryPolicy::SafeToRetry, method, params, context)
-            .await?;
-        decode_mcp(response, method)
+        self.mcp_round_trip(RetryPolicy::SafeToRetry, method, params, context)
+            .await
     }
 
     async fn refresh_modern_gate(&self) -> Result<bool, McpError> {
@@ -1376,7 +1383,15 @@ impl ServerHandler for IpcProxyHandler {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
-        async move { self.forward("tools/list", request, &context).await }
+        async move {
+            match self
+                .forward_request("tools/list", request, &context)
+                .await?
+            {
+                IpcResponse::ToolPage { payload, .. } => Ok(payload),
+                response => decode_mcp(response, "tools/list"),
+            }
+        }
     }
 
     fn call_tool(

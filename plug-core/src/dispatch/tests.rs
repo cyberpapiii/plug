@@ -125,6 +125,19 @@ async fn results_speak_the_callers_era() {
         assert!(legacy.get(key).is_none(), "legacy result carries {key}");
     }
 
+    let page = handle(
+        &router,
+        &caller(crate::protocol::MODERN_PROTOCOL_VERSION),
+        "tools/list",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["resultType"], "complete");
+    assert_eq!(page["ttlMs"], 0);
+    assert_eq!(page["cacheScope"], "private");
+    assert_eq!(page["tools"], legacy["tools"]);
+
     let modern = handle(
         &router,
         &caller(crate::protocol::MODERN_PROTOCOL_VERSION),
