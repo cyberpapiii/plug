@@ -383,14 +383,22 @@ impl HttpConfig {
             return false;
         };
         let path = |url: &url::Url| url.path().trim_end_matches('/').to_string();
+        let matches_path = |base: &str| {
+            let candidate = path(&url);
+            candidate == base
+                || candidate
+                    .strip_prefix(&format!("{base}/"))
+                    .and_then(server_from_segment)
+                    .is_some()
+        };
         let is_given = url::Url::parse(&self.mcp_url()).is_ok_and(|given| {
             given.scheme() == url.scheme()
                 && given.host_str() == url.host_str()
                 && given.port_or_known_default() == url.port_or_known_default()
-                && path(&given) == path(&url)
+                && matches_path(&path(&given))
         });
         let is_listener = url.port_or_known_default() == Some(self.port)
-            && path(&url) == "/mcp"
+            && matches_path("/mcp")
             && url
                 .host_str()
                 .is_some_and(|host| is_loopback_host(host) || host == self.bind_address);
@@ -638,7 +646,7 @@ pub enum UpstreamProtocolMode {
     /// Use only the legacy `initialize` lifecycle.
     #[default]
     Legacy,
-    /// Probe `server/discover` and fall back only on JSON-RPC method-not-found.
+    /// Probe `server/discover` and let the SDK negotiate legacy fallback.
     Auto,
     /// Require the modern `server/discover` lifecycle.
     Modern,
@@ -676,6 +684,29 @@ pub struct ToolGroupRule {
     /// If empty, no stripping is performed.
     #[serde(default)]
     pub strip: Vec<String>,
+}
+
+/// One canonical path component for both OAuth audiences and MCP routes.
+pub fn server_segment(name: &str) -> Option<String> {
+    if name.trim().is_empty()
+        || name.chars().any(char::is_control)
+        || sanitize_server_name_for_path(name).is_err()
+    {
+        return None;
+    }
+    let mut url = url::Url::parse("https://localhost/").ok()?;
+    url.path_segments_mut().ok()?.push(name);
+    Some(url.path()[1..].to_string())
+}
+
+pub fn server_from_segment(segment: &str) -> Option<String> {
+    let name = url::form_urlencoded::parse(
+        format!("server={}", segment.replace('+', "%2B").replace('&', "%26")).as_bytes(),
+    )
+    .next()?
+    .1
+    .into_owned();
+    (server_segment(&name)? == segment).then_some(name)
 }
 
 /// Sanitize server name for use in filesystem paths (e.g. token storage).

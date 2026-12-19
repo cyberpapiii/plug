@@ -57,6 +57,7 @@ fn client(target: ClientTarget, linked: Option<LinkTransport>, live_sessions: us
         target: target.slug().to_string(),
         linked: linked.is_some(),
         linked_transport: linked,
+        linked_servers: Vec::new(),
         linked_endpoint: (linked == Some(LinkTransport::Http))
             .then(|| "https://plug.example.com/mcp".to_string()),
         detected: true,

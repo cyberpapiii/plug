@@ -149,6 +149,9 @@ enum Commands {
     Link {
         /// Client targets to link, such as `cursor` or `claude-code`
         targets: Vec<String>,
+        /// Link this server on its own. Repeat to select several
+        #[arg(long = "server", value_name = "NAME")]
+        servers: Vec<String>,
         /// Link every detected client
         #[arg(long)]
         all: bool,
@@ -183,6 +186,9 @@ enum Commands {
         /// The target `plug link` installed this command for
         #[arg(long, value_name = "TARGET")]
         client: Option<String>,
+        /// Present a single configured server with its original tool names
+        #[arg(long)]
+        server: Option<String>,
     },
     #[command(display_order = 14, hide = true)]
     /// Internal: run plug as the shared foreground or background service
@@ -555,8 +561,8 @@ async fn run() -> anyhow::Result<()> {
     match cli.command {
         None => commands::overview::cmd_overview(cli.config.as_ref(), &cli.output).await?,
         Some(Commands::Start) => runtime::cmd_start(cli.config.as_ref(), &cli.output).await?,
-        Some(Commands::Connect { client }) => {
-            ipc_proxy::cmd_connect(cli.config.as_ref(), client).await?
+        Some(Commands::Connect { client, server }) => {
+            ipc_proxy::cmd_connect(cli.config.as_ref(), client, server).await?
         }
         Some(Commands::Serve { daemon }) => {
             // Stderr is the only place this error would otherwise land, and
@@ -680,11 +686,13 @@ async fn run() -> anyhow::Result<()> {
             ..
         }) => commands::tools::cmd_tool_command(cli.config.as_ref(), command, &cli.output).await?,
         Some(Commands::Link {
+            servers,
             targets,
             all,
             yes,
             transport,
-        }) => commands::clients::cmd_link(
+        }) => commands::clients::cmd_link_servers(
+            &servers,
             cli.config.as_ref(),
             targets,
             all,

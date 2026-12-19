@@ -11,6 +11,34 @@ open it. `plug config` opens it in your editor, `plug config check` says
 whether it is valid, and Settings, Files, Reload in the app applies a change
 without a restart.
 
+## Opt into MCP 2026-07-28
+
+Both directions default to legacy. Merge the relevant keys into existing
+tables, keeping the global key above the first table. Replace `example`
+with an existing server name.
+
+```toml
+modern_upstream_enabled = true
+
+[http]
+modern_downstream_enabled = true
+
+[servers.example]
+protocol = "auto"
+```
+
+Start with only `http.modern_downstream_enabled` to let compatible clients
+request modern discovery over HTTP and stdio. Legacy clients keep their
+existing handshake. No upstream change is needed for ordinary tools.
+
+For a verified modern client, the global upstream switch allows individual
+servers to negotiate. `auto` tries discovery and can fall back to legacy
+initialization. `modern` requires discovery. Omitted or `legacy` keeps the
+old handshake even when the global switch is on. Check the negotiated version
+in server status after reconnecting. A legacy caller cannot invoke tools
+on a modern upstream, so leave shared upstreams on legacy until every caller
+is ready. Apply upstream protocol changes when affected calls are idle.
+
 ## Servers
 
 A server is a command on this Mac or a remote service with an address.

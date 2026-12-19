@@ -249,6 +249,14 @@ pub(crate) async fn issue_test_oauth_grant(
     manager: &crate::downstream_oauth::DownstreamOauthManager,
     scope: &str,
 ) -> (String, crate::downstream_oauth::TokenResponsePayload) {
+    issue_grant_for(manager, scope, &manager.resource()).await
+}
+
+pub(crate) async fn issue_grant_for(
+    manager: &crate::downstream_oauth::DownstreamOauthManager,
+    scope: &str,
+    resource: &str,
+) -> (String, crate::downstream_oauth::TokenResponsePayload) {
     let redirect_uri = "https://client.example.com/callback";
     let registration = manager
         .register_client(
@@ -276,7 +284,7 @@ pub(crate) async fn issue_test_oauth_grant(
             code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
             code_challenge_method: "S256",
             scope: Some(scope),
-            resource: &manager.resource(),
+            resource,
         })
         .await
         .expect("begin authorization");
@@ -295,7 +303,7 @@ pub(crate) async fn issue_test_oauth_grant(
             &code,
             redirect_uri,
             "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
-            &manager.resource(),
+            resource,
         )
         .await
         .expect("exchange authorization code");

@@ -827,6 +827,27 @@ impl DownstreamOauthManager {
         self.url(paths::MCP)
     }
 
+    fn accepts_resource(&self, resource: &str) -> bool {
+        let base = self.resource();
+        resource == base
+            || resource
+                .strip_prefix(&format!("{base}/"))
+                .and_then(crate::config::server_from_segment)
+                .is_some()
+    }
+
+    pub(crate) async fn refresh_resource(&self, client: &str, token: &str) -> Option<String> {
+        let state = self.state.lock().await;
+        let grant = state.refresh_tokens.get(token).or_else(|| {
+            let spent = state.consumed_refresh_tokens.get(token)?;
+            state
+                .refresh_tokens
+                .values()
+                .find(|live| live.family_id == spent.family_id)
+        })?;
+        (grant.client_id == client).then(|| grant.resource.clone())
+    }
+
     /// The scopes a client may be granted.
     pub fn scopes(&self) -> &[String] {
         &self.config.oauth_scopes
@@ -926,13 +947,25 @@ impl DownstreamOauthManager {
             .values()
             .map(|client| {
                 let id = client.client_id.as_str();
-                let holds_a_token = guard
+                let resources: std::collections::BTreeSet<_> = guard
                     .grants()
-                    .any(|grant| grant.client_id == id && self.grant_is_live(&guard, &grant, now));
-                RegisteredClientSummary {
-                    signed_in: holds_a_token,
-                    ..RegisteredClientSummary::from(client)
+                    .filter(|grant| grant.client_id == id && self.grant_is_live(&guard, grant, now))
+                    .map(|grant| grant.resource)
+                    .collect();
+                let mut summary = RegisteredClientSummary::from(client);
+                summary.signed_in = !resources.is_empty();
+                let servers: Vec<_> = resources
+                    .iter()
+                    .filter_map(|url| {
+                        url.rsplit_once("/mcp/")
+                            .and_then(|(_, name)| crate::config::server_from_segment(name))
+                    })
+                    .collect();
+                if !servers.is_empty() && servers.len() == resources.len() {
+                    summary.client_name =
+                        format!("{} · {}", summary.client_name, servers.join(", "));
                 }
+                summary
             })
             .collect::<Vec<_>>();
         drop(guard);
@@ -947,15 +980,27 @@ impl DownstreamOauthManager {
     /// Whether `client_id` still holds a live access or refresh grant for
     /// this resource that carries `scope`.
     pub async fn holds_live_grant(&self, client_id: &str, scope: &str) -> bool {
+        self.holds_grant_for(client_id, scope, None).await
+    }
+
+    pub(crate) async fn holds_grant_for(
+        &self,
+        client_id: &str,
+        scope: &str,
+        server: Option<&str>,
+    ) -> bool {
         if self.durability_degraded() {
             return false;
         }
         let guard = self.state.lock().await;
         let now = epoch_secs();
         let resource = self.resource();
+        let named = server
+            .and_then(crate::config::server_segment)
+            .map(|s| format!("{resource}/{s}"));
         guard.grants().any(|grant| {
             grant.client_id == client_id
-                && grant.resource == resource
+                && (grant.resource == resource || named.as_deref() == Some(grant.resource))
                 && grant.scopes.iter().any(|s| s == scope)
                 && self.grant_is_live(&guard, &grant, now)
         })
@@ -1028,7 +1073,7 @@ impl DownstreamOauthManager {
         if !client.allows_redirect(request.redirect_uri) {
             return Err(DownstreamOauthError::InvalidRedirectUri);
         }
-        if request.resource != self.resource() {
+        if !self.accepts_resource(request.resource) {
             return Err(DownstreamOauthError::InvalidResource);
         }
         let scopes = self.validate_scopes(request.scope)?;
@@ -1099,7 +1144,7 @@ impl DownstreamOauthManager {
     ) -> Result<TokenResponsePayload, DownstreamOauthError> {
         self.ensure_durable()?;
         self.validate_public_client(client_id).await?;
-        if resource != self.resource() {
+        if !self.accepts_resource(resource) {
             return Err(DownstreamOauthError::InvalidResource);
         }
         let mut guard = self.state.lock().await;
@@ -1142,7 +1187,7 @@ impl DownstreamOauthManager {
     ) -> Result<TokenResponsePayload, DownstreamOauthError> {
         self.ensure_durable()?;
         self.validate_public_client(client_id).await?;
-        if resource != self.resource() {
+        if !self.accepts_resource(resource) {
             return Err(DownstreamOauthError::InvalidResource);
         }
         let mut guard = self.state.lock().await;

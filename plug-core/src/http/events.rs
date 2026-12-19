@@ -45,6 +45,14 @@ pub(super) fn ingest_router(sources: &[Arc<dyn EventSource>]) -> Router {
     router
 }
 
+fn audience_server(state: &HttpState, claims: &AccessTokenClaims) -> Option<String> {
+    let base = state.downstream_oauth()?.resource();
+    claims
+        .resource
+        .strip_prefix(&format!("{base}/"))
+        .and_then(crate::config::server_from_segment)
+}
+
 /// The asking client and the event sources it can see, when there are any.
 pub(super) fn event_sources_for<'a>(
     state: &'a HttpState,
@@ -56,10 +64,20 @@ pub(super) fn event_sources_for<'a>(
     if !claims.principal_lifecycle.is_active() {
         return None;
     }
+    let server = audience_server(state, claims);
     let sources: Vec<_> = state
         .event_sources
         .iter()
-        .filter(|source| source.discoverable_to(&claims.client_id))
+        .filter(|source| {
+            source.discoverable_to(&claims.client_id)
+                && server.as_deref().is_none_or(|server| {
+                    source.catalog(&claims.client_id).iter().any(|item| {
+                        item["name"]
+                            .as_str()
+                            .is_some_and(|name| source.belongs_to(name, server))
+                    })
+                })
+        })
         .collect();
     (!sources.is_empty()).then_some((claims, sources))
 }
@@ -85,6 +103,9 @@ pub(super) async fn event_request(
         tracing::debug!(method, "MCP Events subscription request");
     }
     let sources = event_sources_for(state, auth_status);
+    let server = sources
+        .as_ref()
+        .and_then(|(claims, _)| audience_server(state, claims));
     let has_scope = sources
         .as_ref()
         .is_some_and(|(claims, _)| claims.scopes.iter().any(|s| s == EVENT_SCOPE));
@@ -102,7 +123,16 @@ pub(super) async fn event_request(
             "MCP Events subscription refused"
         );
         return Err(HttpError::InsufficientScopeWithMetadata {
-            metadata_url: manager.url(paths::PROTECTED_RESOURCE_METADATA),
+            metadata_url: server
+                .as_deref()
+                .and_then(crate::config::server_segment)
+                .map(|part| {
+                    format!(
+                        "{}/{part}",
+                        manager.url(paths::PROTECTED_RESOURCE_METADATA_FOR_MCP)
+                    )
+                })
+                .unwrap_or_else(|| manager.url(paths::PROTECTED_RESOURCE_METADATA)),
             scope: EVENT_SCOPE.to_string(),
         });
     }
@@ -121,15 +151,28 @@ pub(super) async fn event_request(
                 } else {
                     let events: Vec<_> = sources
                         .iter()
-                        .flat_map(|source| source.catalog(&claims.client_id))
+                        .flat_map(|source| {
+                            source
+                                .catalog(&claims.client_id)
+                                .into_iter()
+                                .filter(|item| {
+                                    server.as_deref().is_none_or(|s| {
+                                        item["name"]
+                                            .as_str()
+                                            .is_some_and(|name| source.belongs_to(name, s))
+                                    })
+                                })
+                        })
                         .collect();
                     Ok(json!({ "events": events }))
                 }
             }
-            method => match params["name"]
-                .as_str()
-                .and_then(|name| sources.iter().find(|source| source.owns(name)))
-            {
+            method => match params["name"].as_str().and_then(|name| {
+                sources.iter().find(|source| {
+                    source.owns(name)
+                        && server.as_deref().is_none_or(|s| source.belongs_to(name, s))
+                })
+            }) {
                 None => Err(crate::events::invalid("unsupported event")),
                 Some(source) if method == "events/subscribe" => {
                     source.subscribe(&claims.client_id, &params).await

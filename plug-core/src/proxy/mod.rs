@@ -66,6 +66,8 @@ pub(crate) struct RouterSnapshot {
     pub routes_lower: HashMap<String, (String, String)>,
     /// Exact tool name → index into `tools_all`.
     pub tools_by_name: HashMap<String, usize>,
+    /// Offsets in catalog order, so a named view only visits its own tools.
+    pub(crate) tools_by_server: HashMap<String, Vec<usize>>,
     /// ASCII-lowercased tool name → index into `tools_all`.
     pub tools_by_name_lower: HashMap<String, usize>,
     /// Routed resources for downstream list responses.
@@ -103,6 +105,7 @@ impl Default for RouterSnapshot {
             routes: HashMap::new(),
             routes_lower: HashMap::new(),
             tools_by_name: HashMap::new(),
+            tools_by_server: HashMap::new(),
             tools_by_name_lower: HashMap::new(),
             resources_all: Arc::default(),
             resource_templates_all: Arc::default(),
@@ -159,6 +162,15 @@ impl RouterSnapshot {
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
+        self.tools_by_server.clear();
+        for (i, tool) in self.tools_all.iter().enumerate() {
+            if let Some((server, _)) = self.routes.get(tool.name.as_ref()) {
+                self.tools_by_server
+                    .entry(server.clone())
+                    .or_default()
+                    .push(i);
+            }
+        }
         self.tools_by_name = self
             .tools_all
             .iter()
@@ -583,6 +595,7 @@ pub struct DownstreamCallContext {
     /// Legacy POST progress is scoped independently from the session's
     /// cancellation, list notifications and reverse-request routing.
     pub(crate) progress_exchange: Option<u64>,
+    pub(crate) selected_server: Option<Arc<str>>,
 }
 
 impl DownstreamCallContext {
@@ -613,6 +626,7 @@ impl DownstreamCallContext {
             cancellation: tokio_util::sync::CancellationToken::new(),
             exchange: None,
             progress_exchange: None,
+            selected_server: None,
         }
     }
 
@@ -1347,7 +1361,16 @@ impl ToolRouter {
 
     /// The name Plug lists `tool` on `server` under, when it lists it.
     pub fn listed_name(&self, server: &str, tool: &str) -> Option<String> {
-        self.watched_tool(server, tool).map(|(name, _)| name)
+        let snapshot = self.cache.load();
+        snapshot
+            .tools_by_server
+            .get(server)?
+            .iter()
+            .find_map(|&index| {
+                let name = snapshot.tools_all[index].name.as_ref();
+                let (_, original) = snapshot.routes.get(name)?;
+                (original == tool).then(|| name.to_owned())
+            })
     }
 
     /// Whether the client behind `client_key` may read a result produced
@@ -3557,7 +3580,12 @@ impl ToolRouter {
             // Every way to call a tool ends here, the invoke wrapper included,
             // so this is where a per-client block cannot be stepped around.
             self.ensure_client_may_use_tool(downstream.as_ref(), tool_name)?;
-            if let Some(plug_tool) = PlugTool::named(tool_name) {
+            let selected = downstream
+                .as_ref()
+                .and_then(|ctx| ctx.selected_server.as_deref());
+            if selected.is_none()
+                && let Some(plug_tool) = PlugTool::named(tool_name)
+            {
                 if !self.meta_tool_visible_for_call(plug_tool, downstream.as_ref()) {
                     return Err(McpError::from(ProtocolError::ToolNotFound {
                         tool_name: tool_name.to_string(),
@@ -3587,12 +3615,16 @@ impl ToolRouter {
                 })
             })?;
 
+            // The route may have changed between discovery and dispatch.
+            if selected.is_some_and(|server| server != server_id.as_str()) {
+                return Err(McpError::invalid_params("unknown server tool", None));
+            }
             let server_id = server_id.clone();
             let original_name = original_name.to_string();
             let safe_to_repeat = cache.may_resend(tool_name);
             drop(cache);
 
-            if matches!(kind, CallKind::Direct) {
+            if selected.is_none() && matches!(kind, CallKind::Direct) {
                 self.ensure_lazy_tool_loaded_for_direct_call(downstream.as_ref(), tool_name)?;
             }
 

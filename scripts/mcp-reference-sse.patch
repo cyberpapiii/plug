@@ -1,0 +1,19 @@
+--- everything-server.ts
++++ everything-server.ts
+@@ -2176 +2176 @@
+-          'Content-Type': 'application/json',
++          'Content-Type': 'text/event-stream',
+@@ -2181 +2181 @@
+-          JSON.stringify({
++          'data: ' + JSON.stringify({
+@@ -2184,2 +2184,2 @@
+-            params: { progressToken: 'token-abc', total: 100, value: 50 }
+-          }) + '\n'
++            params: { progressToken: meta?.progressToken ?? 'token-abc', total: 100, progress: 50 }
++          }) + '\n\n'
+@@ -2189 +2189 @@
+-          JSON.stringify({
++          'data: ' + JSON.stringify({
+@@ -2193 +2193 @@
+-          })
++          }) + '\n\n'

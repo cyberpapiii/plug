@@ -342,7 +342,16 @@ pub(crate) fn client_views(
                 .collect();
             let live_transports: std::collections::BTreeSet<_> =
                 sessions.iter().map(|session| session.transport).collect();
-            let link = linked(target, &config.http);
+            let content = target
+                .config_path(Scope::User)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .unwrap_or_default();
+            let link = target.layout().read_plug(&content, &config.http);
+            let linked_servers = if link.is_some() {
+                target.layout().selected_servers(&content, &config.http)
+            } else {
+                Vec::new()
+            };
             let lazy_policy = plug_core::clients::lazy_tool_policy(
                 config.meta_tool_mode,
                 &config.lazy_tools,
@@ -353,6 +362,7 @@ pub(crate) fn client_views(
                 target: target.slug().to_string(),
                 linked: link.is_some(),
                 linked_transport: link.as_ref().map(link_transport),
+                linked_servers,
                 linked_endpoint: link.and_then(|entry| entry.url),
                 detected: target.is_installed(),
                 live: !sessions.is_empty(),
@@ -491,9 +501,35 @@ pub(crate) fn cmd_link(
     transport: Option<LinkTransport>,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
+    cmd_link_servers(&[], config_path, targets, all, yes, transport, output)
+}
+
+pub(crate) fn cmd_link_servers(
+    servers: &[String],
+    config_path: Option<&PathBuf>,
+    targets: Vec<String>,
+    all: bool,
+    yes: bool,
+    transport: Option<LinkTransport>,
+    output: &OutputFormat,
+) -> anyhow::Result<()> {
     use dialoguer::{Confirm, MultiSelect};
 
     let config = plug_core::config::load_config(config_path)?;
+    if !servers.is_empty() {
+        anyhow::ensure!(
+            all || !targets.is_empty(),
+            "specify a client when selecting servers"
+        );
+        let mut unique = std::collections::HashSet::new();
+        for server in servers {
+            anyhow::ensure!(unique.insert(server), "duplicate server {server}");
+            anyhow::ensure!(
+                config.servers.contains_key(server),
+                "unknown server {server}"
+            );
+        }
+    }
     let plug = &config.http;
     // The address an HTTP link points at.
     let http_url = plug.mcp_url();
@@ -522,7 +558,7 @@ pub(crate) fn cmd_link(
         };
         let transport = transport_for("How should selected clients connect to plug?")?;
         for target in targets {
-            changes.push(write_link(target, transport, plug)?);
+            changes.push(write_link(target, transport, plug, servers)?);
         }
         return print_link_changes(output, "linked", &changes, &config);
     }
@@ -589,7 +625,7 @@ pub(crate) fn cmd_link(
         let selected = selections.contains(&index);
         if selected && !was_linked {
             let transport = transport_for(&format!("How should {target} connect to plug?"))?;
-            changes.push(write_link(*target, transport, plug)?);
+            changes.push(write_link(*target, transport, plug, servers)?);
         } else if !selected && *was_linked {
             remove_link(*target, plug)?;
         }
@@ -686,6 +722,7 @@ fn write_link(
     target: ClientTarget,
     transport: LinkTransport,
     plug: &HttpConfig,
+    servers: &[String],
 ) -> anyhow::Result<LinkChange> {
     let command = match transport {
         LinkTransport::Stdio => crate::install::canonical_client_command()?
@@ -698,7 +735,26 @@ fn write_link(
         .config_path(Scope::User)
         .ok_or_else(|| anyhow::anyhow!("cannot find your home folder"))?;
     edit_file(&path, |existing| {
-        target.layout().link(existing, &entry, plug)
+        if servers.is_empty() {
+            return target.layout().link(existing, &entry, plug);
+        }
+        use plug_core::clients::PlugLink;
+        let mut entries = Vec::new();
+        for server in servers {
+            let segment = plug_core::config::server_segment(server)
+                .ok_or_else(|| anyhow::anyhow!("invalid server name"))?;
+            let url = format!("{}/{segment}", plug.mcp_url().trim_end_matches('/'));
+            let args = ["connect", "--client", target.slug(), "--server", server];
+            let link = match transport {
+                LinkTransport::Stdio => PlugLink::Stdio {
+                    command: &command,
+                    args: &args,
+                },
+                LinkTransport::Http => PlugLink::Http { url: &url },
+            };
+            entries.push((server.clone(), target.layout().entry(&link)));
+        }
+        target.layout().link_servers(existing, &entries, plug)
     })?;
     Ok(LinkChange {
         target: target.slug(),

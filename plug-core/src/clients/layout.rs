@@ -154,7 +154,11 @@ impl Layout {
 
     /// A settings file holding only Plug's entry.
     pub fn snippet(&self, entry: &Value) -> String {
-        let mut document = json!({ "plug": entry });
+        self.named_snippet("plug", entry)
+    }
+
+    fn named_snippet(&self, name: &str, entry: &Value) -> String {
+        let mut document = json!({ (name): entry });
         for key in self.servers_at.iter().rev() {
             document = Value::Object(Map::from_iter([(key.to_string(), document)]));
         }
@@ -168,7 +172,75 @@ impl Layout {
     /// `existing` with Plug's entry put in, replacing every entry it had
     /// that [`is_plug_itself`].
     pub fn link(&self, existing: &str, entry: &Value, plug: &HttpConfig) -> anyhow::Result<String> {
-        let is_plug = self.plug_names(existing, plug);
+        self.write_entry(existing, "plug", entry, &self.plug_names(existing, plug))
+    }
+
+    pub fn selected_servers(&self, content: &str, plug: &HttpConfig) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .plug_entries(content, plug)
+            .into_iter()
+            .filter_map(|(_, entry)| {
+                let entry = entry?;
+                if let Some(url) = entry.url {
+                    return crate::config::server_from_segment(url.rsplit_once("/mcp/")?.1);
+                }
+                let args = entry.args?;
+                args.windows(2)
+                    .find(|w| w[0] == "--server")
+                    .map(|w| w[1].clone())
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Replace this client's Plug entries in memory. Refuse to save a
+    /// layout that cannot round-trip the selection or a third-party entry.
+    pub fn link_servers(
+        &self,
+        existing: &str,
+        entries: &[(String, Value)],
+        plug: &HttpConfig,
+    ) -> anyhow::Result<String> {
+        let mut text = self.unlink(existing, plug)?;
+        let original = if text.trim().is_empty() {
+            Map::new()
+        } else {
+            self.servers(&text)
+                .map_err(anyhow::Error::msg)?
+                .unwrap_or_default()
+        };
+        let mut occupied: std::collections::HashSet<_> = original.keys().cloned().collect();
+        let mut expected = Vec::new();
+        for (server, entry) in entries {
+            let mut name = server.clone();
+            while is_plug(&name) || occupied.contains(&name) {
+                name = format!("plug-{name}");
+            }
+            occupied.insert(name.clone());
+            text = self.write_entry(&text, &name, entry, &|_| false)?;
+            expected.push(server.clone());
+        }
+        expected.sort();
+        let actual = self
+            .servers(&text)
+            .map_err(anyhow::Error::msg)?
+            .unwrap_or_default();
+        anyhow::ensure!(
+            original.iter().all(|(k, v)| actual.get(k) == Some(v))
+                && self.selected_servers(&text, plug) == expected,
+            "cannot preserve this client's existing settings with the selected servers"
+        );
+        Ok(text)
+    }
+
+    fn write_entry(
+        &self,
+        existing: &str,
+        name: &str,
+        entry: &Value,
+        is_plug: &dyn Fn(&str) -> bool,
+    ) -> anyhow::Result<String> {
         match self.format {
             FileFormat::Json => {
                 let mut document = read_json(existing)?;
@@ -185,7 +257,7 @@ impl Layout {
                 }
                 let servers = servers.as_object_mut().expect("made a table above");
                 servers.retain(|name, _| !is_plug(name));
-                servers.insert("plug".to_string(), entry.clone());
+                servers.insert(name.to_owned(), entry.clone());
                 if let (Some(version), Some(settings)) =
                     (self.schema_version, document.as_object_mut())
                 {
@@ -196,14 +268,14 @@ impl Layout {
                 Ok(pretty_json(&document))
             }
             FileFormat::Toml => {
-                let mut text = self.unlink_toml(existing, &is_plug);
+                let mut text = self.unlink_toml(existing, is_plug);
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
-                text.push_str(&self.snippet(entry));
+                text.push_str(&self.named_snippet(name, entry));
                 Ok(text)
             }
-            FileFormat::Yaml => self.link_yaml(existing, entry, &is_plug),
+            FileFormat::Yaml => self.link_yaml(existing, name, entry, is_plug),
         }
     }
 
@@ -580,6 +652,7 @@ impl Layout {
     fn link_yaml(
         &self,
         existing: &str,
+        name: &str,
         entry: &Value,
         is_plug: &dyn Fn(&str) -> bool,
     ) -> anyhow::Result<String> {
@@ -599,7 +672,7 @@ impl Layout {
             return Err(refused("is not valid YAML"));
         }
         let heading = format!("{key}:");
-        let snippet = self.snippet(entry);
+        let snippet = self.named_snippet(name, entry);
         let entry_lines = snippet.lines().skip(1).map(str::to_string);
         let mut lines = text_lines(&others);
         match lines.iter().position(|line| line.trim_end() == heading) {
@@ -961,6 +1034,56 @@ mod tests {
         HttpConfig {
             public_base_url: Some("https://plug.example.com".to_string()),
             ..HttpConfig::default()
+        }
+    }
+
+    #[test]
+    fn picked_servers_round_trip_without_replacing_an_existing_connector() {
+        let plug = plug_at_url();
+        for target in ClientTarget::all() {
+            let layout = target.layout();
+            let other = layout.named_snippet(
+                "mail",
+                &layout.entry(&PlugLink::Stdio {
+                    command: "native",
+                    args: &["start"],
+                }),
+            );
+            for http in [false, true] {
+                let entries = ["mail", "docs"].map(|name| {
+                    let url = format!("{URL}/{name}");
+                    let args = ["connect", "--client", target.slug(), "--server", name];
+                    let link = if http {
+                        PlugLink::Http { url: &url }
+                    } else {
+                        PlugLink::Stdio {
+                            command: "/bin/plug",
+                            args: &args,
+                        }
+                    };
+                    (name.to_owned(), layout.entry(&link))
+                });
+                let written = layout
+                    .link_servers(&other, &entries, &plug)
+                    .unwrap_or_else(|e| panic!("{target:?} {http}: {e}"));
+                assert_eq!(layout.selected_servers(&written, &plug), ["docs", "mail"]);
+                assert!(written.contains("plug-mail"));
+                let again = layout.link_servers(&written, &entries, &plug).unwrap();
+                let combined = layout
+                    .link(
+                        &again,
+                        &target.plug_entry(LinkTransport::Stdio, "/bin/plug", URL),
+                        &plug,
+                    )
+                    .unwrap();
+                assert_eq!(layout.plug_entry_count(&combined, &plug), 1);
+                assert_eq!(
+                    layout
+                        .servers(&layout.unlink(&combined, &plug).unwrap())
+                        .unwrap(),
+                    layout.servers(&other).unwrap()
+                );
+            }
         }
     }
 

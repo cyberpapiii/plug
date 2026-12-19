@@ -49,6 +49,7 @@ const ROOTS_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) async fn cmd_connect(
     config_path: Option<&PathBuf>,
     link_target: Option<String>,
+    server: Option<String>,
 ) -> anyhow::Result<()> {
     use rmcp::ServiceExt as _;
 
@@ -56,7 +57,13 @@ pub(crate) async fn cmd_connect(
         let client_id = uuid::Uuid::new_v4().to_string();
         let session =
             DaemonProxySession::establish(config_path, client_id, None, link_target).await?;
-        let proxy = IpcProxyHandler::new(session, config_path.cloned());
+        if let Some(name) = &server {
+            anyhow::ensure!(
+                plug_core::config::server_segment(name).is_some(),
+                "invalid server name"
+            );
+        }
+        let proxy = IpcProxyHandler::selected(session, config_path.cloned(), server);
         let transport = stdio_bridge::stdio_transport(proxy.modern_gate_reader());
         let service = proxy
             .serve(transport)
@@ -111,6 +118,7 @@ struct SessionIdentity {
 }
 
 struct SharedConnection {
+    server: Option<String>,
     conn: Mutex<ProxyConnection>,
     /// Handed to each new `DaemonMux` so its reader can reach this struct
     /// without keeping it alive.
@@ -163,6 +171,17 @@ impl SharedConnection {
 
     /// Apply one push from the daemon.
     async fn apply_push(&self, push: IpcResponse) {
+        if self.server.is_some()
+            && !matches!(
+                push,
+                IpcResponse::ModernDownstreamGateChanged { .. }
+                    | IpcResponse::ToolListChangedNotification
+                    | IpcResponse::ProgressNotification { .. }
+                    | IpcResponse::CancelledNotification { .. }
+            )
+        {
+            return;
+        }
         match push {
             IpcResponse::ModernDownstreamGateChanged { enabled } => self.set_modern_gate(enabled),
             // Plug-internal, with no MCP notification to forward.
@@ -738,7 +757,16 @@ fn internal_error(error: impl std::fmt::Display) -> McpError {
 
 impl IpcProxyHandler {
     /// Create a new proxy handler from an established IPC connection.
-    fn new(mut session: DaemonProxySession, config_path: Option<PathBuf>) -> Self {
+    #[cfg(test)]
+    fn new(session: DaemonProxySession, config_path: Option<PathBuf>) -> Self {
+        Self::selected(session, config_path, None)
+    }
+
+    fn selected(
+        mut session: DaemonProxySession,
+        config_path: Option<PathBuf>,
+        server: Option<String>,
+    ) -> Self {
         let pending_daemon_notifications =
             std::sync::Mutex::new(std::mem::take(&mut session.pending_notifications));
         let identity = SessionIdentity {
@@ -748,6 +776,7 @@ impl IpcProxyHandler {
         let shared =
             Arc::new_cyclic(
                 |self_ref: &std::sync::Weak<SharedConnection>| SharedConnection {
+                    server,
                     capabilities: std::sync::RwLock::new(session.capabilities.clone()),
                     client_id: session.client_id.clone(),
                     modern_downstream_enabled: std::sync::atomic::AtomicBool::new(
@@ -791,6 +820,15 @@ impl IpcProxyHandler {
         }
     }
 
+    // An old daemon must reject named entries instead of silently
+    // serving its combined catalog when it ignores an unknown field.
+    fn scoped_method(&self, method: &str) -> String {
+        match &self.shared.server {
+            Some(server) => format!("plug/server/{server}/{method}"),
+            None => method.to_owned(),
+        }
+    }
+
     async fn mcp_round_trip(
         &self,
         retry_policy: RetryPolicy,
@@ -798,7 +836,7 @@ impl IpcProxyHandler {
         params: Option<serde_json::Value>,
         context: &RequestContext<RoleServer>,
     ) -> Result<IpcResponse, McpError> {
-        let method = method.to_string();
+        let method = self.scoped_method(method);
         let request_context = Self::request_context(context);
         self.session_round_trip(retry_policy, |session_id| IpcRequest::McpRequest {
             session_id: session_id.to_string(),
@@ -1284,6 +1322,24 @@ impl ServerHandler for IpcProxyHandler {
                 }
             }
 
+            if self.shared.server.is_some() {
+                let reply = self
+                    .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
+                        IpcRequest::McpRequest {
+                            session_id: session_id.to_owned(),
+                            method: self.scoped_method("initialize"),
+                            params: None,
+                            context: None,
+                        }
+                    })
+                    .await?;
+                let info: InitializeResult = decode_mcp(reply, "initialize")?;
+                let _ = self.shared.peer.set(context.peer.clone());
+                self.shared.flush_pending_daemon_notifications().await;
+                context.peer.set_peer_info(request);
+                return Ok(info);
+            }
+
             // Refresh daemon-derived server capabilities at handshake time so
             // downstream initialize sees the current routed surface, including
             // late-bound capabilities like tasks once tools are available.
@@ -1340,7 +1396,7 @@ impl ServerHandler for IpcProxyHandler {
                 .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
                     IpcRequest::McpRequest {
                         session_id: session_id.to_string(),
-                        method: "server/discover".to_string(),
+                        method: self.scoped_method("server/discover"),
                         params: None,
                         context: Some(request_context.clone()),
                     }
@@ -1926,6 +1982,91 @@ mod tests {
             .await
             .expect("restarted daemon task join")
             .expect("restarted daemon shutdown cleanly");
+    }
+
+    #[tokio::test]
+    async fn picked_server_stdio_shares_daemon_but_only_exposes_its_own_tools() {
+        let temp = plug_core::paths::test::scratch("picked");
+
+        let config_path = temp.join("plug.toml");
+        let mut config = Config::default();
+        config
+            .servers
+            .insert("mock".to_string(), mock_server("echo"));
+        config.servers.insert("other".into(), mock_server("hidden"));
+        std::fs::write(
+            &config_path,
+            toml::to_string(&config).expect("serialize config"),
+        )
+        .expect("write config");
+
+        let (engine, daemon) = spawn_test_daemon(config, config_path.clone()).await;
+
+        let session = DaemonProxySession::establish(
+            Some(&config_path),
+            "client-tasks".to_string(),
+            None,
+            None,
+        )
+        .await
+        .expect("establish daemon proxy session");
+        let proxy =
+            IpcProxyHandler::selected(session, Some(config_path.clone()), Some("mock".to_owned()));
+
+        let (server_transport, client_transport) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let server = proxy
+                .serve(server_transport)
+                .await
+                .expect("start IPC proxy server");
+            let _ = server.waiting().await;
+        });
+
+        let client = TestClient
+            .serve(client_transport)
+            .await
+            .expect("connect downstream client");
+        let server_info = client
+            .peer()
+            .peer_info()
+            .expect("server initialize info available");
+        assert_eq!(server_info.server_info.as_ref().unwrap().name, "mock");
+        let tools = client.peer().list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+        let result = client
+            .peer()
+            .call_tool(
+                CallToolRequestParams::new("echo").with_arguments(
+                    serde_json::json!({"input":"picked-ok"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_string(&result)
+                .unwrap()
+                .contains("picked-ok")
+        );
+        for other in [
+            "Other__hidden",
+            "hidden",
+            "plug__search_tools",
+            "plug__invoke_tool",
+        ] {
+            assert!(
+                client
+                    .peer()
+                    .call_tool(CallToolRequestParams::new(other))
+                    .await
+                    .is_err()
+            );
+        }
+        engine.shutdown().await;
+        daemon.await.unwrap().unwrap();
     }
 
     #[tokio::test]

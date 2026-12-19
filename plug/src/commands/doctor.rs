@@ -157,15 +157,18 @@ fn repair_content(
         (Some(command), Some(args)) => classify_plug_client_command(command, args, canonical),
         _ => PlugLinkDisposition::UnknownCommand,
     };
+    let mut args = target.connect_args().to_vec();
+    if let Some(pair) = plug
+        .args
+        .as_deref()
+        .and_then(|a| a.windows(2).find(|w| w[0] == "--server"))
+    {
+        args.extend(["--server", pair[1].as_str()]);
+    }
     Ok(match disposition {
         PlugLinkDisposition::RecognizedLegacy => (
             disposition,
-            Some(layout.set_plug_command(
-                content,
-                own,
-                &canonical.to_string_lossy(),
-                &target.connect_args(),
-            )?),
+            Some(layout.set_plug_command(content, own, &canonical.to_string_lossy(), &args)?),
             "Repaired a recognized legacy Plug command.",
         ),
         PlugLinkDisposition::Canonical => (

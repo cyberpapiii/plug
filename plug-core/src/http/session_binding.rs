@@ -27,11 +27,12 @@ pub(super) fn broadcast_audience_for(
         issuer,
     );
     let allows = |family| context.policy_decision(family).is_allowed();
+    let combined = state.sessions.matches_server(session_id, None);
     BroadcastAudience {
         tools: allows(MethodFamily::ToolsList),
-        resources: allows(MethodFamily::ResourcesList),
-        prompts: allows(MethodFamily::PromptsList),
-        logging: allows(MethodFamily::LoggingRead),
+        resources: combined && allows(MethodFamily::ResourcesList),
+        prompts: combined && allows(MethodFamily::PromptsList),
+        logging: combined && allows(MethodFamily::LoggingRead),
     }
 }
 

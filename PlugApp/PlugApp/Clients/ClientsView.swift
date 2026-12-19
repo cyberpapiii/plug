@@ -13,6 +13,7 @@ struct ClientsView: View {
     @Environment(\.splitPane) private var pane
     @Environment(\.windowSeen) private var windowSeen
 
+    @State private var editing: LinkableApp?
     private var sessions: [LiveSession] { model.snapshot.liveSessions }
     private var allApps: [LinkableApp] {
         model.actions.connectableApps.filter { $0.detected || $0.linked || $0.live }
@@ -164,8 +165,11 @@ struct ClientsView: View {
                 }
             } detail: {
                 if let selected = entries.first(where: { $0.id == router.selectedClient }) {
+                    let app = allApps.first { selected.id == "app:\($0.target)" }
                     ClientDetail(
                         entry: selected,
+                        linkedApp: app,
+                        changeServers: { editing = app },
                         tools: model.toolCatalog,
                         places: names.ownerPlaces,
                         canMutate: model.canMutate,
@@ -179,6 +183,7 @@ struct ClientsView: View {
                 }
             }
         }
+        .sheet(item: $editing) { app in AddClientView(model: model, editing: app) }
         .pageSubtitle(connectionSummary)
         .toolbar {
             // The window draws a section once per column; the button sits

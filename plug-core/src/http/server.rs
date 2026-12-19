@@ -288,6 +288,9 @@ impl HttpState {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct SelectedServer(pub(super) Option<String>);
+
 pub fn build_router(state: Arc<HttpState>) -> Router {
     state.spawn_notification_fanout();
 
@@ -295,6 +298,10 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
     // Origin check, which an authenticated caller skips.
     let mcp = Router::new()
         .route("/mcp", post(post_mcp).get(get_mcp).delete(delete_mcp))
+        .route(
+            "/mcp/{server}",
+            post(post_mcp).get(get_mcp).delete(delete_mcp),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             validate_origin,
@@ -310,7 +317,9 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
     let mut router =
         discovery_router(Arc::clone(&state)).merge(ingest_router(&state.event_sources));
     if let HttpAuth::Oauth(manager) = &state.auth {
-        router = router.merge(super::oauth::router(manager.clone()));
+        router = router.merge(
+            super::oauth::router(manager.clone()).layer(axum::Extension(state.router.clone())),
+        );
     }
     // axum runs a merged router's layers on its fallback too. A path Plug
     // does not serve is not found, whatever the `/mcp` guards would say.
@@ -334,6 +343,7 @@ fn validate_routing_headers(headers: &HeaderMap) -> Result<(), HttpError> {
 }
 
 pub(super) async fn post_mcp(
+    axum::Extension(SelectedServer(server)): axum::Extension<SelectedServer>,
     State(state): State<Arc<HttpState>>,
     axum::Extension(auth_status): axum::Extension<AuthStatus>,
     headers: HeaderMap,
@@ -452,7 +462,12 @@ pub(super) async fn post_mcp(
     {
         let issuer = state.downstream_oauth().map(|manager| manager.base_url());
         let key = super::identity::http_credential(&auth_status, issuer).client_key();
-        if let Some(schema) = state.router.visible_input_schema(Some(&key), name)
+        let listed = server
+            .as_deref()
+            .and_then(|server| state.router.listed_name(server, name));
+        if let Some(schema) = state
+            .router
+            .visible_input_schema(Some(&key), listed.as_deref().unwrap_or(name))
             && let Err(err) = crate::mcp_http_headers::validate_tool_headers(
                 &headers,
                 &schema,
@@ -468,6 +483,7 @@ pub(super) async fn post_mcp(
         JsonRpcMessage::Request(req) => {
             let method = method.unwrap_or_default();
             handle_request(
+                server,
                 req,
                 method,
                 params,
@@ -747,6 +763,7 @@ fn listen_response(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_request(
+    server: Option<String>,
     req: JsonRpcRequest<ClientRequest>,
     method: String,
     params: Option<serde_json::Value>,
@@ -758,6 +775,13 @@ pub(super) async fn handle_request(
 ) -> Result<Response, HttpError> {
     let request_id = req.id.clone();
     let modern = era == crate::protocol::ProtocolEra::Modern;
+    if let Some(name) = &server {
+        let issuer = state.downstream_oauth().map(|manager| manager.base_url());
+        let key = super::identity::http_credential(&auth_status, issuer).client_key();
+        if !state.router.client_may_use_server(Some(&key), name) {
+            return Err(HttpError::SessionNotFound);
+        }
+    }
     // Fixed protocol metadata only: never log credentials, identifiers or parameters.
     let discovery_method = match &req.request {
         ClientRequest::InitializeRequest(_) => Some("initialize"),
@@ -810,7 +834,15 @@ pub(super) async fn handle_request(
     let session_id = match &req.request {
         _ if modern => None,
         ClientRequest::InitializeRequest(init_req) => {
+            if let Some(name) = &server
+                && state.router.server_manager().get_upstream(name).is_none()
+            {
+                return Err(HttpError::SessionNotFound);
+            }
             let session_id = state.sessions.create_session()?;
+            if let Some(name) = &server {
+                state.sessions.select_server(&session_id, name)?;
+            }
             let client_name = &init_req.params.client_info.name;
             let client_type = crate::client_detect::detect_client(client_name);
             tracing::info!(
@@ -846,7 +878,13 @@ pub(super) async fn handle_request(
     .in_own_exchange();
 
     if modern && let ClientRequest::SubscriptionsListenRequest(listen) = &req.request {
-        return listen_response(state, &ctx, &listen.params.notifications);
+        let mut filter = listen.params.notifications.clone();
+        if server.is_some() {
+            filter.prompts_list_changed = None;
+            filter.resources_list_changed = None;
+            filter.resource_subscriptions = None;
+        }
+        return listen_response(state, &ctx, &filter);
     }
 
     if matches!(req.request, ClientRequest::CallToolRequest(_)) {
@@ -875,7 +913,9 @@ pub(super) async fn handle_request(
                 context: downstream,
                 armed: true,
             };
-            let outcome = crate::dispatch::handle(&router, &ctx, &method, params).await;
+            let outcome =
+                crate::dispatch::handle_selected(&router, &ctx, &method, params, server.as_deref())
+                    .await;
             guard.disarm();
             dispatch_message(outcome, request_id)
         };
@@ -894,7 +934,9 @@ pub(super) async fn handle_request(
         return json_response_for_era(&call.await, era);
     }
 
-    let outcome = crate::dispatch::handle(&state.router, &ctx, &method, params).await;
+    let outcome =
+        crate::dispatch::handle_selected(&state.router, &ctx, &method, params, server.as_deref())
+            .await;
     let message = dispatch_message(outcome, request_id);
     match (&req.request, session_id) {
         (ClientRequest::InitializeRequest(_), Some(session_id)) => {
@@ -1011,6 +1053,64 @@ mod tests {
                 "4bf92f3577b34da6a3ce929d0e0e4736"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn picked_server_oauth_is_bound_to_one_address_through_rotation() {
+        use crate::http::test_support::{issue_grant_for, oauth_test_state_with_manager};
+        let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
+        let audience = format!("{}/mail", manager.resource());
+        let (client, pair) = issue_grant_for(&manager, "tools:read", &audience).await;
+        assert_eq!(
+            manager
+                .refresh_resource(&client, pair.refresh_token.as_deref().unwrap())
+                .await
+                .as_deref(),
+            Some(audience.as_str())
+        );
+        let rotated = manager
+            .exchange_refresh_token(&client, pair.refresh_token.as_deref().unwrap(), &audience)
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .list_clients()
+                .await
+                .iter()
+                .any(|item| item.client_name.ends_with(" · mail"))
+        );
+        let app = build_router(oauth_test_state_with_manager(manager));
+        for path in ["/mcp", "/mcp/docs", "/mcp/mail"] {
+            let req = HttpRequest::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", format!("Bearer {}", rotated.access_token))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                response.status() == StatusCode::UNAUTHORIZED,
+                path != "/mcp/mail",
+                "{path}"
+            );
+        }
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/.well-known/oauth-protected-resource/mcp/mail")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["resource"],
+            audience
+        );
     }
 
     #[tokio::test]
@@ -1471,6 +1571,23 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn modern_picked_server_projects_its_tool_names_without_a_session() {
+        let state = test_state();
+        state.router.set_modern_downstream_enabled(true);
+        crate::http::test_support::enable_test_task_surface(&state.router);
+        let mut req = modern_request("tools/list", json!({}));
+        *req.uri_mut() = "/mcp/mock".parse().unwrap();
+        let response = build_router(state).oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(SESSION_ID_HEADER));
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let reply = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        assert_eq!(reply["result"]["tools"][0]["name"], "echo");
     }
 
     #[tokio::test]

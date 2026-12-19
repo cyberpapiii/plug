@@ -118,7 +118,7 @@ struct RenameServerView: View {
     var body: some View {
         SheetFrame(
             title: "Rename \(server)",
-            subtitle: "Sign-ins, client rules, and watches move with it.",
+            subtitle: "Sign-ins, client rules, and watches move with it. Reconnect clients using its individual address or command after renaming.",
             icon: AnyView(ServerGlyph(name: server, size: Metric.glyphSlot)),
             failure: failure,
             busy: saving,

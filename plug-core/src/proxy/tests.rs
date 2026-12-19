@@ -960,6 +960,17 @@ fn scoped_discovery_applies_visibility_before_the_client_limit() {
     )]));
     let tools =
         router.list_tools_for_client_session(ClientType::VSCodeCopilot, None, Some("restricted"));
+    let picked = router
+        .server_tool_page("mine", Some("restricted"), None)
+        .unwrap();
+    assert_eq!(picked.tools.len(), 20);
+    assert!(
+        router
+            .server_tool_page("other", Some("restricted"), None)
+            .unwrap()
+            .tools
+            .is_empty()
+    );
     assert_eq!(tools.len(), 20);
     assert!(tools.iter().all(|t| t.name.starts_with("mine__")));
     assert!(

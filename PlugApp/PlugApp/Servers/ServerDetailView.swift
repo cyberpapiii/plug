@@ -25,6 +25,15 @@ struct ServerDetailView: View {
         DetailForm {
             Section {
                 header
+                if let base = model.snapshot.clientAddress, let url = URL(string: base)?.appending(path: server.name) {
+                    LabeledContent("Server address") {
+                        Text(url.absoluteString).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                        Button("Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                        }
+                    }
+                }
                 if server.health == .signInNeeded {
                     signInNote
                 } else if let fix = server.fix {

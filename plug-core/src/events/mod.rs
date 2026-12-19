@@ -51,6 +51,10 @@ pub trait EventSource: Send + Sync {
     fn catalog(&self, client_id: &str) -> Vec<Value>;
     /// Whether this source makes the event named `event`.
     fn owns(&self, event: &str) -> bool;
+    /// An unscoped source belongs only to the combined gateway.
+    fn belongs_to(&self, _event: &str, _server: &str) -> bool {
+        false
+    }
     async fn subscribe(&self, client_id: &str, params: &Value) -> Result<Value, EventError>;
     async fn unsubscribe(&self, client_id: &str, params: &Value) -> Result<Value, EventError>;
     /// The path where the source takes events pushed to it from outside.

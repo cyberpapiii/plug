@@ -14,6 +14,7 @@ struct LinkableApp: Identifiable, Equatable, Sendable {
     let sessions: Int
     /// How a linked app reaches Plug: on this Mac, or over the network.
     let transport: String?
+    var linkedServers: [String] = []
 
     /// The app is linked to reach Plug over the network.
     var overNetwork: Bool { transport?.lowercased() == "http" }
@@ -22,6 +23,7 @@ struct LinkableApp: Identifiable, Equatable, Sendable {
         case target, name, linked, detected, live
         case sessions = "live_sessions"
         case transport = "linked_transport"
+        case linkedServers = "linked_servers"
     }
 }
 
@@ -35,6 +37,7 @@ extension LinkableApp: Decodable {
         live = try container.decodeIfPresent(Bool.self, forKey: .live) ?? false
         sessions = try container.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
         transport = try container.decodeIfPresent(String.self, forKey: .transport)
+        linkedServers = try container.decodeIfPresent([String].self, forKey: .linkedServers) ?? []
     }
 }
 
@@ -67,7 +70,7 @@ protocol AppLinking: Sendable {
     func apps() async throws -> [LinkableApp]
     /// Over the network writes Plug's address; otherwise the client runs
     /// Plug's own command on this Mac.
-    func link(target: String, overNetwork: Bool) async throws
+    func link(target: String, overNetwork: Bool, servers: [String]) async throws
     func unlink(target: String) async throws
 }
 
@@ -96,9 +99,9 @@ struct AppLinkService: AppLinking {
         }
     }
 
-    func link(target: String, overNetwork: Bool) async throws {
+    func link(target: String, overNetwork: Bool, servers: [String] = []) async throws {
         let transport = overNetwork ? "http" : "stdio"
-        _ = try await run(["link", target, "--yes", "--transport", transport, "--output", "json"])
+        _ = try await run(["link", target, "--yes", "--transport", transport, "--output", "json"] + servers.flatMap { ["--server", $0] })
     }
 
     func unlink(target: String) async throws {

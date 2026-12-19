@@ -184,6 +184,11 @@ impl Source for WatchSource {
             .collect()
     }
 
+    fn belongs_to(&self, event: &str, server: &str) -> bool {
+        self.watch(event)
+            .is_some_and(|watch| watch.server == server)
+    }
+
     fn owns(&self, event: &str) -> bool {
         self.watch(event).is_some()
     }

@@ -275,12 +275,12 @@ final class PlugActions {
         }
     }
 
-    func setAppLinked(_ target: String, _ linked: Bool, overNetwork: Bool = false) async {
+    func setAppLinked(_ target: String, _ linked: Bool, overNetwork: Bool = false, servers: [String] = []) async {
         guard busyApps.insert(target).inserted else { return }
         defer { busyApps.remove(target) }
         do {
             if linked {
-                try await appLinker.link(target: target, overNetwork: overNetwork)
+                try await appLinker.link(target: target, overNetwork: overNetwork, servers: servers)
             } else {
                 try await appLinker.unlink(target: target)
             }

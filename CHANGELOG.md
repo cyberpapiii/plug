@@ -9,6 +9,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- Choose **Pick servers** in Add Client, or use `plug link cursor --server mail --server docs --yes`. Each server gets its own command, address, identity and original tool names while sharing the same upstream connection. Existing clients keep the combined view.
+
 - Modern HTTP clients can listen for catalog changes, receive progress while a call runs, and complete multi-round prompts on compatible upstreams. Modern mode stays opt-in.
 
 - Servers can now be renamed from Plug.app (`More → Rename…` or right-clicking a server in the list) and the CLI (`plug server rename <old> <new>`), carrying over OAuth sign-ins, client blocks and allow lists, disabled tools, watches, and custom icons automatically.

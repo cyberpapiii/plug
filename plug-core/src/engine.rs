@@ -970,7 +970,10 @@ impl crate::events::WatchAccess for RuntimeWatchAccess {
 
     async fn permits(&self, client_id: &str, watch: &crate::events::WatchConfig) -> bool {
         self.may_use(client_id, watch)
-            && crate::events::delivery_permitted(&self.oauth, client_id).await
+            && self
+                .oauth
+                .holds_grant_for(client_id, crate::events::EVENT_SCOPE, Some(&watch.server))
+                .await
     }
 
     fn tool(&self, watch: &crate::events::WatchConfig) -> Option<(String, bool)> {

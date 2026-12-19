@@ -220,6 +220,10 @@ pub trait Source: Send + Sync + Sized + 'static {
     fn discoverable_to(&self, client_id: &str) -> bool;
     fn catalog(&self, client_id: &str) -> Vec<Value>;
     fn owns(&self, event: &str) -> bool;
+    /// An unscoped source belongs only to the combined gateway.
+    fn belongs_to(&self, _event: &str, _server: &str) -> bool {
+        false
+    }
     /// The event a subscribe request's `name` and `arguments` ask for.
     fn resolve(&self, name: &Value, arguments: &Value) -> Result<String, EventError>;
     /// The ID of `client_id`'s subscription to `event` at `url`. Subscribing
@@ -632,6 +636,10 @@ impl<S: Source> EventSource for Hub<S> {
             return Vec::new();
         }
         self.source.catalog(client_id)
+    }
+
+    fn belongs_to(&self, event: &str, server: &str) -> bool {
+        !self.is_degraded() && self.source.belongs_to(event, server)
     }
 
     fn owns(&self, event: &str) -> bool {
