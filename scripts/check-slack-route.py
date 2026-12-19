@@ -1,5 +1,7 @@
 """Check Slack access through fresh Plug clients. Never print response bodies."""
+import argparse
 import json
+import math
 import signal
 import subprocess
 import time
@@ -45,8 +47,8 @@ def probe(version):
             else:
                 info = send("initialize", dict(protocolVersion=version, capabilities={},
                                                clientInfo=CLIENT), 1)
-                if info["protocolVersion"] != version:
-                    print(version, "negotiated", info["protocolVersion"])
+                if info.get("protocolVersion") not in ("2025-06-18", "2025-11-25"):
+                    raise RuntimeError("unsupported legacy negotiation")
                 send("notifications/initialized", {}, None)
             params = {}
             for page in range(32):
@@ -65,8 +67,10 @@ def probe(version):
             data = result.get("structuredContent", {}).get("data") or {}
             if not data.get("cache_fully_ready") or not data.get("browser_features_available") or data.get("oauth_credential", {}).get("state") != "live":
                 raise RuntimeError("Slack status failed readiness check")
-            print(version, "ready", round((ready-start)*1000, 1), "ms, status",
-                  round((time.monotonic()-ready)*1000, 1), "ms")
+            selected = version if version == MODERN else info["protocolVersion"]
+            if len(data.get("capability_availability", {})) != 73:
+                raise RuntimeError("unexpected Slack catalog size")
+            return selected, (ready-start)*1000, (time.monotonic()-ready)*1000
         finally:
             signal.alarm(0)
             proc.stdin.close()
@@ -82,10 +86,23 @@ def timeout(*_):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGALRM, timeout)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--samples", type=int, choices=range(1, 31), default=1)
+    parser.add_argument("--max-p95-ms", type=int, help="Fail if connector startup plus status p95 exceeds this budget")
+    args = parser.parse_args()
     failed = False
     for revision in ("2025-06-18", "2025-11-25", MODERN):
         try:
-            probe(revision)
+            samples = [probe(revision) for _ in range(args.samples)]
+            selected = {item[0] for item in samples}
+            if len(selected) != 1:
+                raise RuntimeError("inconsistent negotiation")
+            totals = sorted(ready+call for _, ready, call in samples)
+            p95 = totals[math.ceil(.95*len(totals))-1]
+            print(f"requested={revision} selected={selected.pop()} n={len(samples)} "
+                  f"p50={totals[(len(totals)-1)//2]:.1f}ms p95={p95:.1f}ms")
+            if args.max_p95_ms is not None and p95 > args.max_p95_ms:
+                raise RuntimeError("latency budget exceeded")
         except (RuntimeError, OSError, ValueError, KeyError) as exc:
             print(revision, str(exc) if isinstance(exc, (RuntimeError, TimeoutError)) else type(exc).__name__)
             failed = True
