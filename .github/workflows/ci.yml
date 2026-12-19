@@ -124,9 +124,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: plug-app-macos-26
-      - run: brew install xcodegen
-      - run: swift test --package-path PlugApp/PlugIPC
       - run: ./scripts/check-app-architecture.sh
+      - name: Test PlugIPC while installing XcodeGen
+        run: |
+          brew install xcodegen &
+          installer=$!
+          swift test --package-path PlugApp/PlugIPC
+          wait "$installer"
       # scripts/test-app.sh generates the project and runs the unit suite with
       # the workspace version the suite expects. It is the same script
       # scripts/dev.sh runs locally. --unsigned skips the signed fixture class,
@@ -150,15 +154,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      # An exact hit needs no files. On a partial hit restore the nearest
+      # cache before building, so a lockfile edit still reuses dependencies.
       - id: cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: plug-app-universal
-      # An exact hit means this key already holds every dependency artifact,
-      # and rust-cache never re-saves an exact hit, so building would only
-      # spend runner minutes. The job stays ungated by `classify` on purpose:
-      # a runner toolchain bump changes the key with no repository change, and
-      # a docs-only merge is then the only thing that re-warms it.
+          lookup-only: true
+          save-if: false
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: plug-app-universal
       - if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cargo build --release -p plug-mcp --target aarch64-apple-darwin
