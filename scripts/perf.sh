@@ -55,7 +55,10 @@ def connect_sample():
         for line in proc.stdout:
             msg = json.loads(line)
             if msg.get("id") == ident:
-                return msg, len(line)
+                result = msg.get("result")
+                if "error" in msg or not isinstance(result, dict) or result.get("isError"):
+                    raise SystemExit(f"plug connect request {ident} failed, discarding timing sample")
+                return msg, len(line.encode("utf-8"))
         raise RuntimeError("plug connect closed stdout")
     sample = {}
     send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -69,6 +72,8 @@ def connect_sample():
         send({"jsonrpc": "2.0", "id": ident, "method": "tools/list", "params": {}})
         response, size = recv(ident)
         sample[key] = (time.perf_counter() - start) * 1e3
+        if ident == 2:
+            sample["spawn to first catalog"] = (time.perf_counter() - t0) * 1e3
         sample["tools"] = len(response["result"]["tools"])
         sample["bytes"] = size
     pings = []
@@ -86,13 +91,14 @@ def connect_sample():
         sample["call"] = (time.perf_counter() - start) * 1e3
     start = time.perf_counter()
     proc.stdin.close()
-    proc.wait(timeout=10)
+    if proc.wait(timeout=10) != 0:
+        raise SystemExit("plug connect exited unsuccessfully, discarding timing sample")
     sample["exit"] = (time.perf_counter() - start) * 1e3
     return sample
 
 print(f"Live connect journey ({runs} fresh connectors)")
 samples = [connect_sample() for _ in range(runs)]
-for key in ("ready", "tools/list first", "tools/list again", "ping", "call", "exit"):
+for key in ("ready", "spawn to first catalog", "tools/list first", "tools/list again", "ping", "call", "exit"):
     values = [s[key] for s in samples if key in s]
     if values:
         row({"ready": "spawn to initialize", "exit": "stdin close to exit"}.get(key, key), values)

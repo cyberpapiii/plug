@@ -141,8 +141,8 @@ pub fn local_client_key(
 /// The program on this Mac that started a `plug connect` process.
 ///
 /// The connector reads it from the process table, so unlike the name a client
-/// sends in MCP `initialize` it cannot be chosen by the client. It is used for
-/// display only.
+/// sends in MCP `initialize` it is observed locally. It supplies the display
+/// name and the fallback settings key for unknown clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHost {
     /// What to call it: the app bundle's name, or the executable's file name.

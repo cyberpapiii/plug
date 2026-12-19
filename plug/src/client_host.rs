@@ -24,17 +24,9 @@ pub(crate) fn current() -> Option<ClientHost> {
     {
         static HOST: std::sync::OnceLock<Option<ClientHost>> = std::sync::OnceLock::new();
         HOST.get_or_init(|| {
-            let output = std::process::Command::new("/bin/ps")
-                .args(["-axo", "pid=,ppid=,comm="])
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let table = String::from_utf8_lossy(&output.stdout);
-            let (pid, executable) = find_host(std::process::id(), &table)?;
-            let mut host = describe(executable);
-            if is_interpreter(executable) {
+            let (pid, executable) = find_host(std::process::id(), process_rows)?;
+            let mut host = describe(&executable);
+            if is_interpreter(&executable) {
                 host.script = command_line(pid).as_deref().and_then(|line| {
                     let script = script_of(line)?;
                     // Only a script typed without its folder needs it.
@@ -173,27 +165,51 @@ fn script_name(script: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// The pid and executable of the program that started `pid`.
-fn find_host(pid: u32, table: &str) -> Option<(u32, &str)> {
-    let processes: std::collections::HashMap<u32, (u32, &str)> =
-        table.lines().filter_map(parse_row).collect();
-    let (mut parent, _) = *processes.get(&pid)?;
-    let mut found: Option<(u32, &str)> = None;
-    for _ in 0..MAX_HOPS {
-        // launchd adopts orphans and starts services; it is nobody's host.
-        if parent <= 1 {
-            break;
+#[cfg(not(test))]
+fn process_rows(pids: &[u32]) -> Option<String> {
+    let ids = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-p", &ids, "-o", "pid=,ppid=,comm="])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Query only the launcher chain. Recheck the links together so a parent
+/// exiting between snapshots cannot make an unrelated PID the client.
+fn find_host(pid: u32, mut rows: impl FnMut(&[u32]) -> Option<String>) -> Option<(u32, String)> {
+    let mut chain = vec![pid];
+    loop {
+        let table = rows(&chain)?;
+        let processes: std::collections::HashMap<_, _> =
+            table.lines().filter_map(parse_row).collect();
+        let mut parent = processes.get(&pid)?.0;
+        let mut host = None;
+        for &id in &chain[1..] {
+            let Some(&(next, executable)) = processes.get(&id) else {
+                return host;
+            };
+            if id != parent {
+                return host;
+            }
+            host = Some((id, executable.to_owned()));
+            if !WRAPPERS.contains(&file_name(executable)) {
+                return host;
+            }
+            parent = next;
         }
-        let Some(&(grandparent, executable)) = processes.get(&parent) else {
-            break;
-        };
-        found = Some((parent, executable));
-        if !WRAPPERS.contains(&file_name(executable)) {
-            break;
+        if parent <= 1 || chain.len() > MAX_HOPS {
+            return host;
         }
-        parent = grandparent;
+        chain.push(parent);
     }
-    found
 }
 
 fn parse_row(line: &str) -> Option<(u32, (u32, &str))> {
@@ -235,9 +251,17 @@ fn describe(executable: &str) -> ClientHost {
 mod tests {
     use super::*;
 
-    /// The host of `pid` in a `ps -axo pid=,ppid=,comm=` listing.
     fn host_of(pid: u32, table: &str) -> Option<ClientHost> {
-        find_host(pid, table).map(|(_, executable)| describe(executable))
+        find_host(pid, |pids| {
+            Some(
+                table
+                    .lines()
+                    .filter(|line| parse_row(line).is_some_and(|(id, _)| pids.contains(&id)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        })
+        .map(|(_, executable)| describe(&executable))
     }
 
     #[test]
@@ -352,6 +376,26 @@ mod tests {
    80    60 /Users/me/.local/bin/plug
 ";
         assert_eq!(host_of(80, table).expect("host").name, "zsh");
+    }
+
+    #[test]
+    fn an_orphaned_connector_cannot_inherit_an_unrelated_host() {
+        let mut snapshots = ["80 60 plug", "80 1 plug\n60 1 /Applications/Other"].into_iter();
+        assert_eq!(find_host(80, |_| snapshots.next().map(str::to_owned)), None);
+    }
+
+    #[test]
+    fn a_wrapper_is_still_the_host_when_its_parent_is_not_visible() {
+        assert_eq!(
+            host_of(80, "80 60 plug\n60 20 /bin/zsh").unwrap().name,
+            "zsh"
+        );
+    }
+
+    #[test]
+    fn a_long_wrapper_chain_stops_at_the_sixth_launcher() {
+        let table = "90 80 plug\n80 70 sh\n70 60 zsh\n60 50 sh\n50 40 sh\n40 30 env\n30 20 bash\n20 1 other";
+        assert_eq!(host_of(90, table).unwrap().name, "bash");
     }
 
     #[test]

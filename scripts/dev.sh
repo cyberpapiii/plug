@@ -117,7 +117,15 @@ browser_tests() {
     echo "Run npm ci && npx playwright install chromium webkit first." >&2
     return 1
   fi
-  cargo build --locked -p plug-mcp -p plug-test-harness --bins && npm run test:e2e
+  cargo build --locked -p plug-mcp -p plug-test-harness --bins || return 1
+  # The browser fixture verifies the installed bundle on every restart.
+  # Keep dev-install from swapping that bundle during the suite.
+  if [[ "$OSTYPE" == darwin* ]]; then
+    # shellcheck source=scripts/lib/app-build.sh
+    source "$repo_root/scripts/lib/app-build.sh" || return 1
+    lock_app_build || return 1
+  fi
+  npm run test:e2e
 }
 
 if [[ "$e2e" == true ]]; then
