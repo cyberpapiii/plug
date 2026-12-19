@@ -32,9 +32,7 @@ pub(crate) async fn cmd_overview(
     config_path: Option<&std::path::PathBuf>,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
-    let config_path = config_path
-        .cloned()
-        .unwrap_or_else(plug_core::paths::default_config_path);
+    let config_path = plug_core::paths::resolve_config_path(config_path);
     let config_exists = config_path.exists();
     let loaded = if config_exists {
         plug_core::config::load_config(Some(&config_path)).ok()

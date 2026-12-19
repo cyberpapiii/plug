@@ -5,9 +5,7 @@ import XCTest
 @testable import Plug
 import PlugIPC
 
-private let currentTestAppVersion = PlugIPCClient.clientVersion(
-    from: Bundle.main.infoDictionary ?? [:]
-)
+private let currentTestAppVersion = BundledPlug.clientVersion
 
 /// Polls a condition for up to two seconds.
 @MainActor
@@ -20,6 +18,13 @@ private func eventually(_ condition: () async -> Bool) async -> Bool {
 }
 
 final class AppModelTests: XCTestCase {
+    @MainActor
+    private func assertPolling(_ events: LockedEvents, file: StaticString = #filePath, line: UInt = #line) async {
+        let initial = events.snapshotCount
+        let polling = await eventually { events.snapshotCount >= initial + 2 }
+        XCTAssertTrue(polling, "expected repeated snapshots", file: file, line: line)
+    }
+
     @MainActor
     func testTurningOffPersistsBeforeStopAndPreventsLaunchRecovery() async throws {
         let home = makeTestHome()
@@ -87,10 +92,7 @@ final class AppModelTests: XCTestCase {
         let surface = Task { await model.start() }
         surface.cancel()
         await surface.value
-        try await Task.sleep(for: .milliseconds(500))
-
-        let snapshots = coordinator.events.values.filter { $0 == "ipc.snapshot" }.count
-        XCTAssertGreaterThan(snapshots, 3)
+        await assertPolling(coordinator.events)
     }
 
     /// A model that has not asked yet reports `.connecting`, not
@@ -324,11 +326,7 @@ final class AppModelTests: XCTestCase {
         await model.start()
         model.setWatching(true)
         defer { model.setWatching(false) }
-        try await Task.sleep(for: .milliseconds(500))
-
-        let snapshots = coordinator.events.values.filter { $0 == "ipc.snapshot" }.count
-        // One at start, one from setWatching, and more from the brisk loop.
-        XCTAssertGreaterThan(snapshots, 3)
+        await assertPolling(coordinator.events)
     }
 
     /// A refresh asked for while another is running usually follows a change
@@ -349,27 +347,33 @@ final class AppModelTests: XCTestCase {
             coordinator: coordinator
         )
         await model.start()
-        let before = coordinator.events.values.filter { $0 == "ipc.snapshot" }.count
+        let before = coordinator.events.snapshotCount
 
         let gate = DispatchSemaphore(value: 0)
         server.snapshotGate = gate
         let first = Task { await model.refresh() }
-        // The first read is now under way and waiting for its snapshot.
-        while coordinator.events.values.filter({ $0 == "ipc.snapshot" }).count == before {
-            try await Task.sleep(for: .milliseconds(5))
+        let reading = await eventually {
+            coordinator.events.snapshotCount > before
         }
+        XCTAssertTrue(reading)
         server.snapshotGate = nil
-        let second = Task { await model.refresh() }
-        let third = Task { await model.refresh() }
-        try await Task.sleep(for: .milliseconds(50))
+        let requests = LockedEvents()
+        @MainActor func refreshAgain() async {
+            requests.append("refresh")
+            await model.refresh()
+        }
+        let second = Task { await refreshAgain() }
+        let third = Task { await refreshAgain() }
+        let requested = await eventually { requests.values.count == 2 }
         gate.signal()
+        XCTAssertTrue(requested)
         await second.value
-        let afterSecond = coordinator.events.values.filter { $0 == "ipc.snapshot" }.count
+        let afterSecond = coordinator.events.snapshotCount
         await first.value
         await third.value
 
         XCTAssertEqual(afterSecond, before + 2, "a request made mid-read waits for a read that starts after it")
-        let after = coordinator.events.values.filter { $0 == "ipc.snapshot" }.count
+        let after = coordinator.events.snapshotCount
         XCTAssertEqual(after, before + 2, "requests made during one read share one extra read")
     }
 
@@ -501,7 +505,8 @@ final class AppModelTests: XCTestCase {
             await gate.wait()
         }
         let retry = Task { await model.retry() }
-        await gate.enteredWait()
+        let entered = await eventually { await gate.entered }
+        XCTAssertTrue(entered, "operation never reached the gate")
         XCTAssertEqual(model.verdict.title, "Setting up…")
         XCTAssertEqual(model.snapshot, originalSnapshot)
         coordinator.state = .healthy(makeInstallationSnapshot())
@@ -712,9 +717,8 @@ final class AppModelTests: XCTestCase {
         let gate = DispatchSemaphore(value: 0)
         server.snapshotGate = gate
         let read = Task { await model.refresh() }
-        while !events.values.contains("ipc.snapshot") {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        let reading = await eventually { events.values.contains("ipc.snapshot") }
+        XCTAssertTrue(reading)
         XCTAssertEqual(model.connectionState, .disconnected, "a poll in flight must not say Starting")
         server.snapshotGate = nil
         gate.signal()
@@ -744,13 +748,15 @@ final class AppModelTests: XCTestCase {
         coordinator.restartOperation = { await gate.wait() }
 
         let restart = Task { await model.restartService() }
-        await gate.enteredWait()
+        let entered = await eventually { await gate.entered }
+        XCTAssertTrue(entered, "operation never reached the gate")
         XCTAssertEqual(model.verdict.title, "Restarting…")
-        let snapshotsDuringRestart = events.values.filter { $0 == "ipc.snapshot" }.count
+        let snapshotsDuringRestart = events.snapshotCount
         await model.refresh()
         let start = Task { await model.retryConnection() }
-        try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(events.values.filter { $0 == "ipc.snapshot" }.count, snapshotsDuringRestart)
+        let disconnected = await eventually { events.values.contains("ipc.disconnect") }
+        XCTAssertTrue(disconnected, "Start Plug should close the old connection before waiting for the swap")
+        XCTAssertEqual(events.snapshotCount, snapshotsDuringRestart)
         await gate.release()
         await restart.value
         await start.value
@@ -960,16 +966,17 @@ final class AppModelTests: XCTestCase {
         )
 
         let started = Task { await model.start() }
-        await gate.enteredWait()
+        let entered = await eventually { await gate.entered }
+        XCTAssertTrue(entered, "operation never reached the gate")
         let read = await eventually { model.hasLoadedSnapshot }
         XCTAssertTrue(read, "the running daemon is read while the pass only inspects")
         XCTAssertEqual(model.connectionState, .ready)
 
         // A phase that changes the install still keeps reads out.
         coordinator.state = .reconcilingUpdate(.replacingDaemon)
-        let snapshots = events.values.filter { $0 == "ipc.snapshot" }.count
+        let snapshots = events.snapshotCount
         await model.refresh()
-        XCTAssertEqual(events.values.filter { $0 == "ipc.snapshot" }.count, snapshots)
+        XCTAssertEqual(events.snapshotCount, snapshots)
 
         coordinator.state = .healthy(makeInstallationSnapshot())
         await gate.release()
@@ -984,8 +991,7 @@ final class AppModelTests: XCTestCase {
         let model = AppModel(
             home: makeTestHome(),
             ipc: PlugIPCClient(socketURL: URL(fileURLWithPath: "/tmp/plug-no-socket"), clientVersion: "9.8.7"),
-            coordinator: RecordingInstallationCoordinator(state: .healthy(makeInstallationSnapshot()), events: LockedEvents()),
-            clientVersion: "9.8.7"
+            coordinator: RecordingInstallationCoordinator(state: .healthy(makeInstallationSnapshot()), events: LockedEvents())
         )
         XCTAssertEqual(model.displayVersion, "9.8.7")
     }
@@ -1201,6 +1207,8 @@ private struct FailingAppLinker: AppLinking {
 }
 
 private final class LockedEvents: @unchecked Sendable {
+    var snapshotCount: Int { values.filter { $0 == "ipc.snapshot" }.count }
+
     private let lock = NSLock()
     private var storage: [String] = []
 
@@ -1216,23 +1224,15 @@ private final class LockedEvents: @unchecked Sendable {
 }
 
 private actor AsyncGate {
-    private var entered = false
+    private(set) var entered = false
     private var released = false
-    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
 
     func wait() async {
         entered = true
-        enteredWaiters.forEach { $0.resume() }
-        enteredWaiters.removeAll()
         if !released {
             await withCheckedContinuation { releaseWaiters.append($0) }
         }
-    }
-
-    func enteredWait() async {
-        if entered { return }
-        await withCheckedContinuation { enteredWaiters.append($0) }
     }
 
     func release() {
@@ -1339,8 +1339,9 @@ private final class OperatorFixtureServer: @unchecked Sendable {
                     config["name"] = object["name"] as? String ?? ""
                     send(response: config, to: accepted)
                 case "Snapshot":
+                    let gate = snapshotGate
                     events.append("ipc.snapshot")
-                    _ = snapshotGate?.wait(timeout: .now() + 5)
+                    _ = gate?.wait(timeout: .now() + 5)
                     send(response: reply("snapshot", in: "snapshot", [
                         "runtime_version": currentTestAppVersion, "uptime_secs": 1,
                         "tool_catalog_revision": catalogRevision,
@@ -1363,7 +1364,10 @@ private final class OperatorFixtureServer: @unchecked Sendable {
             let ownsConnection = connection == accepted
             if ownsConnection { connection = -1 }
             lock.unlock()
-            if ownsConnection { Darwin.close(accepted) }
+            if ownsConnection {
+                Darwin.close(accepted)
+                events.append("ipc.disconnect")
+            }
         }
     }
 

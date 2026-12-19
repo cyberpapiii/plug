@@ -1,7 +1,7 @@
 //! The config of Plug's events: the tools it watches, the Slack source, and
 //! what `http` needs before remote clients can subscribe.
+use crate::unix_seconds as unix_now;
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -220,10 +220,4 @@ impl Config {
         }
         errors
     }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
 }

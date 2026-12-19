@@ -5321,8 +5321,10 @@ mod tests {
         );
     }
 
-    /// A legacy server that simply never answers `tasks/list`.
-    async fn serve_raw_legacy_upstream_ignoring_tasks_list(stream: tokio::io::DuplexStream) {
+    async fn serve_silent_legacy_upstream(
+        stream: tokio::io::DuplexStream,
+        ping_received: Arc<tokio::sync::Notify>,
+    ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let (read, mut write) = tokio::io::split(stream);
@@ -5345,6 +5347,10 @@ mod tests {
                     "jsonrpc":"2.0", "id":id,
                     "result":{"tools":[{"name":"echo","description":"echo","inputSchema":{"type":"object"}}]}
                 }),
+                "ping" => {
+                    ping_received.notify_one();
+                    continue;
+                }
                 _ => continue,
             };
             let mut encoded = serde_json::to_vec(&response).expect("encode response");
@@ -5354,15 +5360,13 @@ mod tests {
         }
     }
 
-    /// Shutdown races the daemon's per-client cleanup, which forwards
-    /// `roots/list_changed` to every upstream. An HTTP upstream is still
-    /// borrowed by that notification when shutdown reaches it, and shutdown
-    /// used to give up on it at once, so its close was never awaited.
-    #[tokio::test]
-    async fn shutdown_waits_for_a_request_in_flight_on_the_upstream() {
+    async fn silent_legacy_client() -> (McpClient, Arc<ArcSwap<Vec<Tool>>>, Arc<tokio::sync::Notify>)
+    {
         let (server_transport, client_transport) = tokio::io::duplex(4096);
-        tokio::spawn(serve_raw_legacy_upstream_ignoring_tasks_list(
+        let ping_received = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn(serve_silent_legacy_upstream(
             server_transport,
+            Arc::clone(&ping_received),
         ));
         let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
         let client: McpClient = Arc::new(UpstreamClientHandler::new_for_tests(
@@ -5373,6 +5377,16 @@ mod tests {
         .serve(client_transport)
         .await
         .expect("connect upstream test client");
+        (client, tools, ping_received)
+    }
+
+    /// Shutdown races the daemon's per-client cleanup, which forwards
+    /// `roots/list_changed` to every upstream. An HTTP upstream is still
+    /// borrowed by that notification when shutdown reaches it, and shutdown
+    /// used to give up on it at once, so its close was never awaited.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_request_in_flight_on_the_upstream() {
+        let (client, tools, ping_received) = silent_legacy_client().await;
         let upstream = Arc::new(UpstreamServer::for_tests(
             "silent".to_string(),
             client,
@@ -5391,7 +5405,9 @@ mod tests {
                     .await;
             })
         };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(5), ping_received.notified())
+            .await
+            .expect("the upstream must receive the ping before shutdown");
         assert!(!in_flight.is_finished(), "the ping should still be pending");
 
         let weak = Arc::downgrade(&upstream);
@@ -5410,19 +5426,7 @@ mod tests {
     /// ignores `tasks/list` failed to start at all.
     #[tokio::test]
     async fn legacy_server_ignoring_tasks_list_still_starts_promptly() {
-        let (server_transport, client_transport) = tokio::io::duplex(4096);
-        tokio::spawn(serve_raw_legacy_upstream_ignoring_tasks_list(
-            server_transport,
-        ));
-        let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
-        let client: McpClient = Arc::new(UpstreamClientHandler::new_for_tests(
-            Arc::from("silent"),
-            Arc::clone(&tools),
-            no_events(),
-        ))
-        .serve(client_transport)
-        .await
-        .expect("connect upstream test client");
+        let (client, tools, _) = silent_legacy_client().await;
 
         let mut config = test_server_config();
         config.call_timeout_secs = 300;

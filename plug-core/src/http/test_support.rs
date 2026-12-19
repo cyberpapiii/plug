@@ -326,12 +326,15 @@ pub(crate) fn legacy_oauth_session_request(
         .expect("legacy session request")
 }
 
-pub(crate) async fn legacy_oauth_session(app: &axum::Router, access_token: &str) -> String {
-    let initialize = HttpRequest::builder()
+pub(crate) async fn legacy_session(app: &axum::Router, access_token: Option<&str>) -> String {
+    let mut request = HttpRequest::builder()
         .method("POST")
         .uri("/mcp")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(access_token) = access_token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {access_token}"));
+    }
+    let initialize = request
         .body(Body::from(
             json!({
                 "jsonrpc": "2.0",

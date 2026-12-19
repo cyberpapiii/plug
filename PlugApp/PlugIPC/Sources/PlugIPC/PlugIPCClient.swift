@@ -11,7 +11,7 @@ public actor PlugIPCClient {
     /// is new and never on a poll that had one already.
     private var negotiated: OperatorHandshake?
     public nonisolated let socketURL: URL
-    private let clientVersion: String
+    public nonisolated let clientVersion: String
     private let requestTimeout: TimeInterval
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder

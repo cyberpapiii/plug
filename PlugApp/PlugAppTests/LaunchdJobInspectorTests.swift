@@ -187,9 +187,7 @@ final class LaunchdJobInspectorTests: XCTestCase {
     // MARK: The samples `plug/src/service.rs` reads too
 
     private func sample(_ name: String) throws -> String {
-        let root = URL(fileURLWithPath: "\(#filePath)")
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        return try String(contentsOf: root.appending(path: "testdata/launchd/\(name)"), encoding: .utf8)
+        return try String(contentsOf: testDataURL("launchd/\(name)"), encoding: .utf8)
     }
 
     func testTheDomainSampleListsTheSameLabelsAsTheCLI() throws {

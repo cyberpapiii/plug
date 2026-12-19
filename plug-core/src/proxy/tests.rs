@@ -718,7 +718,6 @@ fn search_tools_returns_matches() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
 
-    // Set up a snapshot with named tools
     let tools = vec![
         Tool::new(
             Cow::Borrowed("git__commit"),
@@ -1632,18 +1631,19 @@ async fn route_upstream_progress_publishes_targeted_notification() {
 }
 
 #[test]
-fn synthesized_capabilities_advertises_subscribe_when_upstream_supports_it() {
+fn no_upstream_means_no_resource_completion_or_logging_capabilities() {
     let sm = Arc::new(ServerManager::new());
     let config = RouterConfig::default();
     let router = ToolRouter::new(sm, config);
 
-    // No upstreams → no resources capability at all
     let caps = router.synthesized_capabilities_for_client(ClientType::Unknown);
     assert!(caps.resources.is_none());
+    assert!(caps.completions.is_none());
+    assert!(caps.logging.is_none());
 }
 
 #[test]
-fn resource_subscription_registry_lifecycle() {
+fn resource_updates_only_reach_subscribers_of_the_changed_uri() {
     let sm = Arc::new(ServerManager::new());
     let config = RouterConfig::default();
     let router = ToolRouter::new(sm, config);
@@ -1652,18 +1652,12 @@ fn resource_subscription_registry_lifecycle() {
         client_id: Arc::from("test-client"),
     };
 
-    // Registry starts empty
-    assert_eq!(router.resource_subscriptions.len(), 0);
-
-    // Insert directly (bypassing upstream check for unit test)
     router.resource_subscriptions.insert_active_for_test(
         "file:///test",
         Some("files"),
         target.clone(),
     );
-    assert_eq!(router.resource_subscriptions.len(), 1);
 
-    // Route notification should publish to subscriber
     let mut rx = router.subscribe_notifications();
     router.route_upstream_resource_updated(
         "files",
@@ -1680,7 +1674,6 @@ fn resource_subscription_registry_lifecycle() {
         other => panic!("expected ResourceUpdated, got: {other:?}"),
     }
 
-    // Route notification for unsubscribed URI → no notification
     router.route_upstream_resource_updated(
         "files",
         ResourceUpdatedNotificationParam::new("file:///other"),
@@ -1689,18 +1682,9 @@ fn resource_subscription_registry_lifecycle() {
 }
 
 #[test]
-fn synthesized_capabilities_no_completions_without_upstream() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-    let caps = router.synthesized_capabilities_for_client(ClientType::Unknown);
-    assert!(caps.completions.is_none());
-}
-
-#[test]
 fn route_upstream_logging_message_publishes_with_server_prefix() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
-    // Default level is Warning, so send a warning-level message
     let mut rx = router.subscribe_logging();
 
     router.route_upstream_logging_message(
@@ -1741,10 +1725,8 @@ fn set_client_log_level_changes_effective_level() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
 
-    // Default is Warning
     assert_eq!(router.log_level(), LoggingLevel::Warning);
 
-    // Client A sets Debug
     router.set_client_log_level("client-a", LoggingLevel::Debug);
     assert_eq!(router.log_level(), LoggingLevel::Debug);
 
@@ -1752,11 +1734,9 @@ fn set_client_log_level_changes_effective_level() {
     router.set_client_log_level("client-b", LoggingLevel::Error);
     assert_eq!(router.log_level(), LoggingLevel::Debug);
 
-    // Client A disconnects — should fall to Error
     router.remove_client_log_level("client-a");
     assert_eq!(router.log_level(), LoggingLevel::Error);
 
-    // Client B disconnects — should reset to Warning
     router.remove_client_log_level("client-b");
     assert_eq!(router.log_level(), LoggingLevel::Warning);
 }
@@ -1767,10 +1747,8 @@ fn route_upstream_logging_respects_changed_level() {
     let router = ToolRouter::new(sm, RouterConfig::default());
     let mut rx = router.subscribe_logging();
 
-    // Lower threshold to Debug
     router.set_client_log_level("client-a", LoggingLevel::Debug);
 
-    // Now debug messages should pass through
     router.route_upstream_logging_message(
         "server1",
         LoggingMessageNotificationParam::new(LoggingLevel::Debug, serde_json::json!("debug info")),
@@ -1792,48 +1770,32 @@ fn logging_channel_is_separate_from_control_channel() {
     let mut control_rx = router.subscribe_notifications();
     let mut logging_rx = router.subscribe_logging();
 
-    // Send a logging message
     router.route_upstream_logging_message(
         "server1",
         LoggingMessageNotificationParam::new(LoggingLevel::Warning, serde_json::json!("log msg")),
     );
 
-    // Control channel should NOT receive it
     assert!(
         control_rx.try_recv().is_err(),
         "logging should not appear on control channel"
     );
 
-    // Logging channel should receive it
     assert!(
         logging_rx.try_recv().is_ok(),
         "logging should appear on logging channel"
     );
 
-    // Send a control notification
     router.publish_protocol_notification(ProtocolNotification::ToolListChanged);
 
-    // Control channel should receive it
     assert!(
         control_rx.try_recv().is_ok(),
         "tool list changed should appear on control channel"
     );
 
-    // Logging channel should NOT receive it
     assert!(
         logging_rx.try_recv().is_err(),
         "tool list changed should not appear on logging channel"
     );
-}
-
-#[test]
-fn synthesized_capabilities_includes_logging_when_upstream_supports_it() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    // Without any upstream servers, no logging capability
-    let caps = router.synthesized_capabilities_for_client(ClientType::Unknown);
-    assert!(caps.logging.is_none());
 }
 
 // ── Roots cache tests ──────────────────────────────────────────────
@@ -1880,7 +1842,6 @@ fn set_roots_for_target_returns_false_when_unchanged() {
     let roots = vec![make_root("file:///project-a", Some("Project A"))];
 
     router.set_roots_for_target(target.clone(), roots.clone());
-    // Second call with same roots should report no change
     assert!(!router.set_roots_for_target(target, roots));
 }
 
@@ -1929,7 +1890,6 @@ fn list_roots_union_deduplicates_by_uri() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
 
-    // Client 1 has roots A and B
     let target1 = NotificationTarget::Ipc {
         client_id: Arc::from("client-1"),
     };
@@ -1941,7 +1901,6 @@ fn list_roots_union_deduplicates_by_uri() {
         ],
     );
 
-    // Client 2 has roots A (duplicate URI) and C
     let target2 = NotificationTarget::Http {
         session_id: Arc::from("session-2"),
     };
@@ -1954,7 +1913,6 @@ fn list_roots_union_deduplicates_by_uri() {
     );
 
     let result = router.list_roots_union();
-    // Should have 3 unique URIs: /shared, /only-1, /only-2
     assert_eq!(result.roots.len(), 3);
 
     let uris: Vec<&str> = result.roots.iter().map(|r| r.uri.as_str()).collect();
@@ -2009,7 +1967,6 @@ fn clear_roots_removes_from_union() {
 
     assert_eq!(router.list_roots_union().roots.len(), 2);
 
-    // Clear client 1's roots
     router.clear_roots_for_target(&target1);
     let result = router.list_roots_union();
     assert_eq!(result.roots.len(), 1);
@@ -2306,37 +2263,23 @@ use rmcp::ServiceExt as _;
 
 use crate::server::{UpstreamClientHandler, UpstreamServer};
 
-/// Async gate: `wait()` parks until `open()`. Same shape as the registry
-/// unit tests' Gate, but per-URI on the upstream side.
-struct SubGate {
-    notify: tokio::sync::Notify,
-    open: AtomicBool,
-}
+pub(super) struct TestGate(tokio::sync::watch::Sender<bool>);
 
-impl SubGate {
-    fn new_closed() -> Arc<Self> {
-        Arc::new(Self {
-            notify: tokio::sync::Notify::new(),
-            open: AtomicBool::new(false),
-        })
+impl TestGate {
+    pub(super) fn new(open: bool) -> Self {
+        Self(tokio::sync::watch::Sender::new(open))
     }
 
-    fn open(&self) {
-        self.open.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+    pub(super) fn open(&self) {
+        self.0.send_replace(true);
     }
 
-    async fn wait(&self) {
-        loop {
-            if self.open.load(Ordering::SeqCst) {
-                return;
-            }
-            let notified = self.notify.notified();
-            if self.open.load(Ordering::SeqCst) {
-                return;
-            }
-            notified.await;
-        }
+    pub(super) async fn wait(&self) {
+        self.0
+            .subscribe()
+            .wait_for(|open| *open)
+            .await
+            .expect("gate sender is alive");
     }
 }
 
@@ -2348,17 +2291,17 @@ pub(crate) struct SubscribableUpstreamState {
     templates: std::sync::Mutex<Vec<String>>,
     completed_refs: std::sync::Mutex<Vec<String>>,
     list_calls: std::sync::atomic::AtomicUsize,
-    list_gate: std::sync::Mutex<Option<Arc<SubGate>>>,
+    list_gate: std::sync::Mutex<Option<Arc<TestGate>>>,
     list_entered: tokio::sync::Notify,
     subscribe_log: std::sync::Mutex<Vec<String>>,
     unsubscribe_log: std::sync::Mutex<Vec<String>>,
-    subscribe_gates: std::sync::Mutex<HashMap<String, Arc<SubGate>>>,
-    unsubscribe_gates: std::sync::Mutex<HashMap<String, Arc<SubGate>>>,
+    subscribe_gates: std::sync::Mutex<HashMap<String, Arc<TestGate>>>,
+    unsubscribe_gates: std::sync::Mutex<HashMap<String, Arc<TestGate>>>,
     subscribe_errors: std::sync::Mutex<HashSet<String>>,
     subscribe_entered: tokio::sync::Notify,
     unsubscribe_entered: tokio::sync::Notify,
     pub(crate) tool_calls: std::sync::atomic::AtomicUsize,
-    tool_gate: std::sync::Mutex<Option<Arc<SubGate>>>,
+    tool_gate: std::sync::Mutex<Option<Arc<TestGate>>>,
     tool_entered: tokio::sync::Notify,
     pub(crate) tool_requires_input: std::sync::atomic::AtomicBool,
     tool_growing_input: std::sync::atomic::AtomicBool,
@@ -2392,8 +2335,8 @@ impl SubscribableUpstreamState {
         *self.resources.lock().unwrap() = resources.iter().map(|uri| uri.to_string()).collect();
     }
 
-    fn close_list_gate(&self) -> Arc<SubGate> {
-        let gate = SubGate::new_closed();
+    fn close_list_gate(&self) -> Arc<TestGate> {
+        let gate = Arc::new(TestGate::new(false));
         *self.list_gate.lock().unwrap() = Some(Arc::clone(&gate));
         gate
     }
@@ -2408,8 +2351,8 @@ impl SubscribableUpstreamState {
 
     /// All subsequent `resources/subscribe` calls for `uri` park until the
     /// returned gate is opened.
-    fn close_subscribe_gate(&self, uri: &str) -> Arc<SubGate> {
-        let gate = SubGate::new_closed();
+    fn close_subscribe_gate(&self, uri: &str) -> Arc<TestGate> {
+        let gate = Arc::new(TestGate::new(false));
         self.subscribe_gates
             .lock()
             .unwrap()
@@ -2419,8 +2362,8 @@ impl SubscribableUpstreamState {
 
     /// All subsequent `resources/unsubscribe` calls for `uri` park until the
     /// returned gate is opened.
-    fn close_unsubscribe_gate(&self, uri: &str) -> Arc<SubGate> {
-        let gate = SubGate::new_closed();
+    fn close_unsubscribe_gate(&self, uri: &str) -> Arc<TestGate> {
+        let gate = Arc::new(TestGate::new(false));
         self.unsubscribe_gates
             .lock()
             .unwrap()
@@ -3284,7 +3227,7 @@ async fn oauth_revocation_while_upstream_response_is_paused_cannot_park_state() 
     state
         .tool_requires_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let gate = SubGate::new_closed();
+    let gate = Arc::new(TestGate::new(false));
     *state.tool_gate.lock().unwrap() = Some(Arc::clone(&gate));
     let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
     sm.replace_server("modern", upstream).await;
@@ -3871,7 +3814,7 @@ async fn setup_refresh_parked_pre_publish() -> (
     Arc<ToolRouter>,
     Arc<SubscribableUpstreamState>,
     Arc<SubscribableUpstreamState>,
-    Arc<SubGate>,
+    Arc<TestGate>,
     tokio::task::JoinHandle<()>,
 ) {
     let sm = Arc::new(ServerManager::new());

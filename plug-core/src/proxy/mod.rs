@@ -1681,7 +1681,6 @@ impl ToolRouter {
             .send(ProtocolNotification::LoggingMessage { params });
     }
 
-    /// Get the current effective log level.
     pub fn log_level(&self) -> LoggingLevel {
         **self.effective_log_level.load()
     }
@@ -2690,7 +2689,6 @@ impl ToolRouter {
             // Display titles follow the same disambiguation path as wire names.
             let title_name = crate::tool_naming::generate_title(&c.prefix, &final_name);
 
-            // Set wire name and canonical display metadata
             prefixed_tool.name = Cow::Owned(prefixed_name.clone());
             apply_canonical_tool_title(&mut prefixed_tool, title_name);
             prefixed_tool.icons =
@@ -4432,7 +4430,6 @@ impl ToolRouter {
         }))
     }
 
-    /// Get a reference to the underlying ServerManager.
     pub fn server_manager(&self) -> &Arc<ServerManager> {
         &self.server_manager
     }

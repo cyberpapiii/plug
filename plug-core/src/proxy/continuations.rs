@@ -662,11 +662,10 @@ mod tests {
         let b = binding(&p, "alpha");
         let registry = ContinuationRegistry::with_key(
             AdmissionQuotas::new(Default::default()),
-            Duration::from_millis(1),
+            Duration::ZERO,
             [1; 32],
         );
         let token = registry.insert(&p, b.clone(), 20, "parked").unwrap();
-        std::thread::sleep(Duration::from_millis(5));
         assert_eq!(
             registry.consume(&token, &b),
             Err(ContinuationError::Invalid)

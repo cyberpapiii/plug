@@ -9,8 +9,7 @@ mod hub;
 mod tests;
 mod watch;
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
+pub use crate::unix_seconds as now;
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::Value;
 
@@ -105,13 +104,6 @@ pub(crate) fn callback_error(reason: &'static str) -> EventError {
         message: "callback verification failed",
         reason: Some(reason),
     }
-}
-
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 pub(crate) fn iso_time(seconds: u64) -> Result<String, EventError> {

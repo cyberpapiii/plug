@@ -12,8 +12,6 @@ final class AppModel {
     /// stopped until the drop outlasts `reconnectGrace`.
     enum ConnectionState: Equatable { case disconnected, unresponsive, connecting, reconnecting, incompatible, ready }
 
-    static let defaultClientVersion = BundledPlug.clientVersion
-
     struct ServerPresentation: Identifiable, Equatable {
         let configured: ConfiguredServer
         let runtime: ServerStatus?
@@ -72,7 +70,6 @@ final class AppModel {
         home: PlugHome,
         ipc: PlugIPCClient? = nil,
         coordinator: (any InstallationCoordinating)? = nil,
-        clientVersion: String = AppModel.defaultClientVersion,
         appLinker: any AppLinking = AppLinkService(),
         foregroundPollInterval: Duration = AppModel.foregroundPollInterval,
         backgroundPollInterval: Duration = AppModel.backgroundPollInterval,
@@ -81,8 +78,7 @@ final class AppModel {
     ) {
         let serviceDisabled = ServiceDisabledMarker(home: home)
         let daemon = DaemonClient(
-            ipc: ipc ?? PlugIPCClient(socketURL: home.socketURL, clientVersion: clientVersion),
-            clientVersion: clientVersion,
+            ipc: ipc ?? PlugIPCClient(socketURL: home.socketURL, clientVersion: BundledPlug.clientVersion),
             tokenURL: home.tokenURL
         )
         self.daemon = daemon
@@ -161,7 +157,7 @@ final class AppModel {
     var situation: PlugSituation {
         let key = SituationKey(
             revision: snapshotRevision,
-            setup: gate.setup,
+            setup: setup,
             runtime: runtime,
             signingIn: actions.signingInServers
         )
@@ -169,7 +165,13 @@ final class AppModel {
         // the snapshot.
         _ = snapshot.runtimeVersion
         if let kept = keptSituation, kept.key == key { return kept.value }
-        let value = buildSituation()
+        let value = PlugSituation(
+            setup: key.setup,
+            runtime: key.runtime,
+            servers: serverFacts,
+            connectedClients: clientNames.connectedClients(snapshot.liveSessions),
+            version: snapshot.runtimeVersion
+        )
         keptSituation = (key, value)
         return value
     }
@@ -184,15 +186,20 @@ final class AppModel {
     @ObservationIgnored private var snapshotRevision = 0
     @ObservationIgnored private var keptSituation: (key: SituationKey, value: PlugSituation)?
 
-    private func buildSituation() -> PlugSituation {
-        let connectedClients = clientNames.connectedClients(snapshot.liveSessions)
-        return PlugSituation(
-            setup: gate.setup,
-            runtime: runtime,
-            servers: serverFacts,
-            connectedClients: connectedClients,
-            version: snapshot.runtimeVersion
-        )
+    private var setup: PlugSituation.Setup {
+        if !serviceEnabled { return .ready }
+        switch gate.state {
+        case .healthy: return .ready
+        case .adoptionRequired: return .needsPermission
+        // The first pass only reads the installation, and every launch runs it.
+        // Nothing is being set up there, so setup keeps quiet and the runtime
+        // verdict says the true thing: Plug is starting. The later phases do
+        // change the installation, and those are worth a word.
+        case .reconcilingUpdate(.inspecting), .reconcilingUpdate(.waitingToRetry): return .ready
+        case .reconcilingUpdate: return .settingUp
+        case let .repairableDrift(drift): return .needsRepair(detail: drift.detail)
+        case let .blocked(failure): return .blocked(detail: failure.detail, hasLog: failure.logURL != nil)
+        }
     }
 
     /// A call in the words every surface uses, under the name its owner gave
@@ -215,7 +222,6 @@ final class AppModel {
 
     @ObservationIgnored private var keptClientNames: (revision: Int, value: ClientNames)?
 
-    /// The single sentence every surface renders.
     var verdict: Verdict { PlugVerdict.verdict(for: situation) }
 
     var serverFacts: [ServerFacts] {
@@ -301,8 +307,6 @@ final class AppModel {
         try await daemon.serverConfig(name: name)
     }
 
-    /// What the daemon knows about where servers come from. See
-    /// `DaemonClient.origins(configsFor:)`.
     func origins(configsFor names: [String]) async -> [String: ServerOrigin] {
         await daemon.origins(configsFor: names)
     }
@@ -370,8 +374,8 @@ final class AppModel {
     /// aside while the daemon is swapped and a Start Plug pressed meanwhile
     /// waits for this swap instead of starting a second one.
     func restartService() async {
-        guard gate.serviceEnabled, !gate.isChangingService, !gate.isRestartingService else { return }
-        await gate.restart { [weak self] in self?.actions.report("restart Plug", $0) }
+        let accepted = await gate.restart { [weak self] in self?.actions.report("restart Plug", $0) }
+        guard accepted else { return }
         // The daemon behind the open descriptor is gone.
         await daemon.disconnect()
         await refresh()
@@ -382,12 +386,12 @@ final class AppModel {
     }
 
     func setServiceEnabled(_ enabled: Bool) async {
-        guard enabled != gate.serviceEnabled, !gate.isChangingService else { return }
         do {
-            try await gate.setServiceEnabled(enabled) { [self] in
+            let changed = try await gate.setServiceEnabled(enabled) { [self] in
                 if let refreshTask { await refreshTask.value }
                 if enabled { connectionState = .connecting }
             }
+            guard changed else { return }
         } catch {
             actions.report("turn Plug \(enabled ? "on" : "off")", error)
         }

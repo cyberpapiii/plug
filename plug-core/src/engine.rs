@@ -63,8 +63,6 @@ impl crate::operator::Live for Engine {
 }
 
 impl Engine {
-    /// Create a new Engine from configuration.
-    ///
     /// Does NOT start any servers — call `start()` to begin.
     pub fn new(config: Config) -> Arc<Self> {
         Arc::new_cyclic(|engine: &Weak<Engine>| {
@@ -256,17 +254,14 @@ impl Engine {
         self.started_at
     }
 
-    /// How long this engine has been running.
     pub fn uptime(&self) -> Duration {
         self.started_at.elapsed()
     }
 
-    /// Return status information for all upstream servers.
     pub fn server_statuses(&self) -> Vec<ServerStatus> {
         self.server_manager.server_statuses()
     }
 
-    /// Get the Engine's cancellation token (for shutdown coordination).
     pub fn cancel_token(&self) -> &CancellationToken {
         &self.cancel
     }
@@ -275,17 +270,14 @@ impl Engine {
         &self.tool_router
     }
 
-    /// Get a reference to the ServerManager.
     pub fn server_manager(&self) -> &Arc<ServerManager> {
         &self.server_manager
     }
 
-    /// Get the loaded config.
     pub fn config(&self) -> arc_swap::Guard<Arc<Config>> {
         self.config.load()
     }
 
-    /// Get a reference to the task tracker (for spawning background tasks).
     pub fn tracker(&self) -> &TaskTracker {
         &self.tracker
     }

@@ -114,7 +114,7 @@ impl EventDelivery for HttpsDelivery {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|_| "transport_unavailable")?;
-            let mut response = client
+            let response = client
                 .post(url)
                 .headers(headers)
                 .body(body)
@@ -122,12 +122,11 @@ impl EventDelivery for HttpsDelivery {
                 .await
                 .map_err(|_| "delivery_failed")?;
             let status = response.status().as_u16();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| "delivery_failed")? {
-                if bytes.len() + chunk.len() > 4096 {
-                    return Err("response_too_large");
-                }
-                bytes.extend_from_slice(&chunk);
+            let (bytes, truncated) = crate::response_body::read_up_to(response, 4096)
+                .await
+                .map_err(|_| "delivery_failed")?;
+            if truncated {
+                return Err("response_too_large");
             }
             Ok(DeliveryResponse {
                 status,

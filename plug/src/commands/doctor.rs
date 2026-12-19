@@ -240,9 +240,7 @@ pub(crate) async fn cmd_doctor(
     config_path: Option<&std::path::PathBuf>,
     output: &OutputFormat,
 ) -> anyhow::Result<i32> {
-    let resolved = config_path
-        .cloned()
-        .unwrap_or_else(plug_core::paths::default_config_path);
+    let resolved = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(config_path)?;
     let mut report = plug_core::doctor::run_doctor(&config, &resolved).await;
     report.checks.extend(runtime_doctor_checks(&config).await);

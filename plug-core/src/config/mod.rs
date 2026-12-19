@@ -1104,9 +1104,7 @@ pub fn load_config(config_path: Option<&PathBuf>) -> Result<Config, figment::Err
     use figment::Figment;
     use figment::providers::{Env, Format, Serialized, Toml};
 
-    let path = config_path
-        .cloned()
-        .unwrap_or_else(crate::paths::default_config_path);
+    let path = crate::paths::resolve_config_path(config_path);
 
     let mut config: Config = Figment::new()
         .merge(Serialized::defaults(Config::default()))

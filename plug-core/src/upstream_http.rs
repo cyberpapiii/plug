@@ -145,7 +145,6 @@ impl OAuthClient {
         redirect_policy: OAuthHttpRedirectPolicy,
         timeout: Option<Duration>,
     ) -> Result<http::Response<Vec<u8>>, OAuthHttpClientError> {
-        use futures::StreamExt as _;
         let client = match redirect_policy {
             OAuthHttpRedirectPolicy::Stop => &self.stop,
             _ => &self.follow,
@@ -165,16 +164,10 @@ impl OAuthClient {
         for (name, value) in response.headers() {
             builder = builder.header(name, value);
         }
-        let mut body = Vec::new();
-        let mut chunks = response.bytes_stream();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk?;
-            if chunk.len() > MAX_OAUTH_BODY_BYTES - body.len() {
-                return Err(
-                    format!("OAuth response body exceeds {MAX_OAUTH_BODY_BYTES} bytes").into(),
-                );
-            }
-            body.extend_from_slice(&chunk);
+        let (body, truncated) =
+            crate::response_body::read_up_to(response, MAX_OAUTH_BODY_BYTES).await?;
+        if truncated {
+            return Err(format!("OAuth response body exceeds {MAX_OAUTH_BODY_BYTES} bytes").into());
         }
         Ok(builder.body(body)?)
     }
