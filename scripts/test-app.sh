@@ -46,22 +46,18 @@ if ! command -v xcodegen >/dev/null 2>&1; then
   exit 1
 fi
 
-version="$(cargo metadata --no-deps --format-version 1 |
-  python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(p["version"] for p in d["packages"] if p["name"] == "plug-mcp"))')"
+# shellcheck source=scripts/lib/app-build.sh
+source "$repo_root/scripts/lib/app-build.sh"
+lock_app_build
+prepare_app_build dev
 build_number="${PLUG_APP_BUILD_NUMBER:-1}"
 
-settings=(MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$build_number")
-test_settings=("${settings[@]}")
+test_settings=(MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$build_number" PLUG_RELEASE_BINARY="$daemon")
 skip=()
 if [[ "$unsigned" == true ]]; then
   test_settings+=(CODE_SIGNING_ALLOWED=NO)
   skip=(-skip-testing:PlugAppTests/UnifiedReconciliationFixtureTests)
 fi
-
-# The project file is generated. Regenerating first is what makes a newly added
-# Swift file actually compile, and a dirty PlugApp.xcodeproj afterwards means the
-# committed copy was stale, which is worth seeing rather than hiding.
-xcodegen generate --spec PlugApp/project.yml --quiet
 
 log="$(mktemp -t plug-app-test)"
 trap 'rm -f "$log"' EXIT
@@ -83,11 +79,6 @@ run_xcodebuild() {
     exit 1
   fi
 }
-
-# Proves the complete app and login-service bundle compile together, which the
-# host-architecture test build alone does not cover. Signing is off here on
-# purpose: this step answers "does it compile", and a generic destination has no
-# provisioning to sign against.
 
 # The build goes under the hidden `.build`, not Xcode's own folder, so Spotlight
 # does not offer the test host as a second Plug.app.
