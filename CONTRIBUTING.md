@@ -1,43 +1,61 @@
 # Contributing
 
-Plug is a Rust MCP gateway with a macOS app that owns the daemon. The
-layout, the commands, and the rules are in `AGENTS.md`; it is short and it is
-written for people as much as for agents.
+Read [AGENTS.md](AGENTS.md) for the layout and operating rules. Pick up open
+work from [STATUS.md](docs/STATUS.md) or GitHub issues.
 
-## Try a change
+## First checkout
+
+Use stable Rust with rustfmt and Clippy (minimum version in `Cargo.toml`).
+For Plug.app use a Mac with full Xcode 26 selected, Python 3 and XcodeGen
+(`brew install xcodegen`). Shipping needs an authenticated GitHub CLI.
 
 ```sh
-./scripts/dev-install.sh
+./scripts/setup-dev.sh     # check tools and enable this clone’s pre-push hook
+./scripts/dev.sh --all --quick
 ```
 
-Builds `Plug.app` from your working tree, signs it with the Developer ID in
-your login keychain, installs it over `/Applications/Plug.app`, and lets the
-app replace its daemon. About two minutes cold, seconds warm, no network.
-Needs `xcodegen` (`brew install xcodegen`) and a Developer ID certificate for
-team `HJF7LN64XX`; without one, `./scripts/dev.sh` still builds and tests
-everything.
+A clean main checkout has no selected changes. For focused tests while
+editing, use `cargo test -p plug-core <filter>` or
+`swift test --package-path PlugApp/PlugIPC --filter <filter>`.
 
 ## Check a change
 
 ```sh
-./scripts/dev.sh           # the lanes your change touches, with tests
-./scripts/dev.sh --quick   # fmt and clippy, what pre-push runs
-./scripts/dev.sh --all     # every lane
+./scripts/dev.sh --list       # preview branch commits plus working changes
+./scripts/dev.sh --quick      # selected formatting, lint and app architecture
+./scripts/dev.sh              # selected checks and tests
+./scripts/dev.sh --all        # force Rust and signed app tests
+./scripts/dev.sh --all --unsigned  # CI mode for Macs without signing
 ```
 
-`./scripts/setup-dev.sh` installs the git hooks once per clone. When
-`target/` gets big, `cargo clean && rm -rf PlugApp/.build`; a cold rebuild is
-about half a minute.
+Unsigned mode excludes signed reconciliation fixtures. Use the default
+signed run on the maintainer Mac. Browser OAuth is opt-in even with `--all`.
+With Node 24, run `npm ci && npx playwright install chromium webkit` once
+and after Playwright updates. `./scripts/dev.sh --e2e` builds both test
+binaries and runs Chromium and WebKit in addition to the selected checks.
+
+## Try the app
+
+`./scripts/dev-install.sh` builds an optimized local daemon, signs the bundle
+with the team HJF7LN64XX Developer ID and replaces `/Applications/Plug.app`.
+The app swaps its own daemon. Leave the running service to the app. Builds
+and app tests queue within a checkout. Keep Cargo’s cache for incremental
+builds. The installer clears it automatically above 40 GB.
 
 ## Ship a change
+
+Review `git status --short` and `git diff HEAD`. Add only intended new files
+by exact path. Include an Unreleased changelog entry for user-visible changes.
 
 ```sh
 ./scripts/ship.sh "fix: what changed"
 ```
 
-Commits tracked edits, pushes through the pre-push gate, opens a pull request,
-and arms auto-merge. Untracked files are never staged; `git add` them first.
-Every user-visible change adds a line under `[Unreleased]` in `CHANGELOG.md`.
+This commits **all tracked edits**, pushes through the quick gate, opens a PR
+and enables auto-merge. For mixed work, create a feature branch, commit only
+the intended paths and run `./scripts/ship.sh` without a message. Follow the
+printed PR link to confirm the merge. Fetch the latest main before starting
+dependent work. Local branches are yours to keep or remove.
 
 ## Expectations
 

@@ -20,12 +20,16 @@ clients over HTTP. One person maintains it; keep it small and reliable.
 
 ## The loop
 
+Start with `docs/STATUS.md` and the relevant issue. On a fresh clone read
+[CONTRIBUTING.md](CONTRIBUTING.md) and run `./scripts/setup-dev.sh` once.
+Use `./scripts/dev.sh --list` to preview checks for branch commits and edits.
+
 ```sh
-./scripts/dev-install.sh           build Plug.app from the tree and install it; the app swaps its daemon. 1-2 min
-./scripts/dev.sh --quick           fmt + clippy, 15s. pre-push runs this
-./scripts/dev.sh                   the lanes your change touches, with tests, about 2 min
+./scripts/dev-install.sh           build Plug.app from the tree and install it; the app swaps its daemon.
+./scripts/dev.sh --quick           fmt, clippy and app architecture as applicable. Pre-push runs this
+./scripts/dev.sh                   selected tests. Add --e2e for browser OAuth
 ./scripts/perf.sh                  latency of the journeys Plug owns, live and from logs. Read-only
-./scripts/ship.sh "type: message"  commit, push, PR, auto-merge. Add new files with git add first
+./scripts/ship.sh "type: message"  commit, push, PR, auto-merge. Review all tracked edits and add intended new files first
 ./scripts/release.sh [version]     only when asked to release. Write the CHANGELOG entry first
 ```
 
