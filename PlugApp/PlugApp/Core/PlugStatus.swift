@@ -78,6 +78,8 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
     let isSigningIn: Bool
     let tokenExpiresInSecs: UInt64?
     let authWarnings: [String]
+    var selectedProtocolVersion: String?
+    var protocolNote: String?
 
     init(
         name: String,

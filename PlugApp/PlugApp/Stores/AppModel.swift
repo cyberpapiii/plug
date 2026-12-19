@@ -231,7 +231,7 @@ final class AppModel {
         )
         return visibleServers.map { server in
             let account = auth[server.configured.name]
-            return ServerFacts(
+            var facts = ServerFacts(
                 name: server.configured.name,
                 enabled: server.configured.enabled,
                 transport: server.configured.transport,
@@ -243,6 +243,9 @@ final class AppModel {
                 tokenExpiresInSecs: account?.tokenExpiresInSecs,
                 authWarnings: account?.warnings ?? []
             )
+            facts.selectedProtocolVersion = server.runtime?.selectedProtocolVersion
+            facts.protocolNote = server.runtime?.protocolNote
+            return facts
         }
     }
 

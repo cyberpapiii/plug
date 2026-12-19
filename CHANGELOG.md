@@ -9,6 +9,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- Server details and `plug servers` show the negotiated MCP revision and explain legacy selection, including discovery timeouts and rejection codes.
+
 - Existing OAuth grants with tool access can call modern servers without granting permission to answer follow-up questions.
 
 - Legacy and modern clients can share ordinary tool calls on a modern upstream. Plug disables interactive input for legacy calls and never replays a call if the server asks for input anyway.
