@@ -10,7 +10,7 @@ use std::fmt;
 
 use rmcp::model::{
     ClientCapabilities, CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams,
-    ElicitResult, Icon, RequestId, ToolAnnotations,
+    ElicitResult, Icon, ListToolsResult, RequestId, ToolAnnotations,
 };
 use serde::{Deserialize, Serialize};
 
@@ -795,6 +795,12 @@ pub struct IpcAuthServerInfo {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum CatalogMethod {
+    #[serde(rename = "tools/list")]
+    ToolsList,
+}
+
 /// Responses sent from daemon → CLI over Unix socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -897,6 +903,14 @@ pub enum IpcResponse {
     McpResponse {
         /// The JSON-RPC result payload.
         payload: serde_json::Value,
+    },
+
+    /// The same wire response with an optional method hint. Older connectors
+    /// ignore the hint and decode the ordinary McpResponse payload.
+    #[serde(rename = "McpResponse", skip_deserializing)]
+    ToolPage {
+        method: CatalogMethod,
+        payload: ListToolsResult,
     },
 
     /// Push notification: logging message from an upstream server.
@@ -1055,6 +1069,7 @@ impl IpcResponse {
             | IpcResponse::Pong
             | IpcResponse::Error { .. }
             | IpcResponse::Registered { .. }
+            | IpcResponse::ToolPage { .. }
             | IpcResponse::McpResponse { .. }
             | IpcResponse::AuthStatus { .. } => false,
         }
@@ -1077,9 +1092,15 @@ impl IpcResponse {
 
     /// An MCP answer as an IPC reply. An error rides the same `McpResponse`
     /// as a result, told apart by its `code` field.
-    pub fn from_mcp_result(result: Result<serde_json::Value, rmcp::ErrorData>) -> Self {
+    pub fn from_mcp_result(result: Result<crate::dispatch::Reply, rmcp::ErrorData>) -> Self {
         let payload = match result {
-            Ok(payload) => payload,
+            Ok(crate::dispatch::Reply::Tools(payload)) => {
+                return Self::ToolPage {
+                    method: CatalogMethod::ToolsList,
+                    payload,
+                };
+            }
+            Ok(crate::dispatch::Reply::Json(payload)) => payload,
             Err(error) => match serde_json::to_value(error) {
                 Ok(payload) => payload,
                 Err(error) => {
@@ -1452,6 +1473,29 @@ fn decode_reply(bytes: &[u8], context: &str) -> Result<DaemonFrame, FrameDecodeE
         });
     }
 
+    // The hint precedes the payload, so the ordinary decoder above stops
+    // before touching the schemas. Never infer a method from payload keys.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ToolReply<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        ipc_id: Option<u64>,
+        method: CatalogMethod,
+        payload: ListToolsResult,
+    }
+    if let Ok(reply) = serde_json::from_slice::<ToolReply>(bytes)
+        && reply.kind == "McpResponse"
+    {
+        return Ok(DaemonFrame::Reply {
+            ipc_id: reply.ipc_id,
+            response: IpcResponse::ToolPage {
+                method: reply.method,
+                payload: reply.payload,
+            },
+        });
+    }
+
     let response =
         serde_json::from_slice(bytes).map_err(|e| FrameDecodeError(format!("{context}: {e}")))?;
     Ok(DaemonFrame::Reply {
@@ -1710,10 +1754,72 @@ mod tests {
     }
 
     #[test]
-    fn an_mcp_error_rides_an_mcp_response_and_comes_back_out() {
-        let IpcResponse::McpResponse { payload } =
-            IpcResponse::from_mcp_result(Ok(serde_json::json!({ "ok": true })))
+    fn tool_pages_keep_the_mcp_wire_shape_across_connector_versions() {
+        let payload = serde_json::json!({
+            "nextCursor":"second", "ttlMs":0, "cacheScope":"private", "resultType":"complete",
+            "_meta":{"revision":5},
+            "tools":[{"name":"example","inputSchema":{"type":"object","properties":{
+                "ipc_id":{"const":42},"method":{"const":"tools/list"}
+            }}}]
+        });
+        let page: ListToolsResult = serde_json::from_value(payload.clone()).unwrap();
+        let reply = IpcResponse::from_mcp_result(Ok(crate::dispatch::Reply::Tools(page.clone())));
+        let bytes = encode_tagged(Some(7), &reply).unwrap();
+        // An older reader only knows the internally tagged response enum.
+        let IpcResponse::McpResponse { payload: old } = serde_json::from_slice(&bytes).unwrap()
         else {
+            panic!("expected ordinary MCP response")
+        };
+        assert_eq!(old, payload);
+
+        let mut decoder = DaemonFrameDecoder::default();
+        let mut decoded = None;
+        for chunk in response_chunks(&bytes, 31) {
+            assert!(decoded.is_none());
+            decoded = decoder
+                .decode(&serde_json::to_vec(&chunk).unwrap())
+                .unwrap();
+        }
+        let Some(DaemonFrame::Reply {
+            ipc_id: Some(7),
+            response: IpcResponse::ToolPage {
+                payload: received, ..
+            },
+        }) = decoded
+        else {
+            panic!("expected correlated tool page")
+        };
+        assert_eq!(received, page);
+
+        // An older daemon gives no hint. Even a tool-shaped result with a
+        // code belongs to the method's regular error handling.
+        for value in [
+            payload,
+            serde_json::json!({"code":-32602,"message":"bad cursor","tools":[]}),
+        ] {
+            let bytes = encode_tagged(
+                Some(8),
+                &IpcResponse::McpResponse {
+                    payload: value.clone(),
+                },
+            )
+            .unwrap();
+            let Some(DaemonFrame::Reply {
+                ipc_id: Some(8),
+                response: IpcResponse::McpResponse { payload },
+            }) = decoder.decode(&bytes).unwrap()
+            else {
+                panic!("unhinted payload misclassified")
+            };
+            assert_eq!(payload, value);
+        }
+    }
+
+    #[test]
+    fn an_mcp_error_rides_an_mcp_response_and_comes_back_out() {
+        let IpcResponse::McpResponse { payload } = IpcResponse::from_mcp_result(Ok(
+            crate::dispatch::Reply::Json(serde_json::json!({ "ok": true })),
+        )) else {
             panic!("expected McpResponse");
         };
         assert_eq!(

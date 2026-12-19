@@ -13,7 +13,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Changed
 
-- `plug connect` delivers large tool lists faster by avoiding repeated decoding of tool schemas.
+- `plug connect` delivers large tool lists faster by passing the MCP library’s tool pages directly between the daemon and connector and avoiding repeated decoding of tool schemas.
 
 - `plug connect` starts faster by looking up only the processes that launched it.
 

@@ -66,7 +66,12 @@ pub(super) async fn dispatch_mcp_request(
     ctx.engine.wait_until_ready().await;
     let context = ipc_context(ctx, session_id, request_context);
     IpcResponse::from_mcp_result(
-        plug_core::dispatch::handle(ctx.engine.tool_router(), &context, method, params.cloned())
-            .await,
+        plug_core::dispatch::handle_typed(
+            ctx.engine.tool_router(),
+            &context,
+            method,
+            params.cloned(),
+        )
+        .await,
     )
 }
