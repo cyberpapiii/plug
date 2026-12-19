@@ -42,9 +42,11 @@ as inputs to that app, then runs `scripts/sign-notarize-macos-app.sh`. It
 hard-fails when any secret is missing rather than falling back to an unsigned
 build, so a release cannot imply that an unsigned app is trusted.
 
-The release build restores its Rust cache from the `warm-release-cache` job
-that `ci.yml` runs on every push to `main`; a cache saved under one tag is
-invisible to the next, so without that job every release compiled cold.
+Tags can restore caches from `main`. When Cargo inputs or workflow files
+change, `warm-release-cache` checks the shared key on `main`. On a miss it
+compiles dependencies for both Mac architectures in a disposable workspace
+and removes the workspace outputs. Every release builds the daemon from the
+tagged source, compiling any missing dependencies if the cache expired.
 
 ### Required repository secrets
 

@@ -25,7 +25,7 @@ jobs:
 
       # A cache saved on one tag is invisible to the next tag, so a release
       # build could never hit its own cache. The warm-release-cache job in
-      # ci.yml saves this same key from main after every merge; restore it
+      # ci.yml seeds this key on main when dependency inputs change. Restore it
       # here and never save (a tag-scoped save would only be dead weight).
       - uses: Swatinem/rust-cache@v2
         with:

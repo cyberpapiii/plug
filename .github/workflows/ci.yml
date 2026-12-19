@@ -22,6 +22,7 @@ jobs:
       rust: ${{ steps.paths.outputs.rust }}
       app: ${{ steps.paths.outputs.app }}
       e2e: ${{ steps.paths.outputs.e2e }}
+      release-deps: ${{ steps.paths.outputs.release-deps }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -45,6 +46,11 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          # The merge proof covers validation. Cache maintenance is independent.
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && ! git diff --quiet "$BASE_SHA" "$GITHUB_SHA" -- \
+              Cargo.lock Cargo.toml '*/Cargo.toml' .cargo 'rust-toolchain*' .github/workflows; then
+            echo "release-deps=true" >> "$GITHUB_OUTPUT"
+          fi
           if [[ "${{ steps.proof.outputs.verified }}" == true ]]; then
             printf 'rust=false\napp=false\ne2e=false\n' >> "$GITHUB_OUTPUT"
           else
@@ -156,12 +162,10 @@ jobs:
           PLUG_APP_BUILD_NUMBER: ${{ github.run_number }}
 
   warm-release-cache:
-    # release.yml runs on a tag, and a cache saved under one tag is invisible
-    # to the next, so every release used to build the universal daemon cold
-    # (about ten minutes). This job saves the same cache key from main after
-    # each merge; the release restores it. It gates nothing.
+    # Tag builds can restore main's caches, but cannot share their own.
     name: Warm release cache
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: classify
+    if: needs.classify.outputs.release-deps == 'true'
     # No env here on purpose: rust-cache folds every CARGO_* and RUST*
     # variable into its key, and release.yml's build-daemon job sets none.
     runs-on: macos-26
@@ -181,10 +185,22 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: plug-app-universal
-      - if: steps.cache.outputs.cache-hit != 'true'
+      - name: Compile only release dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
         run: |
-          cargo build --release -p plug-mcp --target aarch64-apple-darwin
-          cargo build --release -p plug-mcp --target x86_64-apple-darwin
+          # rust-cache discards workspace crates. Resolve the real locked graph
+          # in a disposable workspace and keep only its third-party outputs.
+          deps=$(mktemp -d "$RUNNER_TEMP/plug-deps.XXXXXX")
+          git archive HEAD Cargo.lock Cargo.toml '*/Cargo.toml' | tar -xf - -C "$deps"
+          mkdir -p "$deps/plug-core/src" "$deps/plug/src"
+          touch "$deps/plug-core/src/lib.rs"
+          echo 'fn main() { std::process::exit(1) }' > "$deps/plug/src/main.rs"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            args=(--manifest-path "$deps/Cargo.toml" --target-dir "$GITHUB_WORKSPACE/target" --release --target "$target")
+            cargo build --locked "${args[@]}" -p plug-mcp
+            cargo clean "${args[@]}" -p plug-mcp -p plug-core
+          done
 
   ci-complete:
     # One always-running check that branch protection can require. Requiring the
