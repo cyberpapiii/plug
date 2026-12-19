@@ -11,6 +11,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - Servers can now be renamed from Plug.app (`More → Rename…` or right-clicking a server in the list) and the CLI (`plug server rename <old> <new>`), carrying over OAuth sign-ins, client blocks and allow lists, disabled tools, watches, and custom icons automatically.
 
+### Changed
+
+- `plug connect` starts faster by looking up only the processes that launched it.
+
 ## [0.13.0] - 2026-12-10
 
 ### Fixed
