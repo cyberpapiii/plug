@@ -329,13 +329,52 @@ fn resolve_downstream_bearer_token(
     Ok(Some(Arc::<str>::from(token.as_str())))
 }
 
+fn check_http_bind(addr: SocketAddr) -> std::io::Result<()> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        None,
+    )?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())
+}
+
+// CLOEXEC leaves the listener open in a child until it finishes looking up
+// its executable. Darwin's FD_CLOFORK (sys/fcntl.h) closes it at fork instead.
+#[cfg(target_os = "macos")]
+fn close_on_fork(socket: &std::net::TcpListener) -> std::io::Result<()> {
+    use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+    const CLOFORK: FdFlags = FdFlags::from_bits_retain(2);
+    match fcntl_setfd(socket, fcntl_getfd(socket)? | CLOFORK) {
+        // Older kernels can ignore the bit or reject it.
+        Ok(()) | Err(rustix::io::Errno::INVAL) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+// A fork before the flag was set, or on a kernel without it, can retain a
+// copy past Axum's shutdown. Check replacement readiness without listening.
+async fn wait_for_http_release(addr: SocketAddr) -> anyhow::Result<()> {
+    tokio::time::timeout(HTTP_SHUTDOWN_GRACE, async {
+        loop {
+            match check_http_bind(addr) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("HTTP address {addr} still in use after shutdown"))?
+}
+
 fn preflight_http_bind(http: &plug_core::config::HttpConfig) -> anyhow::Result<()> {
     let addr: SocketAddr = format!("{}:{}", http.bind_address, http.port).parse()?;
-    let listener = std::net::TcpListener::bind(addr).map_err(|error| {
-        anyhow::anyhow!("failed to bind downstream HTTP address {addr}: {error}")
-    })?;
-    drop(listener);
-    Ok(())
+    check_http_bind(addr)
+        .map_err(|error| anyhow::anyhow!("failed to bind downstream HTTP address {addr}: {error}"))
 }
 
 async fn serve_router(
@@ -346,8 +385,12 @@ async fn serve_router(
     let addr: SocketAddr = format!("{}:{}", http.bind_address, http.port).parse()?;
     let listener = std::net::TcpListener::bind(addr)
         .with_context(|| format!("failed to bind HTTP on {addr}"))?;
+    #[cfg(target_os = "macos")]
+    close_on_fork(&listener)?;
+    let addr = listener.local_addr()?;
     tracing::info!(%addr, tls = http.tls_enabled(), "serving HTTP");
-    serve_listener(listener, router, http, cancel).await
+    serve_listener(listener, router, http, cancel).await?;
+    wait_for_http_release(addr).await
 }
 
 /// How long open HTTP connections get to finish once the daemon cancels.
@@ -647,6 +690,31 @@ mod tests {
         };
         let token = resolve_downstream_bearer_token(&http).expect("oauth should skip bearer token");
         assert!(token.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_the_last_listener_copy_and_reports_a_leak() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let inherited = listener.try_clone().unwrap();
+        drop(listener);
+
+        let release = wait_for_http_release(addr);
+        tokio::pin!(release);
+        tokio::select! {
+            biased;
+            result = &mut release => panic!("reported release while still listening: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        drop(inherited);
+        release.await.expect("address available after child exec");
+
+        let replacement = std::net::TcpListener::bind(addr).unwrap();
+        let error = wait_for_http_release(addr)
+            .await
+            .expect_err("listener never closed");
+        assert!(error.to_string().contains(&addr.to_string()));
+        drop(replacement);
     }
 
     #[test]

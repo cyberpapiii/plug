@@ -2505,6 +2505,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rmcp",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
