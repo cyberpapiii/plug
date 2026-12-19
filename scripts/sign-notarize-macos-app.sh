@@ -80,11 +80,14 @@ notarize() {
   cat "$result"
   if [[ "$exit_code" -ne 0 ]]; then
     local submission_id
-    submission_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$result")"
-    if [[ -n "$submission_id" ]]; then
+    # Apple can reject a request before issuing a submission ID (e.g. an
+    # expired agreement). Keep the original error and exit code in that case.
+    if submission_id="$(plutil -extract id raw -expect string -o - "$result" 2>/dev/null)" && [[ -n "$submission_id" ]]; then
       echo "==> Apple notarization log for $submission_id" >&2
       xcrun notarytool log "$submission_id" --key "$WORK_DIR/notary.p8" \
         --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID" || true
+    else
+      echo "No notarization submission ID. Check the notarytool error above before retrying." >&2
     fi
     return "$exit_code"
   fi

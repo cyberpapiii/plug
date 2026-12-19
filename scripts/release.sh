@@ -110,10 +110,15 @@ done
 [[ -n "$run" ]] || { echo "release: no release run appeared for $tag" >&2; exit 1; }
 
 echo "release: watching run $run"
-gh run watch "$run" --exit-status
+gh run watch "$run" --exit-status || {
+  status=$?
+  echo "release: $tag already pushed. Inspect gh run view $run before retrying." >&2
+  echo "If a transient failure is resolved and artifacts are available, reuse the tag and successful jobs." >&2
+  echo "gh run rerun $run --failed && gh run watch $run --exit-status && ./scripts/install-release.sh $version" >&2
+  exit "$status"
+}
 
 scripts/install-release.sh "$version"
-
 
 echo
 echo "release: $tag published and installed"
