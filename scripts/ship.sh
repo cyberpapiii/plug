@@ -6,9 +6,8 @@
 #
 # What it does: stage tracked edits, branch off main if you are on main, commit,
 # push (which runs the pre-push gate), open a pull request, and turn on
-# auto-merge. GitHub merges it when CI goes green and deletes the branch. You do
-# not come back to it: the script leaves you on main, so the next change starts
-# from a fresh branch instead of piling onto one that may already have landed.
+# auto-merge. GitHub merges when CI passes and deletes the remote branch.
+# Return to main unless another worktree has it checked out.
 #
 # It stages tracked modifications only, never untracked files. New files need an
 # explicit `git add`. That boundary is deliberate: untracked files in this repo
@@ -23,21 +22,28 @@ message="${1:-}"
 
 case "$message" in
   -h | --help)
-    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
 esac
 
 branch="$(git rev-parse --abbrev-ref HEAD)"
 
-# A ship branch whose pull request already merged is a dead end: pushing to it
-# updates nothing. Step back to main and continue as if you had started there.
-if [[ "$branch" != "main" ]] &&
-  [[ "$(gh pr view "$branch" --json state --jq .state 2>/dev/null || true)" == "MERGED" ]]; then
-  echo "ship: $branch already merged; starting a new branch from main"
-  git checkout -q main
-  git branch -qD "$branch" || true
-  branch=main
+if [[ "$branch" == HEAD ]]; then
+  echo "ship: detached HEAD. Create a branch with git switch -c <name> first." >&2
+  exit 1
+fi
+
+# A squash merge says nothing about newer commits on the local branch.
+# Only inspect the branch being shipped and leave local branches intact.
+url=""
+if [[ "$branch" != main ]]; then
+  previous="$(gh pr list --head "$branch" --base main --state all --limit 1 \
+    --json state,url --jq '.[0] | select(.) | [.state, .url] | @tsv')"
+  case "$previous" in
+    MERGED*) echo "ship: $branch already merged. Start a fresh branch from origin/main and carry over any new work." >&2; exit 1 ;;
+    OPEN*) url="${previous#*$'\t'}" ;;
+  esac
 fi
 
 slug() {
@@ -59,6 +65,9 @@ if [[ -n "$message" ]]; then
   if [[ "$branch" == "main" ]]; then
     branch="ship/$(slug "$message")"
     [[ "$branch" != "ship/" ]] || branch="ship/$(date +%Y%m%d-%H%M%S)"
+    if git show-ref --verify --quiet "refs/heads/$branch"; then
+      branch="$branch-$(date +%Y%m%d-%H%M%S)"
+    fi
     # Branch from origin/main when possible so the pull request does not carry
     # a stale base; fall back to the local main if the working tree's edits
     # would collide with what has landed since.
@@ -81,7 +90,6 @@ fi
 
 git push -q -u origin "$branch"
 
-url="$(gh pr view "$branch" --json url --jq .url 2>/dev/null || true)"
 if [[ -z "$url" ]]; then
   title="$(git log -1 --pretty=%s)"
   body="$(git log -1 --pretty=%b)"
@@ -92,21 +100,13 @@ fi
 # and lands without anyone watching for it to finish.
 gh pr merge "$branch" --squash --auto >/dev/null
 
-# Squash merges leave local branches that `git branch --merged` cannot detect,
-# because the squashed commit is not an ancestor of anything local. Ask GitHub
-# which pull requests actually landed instead of guessing from the graph.
-git fetch --prune -q origin || true
-while IFS= read -r stale; do
-  [[ -n "$stale" && "$stale" != "main" && "$stale" != "$branch" ]] || continue
-  if [[ "$(gh pr view "$stale" --json state --jq .state 2>/dev/null || true)" == "MERGED" ]]; then
-    git branch -qD "$stale" && echo "ship: removed merged branch $stale"
-  fi
-done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
-
-# Back to main, brought up to date with origin, so the next ship starts clean.
-git checkout -q main
-git merge -q --ff-only origin/main 2>/dev/null || true
-
-echo
 echo "ship: $url"
-echo "ship: auto-merge armed. It merges itself when CI is green, then deletes the branch."
+echo "ship: auto-merge armed. Check the PR for the final result."
+
+if git worktree list --porcelain | grep -Fx 'branch refs/heads/main' >/dev/null; then
+  echo "ship: main is in another worktree. Leaving $branch checked out."
+else
+  git fetch -q origin main
+  git checkout -q main
+  git merge -q --ff-only origin/main
+fi

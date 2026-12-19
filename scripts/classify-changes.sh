@@ -20,16 +20,6 @@ emit() {
   printf 'rust=%s\napp=%s\ne2e=%s\n' "$1" "$2" "$3"
 }
 
-paths_from_working_tree() {
-  git diff --name-only --diff-filter=ACDMRT HEAD
-  git ls-files --others --exclude-standard
-}
-
-paths_from_range() {
-  local base="$1" head="$2"
-  git diff --name-only --diff-filter=ACDMRT "$base" "$head"
-}
-
 # `${1-...}` and not `${1:-...}`: an explicitly empty first argument is CI
 # handing over an unknown base. That must fall through to the fail-safe below
 # and run every lane, never to working-tree mode against a clean checkout.
@@ -38,7 +28,17 @@ base=""
 head=""
 
 case "$mode" in
-  --working-tree) ;;
+  --working-tree)
+    # Include commits already made on this branch as well as local edits.
+    if git rev-parse --verify -q origin/main >/dev/null; then
+      base="$(git merge-base origin/main HEAD)"
+    elif git rev-parse --verify -q main >/dev/null; then
+      base="$(git merge-base main HEAD)"
+    else
+      emit true true true
+      exit 0
+    fi
+    ;;
   -h | --help)
     sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
@@ -54,13 +54,13 @@ case "$mode" in
     ;;
 esac
 
-changed_paths() {
-  if [[ -n "$base" ]]; then
-    paths_from_range "$base" "$head"
-  else
-    paths_from_working_tree
-  fi
-}
+# Read both sides of renames. Capture output before the loop so a failing
+# diff cannot look like a clean tree.
+if [[ -n "$head" ]]; then
+  paths="$(git diff --no-renames --name-only "$base" "$head" --)"
+else
+  paths="$(git diff --no-renames --name-only "$base" -- && git ls-files --others --exclude-standard)"
+fi
 
 rust=false
 app=false
@@ -69,6 +69,10 @@ e2e=false
 while IFS= read -r path; do
   [[ -n "$path" ]] || continue
   case "$path" in
+    docs/guides/agent-setup.md) app=true ;;
+    docs/assets/plug-icon.svg) rust=true; e2e=true ;;
+    docs/assets/plug-icon-*.png) rust=true ;;
+    scripts/lib/app-build.sh) rust=true; app=true ;;
     docs/* | *.md) ;;
     PlugApp/*) app=true ;;
     testdata/*)
@@ -90,6 +94,6 @@ while IFS= read -r path; do
       ;;
     *) rust=true ;;
   esac
-done < <(changed_paths)
+done <<< "$paths"
 
 emit "$rust" "$app" "$e2e"

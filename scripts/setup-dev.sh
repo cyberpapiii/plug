@@ -16,11 +16,19 @@ note() { printf '\033[33mnote\033[0m %s\n' "$1"; }
 current_hooks="$(git config --get core.hooksPath || true)"
 if [[ "$current_hooks" == ".githooks" ]]; then
   ok "git hooks already point at .githooks"
+elif [[ -z "$current_hooks" && -x "$(git rev-parse --git-path hooks/pre-push)" ]]; then
+  note "Kept existing pre-push hook. Call .githooks/pre-push from it."
+elif [[ -n "$current_hooks" ]]; then
+  note "Kept core.hooksPath=$current_hooks. Wire .githooks/pre-push into your existing hooks."
 else
   git config core.hooksPath .githooks
   ok "git hooks now point at .githooks"
 fi
-note "pre-push runs the quick gate (fmt + clippy)"
+if ! command -v cargo >/dev/null || ! cargo fmt --version >/dev/null 2>&1 || ! cargo clippy --version >/dev/null 2>&1; then
+  note "Install stable Rust with rustfmt and clippy. See CONTRIBUTING.md."
+else
+  ok "Cargo, rustfmt and Clippy available"
+fi
 
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
   settings="$(gh api "repos/${GITHUB_REPOSITORY:-cyberpapiii/plug}" \
@@ -34,7 +42,9 @@ else
   note "gh is not installed or not logged in; scripts/ship.sh needs it"
 fi
 
-if command -v xcodegen >/dev/null 2>&1; then
+if ! xcrun --find xcodebuild >/dev/null 2>&1 || ! xcrun --find swift >/dev/null 2>&1; then
+  note "Select full Xcode for app checks. Rust checks can run separately."
+elif command -v xcodegen >/dev/null 2>&1; then
   ok "xcodegen is installed, so the PlugApp lane can run"
 else
   note "xcodegen is missing. The PlugApp lane in scripts/dev.sh needs it: brew install xcodegen"
