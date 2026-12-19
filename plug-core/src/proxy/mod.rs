@@ -430,14 +430,7 @@ fn mrtr_pair_supported(
 ) -> bool {
     let native_modern = downstream_era == crate::protocol::ProtocolEra::Modern
         && upstream_era == crate::protocol::ProtocolEra::Modern;
-    if has_continuation && !native_modern {
-        return false;
-    }
-    if task_requested && !task_can_carry(Some(upstream_era)) {
-        return false;
-    }
-    !(downstream_era == crate::protocol::ProtocolEra::Legacy
-        && upstream_era == crate::protocol::ProtocolEra::Modern)
+    (!has_continuation || native_modern) && (!task_requested || task_can_carry(Some(upstream_era)))
 }
 
 pub struct ToolRouter {
@@ -1588,7 +1581,9 @@ impl ToolRouter {
             }));
         };
 
-        if upstream_era == crate::protocol::ProtocolEra::Modern {
+        if upstream_era == crate::protocol::ProtocolEra::Modern
+            && downstream.protocol_era == crate::protocol::ProtocolEra::Modern
+        {
             // A modern upstream may require another round even when this first
             // request carries no continuation fields. Admit durable ownership
             // before the initial tool can produce side effects.
@@ -3380,7 +3375,13 @@ impl ToolRouter {
         let mut chain_expires_at = std::time::Instant::now() + MRTR_CHAIN_TTL;
         let mut reservation = None;
 
+        let single_round = context.protocol_era == crate::protocol::ProtocolEra::Legacy
+            && matches!(kind, continuations::ContinuationKind::NativeToolRound);
         if responses.is_some() || state.is_some() {
+            if single_round {
+                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
+                    .into_error(context.protocol_era));
+            }
             context.authorize_continuation()?;
             context.ensure_principal_lifecycle_active()?;
             let binding = binding.as_ref().ok_or_else(|| {
@@ -3429,10 +3430,13 @@ impl ToolRouter {
             continuations::validate_input_responses(&parked.input_requests, responses)
                 .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?;
             *state = parked.upstream_request_state;
-        } else if self
-            .server_manager
-            .get_upstream(&route.server_id)
-            .is_some_and(|upstream| upstream.protocol_era == crate::protocol::ProtocolEra::Modern)
+        } else if !single_round
+            && self
+                .server_manager
+                .get_upstream(&route.server_id)
+                .is_some_and(|upstream| {
+                    upstream.protocol_era == crate::protocol::ProtocolEra::Modern
+                })
         {
             context.authorize_continuation()?;
             context.ensure_principal_lifecycle_active()?;
@@ -3881,15 +3885,23 @@ impl ToolRouter {
             // request id exists to cancel.
             let mut options = PeerRequestOptions::default();
             options.meta = extension_meta.clone().map(RequestMetaObject);
-            if _held_through_the_call.protocol_era == crate::protocol::ProtocolEra::Modern
-                && let Some(caps) = downstream
-                    .as_ref()
-                    .and_then(|ctx| ctx.round_capabilities.as_deref())
-            {
-                options
-                    .meta
-                    .get_or_insert_with(Default::default)
-                    .set_client_capabilities(caps.clone());
+            if _held_through_the_call.protocol_era == crate::protocol::ProtocolEra::Modern {
+                // rmcp otherwise sends Plug's own interactive capabilities. A legacy
+                // caller can consume only a final answer, even through invoke_tool.
+                let caps = if era == crate::protocol::ProtocolEra::Legacy {
+                    Some(ClientCapabilities::default())
+                } else {
+                    downstream
+                        .as_ref()
+                        .and_then(|ctx| ctx.round_capabilities.as_deref())
+                        .cloned()
+                };
+                if let Some(caps) = caps {
+                    options
+                        .meta
+                        .get_or_insert_with(Default::default)
+                        .set_client_capabilities(caps);
+                }
             }
             // rmcp puts its own progress token on every request it sends;
             // `request_progress_token` below is the one to map back.
@@ -4106,6 +4118,14 @@ impl ToolRouter {
                         .map(Into::into)
                 }
                 Ok(ServerResult::InputRequiredResult(response)) => {
+                    if era == crate::protocol::ProtocolEra::Legacy {
+                        // Never replay a possibly effectful call or expose an
+                        // upstream continuation to a client that cannot resume it.
+                        finish(Some(true), Some(false));
+                        return Err(
+                            crate::protocol::ProtocolOutcome::UnsupportedBridge.into_error(era)
+                        );
+                    }
                     // A modern upstream completed this round and supplied its
                     // own continuation contract. Do not retain or replay the
                     // old request handle; the downstream retry is a new round.
@@ -4567,25 +4587,22 @@ impl ToolRouter {
                 .cloned();
 
             if let Some(context) = downstream.as_ref() {
-                // The meta-tool itself is only indirection. Apply pair policy
-                // to the resolved target before recursively entering routing,
-                // otherwise a legacy caller could reach a modern upstream via
-                // `plug__invoke_tool` even though a direct call is suppressed.
                 self.ensure_tool_round_supported(target, context, false, false)?;
-                let (route, _) = self.tool_route_identity(target)?;
-                if self
-                    .server_manager
-                    .get_upstream(&route.server_id)
-                    .is_some_and(|upstream| {
-                        upstream.protocol_era == crate::protocol::ProtocolEra::Modern
-                    })
-                {
-                    // `plug__invoke_tool` returns a legacy-shaped complete
-                    // result and has nowhere to carry requestState/inputRequests.
-                    // Until it is routed through the complete native MRTR
-                    // coordinator, suppress every modern target before effect.
-                    return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                        .into_error(context.protocol_era));
+                if context.protocol_era == crate::protocol::ProtocolEra::Modern {
+                    let (route, _) = self.tool_route_identity(target)?;
+                    if self
+                        .server_manager
+                        .get_upstream(&route.server_id)
+                        .is_some_and(|upstream| {
+                            upstream.protocol_era == crate::protocol::ProtocolEra::Modern
+                        })
+                    {
+                        // `plug__invoke_tool` returns a legacy-shaped complete
+                        // result and has nowhere to carry requestState/inputRequests.
+                        // Modern callers must use the direct route for native rounds.
+                        return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
+                            .into_error(context.protocol_era));
+                    }
                 }
             }
 

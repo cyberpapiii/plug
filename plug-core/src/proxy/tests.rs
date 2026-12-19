@@ -2384,11 +2384,9 @@ fn mrtr_pair_policy_activates_only_native_modern_rounds() {
     assert!(mrtr_pair_supported(Modern, Legacy, false, false));
     assert!(mrtr_pair_supported(Legacy, Legacy, false, false));
 
-    // No mixed-era continuation, no task+MRTR, and no legacy call into an
-    // upstream that may return an unrepresentable InputRequired result.
+    assert!(mrtr_pair_supported(Legacy, Modern, false, false));
     assert!(!mrtr_pair_supported(Modern, Legacy, true, false));
     assert!(!mrtr_pair_supported(Legacy, Modern, true, false));
-    assert!(!mrtr_pair_supported(Legacy, Modern, false, false));
     assert!(!mrtr_pair_supported(Modern, Modern, false, true));
 }
 
@@ -2440,6 +2438,7 @@ pub(crate) struct SubscribableUpstreamState {
     subscribe_errors: std::sync::Mutex<HashSet<String>>,
     subscribe_entered: tokio::sync::Notify,
     unsubscribe_entered: tokio::sync::Notify,
+    last_caps: std::sync::Mutex<Option<ClientCapabilities>>,
     pub(crate) tool_calls: std::sync::atomic::AtomicUsize,
     tool_gate: std::sync::Mutex<Option<Arc<TestGate>>>,
     tool_entered: tokio::sync::Notify,
@@ -2463,6 +2462,7 @@ impl SubscribableUpstreamState {
             subscribe_errors: std::sync::Mutex::new(HashSet::new()),
             subscribe_entered: tokio::sync::Notify::new(),
             unsubscribe_entered: tokio::sync::Notify::new(),
+            last_caps: Default::default(),
             tool_calls: std::sync::atomic::AtomicUsize::new(0),
             tool_gate: std::sync::Mutex::new(None),
             tool_entered: tokio::sync::Notify::new(),
@@ -2677,6 +2677,7 @@ impl ServerHandler for SubscribableUpstreamHandler {
     ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
         let state = Arc::clone(&self.state);
         async move {
+            *state.last_caps.lock().unwrap() = _context.meta.client_capabilities();
             let invocation = state
                 .tool_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3589,7 +3590,7 @@ async fn legacy_task_to_modern_upstream_is_rejected_before_task_or_tool_effect()
 }
 
 #[tokio::test]
-async fn invoke_meta_tool_applies_pair_suppression_to_resolved_target() {
+async fn legacy_invoke_runs_a_single_round_on_a_modern_target() {
     let sm = Arc::new(ServerManager::new());
     let config = RouterConfig {
         meta_tool_mode: true,
@@ -3597,8 +3598,7 @@ async fn invoke_meta_tool_applies_pair_suppression_to_resolved_target() {
     };
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), config));
     let state = SubscribableUpstreamState::new(&[]);
-    let mut upstream = connect_subscribable_upstream("modern", Arc::clone(&state)).await;
-    upstream.protocol_era = crate::protocol::ProtocolEra::Modern;
+    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
     sm.replace_server("modern", upstream).await;
     publish_tool_route_snapshot(&router, "Modern__tool", "modern");
     let context = DownstreamCallContext::ipc(
@@ -3612,15 +3612,58 @@ async fn invoke_meta_tool_applies_pair_suppression_to_resolved_target() {
         ("arguments".to_string(), serde_json::json!({})),
     ]);
 
-    let error = router
+    router
         .call_tool_with_context("plug__invoke_tool", Some(arguments), None, Some(context))
         .await
-        .expect_err("meta indirection must not bypass protocol-pair policy");
-    assert_eq!(error.code, ErrorCode::METHOD_NOT_FOUND);
+        .expect("single round invocation");
     assert_eq!(
         state.tool_calls.load(std::sync::atomic::Ordering::SeqCst),
-        0
+        1
     );
+}
+
+#[tokio::test]
+async fn legacy_client_on_modern_upstream_never_parks_or_replays_input() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let sm = Arc::new(ServerManager::new());
+    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
+    let state = SubscribableUpstreamState::new(&[]);
+    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
+    sm.replace_server("modern", upstream).await;
+    let tool = "Modern__tool";
+    publish_tool_route_snapshot(&router, tool, "modern");
+    let context =
+        DownstreamCallContext::ipc("legacy", RequestId::Number(1), ClientType::Unknown, None);
+    router
+        .ensure_tool_round_supported(tool, &context, false, false)
+        .unwrap();
+    assert!(
+        router
+            .ensure_tool_round_supported(tool, &context, true, false)
+            .is_err()
+    );
+    let call = || {
+        router.call_tool_round_with_context(
+            CallToolRequestParams::new(tool),
+            None,
+            Some(context.clone()),
+        )
+    };
+    assert!(matches!(
+        call().await.unwrap(),
+        CallToolResponse::Complete(_)
+    ));
+    assert_eq!(
+        *state.last_caps.lock().unwrap(),
+        Some(ClientCapabilities::default())
+    );
+    assert_eq!(state.tool_calls.load(SeqCst), 1);
+    state.tool_requires_input.store(true, SeqCst);
+    let error = call().await.expect_err("legacy cannot resume a round");
+    assert_eq!(error.data.as_ref().unwrap()["retryable"], false);
+    assert!(!format!("{error:?}").contains("raw-upstream-state"));
+    assert_eq!(state.tool_calls.load(SeqCst), 2);
+    assert_eq!(router.continuation_registry.len(), 0);
 }
 
 #[tokio::test]
