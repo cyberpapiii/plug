@@ -4,8 +4,7 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 inventory="$repo_root/docs/testing/mcp-compatibility-inventory.tsv"
-legacy_suite_version=0.1.16
-modern_suite_version=0.2.0-alpha.10
+suite_version=0.2.0
 
 usage() {
   cat <<'EOF'
@@ -16,7 +15,7 @@ Modes:
   local                   Run focused local protocol-pair regressions
   self-test               Check selector failure detection without running Cargo
   official-legacy-server  Run pinned stable suite against an existing endpoint
-  official-modern-server  Run pinned prerelease suite against an existing endpoint
+  official-modern-server  Run pinned stable suite against an existing endpoint
 
 External modes require PLUG_MCP_CONFORMANCE_URL. They do not start or configure
 Plug and are deliberately excluded from default repository gates.
@@ -194,7 +193,7 @@ run_external_server() {
   (
     cd "$results_dir"
     npx --yes "@modelcontextprotocol/conformance@$suite_version" server \
-      --url "$PLUG_MCP_CONFORMANCE_URL" --suite active \
+      --url "$PLUG_MCP_CONFORMANCE_URL" --suite active --output-dir "$results_dir" \
       --spec-version "$spec_version"
   )
 }
@@ -205,10 +204,10 @@ case "$mode" in
   local) run_local ;;
   self-test) run_self_test ;;
   official-legacy-server)
-    run_external_server "$legacy_suite_version" stable 2025-11-25
+    run_external_server "$suite_version" stable 2025-11-25
     ;;
   official-modern-server)
-    run_external_server "$modern_suite_version" prerelease 2026-07-28
+    run_external_server "$suite_version" stable 2026-07-28
     ;;
   -h|--help|help) usage ;;
   *) usage >&2; exit 2 ;;

@@ -516,6 +516,7 @@ pub struct CompositeCredentialStore {
     cache: Arc<ArcSwap<Option<CachedCredentials>>>,
     binding: Arc<ArcSwap<Option<CredentialBinding>>>,
     unbound_legacy_loaded: Arc<AtomicBool>,
+    refresh_issuer: Option<String>,
 }
 
 impl CompositeCredentialStore {
@@ -525,6 +526,7 @@ impl CompositeCredentialStore {
             cache: Arc::new(ArcSwap::from_pointee(None)),
             binding: Arc::new(ArcSwap::from_pointee(None)),
             unbound_legacy_loaded: Arc::new(AtomicBool::new(false)),
+            refresh_issuer: None,
         }
     }
 
@@ -1299,6 +1301,14 @@ impl CompositeCredentialStore {
 #[async_trait]
 impl CredentialStore for CompositeCredentialStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        if let Some(issuer) = &self.refresh_issuer {
+            // Older SDKs stored the issuer only in Plug's verified outer
+            // envelope. Never infer it for an unbound or conflicting pair.
+            return Ok(self.verified_bound_credentials().map(|mut credentials| {
+                credentials.issuer.get_or_insert_with(|| issuer.clone());
+                credentials
+            }));
+        }
         match self.probe_bound_pair() {
             BoundPairProbe::Valid(credentials) => return Ok(Some(*credentials)),
             BoundPairProbe::Invalid => return Ok(None),
@@ -1538,8 +1548,7 @@ pub async fn refresh_access_token(
             return RefreshResult::TransientError(format!("failed to init auth manager: {error}"));
         }
     };
-    let refresh_store = CompositeCredentialStore::new(server_name.to_string());
-    auth_manager.set_credential_store(refresh_store.clone());
+    let mut refresh_store = CompositeCredentialStore::new(server_name.to_string());
     let metadata = match auth_manager.resolve_metadata().await {
         Ok(resolution) => resolution.metadata,
         Err(error) => {
@@ -1556,6 +1565,13 @@ pub async fn refresh_access_token(
     if let Err(error) = refresh_store.bind_verified_authority(&authority) {
         return RefreshResult::AuthError(error.to_string());
     }
+    refresh_store.refresh_issuer = Some(
+        metadata
+            .issuer
+            .clone()
+            .unwrap_or_else(|| metadata.token_endpoint.clone()),
+    );
+    auth_manager.set_credential_store(refresh_store.clone());
     auth_manager.set_metadata(metadata);
 
     // 2. Runtime refresh is allowed only for an exact issuer/resource-bound

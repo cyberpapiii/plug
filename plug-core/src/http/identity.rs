@@ -101,6 +101,11 @@ impl HttpDownstreamContext {
     }
 
     /// Mark a stateless request as the only one its exchange carries.
+    pub(super) fn with_progress_stream(mut self) -> Self {
+        self.exchange = Some(NEXT_EXCHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        self
+    }
+
     pub(super) fn in_own_exchange(mut self) -> Self {
         if self.protocol_era == crate::protocol::ProtocolEra::Modern {
             self.exchange = Some(NEXT_EXCHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -178,7 +183,11 @@ impl crate::dispatch::DownstreamContext for HttpDownstreamContext {
                 .with_client_metadata(Arc::clone(&metadata.name), Arc::clone(&metadata.version));
         }
         if let Some(exchange) = self.exchange {
-            context = context.in_exchange(exchange);
+            if self.protocol_era == crate::protocol::ProtocolEra::Modern {
+                context = context.in_exchange(exchange);
+            } else {
+                context.progress_exchange = Some(exchange);
+            }
         }
         apply_http_auth(context, &self.auth_status, self.oauth_issuer.as_deref())
     }

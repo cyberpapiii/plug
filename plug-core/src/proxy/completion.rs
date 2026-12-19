@@ -95,6 +95,101 @@ impl super::ToolRouter {
         Ok(result)
     }
 
+    pub(crate) async fn prompt_round(
+        &self,
+        mut params: GetPromptRequestParams,
+        context: &DownstreamCallContext,
+    ) -> Result<serde_json::Value, McpError> {
+        let key = context.client_key.as_deref();
+        let name = params.name.clone();
+        let (resolved, generation) = self
+            .continuation_registry
+            .capture_with_global_generation(|| self.prompt_upstream(&name, key));
+        let (original_name, upstream) = resolved?;
+        if upstream.protocol_era != crate::protocol::ProtocolEra::Modern {
+            if params.input_responses.is_some() || params.request_state.is_some() {
+                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
+                    .into_error(context.protocol_era));
+            }
+            return serde_json::to_value(self.get_prompt(&name, params.arguments, key).await?)
+                .map_err(|e| McpError::internal_error(e.to_string(), None));
+        }
+        if continuations::exceeds_continuation_limits(
+            params.request_state.as_deref(),
+            params
+                .input_responses
+                .as_ref()
+                .map_or(0, |responses| responses.len()),
+            &params.input_responses,
+        ) {
+            return Err(McpError::invalid_params(
+                "prompt input exceeds continuation limits",
+                None,
+            ));
+        }
+        let route = RouteIdentity {
+            server_id: upstream.name.clone(),
+            original_name: original_name.clone(),
+            route_generation: generation,
+            upstream_generation: upstream.generation(),
+        };
+        let lease = self.begin_round(
+            context,
+            route,
+            continuations::canonical_request_digest("prompts/get", &name, &params.arguments),
+            continuations::ContinuationKind::NativePromptRound,
+            params.input_responses.as_ref(),
+            &mut params.request_state,
+        )?;
+        params.name = original_name;
+        params.meta = None;
+        let mut options = PeerRequestOptions::default();
+        if let Some(caps) = context.round_capabilities.as_deref() {
+            options
+                .meta
+                .get_or_insert_with(Default::default)
+                .set_client_capabilities(caps.clone());
+        }
+        let request = ClientRequest::GetPromptRequest(GetPromptRequest::new(params));
+        let result = self
+            .bounded_request(&upstream, async {
+                upstream
+                    .client
+                    .peer()
+                    .send_cancellable_request(request, options)
+                    .await?
+                    .await_response()
+                    .await
+            })
+            .await?;
+        context.ensure_principal_lifecycle_active()?;
+        let (current, peer) = self.prompt_upstream(&name, key)?;
+        if current != lease.route.original_name || !Arc::ptr_eq(&peer, &upstream) {
+            return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
+                .into_error(context.protocol_era));
+        }
+        let result = match result {
+            ServerResult::InputRequiredResult(mut input) => {
+                self.park_round(context, lease, &mut input)?;
+                serde_json::to_value(input)
+            }
+            ServerResult::GetPromptResult(mut prompt) => {
+                admit_catalog_meta(&mut prompt.meta, "prompt-result");
+                for message in &mut prompt.messages {
+                    admit_content_block_meta(&mut message.content);
+                }
+                serde_json::to_value(prompt)
+            }
+            _ => {
+                return Err(McpError::internal_error(
+                    "unexpected upstream prompt result",
+                    None,
+                ));
+            }
+        };
+        result.map_err(|e| McpError::internal_error(e.to_string(), None))
+    }
+
     pub async fn get_prompt(
         &self,
         name: &str,

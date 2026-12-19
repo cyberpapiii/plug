@@ -147,26 +147,6 @@ pub(super) fn may_be_told(
     router.client_may_be_told(Some(&key), notification)
 }
 
-pub(super) fn drain_targeted_notifications(
-    receiver: &mut tokio::sync::broadcast::Receiver<ProtocolNotification>,
-    target: &NotificationTarget,
-) -> Vec<ProtocolNotification> {
-    let mut notifications = Vec::new();
-    loop {
-        match receiver.try_recv() {
-            Ok(notification) => {
-                if notification.target() == Some(target) {
-                    notifications.push(notification);
-                }
-            }
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-        }
-    }
-    notifications
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

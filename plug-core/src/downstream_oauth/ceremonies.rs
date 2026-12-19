@@ -322,6 +322,8 @@ impl DownstreamOauthManager {
             return Err(DownstreamOauthError::OwnerCredentialNotFound);
         };
         owner_credential.passkey.counter = success.new_counter;
+        owner_credential.passkey.backup_eligible = Some(success.backup_eligible);
+        owner_credential.passkey.backup_state = Some(success.backup_state);
         owner_credential.last_used_at = Some(now);
         let redirect = issue_code_for_consent(
             &mut next,

@@ -590,7 +590,30 @@ struct Reporting {
     check_now: Arc<tokio::sync::Notify>,
 }
 
+/// Per connection. A listing covers every notification received before it
+/// started. Mid-flight changes share the next listing, even after cancellation.
+#[derive(Default)]
+struct ToolRelist {
+    requested: std::sync::atomic::AtomicU64,
+    covered: tokio::sync::Mutex<u64>,
+}
+
+impl ToolRelist {
+    async fn run(&self, list: impl Future<Output = ()>) {
+        use std::sync::atomic::Ordering;
+        let ticket = self.requested.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut covered = self.covered.lock().await;
+        if ticket <= *covered {
+            return;
+        }
+        let through = self.requested.load(Ordering::Relaxed);
+        list.await;
+        *covered = through;
+    }
+}
+
 pub(crate) struct UpstreamClientHandler {
+    relist: ToolRelist,
     server_id: Arc<str>,
     tools: Arc<ArcSwap<Vec<Tool>>>,
     events: Weak<dyn UpstreamEvents>,
@@ -612,6 +635,7 @@ impl UpstreamClientHandler {
             server_id: Arc::from(server_id),
             tools,
             events,
+            relist: ToolRelist::default(),
             list_timeout,
             protocol_version: crate::protocol::supported_protocol_version(),
         }
@@ -739,9 +763,12 @@ impl ClientHandler for UpstreamClientHandler {
         let server_id = Arc::clone(&self.server_id);
         let list_timeout = self.list_timeout;
 
-        async move {
+        self.relist.run(async move {
             match tokio::time::timeout(list_timeout, peer.list_all_tools()).await {
                 Ok(Ok(fresh_tools)) => {
+                    if **tools.load() == fresh_tools {
+                        return;
+                    }
                     tools.store(Arc::new(fresh_tools));
 
                     if let Some(events) = events.upgrade() {
@@ -763,7 +790,7 @@ impl ClientHandler for UpstreamClientHandler {
                     );
                 }
             }
-        }
+        })
     }
 
     fn on_resource_list_changed(
@@ -1645,6 +1672,8 @@ impl ServerManager {
 
                     let (transport, stderr) =
                         rmcp::transport::child_process::TokioChildProcess::builder(cmd)
+                            // Local tools return large artifacts before Plug spills them to disk.
+                            .max_line_length(32 * 1024 * 1024)
                             .stderr(std::process::Stdio::piped())
                             .spawn()
                             .map_err(|e| spawn_error(command, &e, path_source))?;
@@ -4360,6 +4389,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_burst_during_one_listing_needs_only_one_more_listing() {
+        let refresh = ToolRelist::default();
+        let listings = std::sync::atomic::AtomicUsize::new(0);
+        let gate = tokio::sync::Notify::new();
+        let mut first = Box::pin(refresh.run(async {
+            listings.fetch_add(1, Ordering::Relaxed);
+            gate.notified().await;
+        }));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut burst = Box::pin(futures::future::join_all((0..99).map(|_| {
+            refresh.run(async {
+                listings.fetch_add(1, Ordering::Relaxed);
+            })
+        })));
+        assert!(futures::poll!(&mut burst).is_pending());
+        gate.notify_one();
+        first.await;
+        burst.await;
+        assert_eq!(listings.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
     async fn rapid_upstream_tool_list_changed_notifications_coalesce_before_downstream_delivery() {
         let router = crate::proxy::ToolRouter::linked(RouterConfig::default());
         let server_manager = Arc::clone(router.server_manager());
@@ -4908,10 +4959,14 @@ mod tests {
                             tools.list_changed = Some(true);
                             caps.tools = Some(tools);
                             ServerResult::InitializeResult(
-                                InitializeResult::new(caps).with_server_info(Implementation::new(
-                                    "legacy-sse-server",
-                                    "1.0",
-                                )),
+                                InitializeResult::new(caps)
+                                    .with_protocol_version(
+                                        rmcp::model::ProtocolVersion::V_2025_11_25,
+                                    )
+                                    .with_server_info(Implementation::new(
+                                        "legacy-sse-server",
+                                        "1.0",
+                                    )),
                             )
                         }
                         ClientRequest::ListToolsRequest(_) => ServerResult::ListToolsResult(

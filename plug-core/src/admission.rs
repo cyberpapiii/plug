@@ -140,6 +140,7 @@ pub enum QuotaResource {
     Continuations,
     ContinuationBytes,
     ConcurrentModernRequests,
+    QueuedToolCalls,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +174,9 @@ impl AdmissionQuotaConfig {
             QuotaResource::Continuations => self.continuations,
             QuotaResource::ContinuationBytes => self.continuation_bytes,
             QuotaResource::ConcurrentModernRequests => self.concurrent_modern_requests,
+            // At the default principal share, one local connector can fill
+            // its 32 slots but cannot exhaust the gateway queue.
+            QuotaResource::QueuedToolCalls => 256,
         }
     }
 }

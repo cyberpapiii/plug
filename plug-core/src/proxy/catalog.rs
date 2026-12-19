@@ -512,11 +512,15 @@ fn build_search_tools_meta_tool() -> Tool {
                         "type": "string",
                         "description": "Search query for tool name or description"
                     },
+                    "include_schemas": {
+                        "type": "boolean",
+                        "description": "Include full definitions if your client cannot refresh tools/list after loading."
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 10,
-                        "description": "Maximum tool definitions to load and return (default: 5)"
+                        "description": "Maximum tools to load (default: 5)"
                     }
                 },
                 "required": ["query"]
@@ -565,7 +569,28 @@ impl super::ToolRouter {
         request: Option<PaginatedRequestParams>,
     ) -> Result<ListToolsResult, McpError> {
         let tools = self.list_tools_for_client_session(client_type, session_key, client_key);
+        let mut request = request;
+        let revision = || {
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            for tool in tools.iter() {
+                tool.name.hash(&mut hash);
+            }
+            format!("{:016x}", hash.finish())
+        };
+        if let Some(cursor) = request.as_mut().and_then(|p| p.cursor.as_mut())
+            && let Some((offset, version)) = cursor.split_once('.')
+        {
+            if version != revision() {
+                return Err(McpError::invalid_params(
+                    "tool catalog changed, restart tools/list",
+                    None,
+                ));
+            }
+            *cursor = offset.to_owned();
+        }
         paginated_result("tools/list", &tools, request, |tools, next_cursor| {
+            let next_cursor = next_cursor.map(|offset| format!("{offset}.{}", revision()));
             ListToolsResult {
                 meta: None,
                 next_cursor,
@@ -621,13 +646,29 @@ impl super::ToolRouter {
         &self,
         client_type: ClientType,
     ) -> ServerCapabilities {
-        let upstream_caps = self.server_manager.healthy_capabilities();
+        self.capabilities_for_view(client_type, None)
+    }
+
+    pub(crate) fn capabilities_for_view(
+        &self,
+        client_type: ClientType,
+        key: Option<&str>,
+    ) -> ServerCapabilities {
+        let upstreams = self.server_manager.healthy_upstreams();
+        let upstream_caps: Vec<_> = upstreams
+            .iter()
+            .filter(|(name, _)| self.client_may_use_all_of_server(key, name))
+            .map(|(_, server)| &server.capabilities)
+            .collect();
+
         let mut capabilities = ServerCapabilities::default();
 
         if matches!(
             self.config.lazy_surface_for_client(client_type),
             LazyToolSurface::Bridge | LazyToolSurface::LegacyMeta
-        ) || !self.list_tools_for_client(client_type).is_empty()
+        ) || !self
+            .list_tools_for_client_session(client_type, None, key)
+            .is_empty()
             || upstream_caps.iter().any(|caps| caps.tools.is_some())
         {
             let mut tools = ToolsCapability::default();
@@ -657,7 +698,7 @@ impl super::ToolRouter {
         if upstream_caps.iter().any(|caps| caps.logging.is_some()) {
             capabilities.logging = Some(serde_json::Map::new());
         }
-        if self.supports_tasks_for_client(client_type) {
+        if capabilities.tools.is_some() && self.supports_tasks_for_client(client_type) {
             capabilities
                 .experimental
                 .get_or_insert_with(Default::default)
@@ -684,53 +725,44 @@ impl super::ToolRouter {
         session_key: Option<&str>,
         client_key: Option<&str>,
     ) -> Arc<Vec<Tool>> {
-        let tools = self.tools_for_surface(client_type, session_key);
-        let Some(client_key) = client_key else {
-            return tools;
+        let snapshot = self.cache.load();
+        let (tools, limit) = match self.config.lazy_surface_for_client(client_type) {
+            LazyToolSurface::Bridge => (self.bridge_visible_tools(&snapshot, session_key), None),
+            LazyToolSurface::LegacyMeta => (Arc::clone(&snapshot.legacy_meta_tools), None),
+            _ => (
+                Arc::clone(&snapshot.tools_all),
+                self.config
+                    .tool_filter_enabled
+                    .then(|| client_type.tool_limit())
+                    .flatten(),
+            ),
         };
-        if !self.client_access.load().contains_key(client_key) {
+        let access = self.client_access.load();
+        let policy = client_key.and_then(|key| access.get(key));
+        let limit = limit.unwrap_or(usize::MAX);
+        if policy.is_none() && tools.len() <= limit {
             return tools;
         }
+        // Select from one snapshot, before applying the host's tool cap.
         Arc::new(
             tools
                 .iter()
-                .filter(|tool| self.client_may_use_tool(Some(client_key), tool.name.as_ref()))
+                .filter(|tool| {
+                    policy.is_none_or(|rules| {
+                        rules.permits_tool(&snapshot, &tool.name, &self.config.prefix_delimiter)
+                    })
+                })
+                .take(limit)
                 .cloned()
                 .collect(),
         )
     }
 
-    fn tools_for_surface(
+    fn bridge_visible_tools(
         &self,
-        client_type: ClientType,
+        snapshot: &RouterSnapshot,
         session_key: Option<&str>,
     ) -> Arc<Vec<Tool>> {
-        if matches!(
-            self.config.lazy_surface_for_client(client_type),
-            LazyToolSurface::Bridge
-        ) {
-            return self.bridge_visible_tools(session_key);
-        }
-        if matches!(
-            self.config.lazy_surface_for_client(client_type),
-            LazyToolSurface::LegacyMeta
-        ) {
-            return Arc::clone(&self.cache.load().legacy_meta_tools);
-        }
-        let snapshot = self.cache.load();
-        if !self.config.tool_filter_enabled {
-            return Arc::clone(&snapshot.tools_all);
-        }
-        match client_type.tool_limit() {
-            Some(limit) if limit < snapshot.tools_all.len() => {
-                Arc::new(snapshot.tools_all[..limit].to_vec())
-            }
-            _ => Arc::clone(&snapshot.tools_all),
-        }
-    }
-
-    fn bridge_visible_tools(&self, session_key: Option<&str>) -> Arc<Vec<Tool>> {
-        let snapshot = self.cache.load();
         let mut tools = (*snapshot.meta_tools_all).clone();
         let Some(session_key) = session_key else {
             return Arc::new(tools);
@@ -738,8 +770,10 @@ impl super::ToolRouter {
         let Some(loaded) = self.lazy_working_sets.get(session_key) else {
             return Arc::new(tools);
         };
-        let loaded_names = loaded.value().clone();
+        let mut loaded_names = loaded.value().iter().cloned().collect::<Vec<_>>();
         drop(loaded);
+        // LRU order controls eviction only. Keep the visible prompt stable.
+        loaded_names.sort_unstable();
 
         for loaded_name in loaded_names {
             if let Some(tool) = snapshot.tool_by_name(&loaded_name) {

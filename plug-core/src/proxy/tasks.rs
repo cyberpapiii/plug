@@ -346,7 +346,7 @@ impl super::ToolRouter {
                         progress_token,
                         downstream,
                         CallKind::CreateTask,
-                        false,
+                        None,
                     )
                     .await?;
                 let CallToolResponse::Task(created) = answer else {
@@ -761,7 +761,7 @@ impl super::ToolRouter {
                 progress_token,
                 downstream,
                 CallKind::Task(task_id.clone()),
-                false,
+                None,
             )
             .await;
         self.with_task_store(|store| match outcome {

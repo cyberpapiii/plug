@@ -218,6 +218,21 @@ struct ClientAccess {
 }
 
 impl ClientAccess {
+    fn permits_tool(&self, cache: &RouterSnapshot, tool_name: &str, delimiter: &str) -> bool {
+        if is_disabled_tool(&self.named_tools, tool_name) {
+            return false;
+        }
+        let Some((server_id, own_name)) = cache.resolve_route(tool_name) else {
+            return true;
+        };
+        // Plug's own tools are how a client finds the rest. What they hand
+        // back is filtered for the client, so no list keeps them from it.
+        if server_id == crate::tool_naming::INTERNAL_SERVER_ID {
+            return true;
+        }
+        !self.keeps_from(server_id, Some(own_name), tool_name, delimiter)
+    }
+
     fn has_allow_list(&self) -> bool {
         self.only_allowed
     }
@@ -552,6 +567,7 @@ pub struct DownstreamCallContext {
     scopes: Arc<BTreeSet<String>>,
     local_trust: bool,
     pub client_metadata: Option<crate::protocol::ClientMetadata>,
+    pub(crate) round_capabilities: Option<Arc<ClientCapabilities>>,
     /// OAuth client generation captured during bearer validation. Durable
     /// admission rechecks it after registering the TaskStore create guard.
     principal_lifecycle: Option<crate::downstream_oauth::PrincipalLifecycleLease>,
@@ -564,6 +580,9 @@ pub struct DownstreamCallContext {
     /// names a whole principal, which several callers may share, so this is
     /// what keeps their calls, and the notices about them, apart.
     pub(crate) exchange: Option<u64>,
+    /// Legacy POST progress is scoped independently from the session's
+    /// cancellation, list notifications and reverse-request routing.
+    pub(crate) progress_exchange: Option<u64>,
 }
 
 impl DownstreamCallContext {
@@ -588,10 +607,12 @@ impl DownstreamCallContext {
             scopes: Arc::new(BTreeSet::new()),
             local_trust,
             client_metadata: None,
+            round_capabilities: None,
             principal_lifecycle: None,
             extension_envelope: None,
             cancellation: tokio_util::sync::CancellationToken::new(),
             exchange: None,
+            progress_exchange: None,
         }
     }
 
@@ -766,6 +787,15 @@ impl DownstreamCallContext {
         }
     }
 
+    pub(crate) fn progress_target(&self) -> NotificationTarget {
+        match self.progress_exchange {
+            Some(id) => self
+                .transport
+                .notification_target(&Arc::from(format!("{}#{id}", self.client_id))),
+            None => self.notification_target(),
+        }
+    }
+
     pub fn notification_target(&self) -> NotificationTarget {
         match self.exchange {
             Some(exchange) => self
@@ -889,6 +919,14 @@ struct MaterialToolRoute {
     server_id: String,
     original_name: String,
     upstream_generation: Option<u64>,
+}
+
+struct NativeRound {
+    binding: Option<continuations::ContinuationBinding>,
+    reservation: Option<continuations::ContinuationReservation>,
+    route: RouteIdentity,
+    round: usize,
+    chain_expires_at: std::time::Instant,
 }
 
 struct NativeContinuation {
@@ -1259,6 +1297,31 @@ impl ToolRouter {
         })
     }
 
+    pub(crate) fn visible_input_schema(
+        &self,
+        key: Option<&str>,
+        name: &str,
+    ) -> Option<Arc<serde_json::Map<String, serde_json::Value>>> {
+        let snapshot = self.cache.load();
+        let (server, own) = snapshot.resolve_route(name)?;
+        let listed = snapshot.tool_by_name(name).or_else(|| {
+            snapshot.tools_all.iter().find(|tool| {
+                snapshot
+                    .routes
+                    .get(tool.name.as_ref())
+                    .is_some_and(|(s, n)| s == server && n == own)
+            })
+        })?;
+        if key.is_some_and(|key| {
+            self.client_access.load_full().get(key).is_some_and(|a| {
+                !a.permits_tool(&snapshot, &listed.name, &self.config.prefix_delimiter)
+            })
+        }) {
+            return None;
+        }
+        Some(listed.input_schema.clone())
+    }
+
     /// Whether the client behind `client_key` may see and call `tool_name`.
     /// A request with no key is Plug's own and is never blocked.
     pub fn client_may_use_tool(&self, client_key: Option<&str>, tool_name: &str) -> bool {
@@ -1269,24 +1332,7 @@ impl ToolRouter {
         let Some(access) = access.get(client_key) else {
             return true;
         };
-        if is_disabled_tool(&access.named_tools, tool_name) {
-            return false;
-        }
-        let cache = self.cache.load();
-        let Some((server_id, own_name)) = cache.resolve_route(tool_name) else {
-            return true;
-        };
-        // Plug's own tools are how a client finds the rest. What they hand
-        // back is filtered for the client, so no list keeps them from it.
-        if server_id == crate::tool_naming::INTERNAL_SERVER_ID {
-            return true;
-        }
-        !access.keeps_from(
-            server_id,
-            Some(own_name),
-            tool_name,
-            &self.config.prefix_delimiter,
-        )
+        access.permits_tool(&self.cache.load(), tool_name, &self.config.prefix_delimiter)
     }
 
     /// The server and the server's own name behind `listed`, a name a call
@@ -2258,7 +2304,7 @@ impl ToolRouter {
         }
 
         self.publish_protocol_notification(ProtocolNotification::Progress {
-            target: record.downstream.notification_target(),
+            target: record.downstream.progress_target(),
             params: downstream_params,
         });
     }
@@ -3198,7 +3244,7 @@ impl ToolRouter {
                 progress_token,
                 downstream,
                 CallKind::Direct,
-                false,
+                None,
             )
             .await?
         {
@@ -3247,33 +3293,78 @@ impl ToolRouter {
                     progress_token,
                     downstream,
                     CallKind::Direct,
-                    false,
+                    None,
                 )
                 .await;
         }
-        let (route, global_generation) = self.tool_route_identity(params.name.as_ref())?;
-        let request_digest = continuations::canonical_tool_request_digest(&params);
+        let (route, _) = self.tool_route_identity(params.name.as_ref())?;
+        let lease = self.begin_round(
+            &context,
+            route.clone(),
+            continuations::canonical_tool_request_digest(&params),
+            continuations::ContinuationKind::NativeToolRound,
+            params.input_responses.as_ref(),
+            &mut params.request_state,
+        )?;
+        let response = self
+            .call_tool_inner(
+                params.name.as_ref(),
+                ToolRoundInput {
+                    arguments: params.arguments,
+                    input_responses: params.input_responses,
+                    request_state: params.request_state,
+                    expected_route: Some(route.clone()),
+                },
+                progress_token,
+                downstream,
+                CallKind::Direct,
+                None,
+            )
+            .await?;
+
+        let CallToolResponse::InputRequired(mut input_required) = response else {
+            return Ok(response);
+        };
+        context.ensure_principal_lifecycle_active()?;
+        let (current_route, _) = self.tool_route_identity(params.name.as_ref())?;
+        if current_route != route {
+            return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
+                .into_error(context.protocol_era));
+        }
+        self.park_round(&context, lease, &mut input_required)?;
+        Ok(CallToolResponse::InputRequired(input_required))
+    }
+
+    fn begin_round(
+        &self,
+        context: &DownstreamCallContext,
+        route: RouteIdentity,
+        request_digest: [u8; 32],
+        kind: continuations::ContinuationKind,
+        responses: Option<&InputResponses>,
+        state: &mut Option<String>,
+    ) -> Result<NativeRound, McpError> {
         let binding = context.principal.as_ref().map(|principal| {
             continuations::ContinuationBinding::new(
                 principal,
                 request_digest,
                 &format!("{}\0{}", route.server_id, route.original_name),
                 route.route_generation,
-                continuations::ContinuationKind::NativeToolRound,
+                kind,
             )
         });
         let mut round = 1;
         let mut chain_expires_at = std::time::Instant::now() + MRTR_CHAIN_TTL;
         let mut reservation = None;
 
-        if params.input_responses.is_some() || params.request_state.is_some() {
+        if responses.is_some() || state.is_some() {
             context.authorize_continuation()?;
             context.ensure_principal_lifecycle_active()?;
             let binding = binding.as_ref().ok_or_else(|| {
                 crate::protocol::ProtocolOutcome::AuthorizationRequired
                     .into_error(context.protocol_era)
             })?;
-            let token = params.request_state.as_deref().ok_or_else(|| {
+            let token = state.as_deref().ok_or_else(|| {
                 crate::protocol::ProtocolOutcome::ExpiredContinuation
                     .into_error(context.protocol_era)
             })?;
@@ -3308,13 +3399,13 @@ impl ToolRouter {
                 return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
                     .into_error(context.protocol_era));
             }
-            let responses = params.input_responses.as_ref().ok_or_else(|| {
+            let responses = responses.ok_or_else(|| {
                 crate::protocol::ProtocolOutcome::ExpiredContinuation
                     .into_error(context.protocol_era)
             })?;
             continuations::validate_input_responses(&parked.input_requests, responses)
                 .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?;
-            params.request_state = parked.upstream_request_state;
+            *state = parked.upstream_request_state;
         } else if self
             .server_manager
             .get_upstream(&route.server_id)
@@ -3328,36 +3419,34 @@ impl ToolRouter {
             })?;
             reservation = Some(
                 self.continuation_registry
-                    .reserve_at(principal, MRTR_MAX_BYTES, global_generation)
+                    .reserve_at(principal, MRTR_MAX_BYTES, route.route_generation)
                     .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?,
             );
         }
 
-        let response = self
-            .call_tool_inner(
-                params.name.as_ref(),
-                ToolRoundInput {
-                    arguments: params.arguments,
-                    input_responses: params.input_responses,
-                    request_state: params.request_state,
-                    expected_route: Some(route.clone()),
-                },
-                progress_token,
-                downstream,
-                CallKind::Direct,
-                false,
-            )
-            .await?;
+        Ok(NativeRound {
+            binding,
+            reservation,
+            route,
+            round,
+            chain_expires_at,
+        })
+    }
 
-        let CallToolResponse::InputRequired(mut input_required) = response else {
-            return Ok(response);
-        };
+    fn park_round(
+        &self,
+        context: &DownstreamCallContext,
+        lease: NativeRound,
+        input_required: &mut InputRequiredResult,
+    ) -> Result<(), McpError> {
         context.ensure_principal_lifecycle_active()?;
-        let (current_route, _) = self.tool_route_identity(params.name.as_ref())?;
-        if current_route != route {
-            return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                .into_error(context.protocol_era));
-        }
+        let NativeRound {
+            binding,
+            reservation,
+            route,
+            round,
+            chain_expires_at,
+        } = lease;
         let binding = binding.ok_or_else(|| {
             crate::protocol::ProtocolOutcome::AuthorizationRequired.into_error(context.protocol_era)
         })?;
@@ -3366,17 +3455,37 @@ impl ToolRouter {
             || input_requests.values().any(|request| {
                 !matches!(
                     request,
-                    InputRequest::Elicitation(_) | InputRequest::CreateMessage(_)
+                    InputRequest::Elicitation(_)
+                        | InputRequest::CreateMessage(_)
+                        | InputRequest::ListRoots(_)
                 )
             })
         {
             return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
                 .into_error(context.protocol_era));
         }
+        if let Some(caps) = &context.round_capabilities {
+            for request in input_requests.values() {
+                let mut required = ClientCapabilities::default();
+                match request {
+                    InputRequest::Elicitation(_) if caps.elicitation.is_none() => {
+                        required.elicitation = Some(ElicitationCapability::new())
+                    }
+                    InputRequest::CreateMessage(_) if caps.sampling.is_none() => {
+                        required.sampling = Some(SamplingCapability::default())
+                    }
+                    InputRequest::ListRoots(_) if caps.roots.is_none() => {
+                        required.roots = Some(RootsCapabilities::default())
+                    }
+                    _ => continue,
+                }
+                return Err(McpError::missing_required_client_capability(required));
+            }
+        }
         if continuations::exceeds_continuation_limits(
             input_required.request_state.as_deref(),
             input_requests.len(),
-            &input_required,
+            input_required,
         ) {
             return Err(McpError::invalid_request(
                 "upstream multi-round response exceeds Plug's bounded continuation limits",
@@ -3420,14 +3529,14 @@ impl ToolRouter {
             )
             .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?;
         input_required.request_state = Some(token);
-        Ok(CallToolResponse::InputRequired(input_required))
+        Ok(())
     }
 
     /// Route one tool call to its server and wait for the answer. Every
     /// tool call, a task's and a task create's included, runs through here,
     /// so the health gate, circuit breaker, call slots, timeout, metrics,
     /// result sanitizing and the resend rule apply to each the same way.
-    /// `is_retry` marks the one resend after a reconnect.
+    /// A safe resend after reconnect inherits the original deadline.
     fn call_tool_inner<'a>(
         &'a self,
         tool_name: &'a str,
@@ -3435,11 +3544,13 @@ impl ToolRouter {
         progress_token: Option<ProgressToken>,
         downstream: Option<DownstreamCallContext>,
         kind: CallKind,
-        is_retry: bool,
+        retry_deadline: Option<tokio::time::Instant>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<CallToolResponse, McpError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            let started = tokio::time::Instant::now();
+            let is_retry = retry_deadline.is_some();
             // A task's answer stays in this process's task store, so a daemon
             // swap gains nothing by waiting for it.
             let _in_flight = (!kind.is_task()).then(|| self.track_call());
@@ -3519,6 +3630,22 @@ impl ToolRouter {
                     .config
                     .call_timeout_secs,
             );
+
+            let deadline = retry_deadline
+                .or_else(|| started.checked_add(slot_wait))
+                .ok_or_else(|| {
+                    McpError::internal_error("configured call timeout exceeds clock range", None)
+                })?;
+            let timed_out = || {
+                McpError::from(ProtocolError::Timeout {
+                    duration: slot_wait,
+                })
+            };
+            let cancelled = downstream
+                .as_ref()
+                .filter(|_| kind.downstream_cancels())
+                .map(|ctx| ctx.cancellation.clone())
+                .unwrap_or_default();
 
             let call_id = next_call_id();
             let trace_id = downstream
@@ -3617,7 +3744,11 @@ impl ToolRouter {
                     call_id,
                     "server connection had ended; reconnecting before the call"
                 );
-                if let Err(error) = self.reconnect_server_now(&server_id).await {
+                if let Err(error) =
+                    tokio::time::timeout_at(deadline, self.reconnect_server_now(&server_id))
+                        .await
+                        .map_err(|_| timed_out())?
+                {
                     tracing::warn!(server = %server_id, error = %error, "reconnect before the call failed");
                 }
             }
@@ -3627,19 +3758,56 @@ impl ToolRouter {
             // the first is queued or executing, rather than waiting for the
             // semaphore and becoming a second side effect after the first
             // call unregisters.
-            let permit = match self.server_manager.call_slots(&server_id) {
-                Some(sem) => Some(
-                    tokio::time::timeout(slot_wait, sem.acquire_owned())
-                        .await
-                        .map_err(|_| {
-                            McpError::from(ProtocolError::ServerBusy {
-                                server_id: server_id.clone(),
-                            })
-                        })?
-                        .map_err(|_| unavailable())?,
-                ),
-                None => None,
+            let queued = tokio::time::Instant::now();
+            let permit = if let Some(sem) = self.server_manager.call_slots(&server_id) {
+                let busy = || {
+                    McpError::from(ProtocolError::ServerBusy {
+                        server_id: server_id.clone(),
+                    })
+                };
+                let permit = match Arc::clone(&sem).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(tokio::sync::TryAcquireError::Closed) => return Err(unavailable()),
+                    Err(tokio::sync::TryAcquireError::NoPermits) => {
+                        let principal = downstream
+                            .as_ref()
+                            .and_then(|ctx| ctx.principal.clone())
+                            .unwrap_or_else(|| {
+                                crate::downstream_identity::quota_principal_for_anonymous(
+                                    downstream
+                                        .as_ref()
+                                        .map_or("local", |ctx| ctx.client_id.as_ref()),
+                                )
+                            });
+                        let _waiting = self
+                            .admission_quotas
+                            .try_acquire(
+                                &principal,
+                                crate::admission::QuotaResource::QueuedToolCalls,
+                                1,
+                            )
+                            .map_err(|_| busy())?;
+                        // Tokio grants these permits FIFO. Cancellation drops both reservations.
+                        tokio::select! {
+                            biased;
+                            _ = cancelled.cancelled() => return Err(crate::protocol::ProtocolOutcome::Cancelled.into_error(era)),
+                            _ = tokio::time::sleep_until(deadline) => return Err(busy()),
+                            result = sem.acquire_owned() => result.map_err(|_| unavailable())?,
+                        }
+                    }
+                };
+                Some(permit)
+            } else {
+                None
             };
+            let queue_ms = queued.elapsed().as_millis() as u64;
+            if cancelled.is_cancelled() {
+                return Err(crate::protocol::ProtocolOutcome::Cancelled.into_error(era));
+            }
+            if let Some(context) = &downstream {
+                context.ensure_principal_lifecycle_active()?;
+            }
+            self.ensure_client_may_use_tool(downstream.as_ref(), tool_name)?;
 
             // Resolve the live peer only after the queue wait. A reconnect may
             // replace the upstream while this call is waiting for a permit;
@@ -3681,8 +3849,22 @@ impl ToolRouter {
             // request id exists to cancel.
             let mut options = PeerRequestOptions::default();
             options.meta = extension_meta.clone().map(RequestMetaObject);
+            if _held_through_the_call.protocol_era == crate::protocol::ProtocolEra::Modern
+                && let Some(caps) = downstream
+                    .as_ref()
+                    .and_then(|ctx| ctx.round_capabilities.as_deref())
+            {
+                options
+                    .meta
+                    .get_or_insert_with(Default::default)
+                    .set_client_capabilities(caps.clone());
+            }
             // rmcp puts its own progress token on every request it sends;
             // `request_progress_token` below is the one to map back.
+            let sending = tokio::time::Instant::now();
+            if sending >= deadline {
+                return Err(timed_out());
+            }
             let RequestHandle {
                 mut rx,
                 id: upstream_request_id,
@@ -3690,7 +3872,7 @@ impl ToolRouter {
                 progress_token: request_progress_token,
                 ..
             } = answer_within(
-                timeout_duration,
+                deadline - sending,
                 peer.send_cancellable_request(request, options),
             )
             .await
@@ -3738,11 +3920,12 @@ impl ToolRouter {
                 "proxy tool call started"
             );
 
+            let send_ms = sending.elapsed().as_millis() as u64;
             let call_start = std::time::Instant::now();
 
             // The oneshot maps as rmcp's `await_response` maps it: a dropped
             // responder means the transport went away.
-            let answer = tokio::time::timeout(timeout_duration, &mut rx).await;
+            let answer = tokio::time::timeout_at(deadline, &mut rx).await;
             let result = match answer {
                 Ok(Ok(inner)) => inner,
                 Ok(Err(_recv_error)) => Err(rmcp::service::ServiceError::TransportClosed),
@@ -3751,7 +3934,7 @@ impl ToolRouter {
                         &request_peer,
                         upstream_request_id.clone(),
                         RequestHandle::<RoleClient>::REQUEST_TIMEOUT_REASON,
-                        timeout_duration,
+                        Duration::from_secs(1).min(timeout_duration),
                     )
                     .await;
                     if matches!(kind, CallKind::CreateTask) {
@@ -3872,6 +4055,9 @@ impl ToolRouter {
                         server = %server_id,
                         tool = %original_name,
                         duration_ms,
+                        queue_ms,
+                        send_ms,
+                        total_ms = started.elapsed().as_millis() as u64,
                         "proxy tool call completed"
                     );
                     if kind.is_task() {
@@ -3902,7 +4088,7 @@ impl ToolRouter {
                     );
                     Ok(CallToolResponse::InputRequired(response))
                 }
-                Err(e) if lost == Some(LostSession::MayHaveArrived) && !safe_to_repeat => {
+                Err(_) if lost == Some(LostSession::MayHaveArrived) && !safe_to_repeat => {
                     // The connection dropped after the call was sent. The
                     // tool may have run, so Plug does not send it again: a
                     // second message or a second record is worse than an
@@ -3912,7 +4098,6 @@ impl ToolRouter {
                         tool = %original_name,
                         call_id,
                         trace_id = %trace_id,
-                        error = %e,
                         "server connection dropped mid-call; not sending the call again"
                     );
                     finish(None, Some(false));
@@ -3936,12 +4121,14 @@ impl ToolRouter {
                         tool = %original_name,
                         call_id,
                         trace_id = %trace_id,
-                        error = %e,
                         "session error detected, attempting reconnect"
                     );
                     finish(None, None);
 
-                    match self.reconnect_server_now(&server_id).await {
+                    match tokio::time::timeout_at(deadline, self.reconnect_server_now(&server_id))
+                        .await
+                        .map_err(|_| timed_out())?
+                    {
                         Ok(()) => {
                             tracing::info!(
                                 server = %server_id,
@@ -3954,24 +4141,30 @@ impl ToolRouter {
                             // retry below records its own (terminal) outcome.
                             metrics_guard.settle(false);
                         }
-                        Err(reconnect_err) => {
+                        Err(_) => {
                             tracing::error!(
                                 server = %server_id,
                                 call_id,
                                 trace_id = %trace_id,
-                                error = %reconnect_err,
                                 "reconnect failed, returning original error"
                             );
                             if let Some(cb) = &cb {
                                 cb.on_failure();
                             }
                             metrics_guard.settle(false);
-                            return Err(McpError::internal_error(e.to_string(), None));
+                            return Err(map_service_error(e));
                         }
                     }
 
-                    self.call_tool_inner(tool_name, round, progress_token, downstream, kind, true)
-                        .await
+                    self.call_tool_inner(
+                        tool_name,
+                        round,
+                        progress_token,
+                        downstream,
+                        kind,
+                        Some(deadline),
+                    )
+                    .await
                 }
                 Err(rmcp::service::ServiceError::Timeout { timeout }) => {
                     tracing::error!(
@@ -3991,23 +4184,24 @@ impl ToolRouter {
                     Err(McpError::from(ProtocolError::Timeout { duration: timeout }))
                 }
                 Err(e) => {
+                    let error = map_service_error(e);
                     tracing::error!(
                         server = %server_id,
                         tool = %original_name,
                         call_id,
                         trace_id = %trace_id,
-                        error = %e,
+                        code = error.code.0,
                         "upstream tool call failed"
                     );
                     finish(Some(false), Some(false));
-                    Err(map_service_error(e))
+                    Err(error)
                 }
-                Ok(other) => {
+                Ok(_) => {
                     // An unexpected upstream response is a terminal failure —
                     // record it like the other terminal branches.
                     finish(None, Some(false));
                     Err(McpError::internal_error(
-                        format!("unexpected response type from upstream tool call: {other:?}"),
+                        "unexpected response type from upstream tool call",
                         None,
                     ))
                 }
@@ -4200,6 +4394,8 @@ impl ToolRouter {
             .unwrap_or(5);
         let client_key = downstream.and_then(|context| context.client_key.as_deref());
         let snapshot = self.cache.load_full();
+        let access = self.client_access.load();
+        let policy = client_key.and_then(|key| access.get(key));
         let index = self.search_index_for(&snapshot);
         let mut ranked = Vec::new();
         for entry in &index.entries {
@@ -4208,7 +4404,9 @@ impl ToolRouter {
             };
             // Before the cut to `limit`, so a blocked match cannot crowd out
             // one the client may use.
-            if !self.client_may_use_tool(client_key, &entry.tool_name) {
+            if policy.is_some_and(|rules| {
+                !rules.permits_tool(&snapshot, &entry.tool_name, &self.config.prefix_delimiter)
+            }) {
                 continue;
             }
             ranked.push((score, entry.server_id.as_str(), entry.tool_name.as_str()));
@@ -4216,6 +4414,18 @@ impl ToolRouter {
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(b.2)));
         ranked.truncate(limit);
 
+        let bridge = downstream.is_some_and(|ctx| {
+            matches!(
+                self.config.lazy_surface_for_client(ctx.client_type),
+                LazyToolSurface::Bridge
+            )
+        });
+        let include_schemas = !bridge
+            || arguments
+                .as_ref()
+                .and_then(|args| args.get("include_schemas"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
         let mut matches = Vec::new();
         let mut tools = Vec::new();
         let mut available_tools = Vec::new();
@@ -4231,7 +4441,9 @@ impl ToolRouter {
                 "score": score,
             }));
             available_tools.push(canonical_name);
-            tools.push(tool.clone());
+            if include_schemas {
+                tools.push(tool.clone());
+            }
         }
         drop(snapshot);
 
@@ -4247,7 +4459,7 @@ impl ToolRouter {
         {
             let session_key = self.lazy_session_key_from_context(Some(downstream))?;
             let mut loaded = self.lazy_working_sets.entry(session_key).or_default();
-            let before = loaded.iter().cloned().collect::<Vec<_>>();
+
             for tool_name in &available_tools {
                 if let Some(position) = loaded.iter().position(|name| name == tool_name) {
                     loaded.remove(position);
@@ -4261,7 +4473,7 @@ impl ToolRouter {
                     evicted_tools.push(evicted);
                 }
             }
-            visible_set_changed = before != loaded.iter().cloned().collect::<Vec<_>>();
+            visible_set_changed = !newly_loaded_tools.is_empty() || !evicted_tools.is_empty();
             drop(loaded);
             if visible_set_changed {
                 self.publish_protocol_notification(ProtocolNotification::ToolListChangedFor {
@@ -4270,6 +4482,13 @@ impl ToolRouter {
             }
         }
 
+        if !include_schemas {
+            return self.json_tool_result(serde_json::json!({
+                "matches": matches,
+                "evicted_tools": evicted_tools,
+                "next_step": "Use the loaded tools directly. Request include_schemas only if your client cannot refresh tools/list."
+            }));
+        }
         self.json_tool_result(serde_json::json!({
             "matches": matches,
             "tools": tools,
@@ -4349,7 +4568,7 @@ impl ToolRouter {
                 progress_token,
                 downstream,
                 CallKind::Invoked,
-                false,
+                None,
             )
             .await
             .and_then(|response| match response {
@@ -4385,7 +4604,7 @@ impl ToolRouter {
     }
 
     fn json_tool_result(&self, value: serde_json::Value) -> Result<CallToolResult, McpError> {
-        let text = serde_json::to_string_pretty(&value)
+        let text = serde_json::to_string(&value)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
@@ -4544,6 +4763,12 @@ impl LostSession {
 fn map_service_error(error: rmcp::service::ServiceError) -> McpError {
     match error {
         rmcp::service::ServiceError::McpError(mcp_err) => mcp_err,
+        rmcp::service::ServiceError::ResponseDecode { method, .. } => {
+            McpError::internal_error(format!("invalid upstream {method} result"), None)
+        }
+        rmcp::service::ServiceError::TransportSend(_) => {
+            McpError::internal_error("upstream transport failed", None)
+        }
         other => McpError::internal_error(other.to_string(), None),
     }
 }
