@@ -3846,6 +3846,10 @@ impl ToolRouter {
             // retaining the pre-wait peer would dispatch onto the retired
             // session. Continuations also need their route checked against the
             // connection that will actually receive the resumed call.
+            // Reserve this generation before looking it up. A Slack promotion
+            // must either see this reservation or publish before the lookup.
+            let mut slack_call =
+                (server_id == "slack").then(|| self.server_manager.begin_slack_call());
             let upstream = self
                 .server_manager
                 .get_upstream(&server_id)
@@ -3896,6 +3900,9 @@ impl ToolRouter {
             let sending = tokio::time::Instant::now();
             if sending >= deadline {
                 return Err(timed_out());
+            }
+            if let Some(call) = &mut slack_call {
+                call.sending();
             }
             let RequestHandle {
                 mut rx,
@@ -3983,6 +3990,20 @@ impl ToolRouter {
                     })
                 }
             };
+
+            if let Some(call) = &mut slack_call
+                && let Ok(ServerResult::CallToolResult(response)) = &result
+                // An MCP reply can itself report an unresolved Slack write.
+                && !response.structured_content.as_ref().is_some_and(|v| v["error"]["code"] == "outcome_unknown")
+            {
+                let prepare = round
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get("action"))
+                    .and_then(|action| action.as_str())
+                    .is_some_and(|action| action.trim() == "prepare");
+                call.answered(prepare);
+            }
 
             drop(permit);
 

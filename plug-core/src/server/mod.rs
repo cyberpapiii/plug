@@ -37,6 +37,7 @@ use crate::types::{Availability, HealthState, ServerHealth, ServerStatus, Upstre
 
 mod failure;
 pub(crate) mod path;
+mod promotion;
 use failure::StderrTail;
 use path::{resolve_stdio_command, spawn_error, stdio_path};
 
@@ -1124,6 +1125,7 @@ pub struct ServerManager {
     /// Serializes every writer to `servers` (RCU: lock, load, clone, mutate,
     /// store, drop the guard). Never hold this across an `await`.
     server_map_write_lock: std::sync::Mutex<()>,
+    slack_activity: std::sync::Mutex<promotion::SlackActivity>,
     health: DashMap<String, HealthState>,
     configured_auth: DashMap<String, ConfiguredAuth>,
     /// Each running server's current settings. Unlike the config an
@@ -1231,6 +1233,7 @@ impl ServerManager {
         Self {
             servers: ArcSwap::from_pointee(HashMap::new()),
             server_map_write_lock: std::sync::Mutex::new(()),
+            slack_activity: Default::default(),
             health: DashMap::new(),
             configured_auth: DashMap::new(),
             settings: DashMap::new(),
@@ -1558,7 +1561,20 @@ impl ServerManager {
         name: &str,
         config: &ServerConfig,
     ) -> Result<UpstreamServer, anyhow::Error> {
-        let result = Self::connect(
+        let result = self.stage_server(name, config).await;
+        if let Err(error) = &result {
+            self.record_error(name, config, error);
+        }
+        result
+    }
+
+    /// An unpublished candidate's failure must not change the live server's status.
+    pub(crate) async fn stage_server(
+        &self,
+        name: &str,
+        config: &ServerConfig,
+    ) -> Result<UpstreamServer, anyhow::Error> {
+        Self::connect(
             name,
             config,
             &self.secret_stores(),
@@ -1566,11 +1582,7 @@ impl ServerManager {
             self.reporting(),
             self.protocol_gate(),
         )
-        .await;
-        if let Err(error) = &result {
-            self.record_error(name, config, error);
-        }
-        result
+        .await
     }
 
     /// Remember why `name` failed, for status output.
@@ -2549,6 +2561,10 @@ impl ServerManager {
         self.spawn_initial_log_level(name, &upstream);
         let old_upstream = self.insert_upstream(name.to_string(), Arc::new(upstream));
 
+        self.finish_replacement(name, old_upstream).await;
+    }
+
+    async fn finish_replacement(&self, name: &str, old_upstream: Option<Arc<UpstreamServer>>) {
         if let Some(mut entry) = self.health.get_mut(name) {
             *entry = HealthState::new();
         }
