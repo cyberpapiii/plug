@@ -911,7 +911,7 @@ mod tests {
         let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
         let access_token = issue_test_oauth_token(&manager, "tools:read").await;
         let app = build_router(oauth_test_state_with_manager(manager));
-        let session_id = legacy_oauth_session(&app, &access_token).await;
+        let session_id = legacy_session(&app, Some(&access_token)).await;
 
         let tools = app
             .clone()
@@ -967,7 +967,7 @@ mod tests {
         let manager = isolated_oauth_manager(default_scopes.clone());
         let access_token = issue_test_oauth_token(&manager, &default_scopes.join(" ")).await;
         let app = build_router(oauth_test_state_with_manager(manager));
-        let session_id = legacy_oauth_session(&app, &access_token).await;
+        let session_id = legacy_session(&app, Some(&access_token)).await;
 
         for (id, method) in [(2, "resources/list"), (3, "prompts/list")] {
             let response = app
@@ -1133,7 +1133,7 @@ mod tests {
         let narrow_manager = isolated_oauth_manager(narrow_scopes);
         let narrow_token = issue_test_oauth_token(&narrow_manager, "tools:read").await;
         let narrow_app = build_router(oauth_test_state_with_manager(narrow_manager));
-        let narrow_session = legacy_oauth_session(&narrow_app, &narrow_token).await;
+        let narrow_session = legacy_session(&narrow_app, Some(&narrow_token)).await;
         let denied = narrow_app
             .oneshot(set_level_request(&narrow_token, &narrow_session))
             .await
@@ -1161,7 +1161,7 @@ mod tests {
         let manager = isolated_oauth_manager(default_scopes.clone());
         let access_token = issue_test_oauth_token(&manager, &default_scopes.join(" ")).await;
         let app = build_router(oauth_test_state_with_manager(manager));
-        let session_id = legacy_oauth_session(&app, &access_token).await;
+        let session_id = legacy_session(&app, Some(&access_token)).await;
         let allowed = app
             .oneshot(set_level_request(&access_token, &session_id))
             .await
@@ -1549,34 +1549,8 @@ mod tests {
     #[tokio::test]
     async fn post_rejects_mismatched_mcp_name_header() {
         let state = test_state();
-        let app = build_router(state.clone());
-
-        let init_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": { "name": "header-test", "version": "1.0" }
-            }
-        });
-        let init_req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&init_body).unwrap()))
-            .unwrap();
-        let init_resp = app.oneshot(init_req).await.unwrap();
-        let session_id = init_resp
-            .headers()
-            .get(SESSION_ID_HEADER)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-
         let app = build_router(state);
+        let session_id = legacy_session(&app, None).await;
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,

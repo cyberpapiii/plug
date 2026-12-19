@@ -133,7 +133,6 @@ mod tests {
         let (_r1, mut w1) = client.into_split();
         let (mut r2, _w2) = server.into_split();
 
-        // Write a length prefix that exceeds MAX_FRAME_SIZE
         use plug_core::ipc::MAX_FRAME_SIZE;
         w1.write_u32(MAX_FRAME_SIZE + 1).await.unwrap();
 
@@ -148,20 +147,17 @@ mod tests {
         let (mut r_client, mut w_client) = client.into_split();
         let (mut r_server, mut w_server) = server.into_split();
 
-        // Client sends Status request
         let request = IpcRequest::Status;
         let payload = serde_json::to_vec(&request).unwrap();
 
         let client_task = tokio::spawn(async move {
             ipc::write_frame(&mut w_client, &payload).await.unwrap();
 
-            // Read response
             let frame = ipc::read_frame(&mut r_client).await.unwrap().unwrap();
             let resp: IpcResponse = serde_json::from_slice(&frame).unwrap();
             resp
         });
 
-        // Server reads request and sends response
         let server_task = tokio::spawn(async move {
             let frame = ipc::read_frame(&mut r_server).await.unwrap().unwrap();
             let req: IpcRequest = serde_json::from_slice(&frame).unwrap();

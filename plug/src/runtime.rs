@@ -185,9 +185,7 @@ pub(crate) async fn serve_until(
     // Claim daemon ownership before Engine::start() can read Keychain entries
     // or spawn upstream processes.
     let runtime_lock = daemon::acquire_runtime_lock()?;
-    let config_path = config_path
-        .cloned()
-        .unwrap_or_else(plug_core::paths::default_config_path);
+    let config_path = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(Some(&config_path))?;
     preflight_http_bind(&config.http)?;
     let engine = plug_core::engine::Engine::new(config);
@@ -680,18 +678,10 @@ mod tests {
 
         let daemon_engine = Arc::clone(&engine);
         let daemon_config_path = config_path.clone();
-        let daemon_handle =
+        let mut daemon_handle =
             tokio::spawn(async move { run_daemon(daemon_engine, daemon_config_path).await });
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if daemon_handle.is_finished() {
-            let daemon_result = daemon_handle.await.expect("daemon task join");
-            panic!("daemon exited before readiness: {daemon_result:?}");
-        }
-
-        tokio::time::timeout(Duration::from_secs(5), crate::ipc_client::wait_for_daemon())
-            .await
-            .expect("daemon readiness wait timed out");
+        crate::ipc_client::wait_for_daemon(&mut daemon_handle).await;
 
         let started = ensure_daemon_with_feedback(Some(&config_path), false)
             .await
@@ -731,7 +721,7 @@ mod tests {
             .expect("write config");
 
             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-            let daemon = tokio::spawn(async move {
+            let mut daemon = tokio::spawn(async move {
                 serve_until(
                     Some(&config_path),
                     async {
@@ -741,9 +731,7 @@ mod tests {
                 )
                 .await
             });
-            tokio::time::timeout(Duration::from_secs(5), crate::ipc_client::wait_for_daemon())
-                .await
-                .expect("daemon socket never came up");
+            crate::ipc_client::wait_for_daemon(&mut daemon).await;
             tokio::time::timeout(Duration::from_secs(5), async {
                 while tokio::net::TcpStream::connect(("127.0.0.1", port))
                     .await

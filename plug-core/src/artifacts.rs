@@ -930,12 +930,15 @@ mod tests {
     #[test]
     fn prune_evicts_oldest_dirs_when_over_size_limit() {
         let base_dir = temp_dir("size");
-        let old_dir = base_dir.join("a-old");
-        let new_dir = base_dir.join("b-new");
+        let old_dir = base_dir.join("z-old");
+        let new_dir = base_dir.join("a-new");
         std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::create_dir_all(&new_dir).unwrap();
         std::fs::write(old_dir.join("result.json"), vec![0_u8; 12]).unwrap();
-        std::thread::sleep(Duration::from_millis(10));
+        std::fs::File::open(&old_dir)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
         std::fs::write(new_dir.join("result.json"), vec![0_u8; 12]).unwrap();
 
         let store = test_store(base_dir.clone());

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -53,10 +53,7 @@ static TEST_CLOCK_SKEW_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// timer sits forever at a token that never expires. Test builds add
 /// `advance_test_clock`'s skew, which can only make a token look older.
 fn unix_now() -> u64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = crate::unix_seconds();
     now.saturating_add(test_clock_skew_secs())
 }
 
@@ -199,6 +196,10 @@ fn effective_expires_in(expires_in: Option<u64>) -> u64 {
 /// - If `expires_in < 600`: refresh at 50% of lifetime.
 /// - Otherwise: refresh at `expires_in - TOKEN_REFRESH_WINDOW_SECS`.
 pub fn time_until_refresh_window(received_at: u64, expires_in: Option<u64>) -> Duration {
+    refresh_delay(unix_now().saturating_sub(received_at), expires_in)
+}
+
+fn refresh_delay(elapsed: u64, expires_in: Option<u64>) -> Duration {
     let effective = effective_expires_in(expires_in);
     let refresh_at = if effective < SHORT_LIVED_THRESHOLD {
         effective / 2
@@ -206,12 +207,7 @@ pub fn time_until_refresh_window(received_at: u64, expires_in: Option<u64>) -> D
         effective.saturating_sub(TOKEN_REFRESH_WINDOW_SECS)
     };
 
-    let elapsed = unix_now().saturating_sub(received_at);
-    if elapsed >= refresh_at {
-        Duration::ZERO
-    } else {
-        Duration::from_secs(refresh_at - elapsed)
-    }
+    Duration::from_secs(refresh_at.saturating_sub(elapsed))
 }
 
 fn stored_access_token(credentials: &StoredCredentials) -> Option<String> {
@@ -1685,36 +1681,32 @@ mod tests {
     }
 
     #[test]
-    fn refresh_window_not_due() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(!time_until_refresh_window(now, Some(3600)).is_zero());
+    fn refresh_window_boundaries() {
+        for (lifetime, due) in [
+            (None, 3300),
+            (Some(0), 3300),
+            (Some(3600), 3300),
+            (Some(120), 60),
+            (Some(599), 299),
+            (Some(600), 300),
+            (Some(5), 30),
+            (Some(100_000), 86100),
+        ] {
+            assert_eq!(refresh_delay(0, lifetime), Duration::from_secs(due));
+            assert_eq!(refresh_delay(due - 1, lifetime), Duration::from_secs(1));
+            assert_eq!(refresh_delay(due, lifetime), Duration::ZERO);
+            assert_eq!(refresh_delay(due + 1, lifetime), Duration::ZERO);
+        }
     }
 
     #[test]
-    fn refresh_window_due() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // Received 3500 seconds ago with expires_in = 3600.
-        // Refresh window is 3600 - 300 = 3300 seconds. 3500 >= 3300 → true.
+    fn refresh_window_accounts_for_token_age_and_clock_rollback() {
+        let now = unix_now();
         assert!(time_until_refresh_window(now - 3500, Some(3600)).is_zero());
-    }
-
-    #[test]
-    fn refresh_window_none_expires_in() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // Default lifetime is 3600, refresh at 3300.
-        // Received 100s ago → not due.
-        assert!(!time_until_refresh_window(now - 100, None).is_zero());
-        // Received 3400s ago → due (3400 >= 3300).
-        assert!(time_until_refresh_window(now - 3400, None).is_zero());
+        assert_eq!(
+            time_until_refresh_window(now + 3600, Some(120)),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]
@@ -1731,34 +1723,6 @@ mod tests {
         assert!(about(MIN_EXPIRES_IN).contains(&lifetime(Some(5))));
         assert!(about(DEFAULT_TOKEN_LIFETIME_SECS).contains(&lifetime(Some(0))));
         assert!(about(DEFAULT_TOKEN_LIFETIME_SECS).contains(&lifetime(None)));
-    }
-
-    /// Short-lived token (expires_in < 600) uses the 50% rule.
-    #[test]
-    fn refresh_window_short_lived() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // expires_in = 120, clamped to 120 (>= 60). Short-lived: refresh at 60s.
-        assert!(!time_until_refresh_window(now - 30, Some(120)).is_zero()); // 30 < 60
-        assert!(time_until_refresh_window(now - 70, Some(120)).is_zero()); // 70 >= 60
-    }
-
-    #[test]
-    fn test_time_until_refresh_window() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // expires_in = 3600, refresh at 3300. Received now → 3300s until refresh.
-        let dur = time_until_refresh_window(now, Some(3600));
-        // Allow 2s tolerance for test execution time.
-        assert!(dur.as_secs() >= 3298 && dur.as_secs() <= 3300);
-
-        // Already past refresh window → zero.
-        let dur = time_until_refresh_window(now - 3500, Some(3600));
-        assert_eq!(dur, Duration::ZERO);
     }
 
     #[test]
@@ -1993,10 +1957,7 @@ mod tests {
         if let Some(secs) = expires_in {
             token.set_expires_in(Some(&std::time::Duration::from_secs(secs)));
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = crate::unix_seconds();
         StoredCredentials::new("test-client".to_string(), Some(token), vec![], Some(now))
     }
 

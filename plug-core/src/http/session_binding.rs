@@ -292,7 +292,7 @@ mod tests {
         let access_token = issue_test_oauth_token(&manager, "tools:read").await;
         let state = oauth_test_state_with_manager(manager);
         let app = build_router(Arc::clone(&state));
-        let session_id = legacy_oauth_session(&app, &access_token).await;
+        let session_id = legacy_session(&app, Some(&access_token)).await;
 
         let oauth = state.downstream_oauth().expect("OAuth manager");
         let client_id = oauth
@@ -503,7 +503,7 @@ mod tests {
         let stranger = issue_test_oauth_token(&manager, "tools:read").await;
         let state = oauth_test_state_with_manager(manager);
         let app = build_router(Arc::clone(&state));
-        let session_id = legacy_oauth_session(&app, &owner).await;
+        let session_id = legacy_session(&app, Some(&owner)).await;
         let open_stream = |token: &str| {
             HttpRequest::builder()
                 .method("GET")

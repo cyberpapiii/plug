@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::config::ServerConfig;
+use crate::response_body::read_up_to;
 
 /// Most operations one API server may expose. A larger API has to name the
 /// operations it wants, so one document cannot flood every client's tool list.
@@ -222,24 +223,6 @@ async fn read_document(spec: &str, timeout: Duration) -> anyhow::Result<String> 
     anyhow::ensure!(!more, "OpenAPI document '{spec}' is larger than 16 MB");
     String::from_utf8(bytes)
         .map_err(|_| anyhow::anyhow!("OpenAPI document '{spec}' is not UTF-8 text"))
-}
-
-/// Read a response body, stopping once it passes `limit` so a body of any
-/// size is never held whole. Returns at most `limit` bytes and whether there
-/// was more.
-async fn read_up_to(
-    mut response: reqwest::Response,
-    limit: usize,
-) -> Result<(Vec<u8>, bool), reqwest::Error> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        body.extend_from_slice(&chunk);
-        if body.len() > limit {
-            body.truncate(limit);
-            return Ok((body, true));
-        }
-    }
-    Ok((body, false))
 }
 
 fn expand_home(path: &str) -> std::path::PathBuf {
@@ -980,25 +963,6 @@ impl ServerHandler for OpenApiServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn a_response_is_read_only_up_to_the_limit() {
-        let response = |body: &'static str| reqwest::Response::from(http::Response::new(body));
-        assert_eq!(
-            read_up_to(response("short"), 16).await.unwrap(),
-            (b"short".to_vec(), false)
-        );
-        assert_eq!(
-            read_up_to(response("exactly-16-bytes"), 16).await.unwrap(),
-            (b"exactly-16-bytes".to_vec(), false)
-        );
-        assert_eq!(
-            read_up_to(response("longer than the limit"), 6)
-                .await
-                .unwrap(),
-            (b"longer".to_vec(), true)
-        );
-    }
 
     const PETSTORE: &str = r##"{
         "openapi": "3.0.3",

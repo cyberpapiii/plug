@@ -92,6 +92,10 @@ pub fn default_config_path() -> PathBuf {
     dir().join(CONFIG_FILE)
 }
 
+pub fn resolve_config_path(path: Option<&PathBuf>) -> PathBuf {
+    path.cloned().unwrap_or_else(default_config_path)
+}
+
 /// The daemon's socket. Only a development run may move it, with
 /// `PLUG_SOCKET_PATH`. A test build ignores it, so a shell that exports it
 /// cannot point every test at one socket.

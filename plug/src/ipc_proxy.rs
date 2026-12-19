@@ -1770,21 +1770,9 @@ mod tests {
         let engine = Engine::new(config);
         engine.start().await;
         let engine_for_task = Arc::clone(&engine);
-        let handle = tokio::spawn(async move { run_daemon(engine_for_task, config_path).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if handle.is_finished() {
-            let result = handle.await.expect("daemon task join");
-            panic!("daemon exited before readiness: {result:?}");
-        }
-        tokio::time::timeout(Duration::from_secs(5), crate::ipc_client::wait_for_daemon())
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "daemon ready timeout (socket path: {}, task_finished: {})",
-                    plug_core::paths::socket_path().display(),
-                    handle.is_finished()
-                )
-            });
+        let mut handle =
+            tokio::spawn(async move { run_daemon(engine_for_task, config_path).await });
+        crate::ipc_client::wait_for_daemon(&mut handle).await;
         (engine, handle)
     }
 
@@ -4838,15 +4826,17 @@ mod tests {
     #[tokio::test]
     async fn concurrent_calls_complete_out_of_order_and_notifications_still_arrive() {
         let listener = bind_fake_daemon_socket();
+        let (started, slow_started) = tokio::sync::oneshot::channel();
         let (release_slow, slow_released) = tokio::sync::oneshot::channel::<()>();
         let daemon_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
             let (mut reader, mut writer) =
                 drive_fake_daemon_initialize(stream, "fake-session-1").await;
 
-            // Both calls are in flight at once; the slow one arrived first.
-            let ids = read_tagged_calls(&mut reader, 2).await;
-            send_tagged(&mut writer, ids["fast"], &text_result("fast")).await;
+            let slow = read_tagged_calls(&mut reader, 1).await["slow"];
+            started.send(()).expect("signal first call");
+            let fast = read_tagged_calls(&mut reader, 1).await["fast"];
+            send_tagged(&mut writer, fast, &text_result("fast")).await;
             let notification = serde_json::to_value(LoggingMessageNotificationParam::new(
                 LoggingLevel::Info,
                 serde_json::json!("between replies"),
@@ -4861,7 +4851,7 @@ mod tests {
             .await
             .expect("send notification");
             slow_released.await.expect("release slow reply");
-            send_tagged(&mut writer, ids["slow"], &text_result("slow")).await;
+            send_tagged(&mut writer, slow, &text_result("slow")).await;
             // Keep the connection open until the proxy is done with it.
             let _ = fake_read_frame(&mut reader).await;
         });
@@ -4898,8 +4888,10 @@ mod tests {
                 .call_tool(CallToolRequestParams::new("slow"))
                 .await
         });
-        // Make sure the slow call is written first.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(5), slow_started)
+            .await
+            .expect("slow call reached daemon")
+            .expect("daemon still running");
         let fast = tokio::time::timeout(
             Duration::from_secs(5),
             client.call_tool(CallToolRequestParams::new("fast")),

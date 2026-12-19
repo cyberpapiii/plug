@@ -32,9 +32,7 @@ final class ServerDraftParserTests: XCTestCase {
             let name: String
             let server: Server?
         }
-        let root = URL(fileURLWithPath: "\(#filePath)")
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let data = try Data(contentsOf: root.appending(path: "testdata/server_entries.json"))
+        let data = try Data(contentsOf: testDataURL("server_entries.json"))
         let cases = try JSONDecoder().decode([Case].self, from: data)
         let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
         for (testCase, raw) in zip(cases, entries) {

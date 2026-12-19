@@ -23,11 +23,9 @@ final class DraftRulesTests: XCTestCase {
     }
 
     private func rules() throws -> Rules {
-        let root = URL(fileURLWithPath: "\(#filePath)")
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(Rules.self, from: Data(contentsOf: root.appending(path: "testdata/draft_rules.json")))
+        return try decoder.decode(Rules.self, from: Data(contentsOf: testDataURL("draft_rules.json")))
     }
 
     func testAnAPIServerTakesTheDaemonsNumberOfOperations() throws {

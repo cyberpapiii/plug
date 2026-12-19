@@ -244,15 +244,19 @@ pub(crate) async fn query<T>(
     }
 }
 
-/// Poll until an in-process daemon binds its socket. Callers bound the wait
-/// with their own timeout.
 #[cfg(test)]
-pub(crate) async fn wait_for_daemon() -> UnixStream {
-    loop {
-        if let Some(stream) = connect().await {
-            return stream;
+pub(crate) async fn wait_for_daemon(daemon: &mut tokio::task::JoinHandle<anyhow::Result<()>>) {
+    let ready = async {
+        while connect().await.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    tokio::select! {
+        result = daemon => panic!("daemon exited before readiness: {result:?}"),
+        () = ready => (),
+        () = tokio::time::sleep(Duration::from_secs(5)) => {
+            panic!("daemon ready timeout at {}", plug_core::paths::socket_path().display());
+        }
     }
 }
 

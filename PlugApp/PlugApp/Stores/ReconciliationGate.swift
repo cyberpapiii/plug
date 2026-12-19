@@ -24,7 +24,6 @@ final class ReconciliationGate {
     private(set) var isChangingService = false
     private(set) var isRestartingService = false
     private var task: Task<Void, Never>?
-    private var inFlight = false
 
     init(coordinator: any InstallationCoordinating, marker: ServiceDisabledMarker) {
         self.coordinator = coordinator
@@ -38,7 +37,7 @@ final class ReconciliationGate {
     /// the pre-repair situation.
     var state: InstallationState { coordinator.state }
 
-    var isInFlight: Bool { inFlight }
+    var isInFlight: Bool { task != nil }
 
     /// The installation is being looked at, not changed, so reading the
     /// daemon alongside is safe.
@@ -47,23 +46,7 @@ final class ReconciliationGate {
         return false
     }
 
-    var readsAllowed: Bool { serviceEnabled && !isChangingService && (!inFlight || isOnlyInspecting) }
-
-    var setup: PlugSituation.Setup {
-        if !serviceEnabled { return .ready }
-        switch state {
-        case .healthy: return .ready
-        case .adoptionRequired: return .needsPermission
-        // The first pass only reads the installation, and every launch runs it.
-        // Nothing is being set up there, so setup keeps quiet and the runtime
-        // verdict says the true thing: Plug is starting. The later phases do
-        // change the installation, and those are worth a word.
-        case .reconcilingUpdate(.inspecting), .reconcilingUpdate(.waitingToRetry): return .ready
-        case .reconcilingUpdate: return .settingUp
-        case let .repairableDrift(drift): return .needsRepair(detail: drift.detail)
-        case let .blocked(failure): return .blocked(detail: failure.detail, hasLog: failure.logURL != nil)
-        }
-    }
+    var readsAllowed: Bool { serviceEnabled && !isChangingService && (!isInFlight || isOnlyInspecting) }
 
     func reconcile(trigger: ReconciliationTrigger) async {
         guard serviceEnabled, !isChangingService else { return }
@@ -75,9 +58,9 @@ final class ReconciliationGate {
     /// Swaps the daemon for a fresh one. A reconciliation already running
     /// would swallow this one, so it finishes first and the restart that was
     /// asked for still happens. A failed restart is reported and then
-    /// repaired by a retry.
-    func restart(reporting failure: @escaping @MainActor (any Error) -> Void) async {
-        guard serviceEnabled, !isChangingService, !isRestartingService else { return }
+    /// repaired by a retry. False means another operation prevented the restart.
+    func restart(reporting failure: @escaping @MainActor (any Error) -> Void) async -> Bool {
+        guard serviceEnabled, !isChangingService, !isRestartingService else { return false }
         isRestartingService = true
         if let task { await task.value }
         await run { [coordinator] in
@@ -89,13 +72,14 @@ final class ReconciliationGate {
             }
         }
         isRestartingService = false
+        return true
     }
 
     /// Turns Plug on or off once nothing else is changing it. `whenQuiet`
     /// runs first, for the caller's own reads to finish. Turning on is
-    /// explicit consent to register the app's own daemon.
-    func setServiceEnabled(_ enabled: Bool, whenQuiet: () async -> Void) async throws {
-        guard enabled != serviceEnabled, !isChangingService else { return }
+    /// explicit consent to register the app's own daemon. False means no change.
+    func setServiceEnabled(_ enabled: Bool, whenQuiet: () async -> Void) async throws -> Bool {
+        guard enabled != serviceEnabled, !isChangingService else { return false }
         isChangingService = true
         defer { isChangingService = false }
         if let task { await task.value }
@@ -112,6 +96,7 @@ final class ReconciliationGate {
             }
             serviceEnabled = false
         }
+        return true
     }
 
     /// A second caller waits for the one running and does not start another.
@@ -120,10 +105,8 @@ final class ReconciliationGate {
             await task.value
             return
         }
-        inFlight = true
         let task = Task { @MainActor [weak self] in
             await operation()
-            self?.inFlight = false
             self?.task = nil
         }
         self.task = task

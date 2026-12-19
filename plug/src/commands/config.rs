@@ -10,9 +10,7 @@ use crate::{ConfigCommands, OutputFormat};
 pub(crate) fn load_editable_config(
     config_path: Option<&std::path::PathBuf>,
 ) -> anyhow::Result<(std::path::PathBuf, plug_core::config::Config)> {
-    let path = config_path
-        .cloned()
-        .unwrap_or_else(plug_core::paths::default_config_path);
+    let path = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_editable_config(&path)?;
     Ok((path, config))
 }
@@ -23,9 +21,7 @@ pub(crate) fn cmd_config(
     command: Option<ConfigCommands>,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
-    let path = config_path
-        .cloned()
-        .unwrap_or_else(plug_core::paths::default_config_path);
+    let path = plug_core::paths::resolve_config_path(config_path);
     if path_only {
         println!("{}", path.display());
         return Ok(());

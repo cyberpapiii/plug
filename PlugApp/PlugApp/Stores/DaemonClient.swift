@@ -12,13 +12,12 @@ struct ServerOrigin: Equatable, Sendable {
 /// rotated is picked up without a restart.
 @MainActor
 struct DaemonClient {
-    let clientVersion: String
+    var clientVersion: String { ipc.clientVersion }
     private let ipc: PlugIPCClient
     private let tokenURL: URL
 
-    init(ipc: PlugIPCClient, clientVersion: String, tokenURL: URL) {
+    init(ipc: PlugIPCClient, tokenURL: URL) {
         self.ipc = ipc
-        self.clientVersion = clientVersion
         self.tokenURL = tokenURL
     }
 

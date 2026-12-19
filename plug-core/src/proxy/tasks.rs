@@ -842,6 +842,7 @@ mod tests {
 
     use super::*;
     use crate::legacy_tasks::{Task, TaskStatus};
+    use crate::proxy::tests::TestGate;
     use rmcp::model::PingRequest;
 
     /// Drop guard that flips a flag when the future holding it stops
@@ -969,40 +970,6 @@ mod tests {
     use rmcp::service::{RequestContext, RoleServer};
 
     use crate::server::{UpstreamClientHandler, UpstreamServer};
-
-    /// Async gate: `wait()` parks until `open()`. Same shape as the gates in
-    /// `proxy::tests`.
-    struct TestGate {
-        notify: tokio::sync::Notify,
-        open: AtomicBool,
-    }
-
-    impl TestGate {
-        fn new(open: bool) -> Self {
-            Self {
-                notify: tokio::sync::Notify::new(),
-                open: AtomicBool::new(open),
-            }
-        }
-
-        fn open(&self) {
-            self.open.store(true, Ordering::SeqCst);
-            self.notify.notify_waiters();
-        }
-
-        async fn wait(&self) {
-            loop {
-                if self.open.load(Ordering::SeqCst) {
-                    return;
-                }
-                let notified = self.notify.notified();
-                if self.open.load(Ordering::SeqCst) {
-                    return;
-                }
-                notified.await;
-            }
-        }
-    }
 
     /// Shared state backing a `GatedTaskUpstreamHandler`: a gate parking
     /// `enqueue_task` (task-wrapped tools/call), an entered flag for

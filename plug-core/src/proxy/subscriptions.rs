@@ -1377,24 +1377,7 @@ impl super::ToolRouter {
         target: NotificationTarget,
         client_key: Option<&str>,
     ) -> Result<(), McpError> {
-        let snapshot = self.cache.load();
-        let server_id = resolve_resource_route(&snapshot.resource_routes, uri)
-            .filter(|server_id| self.client_may_use_all_of_server(client_key, server_id))
-            .ok_or_else(|| {
-                McpError::from(ProtocolError::InvalidRequest {
-                    detail: format!("resource not found: {uri}"),
-                })
-            })?;
-        drop(snapshot);
-
-        let upstream = self
-            .server_manager
-            .get_upstream(&server_id)
-            .ok_or_else(|| {
-                McpError::from(ProtocolError::ServerUnavailable {
-                    server_id: server_id.clone(),
-                })
-            })?;
+        let (server_id, upstream) = self.resource_upstream(uri, client_key)?;
         let supports_subscribe = upstream
             .capabilities
             .resources
@@ -1587,58 +1570,16 @@ impl super::ToolRouter {
 
 #[cfg(test)]
 mod tests {
+    use crate::proxy::tests::TestGate;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use tokio::sync::Notify;
 
     use super::*;
 
-    /// Test-only synchronization primitive: an async call `.wait()`s here
-    /// until a test explicitly `.open()`s it, letting tests deterministically
-    /// park a transition mid-flight, assert on what did/didn't happen while
-    /// parked, then release it and assert on the outcome.
-    struct Gate {
-        notify: Notify,
-        open: AtomicBool,
-    }
-
-    impl Gate {
-        fn new_open() -> Self {
-            Self {
-                notify: Notify::new(),
-                open: AtomicBool::new(true),
-            }
-        }
-
-        fn new_closed() -> Self {
-            Self {
-                notify: Notify::new(),
-                open: AtomicBool::new(false),
-            }
-        }
-
-        fn open(&self) {
-            self.open.store(true, Ordering::SeqCst);
-            self.notify.notify_waiters();
-        }
-
-        async fn wait(&self) {
-            loop {
-                if self.open.load(Ordering::SeqCst) {
-                    return;
-                }
-                let notified = self.notify.notified();
-                if self.open.load(Ordering::SeqCst) {
-                    return;
-                }
-                notified.await;
-            }
-        }
-    }
-
     struct MockUpstream {
-        subscribe_gate: Gate,
-        unsubscribe_gate: Gate,
+        subscribe_gate: TestGate,
+        unsubscribe_gate: TestGate,
         subscribe_entered: Notify,
         unsubscribe_entered: Notify,
         subscribe_result: std::sync::Mutex<Result<(), McpError>>,
@@ -1670,16 +1611,8 @@ mod tests {
 
         fn with_gates(subscribe_open: bool, unsubscribe_open: bool) -> Arc<Self> {
             Arc::new(Self {
-                subscribe_gate: if subscribe_open {
-                    Gate::new_open()
-                } else {
-                    Gate::new_closed()
-                },
-                unsubscribe_gate: if unsubscribe_open {
-                    Gate::new_open()
-                } else {
-                    Gate::new_closed()
-                },
+                subscribe_gate: TestGate::new(subscribe_open),
+                unsubscribe_gate: TestGate::new(unsubscribe_open),
                 subscribe_entered: Notify::new(),
                 unsubscribe_entered: Notify::new(),
                 subscribe_result: std::sync::Mutex::new(Ok(())),

@@ -1,6 +1,53 @@
 use super::*;
+use crate::server::UpstreamServer;
 
 impl super::ToolRouter {
+    fn catalog_upstream(&self, server_id: &str) -> Result<Arc<UpstreamServer>, McpError> {
+        self.server_manager.get_upstream(server_id).ok_or_else(|| {
+            McpError::from(ProtocolError::ServerUnavailable {
+                server_id: server_id.to_owned(),
+            })
+        })
+    }
+
+    // A restricted client must not be able to distinguish a forbidden
+    // catalog entry from one that does not exist, even if its server is down.
+    pub(super) fn resource_upstream(
+        &self,
+        uri: &str,
+        client_key: Option<&str>,
+    ) -> Result<(String, Arc<UpstreamServer>), McpError> {
+        let server_id = resolve_resource_route(&self.cache.load().resource_routes, uri)
+            .filter(|server_id| self.client_may_use_all_of_server(client_key, server_id))
+            .ok_or_else(|| {
+                McpError::from(ProtocolError::InvalidRequest {
+                    detail: format!("resource not found: {uri}"),
+                })
+            })?;
+        let upstream = self.catalog_upstream(&server_id)?;
+        Ok((server_id, upstream))
+    }
+
+    fn prompt_upstream(
+        &self,
+        name: &str,
+        client_key: Option<&str>,
+    ) -> Result<(String, Arc<UpstreamServer>), McpError> {
+        let (server_id, prompt_name) = self
+            .cache
+            .load()
+            .prompt_routes
+            .get(name)
+            .filter(|(server_id, _)| self.client_may_use_all_of_server(client_key, server_id))
+            .cloned()
+            .ok_or_else(|| {
+                McpError::from(ProtocolError::InvalidRequest {
+                    detail: format!("prompt not found: {name}"),
+                })
+            })?;
+        Ok((prompt_name, self.catalog_upstream(&server_id)?))
+    }
+
     pub async fn read_resource(
         &self,
         uri: &str,
@@ -28,25 +75,7 @@ impl super::ToolRouter {
             return self.artifact_store.read(uri);
         }
 
-        let snapshot = self.cache.load();
-        let server_id = resolve_resource_route(&snapshot.resource_routes, uri)
-            .filter(|server_id| self.client_may_use_all_of_server(client_key, server_id))
-            .ok_or_else(|| {
-                McpError::from(ProtocolError::InvalidRequest {
-                    detail: format!("resource not found: {uri}"),
-                })
-            })?;
-        drop(snapshot);
-
-        let upstream = self
-            .server_manager
-            .get_upstream(&server_id)
-            .ok_or_else(|| {
-                McpError::from(ProtocolError::ServerUnavailable {
-                    server_id: server_id.clone(),
-                })
-            })?;
-
+        let (server_id, upstream) = self.resource_upstream(uri, client_key)?;
         let mut result = self
             .bounded_request(
                 &upstream,
@@ -72,28 +101,7 @@ impl super::ToolRouter {
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
         client_key: Option<&str>,
     ) -> Result<GetPromptResult, McpError> {
-        let snapshot = self.cache.load();
-        let (server_id, prompt_name) = snapshot
-            .prompt_routes
-            .get(name)
-            .filter(|(server_id, _)| self.client_may_use_all_of_server(client_key, server_id))
-            .cloned()
-            .ok_or_else(|| {
-                McpError::from(ProtocolError::InvalidRequest {
-                    detail: format!("prompt not found: {name}"),
-                })
-            })?;
-        drop(snapshot);
-
-        let upstream = self
-            .server_manager
-            .get_upstream(&server_id)
-            .ok_or_else(|| {
-                McpError::from(ProtocolError::ServerUnavailable {
-                    server_id: server_id.clone(),
-                })
-            })?;
-
+        let (prompt_name, upstream) = self.prompt_upstream(name, client_key)?;
         let mut request = GetPromptRequestParams::new(prompt_name);
         if let Some(arguments) = arguments {
             request = request.with_arguments(arguments);
@@ -116,37 +124,22 @@ impl super::ToolRouter {
         mut params: CompleteRequestParams,
         client_key: Option<&str>,
     ) -> Result<CompleteResult, McpError> {
-        let snapshot = self.cache.load();
-        let server_id = match &params.r#ref {
+        let upstream = match &params.r#ref {
             Reference::Prompt(prompt_ref) => {
-                let (sid, original_name) = snapshot
-                    .prompt_routes
-                    .get(&prompt_ref.name)
-                    .filter(|(server_id, _)| {
-                        self.client_may_use_all_of_server(client_key, server_id)
-                    })
-                    .cloned()
-                    .ok_or_else(|| {
-                        McpError::from(ProtocolError::InvalidRequest {
-                            detail: format!("prompt not found: {}", prompt_ref.name),
-                        })
-                    })?;
-                // Rewrite ref to use the original upstream prompt name
+                let (original_name, upstream) =
+                    self.prompt_upstream(&prompt_ref.name, client_key)?;
                 params.r#ref = Reference::for_prompt(original_name);
-                sid
+                upstream
             }
             Reference::Resource(resource_ref) => {
-                let sid = resolve_resource_route(&snapshot.resource_routes, &resource_ref.uri)
-                    .filter(|server_id| self.client_may_use_all_of_server(client_key, server_id))
-                    .ok_or_else(|| {
-                        McpError::from(ProtocolError::InvalidRequest {
-                            detail: format!("resource not found: {}", resource_ref.uri),
-                        })
-                    })?;
-                if let std::borrow::Cow::Owned(known) = skills::inward(&sid, &resource_ref.uri) {
+                let (server_id, upstream) =
+                    self.resource_upstream(&resource_ref.uri, client_key)?;
+                if let std::borrow::Cow::Owned(known) =
+                    skills::inward(&server_id, &resource_ref.uri)
+                {
                     params.r#ref = Reference::for_resource(known);
                 }
-                sid
+                upstream
             }
             _ => {
                 return Err(McpError::invalid_params(
@@ -155,17 +148,6 @@ impl super::ToolRouter {
                 ));
             }
         };
-        drop(snapshot);
-
-        let upstream = self
-            .server_manager
-            .get_upstream(&server_id)
-            .ok_or_else(|| {
-                McpError::from(ProtocolError::ServerUnavailable {
-                    server_id: server_id.clone(),
-                })
-            })?;
-
         let mut result = self
             .bounded_request(&upstream, upstream.client.peer().complete(params))
             .await?;

@@ -13,10 +13,8 @@ final class ClientIdentityTests: XCTestCase {
     }
 
     private func registry() throws -> [Entry] {
-        let root = URL(fileURLWithPath: "\(#filePath)")
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         return try JSONDecoder().decode(
-            [Entry].self, from: Data(contentsOf: root.appending(path: "testdata/clients.json"))
+            [Entry].self, from: Data(contentsOf: testDataURL("clients.json"))
         )
     }
 

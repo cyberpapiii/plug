@@ -39,6 +39,7 @@ pub mod paths;
 pub mod protocol;
 pub mod proxy;
 pub mod reload;
+mod response_body;
 pub mod secrets;
 pub mod server;
 pub mod session;
@@ -65,3 +66,10 @@ mod test_log;
 
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers;
+
+pub fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
