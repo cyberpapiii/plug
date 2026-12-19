@@ -128,6 +128,10 @@ async fn slack_events_http_requires_selected_client_scope_and_live_grant() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["result"]["capabilities"]["events"], json!({}));
+    assert_eq!(
+        value["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/events"],
+        json!({})
+    );
     assert!(manager.revoke_client(&client).await.unwrap());
     assert!(!manager.holds_live_grant(&client, "events:subscribe").await);
     let mut req = modern_request("events/list", json!({}));
@@ -177,6 +181,10 @@ async fn slack_events_selected_client_can_discover_scope_challenge_before_consen
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["result"]["capabilities"]["events"], json!({}));
+    assert_eq!(
+        value["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/events"],
+        json!({})
+    );
     let mut list = modern_request("events/list", json!({}));
     list.headers_mut().insert(
         header::AUTHORIZATION,

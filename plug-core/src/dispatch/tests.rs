@@ -191,6 +191,16 @@ fn the_modern_projection_advertises_only_what_the_modern_era_serves() {
     assert_eq!(project_capabilities(source.clone(), &legacy, true), source);
 
     let modern = caller(crate::protocol::MODERN_PROTOCOL_VERSION).downstream_call_context();
+    source.tools.as_mut().unwrap().list_changed = Some(true);
+    let mut ipc = modern.clone();
+    ipc.transport = crate::downstream_identity::DownstreamTransport::Ipc;
+    assert_eq!(
+        project_capabilities(source.clone(), &ipc, false)
+            .tools
+            .unwrap()
+            .list_changed,
+        None
+    );
     let projected = project_capabilities(source.clone(), &modern, false);
     assert!(projected.tools.is_some());
     assert!(projected.logging.is_none());
@@ -657,7 +667,9 @@ async fn a_task_capable_client_calls_a_modern_upstream_as_a_plain_call() {
         &router,
         &caller,
         "tools/call",
-        Some(serde_json::json!({"name": "Modern__tool"})),
+        Some(serde_json::json!({"name": "Modern__tool", "_meta": {
+            "io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{}}}
+        }})),
     )
     .await
     .expect("the first round runs as a plain call");

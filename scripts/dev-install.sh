@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build Plug.app from this working tree and install it on this Mac.
 #
-#   scripts/dev-install.sh
+#   scripts/dev-install.sh [--build-only]
+#   --build-only verifies the signed bundle without replacing the running app.
 #
 # This is the inner loop: edit, run this, try it. About a minute or two, no
 # network, no notarization, no version bump, no commit. The app is signed with
@@ -22,6 +23,8 @@ case "${1:-}" in
     sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
+  --build-only|"") ;;
+  *) echo "Unknown option: $1" >&2; exit 2 ;;
 esac
 
 # shellcheck source=scripts/lib/install-app.sh
@@ -29,7 +32,7 @@ source "$repo_root/scripts/lib/install-app.sh"
 # shellcheck source=scripts/lib/app-build.sh
 source "$repo_root/scripts/lib/app-build.sh"
 lock_app_build
-trim_build_cache
+if [[ "${1:-}" != --build-only ]]; then trim_build_cache; fi
 
 # The Developer ID certificate with the latest expiry. Naming it by title is
 # ambiguous once a renewed certificate sits beside the old one.
@@ -92,4 +95,8 @@ codesign --verify \
   '-R=anchor apple generic and identifier "com.cyberpapiii.plug" and certificate leaf[subject.OU] = "HJF7LN64XX"' \
   "$app"
 
-install_app_bundle "$app" "$version"
+if [[ "${1:-}" == --build-only ]]; then
+  echo "Verified $app without installation"
+else
+  install_app_bundle "$app" "$version"
+fi

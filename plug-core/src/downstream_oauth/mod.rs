@@ -2914,6 +2914,17 @@ mod tests {
             .expect("test manager");
         let mut authenticator = BrowserAuthenticator::new();
         let summary = enroll_owner(&manager, &authenticator).await;
+        // Simulate an enrollment persisted before passkey-auth 0.3.
+        {
+            let mut state = manager.state.lock().await;
+            let credential = &mut state
+                .owner_credentials
+                .get_mut(&summary.credential_id)
+                .unwrap()
+                .passkey;
+            credential.backup_eligible = None;
+            credential.backup_state = None;
+        }
         let consent = begin_test_authorization(&manager, "restart-state").await;
         let challenge = manager
             .start_owner_approval(&consent.consent_id)
@@ -2964,18 +2975,15 @@ mod tests {
         drop(restarted);
         let reloaded = DownstreamOauthManager::new_with_state_path(test_config(), path)
             .expect("reload manager");
-        assert_eq!(
-            reloaded
-                .state
-                .lock()
-                .await
-                .owner_credentials
-                .get(&summary.credential_id)
-                .unwrap()
-                .passkey
-                .counter,
-            1
-        );
+        let state = reloaded.state.lock().await;
+        let passkey = &state
+            .owner_credentials
+            .get(&summary.credential_id)
+            .unwrap()
+            .passkey;
+        assert_eq!(passkey.counter, 1);
+        assert_eq!(passkey.backup_eligible, Some(false));
+        assert_eq!(passkey.backup_state, Some(false));
     }
 
     #[tokio::test]

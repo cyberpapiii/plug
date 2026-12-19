@@ -259,6 +259,30 @@ async fn a_gone_callback_removes_the_subscription_and_state_survives_reopen() {
 }
 
 #[tokio::test]
+async fn renewal_preserves_pending_delivery_and_cannot_extend_callback_proof() {
+    let (_dir, events, access, sender) = fixture();
+    let initial = events.subscribe("client", &params()).await.unwrap();
+    events.check(&watch()).await.unwrap();
+    *access.result.lock().unwrap() = Some(json!({"unread":2}));
+    events.check(&watch()).await.unwrap();
+    let expires = now() + 60;
+    events.state.lock().await.subscriptions[0].verified_until = expires;
+    let renewed = events.subscribe("client", &params()).await.unwrap();
+    assert_eq!(initial["id"], renewed["id"]);
+    {
+        let mut state = events.state.lock().await;
+        assert_eq!(state.subscriptions.len(), 1);
+        assert_eq!(state.subscriptions[0].verified_until, expires);
+        state.subscriptions[0].verified_until = 0;
+    }
+    assert_eq!(sender.calls.lock().await.len(), 1);
+    events.subscribe("client", &params()).await.unwrap();
+    assert_eq!(sender.calls.lock().await.len(), 2);
+    events.deliver_one().await.unwrap();
+    assert_eq!(delivered(&sender).await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_failed_send_is_retried_later_with_the_same_id_and_body() {
     let (_dir, events, access, sender) = fixture();
     events.subscribe("client", &params()).await.unwrap();

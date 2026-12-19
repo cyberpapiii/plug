@@ -1648,6 +1648,129 @@ async fn test_end_to_end_proxy_path() {
     engine.shutdown().await;
 }
 
+/// Measure end-to-end dispatch, including admission. No timing assertion:
+/// CI hosts vary, but every caller must receive its own result.
+#[tokio::test]
+async fn concurrent_agents_share_a_server_without_crossing_replies() {
+    use plug_core::proxy::DownstreamCallContext;
+    use plug_core::types::ClientType;
+    for slots in [1, 4] {
+        let mut config = Config::default();
+        let mut server = mock_server("echo");
+        server.max_concurrent = slots;
+        server.args.extend(["--delay-ms".into(), "20".into()]);
+        config.servers.insert("mock".into(), server);
+        let engine = Engine::new(config);
+        engine.start().await;
+        for clients in [1, 4, 16, 32] {
+            let router = engine.tool_router();
+            let mut samples = futures::future::join_all((0..clients).map(|id| async move {
+                let ctx = DownstreamCallContext::ipc(
+                    format!("agent-{id}"),
+                    rmcp::model::RequestId::Number(1),
+                    ClientType::Unknown,
+                    None,
+                );
+                let needle = format!("unique-{id}-reply");
+                let args = serde_json::json!({"message":needle});
+                let start = std::time::Instant::now();
+                let response = router
+                    .call_tool_with_context(
+                        "Mock__echo",
+                        args.as_object().cloned(),
+                        None,
+                        Some(ctx),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    response.content[0]
+                        .as_text()
+                        .unwrap()
+                        .text
+                        .contains(&needle)
+                );
+                start.elapsed().as_micros()
+            }))
+            .await;
+            samples.sort_unstable();
+            eprintln!(
+                "slots={slots} agents={clients} p95_us={} max_us={}",
+                samples[(clients * 95 - 1) / 100],
+                samples[clients - 1]
+            );
+        }
+        engine.shutdown().await;
+    }
+}
+
+/// Opt-in because the pinned external test runner requires npm and network access.
+#[tokio::test]
+#[ignore = "external MCP conformance runner"]
+async fn official_mcp_server_suites() {
+    let port: u16 = std::env::var("PLUG_CONFORMANCE_FIXTURE_PORT")
+        .expect("set PLUG_CONFORMANCE_FIXTURE_PORT to the local MCP reference server port")
+        .parse()
+        .unwrap();
+    let mut failures = Vec::new();
+    for (mode, protocol_mode) in [
+        ("official-legacy-server", UpstreamProtocolMode::Legacy),
+        ("official-modern-server", UpstreamProtocolMode::Modern),
+    ] {
+        let mut config = Config {
+            enable_prefix: false,
+            modern_upstream_enabled: true,
+            ..Default::default()
+        };
+        config.http.modern_downstream_enabled = true;
+        config.servers.insert(
+            "fixture".into(),
+            ServerConfig {
+                transport: TransportType::Http,
+                url: Some(format!("http://127.0.0.1:{port}/mcp")),
+                protocol_mode,
+                ..Default::default()
+            },
+        );
+        let engine = Engine::new(config);
+        engine.start().await;
+        assert!(
+            engine
+                .tool_router()
+                .server_manager()
+                .get_upstream("fixture")
+                .is_some(),
+            "reference fixture failed to connect in {mode}"
+        );
+        let state = Arc::new(HttpState::new(
+            engine.tool_router().clone(),
+            Arc::new(plug_core::session::SessionStore::new(1800, 100)),
+            CancellationToken::new(),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+        let status = tokio::process::Command::new("../scripts/check-mcp-conformance.sh")
+            .arg(mode)
+            .env("PLUG_MCP_CONFORMANCE_URL", &url)
+            .kill_on_drop(true)
+            .status()
+            .await
+            .unwrap();
+        if !status.success() {
+            failures.push(mode);
+        }
+        server.abort();
+        engine.shutdown().await;
+    }
+    assert!(
+        failures.is_empty(),
+        "failed conformance suites: {failures:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_http_end_to_end_proxy_path_with_sse() {
     let mut config = Config::default();

@@ -33,7 +33,9 @@ Use `./scripts/dev.sh --list` to preview checks for branch commits and edits.
 ./scripts/release.sh [version]     only when asked to release. Write the CHANGELOG entry first
 ```
 
-Try every change with `dev-install.sh` before shipping it. Do not call
+Try every change with `dev-install.sh` before shipping it. When active
+connections must survive, use `dev-install.sh --build-only` to verify the
+signed bundle and defer installation. Do not call
 `xcodebuild` directly. Do not start, kill, or restart the daemon from a shell:
 a daemon started outside the login session hangs on the Keychain, and killing
 one with live clients spawns competitors. Do not `git stash`.
@@ -44,7 +46,7 @@ one with live clients spawns competitors. Do not `git stash`.
   adds a line under `[Unreleased]` in the same PR. No other doc needs updating.
 - Open work lives in `docs/STATUS.md` and GitHub issues, nowhere else.
 - Tests accompany behavior changes. Do not write tests for shell scripts.
-- `rmcp` is pinned at 3.1.0. No `unsafe`. Bearer tokens compare in constant
+- `rmcp` is pinned at 3.16.0. No `unsafe`. Bearer tokens compare in constant
   time. Daemon IPC is length-prefixed JSON over a Unix socket.
 - Personal tool, not a platform: reliability over protocol surface, pass-through
   first, finish before widening.

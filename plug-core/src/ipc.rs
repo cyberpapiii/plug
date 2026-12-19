@@ -19,6 +19,7 @@ use crate::types::{SecretString, ServerHealth, ServerStatus, UpstreamServerMetad
 
 /// Maximum IPC message size (4 MB). Reject before allocating buffer.
 pub const MAX_FRAME_SIZE: u32 = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Raw payload bytes per chunk when a logical daemon response exceeds one frame.
 const RESPONSE_CHUNK_BYTES: usize = 512 * 1024;
 
@@ -1306,6 +1307,13 @@ pub async fn send_chunked_response_with_id<W: tokio::io::AsyncWriteExt + Unpin>(
         return write_frame(writer, payload.as_ref()).await;
     }
 
+    if payload.len() > MAX_RESPONSE_BYTES {
+        let error = IpcResponse::error(
+            IpcErrorCode::SerializeError,
+            "IPC reply exceeds 64 MiB. Request a smaller result. The operation may have completed.",
+        );
+        return write_frame(writer, &encode_tagged(ipc_id, &error)?).await;
+    }
     for message in response_chunks(&payload, RESPONSE_CHUNK_BYTES) {
         send_daemon_message(writer, &message).await?;
     }
@@ -1370,6 +1378,7 @@ impl std::error::Error for FrameDecodeError {}
 pub struct DaemonFrameDecoder {
     buffer: Vec<u8>,
     expected: Option<u32>,
+    next_index: u32,
 }
 
 impl DaemonFrameDecoder {
@@ -1434,8 +1443,8 @@ impl DaemonFrameDecoder {
         chunk_count: u32,
         payload_b64: &str,
     ) -> Result<bool, String> {
-        if chunk_count == 0 {
-            return Err("invalid response chunk count 0".to_string());
+        if chunk_index >= chunk_count || chunk_index != self.next_index || chunk_count > 4096 {
+            return Err("invalid IPC reply chunk sequence".into());
         }
         if chunk_index == 0 {
             self.buffer.clear();
@@ -1446,6 +1455,10 @@ impl DaemonFrameDecoder {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(payload_b64)
             .map_err(|e| format!("invalid chunk payload: {e}"))?;
+        if decoded.len() > MAX_RESPONSE_BYTES - self.buffer.len() {
+            return Err("IPC reply exceeds 64 MiB".into());
+        }
+        self.next_index += 1;
         self.buffer.extend_from_slice(&decoded);
         Ok(chunk_index + 1 == chunk_count)
     }
@@ -1725,6 +1738,11 @@ mod tests {
         assert!(decoder.decode(&chunk(0, 2, "e30=")).unwrap().is_none());
         assert!(decoder.decode(&chunk(1, 3, "e30=")).is_err());
         assert!(decoder.decode(&chunk(0, 0, "")).is_err());
+        for bad in [0, 2, u32::MAX] {
+            assert!(decoder.decode(&chunk(0, 3, "e30=")).unwrap().is_none());
+            assert!(decoder.decode(&chunk(bad, 3, "e30=")).is_err());
+        }
+        assert!(decoder.decode(&chunk(0, u32::MAX, "")).is_err());
         assert!(decoder.decode(&chunk(0, 2, "e30=")).unwrap().is_none());
         assert!(
             decoder.decode(br#"{"type":"Pong"}"#).is_err(),

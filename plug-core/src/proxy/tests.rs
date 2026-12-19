@@ -931,6 +931,88 @@ fn client_lazy_bridge_policy_lists_meta_tools_for_opencode() {
 }
 
 #[test]
+fn scoped_discovery_applies_visibility_before_the_client_limit() {
+    let router = ToolRouter::new(
+        Arc::new(ServerManager::new()),
+        RouterConfig {
+            tool_filter_enabled: true,
+            ..Default::default()
+        },
+    );
+    let mut snapshot = RouterSnapshot::default();
+    let mut tools = Vec::new();
+    for i in 0..150 {
+        let server = if i < 130 { "other" } else { "mine" };
+        let name = format!("{server}__find_{i}");
+        snapshot
+            .routes
+            .insert(name.clone(), (server.to_owned(), format!("find_{i}")));
+        tools.push(Tool::new(name, "Find a document", Arc::default()));
+    }
+    snapshot.tools_all = Arc::new(tools);
+    router.cache.store(Arc::new(snapshot.with_indexes()));
+    router.set_client_access(&std::collections::BTreeMap::from([(
+        "restricted".into(),
+        crate::config::ClientSettings {
+            allowed_servers: vec!["mine".into()],
+            ..Default::default()
+        },
+    )]));
+    let tools =
+        router.list_tools_for_client_session(ClientType::VSCodeCopilot, None, Some("restricted"));
+    assert_eq!(tools.len(), 20);
+    assert!(tools.iter().all(|t| t.name.starts_with("mine__")));
+    assert!(
+        router
+            .visible_input_schema(Some("restricted"), "other__find_0")
+            .is_none()
+    );
+}
+
+#[test]
+fn bridge_search_loads_schemas_once_and_can_return_them_explicitly() {
+    let router = ToolRouter::new(Arc::new(ServerManager::new()), RouterConfig::default());
+    let mut snapshot = RouterSnapshot::default();
+    let mut tools = Vec::new();
+    for i in 0..5 {
+        let name = format!("docs__find_{i}");
+        snapshot
+            .routes
+            .insert(name.clone(), ("docs".into(), format!("find_{i}")));
+        let schema = serde_json::json!({"type":"object","properties":{
+            "query":{"type":"string","description":"Search text"},
+            "collections":{"type":"array","items":{"type":"string"},"description":"Collections to search"},
+            "limit":{"type":"integer","minimum":1,"maximum":100}
+        },"required":["query"]});
+        tools.push(Tool::new(
+            name,
+            "Find a document",
+            Arc::new(schema.as_object().unwrap().clone()),
+        ));
+    }
+    snapshot.tools_all = Arc::new(tools);
+    router.cache.store(Arc::new(snapshot.with_indexes()));
+    let ctx = DownstreamCallContext::ipc("docs", RequestId::Number(1), ClientType::OpenCode, None);
+    let search = |include| {
+        let args = serde_json::json!({"query":"find","include_schemas":include});
+        let result = router
+            .handle_search_tools(args.as_object().cloned(), Some(&ctx))
+            .unwrap();
+        let text = &result.content[0].as_text().unwrap().text;
+        serde_json::from_str::<serde_json::Value>(text).unwrap()
+    };
+    let compact = search(false);
+    let full = search(true);
+    assert_eq!(compact["matches"], full["matches"]);
+    assert!(compact.get("tools").is_none());
+    assert_eq!(full["tools"].as_array().unwrap().len(), 5);
+    let compact_size = serde_json::to_vec(&compact).unwrap().len();
+    let full_size = serde_json::to_vec_pretty(&full).unwrap().len();
+    eprintln!("five-tool search: pretty full={full_size}, compact={compact_size}");
+    assert!(compact_size < full_size / 2);
+}
+
+#[test]
 fn bridge_search_tools_adds_real_tools_to_session_visible_set() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
@@ -1435,6 +1517,37 @@ async fn call_tool_times_out_waiting_for_semaphore() {
 }
 
 #[tokio::test]
+async fn cancellation_while_queued_releases_the_call_without_sending_it() {
+    let sm = Arc::new(ServerManager::new());
+    let router = Arc::new(ToolRouter::new(sm.clone(), RouterConfig::default()));
+    let state = SubscribableUpstreamState::new(&[]);
+    sm.replace_server(
+        "busy",
+        connect_subscribable_upstream("busy", state.clone()).await,
+    )
+    .await;
+    publish_tool_route_snapshot(&router, "Busy__tool", "busy");
+    let slots = sm.call_slots("busy").unwrap();
+    let _held = slots
+        .acquire_many(slots.available_permits() as u32)
+        .await
+        .unwrap();
+    let context =
+        DownstreamCallContext::ipc("waiting", RequestId::Number(9), ClientType::Unknown, None);
+    let future = router.call_tool_with_context("Busy__tool", None, None, Some(context.clone()));
+    tokio::pin!(future);
+    assert!(futures::poll!(&mut future).is_pending());
+    router.cancel_downstream_request(&context, None);
+    let error = tokio::time::timeout(Duration::from_secs(1), future)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code.0, -32800);
+    assert_eq!(router.active_call_count(), 0);
+    assert_eq!(state.tool_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn queued_tool_call_resolves_reconnected_upstream_after_permit() {
     let server_manager = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(
@@ -1532,15 +1645,31 @@ fn list_tools_page_for_client_uses_cursor_pagination() {
         )
         .unwrap();
     assert_eq!(first.tools.len(), 500);
-    assert_eq!(first.next_cursor.as_deref(), Some("500"));
+    assert!(first.next_cursor.is_some());
 
     let mut second_request = PaginatedRequestParams::default();
     second_request.cursor = first.next_cursor;
     let second = router
-        .list_tools_page_for_client_session(ClientType::Unknown, None, None, Some(second_request))
+        .list_tools_page_for_client_session(
+            ClientType::Unknown,
+            None,
+            None,
+            Some(second_request.clone()),
+        )
         .unwrap();
     assert_eq!(second.tools.len(), 250);
     assert!(second.next_cursor.is_none());
+    router.cache.store(Arc::new(RouterSnapshot::default()));
+    assert!(
+        router
+            .list_tools_page_for_client_session(
+                ClientType::Unknown,
+                None,
+                None,
+                Some(second_request)
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -2646,10 +2775,20 @@ pub(crate) async fn connect_modern_tool_upstream(
         crate::server::no_events(),
         rmcp::model::ProtocolVersion::V_2026_07_28,
     ));
+    use rmcp::ClientServiceExt as _;
     let client = handler
-        .serve(client_transport)
+        .serve_with_lifecycle(
+            client_transport,
+            rmcp::ClientLifecycleMode::Discover {
+                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+            },
+        )
         .await
         .expect("connect modern tool upstream test client");
+    assert_eq!(
+        client.peer().peer_info().unwrap().protocol_version,
+        rmcp::model::ProtocolVersion::V_2026_07_28
+    );
     UpstreamServer {
         protocol_era: crate::protocol::ProtocolEra::Modern,
         selected_protocol_version: crate::protocol::MODERN_PROTOCOL_VERSION.to_string(),
@@ -5107,6 +5246,14 @@ fn a_server_cannot_say_another_servers_resource_changed() {
 struct SilentUpstreamHandler;
 
 impl ServerHandler for SilentUpstreamHandler {
+    fn call_tool(
+        &self,
+        _request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
+        std::future::pending()
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::default())
     }
@@ -5175,6 +5322,32 @@ async fn connect_silent_upstream(name: &str) -> UpstreamServer {
 }
 
 #[tokio::test(start_paused = true)]
+async fn waiting_for_capacity_spends_the_same_deadline_as_the_reply() {
+    let sm = Arc::new(ServerManager::new());
+    let router = Arc::new(ToolRouter::new(sm.clone(), RouterConfig::default()));
+    sm.replace_server("silent", connect_silent_upstream("silent").await)
+        .await;
+    publish_tool_route_snapshot(&router, "Silent__tool", "silent");
+    let slots = sm.call_slots("silent").unwrap();
+    let held = slots
+        .acquire_many(slots.available_permits() as u32)
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let context =
+        DownstreamCallContext::ipc("waiting", RequestId::Number(10), ClientType::Unknown, None);
+    let call = router.call_tool_with_context("Silent__tool", None, None, Some(context));
+    tokio::pin!(call);
+    assert!(futures::poll!(&mut call).is_pending());
+    tokio::time::advance(Duration::from_secs(20)).await;
+    drop(held);
+    let error = call.await.unwrap_err();
+    assert!(error.message.contains("timed out"), "{error:?}");
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+    assert_eq!(router.active_call_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn requests_to_an_upstream_that_never_answers_end_at_its_call_timeout() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
@@ -5215,4 +5388,15 @@ async fn requests_to_an_upstream_that_never_answers_end_at_its_call_timeout() {
         let error = answer.expect_err("a subscription change nobody answers fails");
         assert!(error.message.contains("timed out"), "{error:?}");
     }
+}
+
+#[test]
+fn malformed_upstream_results_do_not_echo_payloads() {
+    let source = serde_json::from_str::<u64>(r#""private fixture content""#).unwrap_err();
+    let error = map_service_error(rmcp::service::ServiceError::ResponseDecode {
+        method: "tools/call",
+        path: "content".into(),
+        source,
+    });
+    assert_eq!(error.message, "invalid upstream tools/call result");
 }

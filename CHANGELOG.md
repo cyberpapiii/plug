@@ -9,15 +9,22 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- Modern HTTP clients can listen for catalog changes, receive progress while a call runs, and complete multi-round prompts on compatible upstreams. Modern mode stays opt-in.
+
 - Servers can now be renamed from Plug.app (`More → Rename…` or right-clicking a server in the list) and the CLI (`plug server rename <old> <new>`), carrying over OAuth sign-ins, client blocks and allow lists, disabled tools, watches, and custom icons automatically.
 
 ### Changed
+
+- Bridge search loads tools once and returns compact matches. Set `include_schemas` to true for inline definitions. Client restrictions now apply before catalog limits.
+- Tool calls share one timeout across queueing, reconnects, and replies. Performance reports separate waiting from execution and include failed calls.
 
 - `plug connect` delivers large tool lists faster by passing the MCP library’s tool pages directly between the daemon and connector and avoiding repeated decoding of tool schemas.
 
 - `plug connect` starts faster by looking up only the processes that launched it.
 
 ### Fixed
+
+- Coalesced concurrent catalog refreshes, rejected stale tool pages, and isolated progress by request. Updated MCP, HTTP, passkey and OAuth handling and kept event callback verification time-limited across renewals.
 
 - Plug now checks that its HTTP port is available for restart even when a child process was launching during shutdown.
 

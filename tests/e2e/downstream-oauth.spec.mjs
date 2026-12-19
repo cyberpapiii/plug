@@ -379,6 +379,7 @@ test.describe("downstream OAuth owner passkey", () => {
   });
 
   test.afterEach(async ({}, testInfo) => {
+    if (!plug) return;
     if (testInfo.status !== testInfo.expectedStatus) {
       await testInfo.attach("plug-process.log", {
         body: Buffer.from(plug.sanitizedOutput()),
@@ -386,6 +387,7 @@ test.describe("downstream OAuth owner passkey", () => {
       });
     }
     await plug.cleanup();
+    plug = undefined;
   });
 
   test("Chromium completes enrollment, approval, PKCE, MCP, rotation, restart, and revocation", async ({ browserName, context, page }) => {

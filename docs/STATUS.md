@@ -142,8 +142,8 @@ up to Open before starting it.
 ## Deliberately not doing
 
 - Fully live runtime reconfiguration.
-- Modern-era follow-through behind gates (`subscriptions/listen`, mixed-era
-  MRTR) until production clients speak MCP 2026.
+- Modern-era follow-through behind gates (stdio and upstream subscription
+  forwarding, mixed-era MRTR) until production clients speak MCP 2026.
 - Linux tarballs, the shell installer, and the `plug` Homebrew Formula; the
   tap still carries the 0.8.10 formula and nothing updates it. Bring them back
   when someone asks.

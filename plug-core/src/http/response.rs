@@ -1,7 +1,7 @@
 use super::error::HttpError;
 use super::server::{PROTOCOL_VERSION_HEADER, SESSION_ID_HEADER};
 use crate::mcp_http_headers::{HEADER_MISMATCH_CODE, HeaderMismatch};
-use crate::notifications::ProtocolNotification;
+use crate::notifications::{NotificationTarget, ProtocolNotification};
 use crate::protocol::SUPPORTED_PROTOCOL_VERSION;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -65,7 +65,8 @@ pub(super) fn json_response_for_era(
             JsonRpcMessage::Error(error)
                 if matches!(
                     error.error.code,
-                    ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+                    ErrorCode::HEADER_MISMATCH
+                        | ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
                         | ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY
                         | ErrorCode::INVALID_PARAMS
                 ) =>
@@ -134,35 +135,69 @@ pub(super) async fn answer_or_keep_open(
 /// Return modern server notifications and the final JSON-RPC response on one
 /// finite SSE stream. Streamable HTTP has no session-wide GET channel in the
 /// modern era, so request-scoped progress must travel on the POST response.
-pub(super) fn modern_sse_response(
-    notifications: &[ProtocolNotification],
-    response_message: &ServerJsonRpcMessage,
+pub(super) async fn request_stream_response(
+    call: impl Future<Output = ServerJsonRpcMessage> + Send + 'static,
+    mut notifications: tokio::sync::broadcast::Receiver<ProtocolNotification>,
+    target: NotificationTarget,
+    era: crate::protocol::ProtocolEra,
 ) -> Result<Response, HttpError> {
-    use axum::response::sse::{Event, Sse};
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures::StreamExt;
+    use tokio::sync::broadcast::error::RecvError;
 
-    let mut payloads = notifications
-        .iter()
-        .map(ProtocolNotification::to_server_jsonrpc_message)
-        .map(|message| {
-            serde_json::to_string(&message).map_err(|error| {
-                HttpError::Internal(format!("failed to serialize SSE event: {error}"))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    payloads.push(serde_json::to_string(response_message).map_err(|error| {
-        HttpError::Internal(format!("failed to serialize SSE response: {error}"))
-    })?);
-
-    let stream = futures::stream::iter(
-        payloads
-            .into_iter()
-            .map(|payload| Ok::<Event, Infallible>(Event::default().data(payload))),
-    );
-    let mut response = Sse::new(stream).into_response();
-    mark_private(&mut response, false);
+    // The body owns the call. Dropping it also drops its cancellation guard.
+    let stream = async_stream::stream! {
+        tokio::pin!(call);
+        let patience = tokio::time::sleep(LONG_CALL_AFTER);
+        tokio::pin!(patience);
+        let mut opened = false;
+        let mut listening = true;
+        let reply = loop {
+            tokio::select! {
+                biased;
+                reply = &mut call => break reply,
+                _ = &mut patience, if !opened => {
+                    opened = true;
+                    yield None;
+                }
+                received = notifications.recv(), if listening => match received {
+                    Ok(n) if n.target() == Some(&target) => {
+                        opened = true;
+                        yield Some(n.to_server_jsonrpc_message());
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => listening = false,
+                    Err(RecvError::Lagged(skipped)) => tracing::warn!(skipped, "HTTP progress receiver lagged"),
+                }
+            }
+        };
+        // A final poll can publish progress and complete at once. Drain only
+        // the bounded snapshot so other clients cannot delay this answer.
+        for _ in 0..notifications.len().min(1024) {
+            if let Ok(n) = notifications.try_recv()
+                && n.target() == Some(&target) {
+                yield Some(n.to_server_jsonrpc_message());
+            }
+        }
+        yield Some(reply);
+    };
+    let mut stream = Box::pin(stream);
+    let first = stream.next().await.flatten();
+    if let Some(message) = &first
+        && !matches!(message, JsonRpcMessage::Notification(_))
+    {
+        return json_response_for_era(message, era);
+    }
+    let events = futures::stream::iter(first)
+        .chain(stream.filter_map(futures::future::ready))
+        .map(|message| Event::default().json_data(message));
+    let mut response = Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(LONG_CALL_KEEP_ALIVE))
+        .into_response();
+    mark_private(&mut response, true);
     response.headers_mut().insert(
         PROTOCOL_VERSION_HEADER,
-        HeaderValue::from_static(crate::protocol::MODERN_PROTOCOL_VERSION),
+        HeaderValue::from_static(era.version_str()),
     );
     Ok(response)
 }
@@ -198,6 +233,56 @@ mod tests {
             ServerResult::EmptyResult(EmptyObject {}),
             RequestId::Number(7),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_precedes_completion_and_is_private_to_one_exchange() {
+        use futures::StreamExt;
+        let (tx, rx) = tokio::sync::broadcast::channel(4);
+        let target = NotificationTarget::Http {
+            session_id: "mine".into(),
+        };
+        let mine = target.clone();
+        let call = async move {
+            for (id, target) in [
+                (
+                    9,
+                    NotificationTarget::Http {
+                        session_id: "other".into(),
+                    },
+                ),
+                (7, mine),
+            ] {
+                tx.send(ProtocolNotification::Progress {
+                    target,
+                    params: ProgressNotificationParam::new(
+                        ProgressToken(NumberOrString::Number(id)),
+                        0.5,
+                    ),
+                })
+                .unwrap();
+            }
+            pong(Duration::from_secs(30)).await
+        };
+        let start = tokio::time::Instant::now();
+        let response =
+            request_stream_response(call, rx, target, crate::protocol::ProtocolEra::Modern)
+                .await
+                .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let progress = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
+        assert!(
+            progress.contains("notifications/progress") && progress.contains("Token\":7"),
+            "{progress}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let mut replies = 0;
+        while let Some(frame) = body.next().await {
+            if String::from_utf8_lossy(&frame.unwrap()).contains("\"id\":7") {
+                replies += 1;
+            }
+        }
+        assert_eq!(replies, 1);
     }
 
     #[tokio::test(start_paused = true)]

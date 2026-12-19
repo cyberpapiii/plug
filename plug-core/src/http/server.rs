@@ -1,13 +1,12 @@
 use super::discovery::discovery_router;
 use super::events::{event_request, events_discoverable, ingest_router};
-use super::fanout::drain_targeted_notifications;
 use super::guard::{validate_bearer_auth, validate_modern_request, validate_origin};
 use super::identity::{
     AuthStatus, HttpDownstreamContext, HttpRequestCancellationGuard, grant_task_owner,
 };
 use super::response::{
     LONG_CALL_AFTER, answer_or_keep_open, header_mismatch_response, json_response_for_era,
-    json_response_with_session, mark_private, modern_sse_response,
+    json_response_with_session, mark_private, request_stream_response,
 };
 use super::reverse::{handle_client_response, maybe_request_http_roots};
 use super::session_binding::{
@@ -320,12 +319,27 @@ pub fn build_router(state: Arc<HttpState>) -> Router {
         .fallback(|| async { StatusCode::NOT_FOUND })
 }
 
+fn validate_routing_headers(headers: &HeaderMap) -> Result<(), HttpError> {
+    for name in [
+        SESSION_ID_HEADER,
+        PROTOCOL_VERSION_HEADER,
+        crate::mcp_http_headers::MCP_METHOD_HEADER,
+        crate::mcp_http_headers::MCP_NAME_HEADER,
+    ] {
+        if headers.get_all(name).iter().nth(1).is_some() {
+            return Err(HttpError::BadRequest(format!("duplicate {name} header")));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn post_mcp(
     State(state): State<Arc<HttpState>>,
     axum::Extension(auth_status): axum::Extension<AuthStatus>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, HttpError> {
+    validate_routing_headers(&headers)?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -345,6 +359,46 @@ pub(super) async fn post_mcp(
     let header_version = headers
         .get(PROTOCOL_VERSION_HEADER)
         .and_then(|value| value.to_str().ok());
+    let modern_error = |error: McpError| {
+        let id = raw_message
+            .get("id")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok());
+        json_response_for_era(
+            &ServerJsonRpcMessage::error(error, id),
+            crate::protocol::ProtocolEra::Modern,
+        )
+    };
+    if state.router.modern_downstream_enabled() && raw_message.get("id").is_some() {
+        let version = crate::protocol::DeclaredVersions::of(&raw_message).meta;
+        if let (Some(header), Some(body)) = (header_version, version) {
+            if header != body {
+                return modern_error(McpError::new(
+                    ErrorCode::HEADER_MISMATCH,
+                    "MCP protocol version header and body metadata disagree",
+                    None,
+                ));
+            }
+            if header != SUPPORTED_PROTOCOL_VERSION
+                && header != crate::protocol::MODERN_PROTOCOL_VERSION
+            {
+                let requested = serde_json::from_value(serde_json::json!(header))
+                    .map_err(|_| HttpError::BadRequest("invalid protocol version".into()))?;
+                return modern_error(McpError::unsupported_protocol_version(
+                    requested,
+                    &crate::protocol::supported_downstream_protocol_versions(true),
+                ));
+            }
+        }
+        if header_version == Some(crate::protocol::MODERN_PROTOCOL_VERSION)
+            && (version.is_none() || validate_modern_request_metadata(&raw_message).is_err())
+        {
+            return modern_error(McpError::invalid_params(
+                "missing or invalid modern request metadata",
+                None,
+            ));
+        }
+    }
     let era = crate::protocol::classify_http_request_era(&raw_message, header_version)
         .map_err(HttpError::BadRequest)?;
     inject_trace_context(&headers, &mut raw_message)
@@ -354,9 +408,6 @@ pub(super) async fn post_mcp(
             return Err(HttpError::UnsupportedProtocolVersion(
                 crate::protocol::MODERN_PROTOCOL_VERSION.to_string(),
             ));
-        }
-        if raw_message.get("id").is_some() {
-            validate_modern_request_metadata(&raw_message)?;
         }
         validate_modern_request(&headers, &state)?;
         if headers.contains_key(SESSION_ID_HEADER) {
@@ -392,6 +443,24 @@ pub(super) async fn post_mcp(
     };
     if let Err(err) = mirrored {
         return Ok(header_mismatch_response(&message, err, era));
+    }
+    if era == crate::protocol::ProtocolEra::Modern
+        && let Some(call) = params
+            .as_ref()
+            .filter(|_| method.as_deref() == Some("tools/call"))
+        && let Some(name) = call.get("name").and_then(serde_json::Value::as_str)
+    {
+        let issuer = state.downstream_oauth().map(|manager| manager.base_url());
+        let key = super::identity::http_credential(&auth_status, issuer).client_key();
+        if let Some(schema) = state.router.visible_input_schema(Some(&key), name)
+            && let Err(err) = crate::mcp_http_headers::validate_tool_headers(
+                &headers,
+                &schema,
+                call.get("arguments").and_then(serde_json::Value::as_object),
+            )
+        {
+            return Ok(header_mismatch_response(&message, err, era));
+        }
     }
     let trace_id = Arc::<str>::from(extract_trace_id(&headers));
 
@@ -545,6 +614,7 @@ pub(super) async fn get_mcp(
     axum::Extension(auth_status): axum::Extension<AuthStatus>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
+    validate_routing_headers(&headers)?;
     let session_id = extract_session_id(&headers)?;
     reopen_lost_session(&state, &headers, &auth_status).await?;
     state.sessions.validate(&session_id)?;
@@ -581,6 +651,7 @@ pub(super) async fn delete_mcp(
     axum::Extension(auth_status): axum::Extension<AuthStatus>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
+    validate_routing_headers(&headers)?;
     let session_id = extract_session_id(&headers)?;
     session_is_the_callers(&headers, state.sessions.as_ref(), &auth_status)?;
 
@@ -593,6 +664,85 @@ pub(super) async fn delete_mcp(
     } else {
         Err(HttpError::SessionNotFound)
     }
+}
+
+/// Unlike progress, list changes outlive any single tool call. The POST
+/// body owns its admission lease and receiver, including on disconnect.
+fn listen_response(
+    state: &Arc<HttpState>,
+    ctx: &HttpDownstreamContext,
+    requested: &SubscriptionFilter,
+) -> Result<Response, HttpError> {
+    use crate::dispatch::DownstreamContext;
+    use crate::notifications::{ListsChanged, ProtocolNotification};
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use tokio::sync::broadcast::error::RecvError;
+    let router = Arc::clone(&state.router);
+    let call = ctx.downstream_call_context();
+    let lease = match router.admit_modern_request(&call) {
+        Ok(lease) => lease,
+        Err(error) => {
+            return json_response_for_era(
+                &ServerJsonRpcMessage::error(error, Some(ctx.request_id.clone())),
+                crate::protocol::ProtocolEra::Modern,
+            );
+        }
+    };
+    let accepted = requested.supported_by(&crate::dispatch::server_capabilities(&router, ctx));
+    let mut notifications = router.subscribe_notifications();
+    let cancel = state.cancel.clone();
+    let id = ctx.request_id.clone();
+    let meta = serde_json::json!({"io.modelcontextprotocol/subscriptionId": id});
+    let stream = async_stream::stream! {
+        let _lease = lease;
+        yield Event::default().json_data(serde_json::json!({
+            "jsonrpc":"2.0", "method":"notifications/subscriptions/acknowledged",
+            "params":{"_meta":meta, "notifications":accepted}
+        }));
+        let mut check = tokio::time::interval(super::response::LONG_CALL_KEEP_ALIVE);
+        loop {
+            let changed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = check.tick() => {
+                    if call.ensure_principal_lifecycle_active().is_err() { break; }
+                    continue;
+                }
+                result = notifications.recv() => match result {
+                    Err(RecvError::Closed) => break,
+                    Err(RecvError::Lagged(_)) => ListsChanged::ALL,
+                    Ok(ProtocolNotification::ToolListChanged) => ListsChanged { tools: true, ..Default::default() },
+                    Ok(ProtocolNotification::ResourceListChanged) => ListsChanged { resources: true, ..Default::default() },
+                    Ok(ProtocolNotification::PromptListChanged) => ListsChanged { prompts: true, ..Default::default() },
+                    Ok(_) => continue,
+                }
+            };
+            if call.ensure_principal_lifecycle_active().is_err() { break; }
+            for (send, method) in [
+                (changed.tools && accepted.tools_list_changed == Some(true), "notifications/tools/list_changed"),
+                (changed.resources && accepted.resources_list_changed == Some(true), "notifications/resources/list_changed"),
+                (changed.prompts && accepted.prompts_list_changed == Some(true), "notifications/prompts/list_changed"),
+            ] {
+                if send {
+                    yield Event::default().json_data(serde_json::json!({
+                        "jsonrpc":"2.0", "method":method, "params":{"_meta":meta}
+                    }));
+                }
+            }
+        }
+        yield Event::default().json_data(serde_json::json!({
+            "jsonrpc":"2.0", "id":id,"result":{"resultType":"complete","_meta":meta}
+        }));
+    };
+    let mut response = Sse::new(stream)
+        .keep_alive(KeepAlive::new())
+        .into_response();
+    mark_private(&mut response, true);
+    response.headers_mut().insert(
+        PROTOCOL_VERSION_HEADER,
+        axum::http::HeaderValue::from_static(crate::protocol::MODERN_PROTOCOL_VERSION),
+    );
+    Ok(response)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -695,49 +845,53 @@ pub(super) async fn handle_request(
     )
     .in_own_exchange();
 
+    if modern && let ClientRequest::SubscriptionsListenRequest(listen) = &req.request {
+        return listen_response(state, &ctx, &listen.params.notifications);
+    }
+
     if matches!(req.request, ClientRequest::CallToolRequest(_)) {
-        // A call through a tunnel dies if nothing is sent for too long. A
+        let accepts_stream = headers.get_all(header::ACCEPT).iter().any(|value| {
+            value
+                .to_str()
+                .is_ok_and(|accept| accept.contains("text/event-stream"))
+        });
+        let progress_stream = !modern
+            && accepts_stream
+            && params
+                .as_ref()
+                .and_then(|params| params.pointer("/_meta/progressToken"))
+                .is_some();
+        let ctx = if progress_stream {
+            ctx.with_progress_stream()
+        } else {
+            ctx
+        };
         let downstream = crate::dispatch::DownstreamContext::downstream_call_context(&ctx);
-        // Any dropped HTTP POST or kept-open SSE stream cancels the upstream
-        // call it carried.
-        if !modern
-            && headers
-                .get(header::ACCEPT)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|accept| accept.contains("text/event-stream"))
-        {
-            let router = Arc::clone(&state.router);
-            let call = async move {
-                let mut cancellation_guard = HttpRequestCancellationGuard {
-                    router: Arc::clone(&router),
-                    context: downstream,
-                    armed: true,
-                };
-                let outcome = crate::dispatch::handle(&router, &ctx, &method, params).await;
-                cancellation_guard.disarm();
-                dispatch_message(outcome, request_id)
+        let target = downstream.progress_target();
+        let router = Arc::clone(&state.router);
+        let call = async move {
+            let mut guard = HttpRequestCancellationGuard {
+                router: Arc::clone(&router),
+                context: downstream,
+                armed: true,
             };
+            let outcome = crate::dispatch::handle(&router, &ctx, &method, params).await;
+            guard.disarm();
+            dispatch_message(outcome, request_id)
+        };
+        if modern || progress_stream {
+            return request_stream_response(
+                call,
+                state.router.subscribe_notifications(),
+                target,
+                era,
+            )
+            .await;
+        }
+        if accepts_stream {
             return answer_or_keep_open(call, LONG_CALL_AFTER).await;
         }
-        let downstream_target = downstream.notification_target();
-        let mut modern_notifications = modern.then(|| state.router.subscribe_notifications());
-        let mut cancellation_guard = HttpRequestCancellationGuard {
-            router: Arc::clone(&state.router),
-            context: downstream,
-            armed: true,
-        };
-        let message = dispatch_message(
-            crate::dispatch::handle(&state.router, &ctx, &method, params).await,
-            request_id,
-        );
-        cancellation_guard.disarm();
-        if let Some(receiver) = modern_notifications.as_mut() {
-            let notifications = drain_targeted_notifications(receiver, &downstream_target);
-            if !notifications.is_empty() {
-                return modern_sse_response(&notifications, &message);
-            }
-        }
-        return json_response_for_era(&message, era);
+        return json_response_for_era(&call.await, era);
     }
 
     let outcome = crate::dispatch::handle(&state.router, &ctx, &method, params).await;
@@ -772,6 +926,22 @@ mod tests {
     use http::Request as HttpRequest;
     use std::time::Duration;
     use tower::ServiceExt;
+
+    #[test]
+    fn duplicate_routing_headers_are_rejected_even_when_identical() {
+        for name in [
+            SESSION_ID_HEADER,
+            PROTOCOL_VERSION_HEADER,
+            "Mcp-Method",
+            "Mcp-Name",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(name, "value".parse().unwrap());
+            assert!(validate_routing_headers(&headers).is_ok());
+            headers.append(name, "value".parse().unwrap());
+            assert!(validate_routing_headers(&headers).is_err());
+        }
+    }
 
     #[test]
     fn modern_tool_call_deserialization_preserves_progress_metadata() {
@@ -1252,6 +1422,55 @@ mod tests {
             // so the refusal above is the gate's.
             assert_ne!(answer(true).await, refused, "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn modern_listen_acknowledges_filters_and_closes_on_shutdown() {
+        use crate::notifications::ProtocolNotification;
+        use futures::StreamExt;
+        let state = test_state();
+        state.router.set_modern_downstream_enabled(true);
+        crate::http::test_support::enable_test_task_surface(&state.router);
+        let response = build_router(state.clone())
+            .oneshot(modern_request(
+                "subscriptions/listen",
+                json!({"notifications":{"toolsListChanged":true}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let ack = stream.next().await.unwrap().unwrap();
+            let ack = std::str::from_utf8(&ack).unwrap();
+            assert!(
+                ack.contains("notifications/subscriptions/acknowledged"),
+                "{ack}"
+            );
+            assert!(ack.contains(r#""toolsListChanged":true"#), "{ack}");
+            state
+                .router
+                .publish_protocol_notification(ProtocolNotification::PromptListChanged);
+            state
+                .router
+                .publish_protocol_notification(ProtocolNotification::ToolListChanged);
+            let change = stream.next().await.unwrap().unwrap();
+            assert!(
+                std::str::from_utf8(&change)
+                    .unwrap()
+                    .contains("notifications/tools/list_changed")
+            );
+            state.cancel.cancel();
+            let end = stream.next().await.unwrap().unwrap();
+            assert!(
+                std::str::from_utf8(&end)
+                    .unwrap()
+                    .contains(r#""resultType":"complete""#)
+            );
+            assert!(stream.next().await.is_none());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

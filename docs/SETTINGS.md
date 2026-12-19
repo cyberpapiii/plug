@@ -40,7 +40,7 @@ Per server you can also set:
 | `enabled` | `true` | Switch the server off without removing it |
 | `timeout_secs` | `30` | How long Plug waits for the server to answer when connecting |
 | `call_timeout_secs` | `300` | How long one tool call may take |
-| `max_concurrent` | `1` | How many calls run on the server at once |
+| `max_concurrent` | `1` | Concurrent calls per server across clients. Raise only after testing independent calls and rate limits. Queue time counts toward the call timeout. |
 | `health_check_interval_secs` | `60` | How often Plug checks the server is alive |
 | `oauth_scopes` | none | Scopes to ask for at sign-in |
 | `protocol` | `legacy` | `legacy`, `auto`, or `modern`. See [guides/mcp-2026-dual-era.md](guides/mcp-2026-dual-era.md) |

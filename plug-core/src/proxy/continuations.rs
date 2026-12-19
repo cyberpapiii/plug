@@ -46,10 +46,18 @@ pub(crate) fn exceeds_continuation_limits(
 /// `_meta` are deliberately excluded: the former changes each round and the
 /// latter contains volatile progress/trace fields rather than business input.
 pub fn canonical_tool_request_digest(params: &CallToolRequestParams) -> [u8; 32] {
+    canonical_request_digest("tools/call", &params.name, &params.arguments)
+}
+
+pub(super) fn canonical_request_digest(
+    method: &str,
+    name: &str,
+    arguments: &impl serde::Serialize,
+) -> [u8; 32] {
     let canonical = serde_json::json!({
-        "method": "tools/call",
-        "name": params.name,
-        "arguments": params.arguments,
+        "method": method,
+        "name": name,
+        "arguments": arguments,
     });
     Sha256::digest(serde_json::to_vec(&canonical).expect("canonical request serializes")).into()
 }
@@ -102,6 +110,7 @@ pub enum ContinuationKind {
     Elicitation,
     Sampling,
     NativeToolRound,
+    NativePromptRound,
 }
 
 /// Authenticated facts that must still be true when a continuation is used.

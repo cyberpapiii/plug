@@ -56,7 +56,7 @@ pub struct Subscription {
     old_secret: Option<SecretString>,
     old_secret_until: u64,
     pub(crate) expires: u64,
-    verified_until: u64,
+    pub(super) verified_until: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -667,10 +667,11 @@ impl<S: Source> EventSource for Hub<S> {
                 .find(|s| s.id == target.id)
                 .cloned()
         };
-        let verified = current
+        let verified_until = current
             .as_ref()
-            .is_some_and(|s| same_secret(s, secret) && s.verified_until > now());
-        if !verified {
+            .filter(|s| same_secret(s, secret) && s.verified_until > now())
+            .map(|s| s.verified_until);
+        if verified_until.is_none() {
             self.verify_callback(&target, secret).await?;
             // The challenge can be slow; access may have changed meanwhile.
             self.require(client_id, &target.event).await?;
@@ -705,7 +706,7 @@ impl<S: Source> EventSource for Hub<S> {
             old_secret,
             old_secret_until,
             expires: timestamp + ttl,
-            verified_until: timestamp + VERIFIED_SECS,
+            verified_until: verified_until.unwrap_or(timestamp + VERIFIED_SECS),
         });
         self.commit(&mut state, next)?;
         self.wake();

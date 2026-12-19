@@ -57,11 +57,9 @@ PLUG_MCP_CONFORMANCE_URL=http://127.0.0.1:3000/mcp \
   scripts/check-mcp-conformance.sh official-modern-server
 ```
 
-The script pins `@modelcontextprotocol/conformance` exactly. On 2026-08-04,
-the npm `latest` tag was `0.1.16`; the 2026-capable line was the prerelease
-`0.2.0-alpha.10`. The modern mode therefore remains experimental evidence and
-must not be reported as a stable-suite certification. `npx` may download the
-pinned package into its normal cache when an external mode is explicitly run.
+Both modes pin `@modelcontextprotocol/conformance@0.2.0` and run the active
+server checks for the selected revision. Explicit external runs may download
+the runner through npx.
 
 Results are written outside the repository by default and their location is
 printed. Set `PLUG_MCP_CONFORMANCE_RESULTS_DIR` to choose a durable directory.
@@ -76,7 +74,7 @@ configuration, and generated `checks.json` files before changing an
 | Legacy | Legacy | Broad local regression coverage | Supported compatibility path |
 | Legacy | Modern | Every `tools/call` is rejected before upstream effect | Dormant, fail closed; no cross-era call adapter |
 | Modern | Legacy | Ordinary tools and local task wrapping proven locally | Partial adapter, opt-in |
-| Modern | Modern | Discovery, sessionless catalogs, ordinary tools, and MRTR proven locally | Native path, opt-in, awaiting independent conformance |
+| Modern | Modern | Discovery, sessionless catalogs, ordinary tools, and MRTR proven locally | Native path, opt-in, see server evidence below |
 
 No installed Claude, Cursor, or Codex version is marked modern-capable here.
 Installed-version strings do not prove which protocol a real connection
@@ -105,30 +103,34 @@ Plug does not yet expose that client-adapter contract, so upstream-facing
 official client conformance remains explicitly unavailable rather than being
 papered over with a custom local mock.
 
-## Official modern content fixture (opt-in)
+## Disposable two-revision server check
 
-The modern npm suite (`0.2.0-alpha.10`) expects fixed `test_*` / `test://…`
-catalog entries. An empty Plug multiplexer cannot satisfy those rows. For
-operator-driven evidence runs, start the mock harness in fixture mode and
-attach it as the sole upstream with tool prefixing disabled so suite names
-pass through unchanged:
+Use the [TypeScript reference server](https://github.com/modelcontextprotocol/conformance/tree/42652fa94e5797dab97380c765564ecb2d4ccbbe/examples/servers/typescript)
+at the linked commit. In a disposable directory with only its package files
+and everything-server.ts, run `npm ci --ignore-scripts`. Bind app.listen to
+`Number(PORT), '127.0.0.1'`. Run the fixture with a clean environment and
+an unused local port, for example in a separate terminal.
 
 ```sh
-# Terminal A — fixture upstream (stdio)
-cargo run -p plug-test-harness --bin mock-mcp-server -- --official-modern-fixture
-
-# Terminal B — disposable Plug HTTP with modern gate on, enable_prefix=false,
-# one stdio upstream pointing at that mock binary, then:
-PLUG_MCP_CONFORMANCE_URL=http://127.0.0.1:<port>/mcp \
-  scripts/check-mcp-conformance.sh official-modern-server
+env -i HOME="$PWD" PATH="$PATH" PORT=38941 node --import tsx everything-server.ts
 ```
 
-Fixture coverage today includes the entire active modern server suite:
-completion, tools and mixed content, request-scoped progress, multiple SSE
-streams, static and templated resources, prompts, and DNS rebinding protection.
-On 2026-08-25 the pinned prerelease suite passed 22 checks with zero failures;
-the durable run note is in
-`docs/testing/results/2026-08-25-modern-server-conformance.md`. The suite package
-is still alpha, so this is strong implementation evidence rather than a claim
-of stable ecosystem certification. Modern gates stay default-off and are
-enabled only for explicitly proven peers.
+From Plug's root run
+
+```sh
+PLUG_CONFORMANCE_FIXTURE_PORT=38941 cargo test --workspace --locked \
+  --test integration_tests official_mcp_server_suites -- --ignored --nocapture
+```
+
+The harness creates two temporary HTTP gateways, one per era, without
+installing Plug or attaching to a running daemon. Stop the fixture afterward.
+
+With the reference responses unchanged, the legacy suite passed 72/72 and
+modern passed 113/114. The upstream `test_streaming_elicitation` writes two
+JSON messages as one application/json response. Plug rejects trailing data.
+To reproduce the separate valid-stream run, change only that upstream handler
+to text/event-stream, prefix both JSON messages with `data: `, end each with
+`\n\n`, and use `progress: 50` and `progressToken: meta?.progressToken ?? 'token-abc'`
+in the progress notification. With that fixture the same unmodified runner
+passed 72/72 and 114/114. Report both variants separately. These counts
+cover server scenarios only. Keep the modern gate off for unverified peers.

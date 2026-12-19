@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use rmcp::transport::auth::{
-    AuthError, AuthorizationManager, OAuthHttpClient, OAuthHttpClientError, OAuthHttpClientFuture,
-    OAuthHttpRedirectPolicy, OAuthHttpRequest,
+    AuthError, AuthorizationManager, OAuthAddressPolicy, OAuthHttpClient, OAuthHttpClientError,
+    OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
 };
 
 /// How long an upstream HTTP connect may take before it is abandoned.
@@ -32,9 +32,38 @@ const MAX_REDIRECTS: usize = 10;
 
 /// A client for upstream traffic, following redirects by `redirects`.
 pub(crate) fn client(redirects: Redirects) -> anyhow::Result<Client> {
-    crate::tls::http_client_builder()
+    build_client(redirects, None)
+}
+
+struct OAuthResolver(OAuthAddressPolicy);
+
+impl reqwest::dns::Resolve for OAuthResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = self.0;
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(move |addr| policy.allows_resolved_ip(addr.ip()))
+                .collect::<Vec<_>>();
+            if addresses.is_empty() {
+                return Err("no allowed OAuth endpoint address".into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn build_client(
+    redirects: Redirects,
+    policy: Option<OAuthAddressPolicy>,
+) -> anyhow::Result<Client> {
+    let mut builder = crate::tls::http_client_builder();
+    if let Some(policy) = policy {
+        builder = builder.dns_resolver(std::sync::Arc::new(OAuthResolver(policy)));
+    }
+    builder
         .connect_timeout(CONNECT_TIMEOUT)
-        .redirect(redirect_policy(redirects))
+        .redirect(redirect_policy(redirects, policy))
         .build()
         .map(Client)
         .map_err(|error| anyhow::anyhow!("could not build the HTTP client: {error}"))
@@ -73,7 +102,10 @@ impl Client {
     }
 }
 
-fn redirect_policy(redirects: Redirects) -> reqwest::redirect::Policy {
+fn redirect_policy(
+    redirects: Redirects,
+    policy: Option<OAuthAddressPolicy>,
+) -> reqwest::redirect::Policy {
     if matches!(redirects, Redirects::Never) {
         return reqwest::redirect::Policy::none();
     }
@@ -85,6 +117,9 @@ fn redirect_policy(redirects: Redirects) -> reqwest::redirect::Policy {
         {
             let refusal = format!("redirect to '{host}' is blocked: cloud metadata endpoint");
             return attempt.error(refusal);
+        }
+        if policy.is_some_and(|policy| !policy.allows_url(attempt.url())) {
+            return attempt.error("disallowed OAuth redirect address");
         }
         if attempt.previous().len() > MAX_REDIRECTS {
             return attempt.error("too many redirects");
@@ -109,9 +144,14 @@ fn redirect_policy(redirects: Redirects) -> reqwest::redirect::Policy {
 pub async fn authorization_manager<U: reqwest::IntoUrl>(
     url: U,
 ) -> Result<AuthorizationManager, AuthError> {
-    let build =
-        |redirects| client(redirects).map_err(|error| AuthError::InternalError(error.to_string()));
+    let url = url.into_url()?;
+    let policy = OAuthAddressPolicy::new(&url);
+    let build = |redirects| {
+        build_client(redirects, Some(policy))
+            .map_err(|error| AuthError::InternalError(error.to_string()))
+    };
     let oauth_client = OAuthClient {
+        policy,
         follow: build(Redirects::AnyHost)?,
         stop: build(Redirects::Never)?,
     };
@@ -122,6 +162,7 @@ pub async fn authorization_manager<U: reqwest::IntoUrl>(
 const MAX_OAUTH_BODY_BYTES: usize = 1024 * 1024;
 
 struct OAuthClient {
+    policy: OAuthAddressPolicy,
     follow: Client,
     stop: Client,
 }
@@ -151,13 +192,11 @@ impl OAuthClient {
         };
         let mut request = reqwest::Request::try_from(request)?;
         *request.timeout_mut() = timeout;
-        // rmcp 3.1.0 checks only the authorization server's metadata address.
-        // The registration, token and other endpoints that metadata names
-        // arrive here unchecked.
-        let response = client
-            .sending_to(request.url().as_str())?
-            .execute(request)
-            .await?;
+        let client = client.sending_to(request.url().as_str())?;
+        if !self.policy.allows_url(request.url()) {
+            return Err("disallowed OAuth endpoint address".into());
+        }
+        let response = client.execute(request).await?;
         let mut builder = http::Response::builder()
             .status(response.status())
             .version(response.version());
@@ -289,11 +328,28 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn oauth_resolves_only_addresses_allowed_for_the_configured_resource() {
+        use reqwest::dns::Resolve;
+        let resolve = |base: &str| {
+            OAuthResolver(OAuthAddressPolicy::new(&base.parse().unwrap()))
+                .resolve("localhost".parse().unwrap())
+        };
+        assert!(resolve("https://example.org").await.is_err());
+        assert!(
+            resolve("http://localhost")
+                .await
+                .unwrap()
+                .any(|addr| addr.ip().is_loopback())
+        );
+    }
+
     /// Metadata can name any registration or token endpoint, and the OAuth
     /// client is the only place those addresses are checked.
     #[tokio::test]
     async fn the_oauth_client_refuses_a_cloud_metadata_endpoint_it_is_sent_to() {
         let oauth = OAuthClient {
+            policy: OAuthAddressPolicy::new(&"https://example.org".parse().unwrap()),
             follow: client(Redirects::AnyHost).unwrap(),
             stop: client(Redirects::Never).unwrap(),
         };

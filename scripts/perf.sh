@@ -42,7 +42,7 @@ def pct(values, q):
 
 def row(label, values, unit="ms"):
     print(f"  {label:<28} p50 {pct(values, .5):8.1f}  p75 {pct(values, .75):8.1f}  "
-          f"max {max(values) if values else float('nan'):8.1f} {unit}  (n={len(values)})")
+          f"p95 {pct(values, .95):8.1f}  p99 {pct(values, .99):8.1f}  max {max(values) if values else float('nan'):8.1f} {unit}  (n={len(values)})")
 
 def connect_sample():
     t0 = time.perf_counter()
@@ -116,15 +116,24 @@ for path in files:
 
 print(f"\nField ({len(files)} daily log file(s))")
 by_server = collections.defaultdict(list)
+stages = collections.defaultdict(list)
 for event in events:
     fields = event.get("fields", {})
+    if fields.get("message") == "tool dispatch completed" and "latency_ms" in fields:
+        stages["dispatch " + fields.get("outcome", "unknown")].append(fields["latency_ms"])
     if fields.get("message") == "proxy tool call completed" and "duration_ms" in fields:
         by_server[fields.get("server", "?")].append(fields["duration_ms"])
+        for key in ("queue_ms", "send_ms", "total_ms"):
+            if key in fields:
+                stages[key].append(fields[key])
 everything = [v for values in by_server.values() for v in values]
 if everything:
-    row("tool calls, all servers", everything)
+    row("upstream answer", everything)
     for server, values in sorted(by_server.items(), key=lambda kv: -len(kv[1]))[:8]:
         row(f"  {server}", values)
+
+for key, samples in stages.items():
+    row(key, samples)
 
 def stamp(event):
     ts = event["timestamp"].rstrip("Z")

@@ -306,7 +306,7 @@ struct MuxState {
 /// waiter registered under its id, hands pushes to the listener, and answers
 /// reverse requests on tasks of their own.
 struct DaemonMux {
-    outbound: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    outbound: tokio::sync::mpsc::Sender<Vec<u8>>,
     /// Requests on the wire at once, the daemon's own per-connection limit.
     slots: tokio::sync::Semaphore,
     /// Longest one request waits for its reply; see
@@ -337,7 +337,9 @@ impl DaemonMux {
         ceiling: Duration,
         listener: std::sync::Weak<dyn MuxListener>,
     ) -> Arc<Self> {
-        let (outbound, outbound_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Leave room for heartbeat, cancellation and reverse replies even at full admission.
+        let (outbound, outbound_rx) =
+            tokio::sync::mpsc::channel(ipc::MAX_CONCURRENT_REQUESTS_PER_CONNECTION + 8);
         let mux = Arc::new(Self {
             outbound,
             slots: tokio::sync::Semaphore::new(ipc::MAX_CONCURRENT_REQUESTS_PER_CONNECTION),
@@ -464,6 +466,14 @@ impl DaemonMux {
             });
         }
 
+        let permit = self
+            .outbound
+            .try_reserve()
+            .map_err(|error| TransportFailure {
+                message: format!("IPC writer unavailable: {error}"),
+                reconnectable: self.outbound.is_closed(),
+                never_sent: true,
+            })?;
         let (waiter, mut reply) = tokio::sync::oneshot::channel();
         {
             let mut state = self.lock_state();
@@ -480,13 +490,7 @@ impl DaemonMux {
             state.pending.insert(id, waiter);
         }
         let started = tokio::time::Instant::now();
-        if self.outbound.send(payload).is_err() {
-            self.close(TransportFailure {
-                message: "IPC write failed: connection writer stopped".to_string(),
-                reconnectable: true,
-                never_sent: false,
-            });
-        }
+        permit.send(payload);
 
         let watchdog = read_watchdog();
         let ceiling = started + self.ceiling;
@@ -542,7 +546,7 @@ impl DaemonMux {
 
     async fn write_loop(
         mut writer: tokio::net::unix::OwnedWriteHalf,
-        mut outbound: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        mut outbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
         mux: std::sync::Weak<DaemonMux>,
     ) {
         while let Some(payload) = outbound.recv().await {
@@ -604,13 +608,15 @@ impl DaemonMux {
                         };
                         match ipc::encode_reverse_response(id, &response) {
                             Ok(payload) => {
-                                let sent = mux
-                                    .upgrade()
-                                    .is_some_and(|mux| mux.outbound.send(payload).is_ok());
-                                if !sent {
-                                    tracing::debug!(
-                                        "reverse-request reply dropped: connection writer stopped"
-                                    );
+                                if let Some(mux) = mux.upgrade()
+                                    && (payload.len() > ipc::MAX_FRAME_SIZE as usize
+                                        || mux.outbound.try_send(payload).is_err())
+                                {
+                                    mux.close(TransportFailure {
+                                        message: "IPC writer cannot deliver reverse reply".into(),
+                                        reconnectable: true,
+                                        never_sent: false,
+                                    });
                                 }
                             }
                             Err(error) => {
@@ -3084,6 +3090,7 @@ mod tests {
                 "UpdateCapabilities",
                 "Capabilities",
                 "server/discover",
+                "tools/list",
             ];
             let mut lifecycle_index = 0;
             while lifecycle_index < expected.len() {
@@ -3123,6 +3130,17 @@ mod tests {
                         );
                         "server/discover"
                     }
+                    IpcRequest::McpRequest {
+                        method,
+                        context: Some(context),
+                        ..
+                    } if method == "tools/list" => {
+                        assert_eq!(
+                            context.protocol_version,
+                            plug_core::protocol::MODERN_PROTOCOL_VERSION
+                        );
+                        "tools/list"
+                    }
                     IpcRequest::McpRequest { method, .. } => {
                         panic!("discover lifecycle must not forward {method} over IPC")
                     }
@@ -3142,6 +3160,9 @@ mod tests {
                             ServerCapabilities::builder().enable_tools().build(),
                         ))
                         .expect("serialize discovery"),
+                    },
+                    "tools/list" => IpcResponse::McpResponse {
+                        payload: serde_json::json!({"tools": [], "resultType":"complete", "cacheScope":"private", "ttlMs":0}),
                     },
                     _ => IpcResponse::Ok,
                 };
@@ -3170,6 +3191,12 @@ mod tests {
         .await
         .expect("discover lifecycle completes")
         .expect("discover-first client connects");
+        // Discovery is a probe. The first ordinary request selects the lifecycle.
+        let page = tokio::time::timeout(Duration::from_secs(5), client.peer().list_tools(None))
+            .await
+            .expect("list after discovery")
+            .expect("list tools");
+        assert!(page.tools.is_empty());
         let server = tokio::time::timeout(Duration::from_secs(5), server_task)
             .await
             .expect("proxy startup completes")

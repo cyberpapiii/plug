@@ -182,6 +182,74 @@ fn decode_standard_header_value(value: &str) -> Option<String> {
     }
 }
 
+/// Only declared primitive properties are mirrored. Never include argument
+/// values in a mismatch diagnostic, since a tool can accept sensitive input.
+pub(crate) fn validate_tool_headers(
+    headers: &HeaderMap,
+    schema: &serde_json::Map<String, Value>,
+    args: Option<&serde_json::Map<String, Value>>,
+) -> Result<(), HeaderMismatch> {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (key, property) in properties {
+        let Some(property) = property.as_object() else {
+            continue;
+        };
+        let value = args.and_then(|object| object.get(key));
+        if let Some(name) = property.get("x-mcp-header").and_then(Value::as_str) {
+            let mismatch = || HeaderMismatch {
+                message: "Header mismatch: tool parameter differs from request body".into(),
+            };
+            let name = HeaderName::from_bytes(format!("Mcp-Param-{name}").as_bytes())
+                .map_err(|_| mismatch())?;
+            let mut values = headers.get_all(name).iter();
+            let header = values.next();
+            if values.next().is_some() {
+                return Err(mismatch());
+            }
+            let expected = match value {
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(Value::Number(n)) => Some(n.to_string()),
+                Some(Value::Bool(b)) => Some(b.to_string()),
+                _ => None,
+            };
+            match (header, expected) {
+                (None, None) => {}
+                (Some(raw), Some(expected)) => {
+                    let actual = raw
+                        .to_str()
+                        .ok()
+                        .and_then(decode_standard_header_value)
+                        .ok_or_else(mismatch)?;
+                    if actual != expected
+                        && !(property.get("type").and_then(Value::as_str) == Some("integer")
+                            && value.is_some_and(Value::is_number)
+                            && integral(&actual).is_some_and(|n| Some(n) == integral(&expected)))
+                    {
+                        return Err(mismatch());
+                    }
+                }
+                _ => return Err(mismatch()),
+            }
+        }
+        validate_tool_headers(headers, property, value.and_then(Value::as_object))?;
+    }
+    Ok(())
+}
+
+fn integral(text: &str) -> Option<i128> {
+    let whole = match text.split_once('.') {
+        Some((whole, frac)) if !frac.is_empty() && frac.bytes().all(|b| b == b'0') => whole,
+        Some(_) => return None,
+        None => text,
+    };
+    if whole.starts_with('+') {
+        return None;
+    }
+    whole.parse().ok()
+}
+
 fn validate_if_present(
     headers: &HeaderMap,
     header_name: &'static str,
@@ -251,6 +319,30 @@ mod tests {
                 CallToolRequestParams::new(name.to_string()),
             )),
         })
+    }
+
+    #[test]
+    fn mirrored_tool_arguments_are_exact_singletons_and_do_not_leak_on_error() {
+        let schema = serde_json::json!({"properties":{"filter":{"properties":{
+            "region":{"type":"string", "x-mcp-header":"region"},
+            "limit":{"type":"integer", "x-mcp-header":"limit"}
+        }}}});
+        let args = serde_json::json!({"filter":{"region":" 東京 ", "limit":42}});
+        let check = |headers: &HeaderMap| {
+            validate_tool_headers(headers, schema.as_object().unwrap(), args.as_object())
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-param-limit", "42.0".parse().unwrap());
+        assert!(check(&headers).is_err());
+        headers.insert(
+            "mcp-param-region",
+            encode_standard_header_value(" 東京 ").parse().unwrap(),
+        );
+        check(&headers).unwrap();
+        headers.append("mcp-param-region", "secret".parse().unwrap());
+        assert!(!check(&headers).unwrap_err().message.contains("secret"));
+        headers.insert("mcp-param-region", "other".parse().unwrap());
+        assert!(check(&headers).is_err());
     }
 
     #[test]

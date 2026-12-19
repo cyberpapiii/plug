@@ -159,8 +159,23 @@ pub async fn handle_typed(
     method: &str,
     params: Option<Value>,
 ) -> Result<Reply, McpError> {
-    let call = ctx.downstream_call_context();
+    let mut call = ctx.downstream_call_context();
     let era = call.protocol_era;
+    if era == ProtocolEra::Modern {
+        let mut caps = params
+            .as_ref()
+            .and_then(|p| p.get("_meta"))
+            .and_then(|m| m.get("io.modelcontextprotocol/clientCapabilities"))
+            .map(|value| serde_json::from_value::<ClientCapabilities>(value.clone()))
+            .transpose()
+            .map_err(|_| McpError::invalid_params("invalid client capabilities", None))?
+            .unwrap_or_default();
+        // Forward only the input kinds the gateway actually bridges.
+        caps.experimental = None;
+        caps.extra.clear();
+        caps.extensions = None;
+        call.round_capabilities = Some(Arc::new(caps));
+    }
     let _modern_request_lease = match era {
         ProtocolEra::Modern => {
             if !router.modern_downstream_enabled() {
@@ -230,6 +245,9 @@ async fn route(
             let mut result = to_value(result)?;
             // rmcp's `ServerCapabilities` has no field for MCP Events.
             if ctx.events_discoverable() {
+                result["capabilities"]["extensions"]["io.modelcontextprotocol/events"] =
+                    serde_json::json!({});
+                // Retain the original discovery field for installed webhook consumers.
                 result["capabilities"]["events"] = serde_json::json!({});
             }
             Ok(result)
@@ -256,7 +274,12 @@ async fn route(
         "resources/read" => {
             call.authorize(MethodFamily::ResourcesRead)?;
             let request: ReadResourceRequestParams = required_params(params, method)?;
-            to_value(router.read_resource(&request.uri, client_key).await?)
+            let mut result = to_value(router.read_resource(&request.uri, client_key).await?)?;
+            if era == ProtocolEra::Modern {
+                result["ttlMs"] = serde_json::json!(0);
+                result["cacheScope"] = serde_json::json!("private");
+            }
+            Ok(result)
         }
         "resources/subscribe" => {
             legacy_only(era, method)?;
@@ -286,6 +309,9 @@ async fn route(
         "prompts/get" => {
             call.authorize(MethodFamily::PromptsGet)?;
             let request: GetPromptRequestParams = required_params(params, method)?;
+            if era == ProtocolEra::Modern {
+                return router.prompt_round(request, &call).await;
+            }
             to_value(
                 router
                     .get_prompt(&request.name, request.arguments, client_key)
@@ -490,6 +516,22 @@ async fn tools_call(
     let server = router.server_for_tool(&tool);
     let cancellation = call.cancellation.clone();
     let result = tools_call_inner(router, ctx, call, params, task_requested).await;
+    let latency_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    let outcome = match &result {
+        Ok(ToolCallOutcome::Called(called)) if called.is_error == Some(true) => {
+            crate::activity::ActivityOutcome::Error
+        }
+        Ok(_) => crate::activity::ActivityOutcome::Success,
+        Err(_) if cancellation.is_cancelled() => crate::activity::ActivityOutcome::Cancelled,
+        Err(_) => crate::activity::ActivityOutcome::Error,
+    };
+    tracing::info!(
+        ?server,
+        remote,
+        ?outcome,
+        latency_ms,
+        "tool dispatch completed"
+    );
     router.record_activity(crate::activity::ActivityEvent {
         sequence: 0,
         occurred_at_ms: 0,
@@ -502,15 +544,8 @@ async fn tools_call(
         client_key: activity_client_key,
         target,
         remote,
-        latency_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-        outcome: match &result {
-            Ok(ToolCallOutcome::Called(called)) if called.is_error == Some(true) => {
-                crate::activity::ActivityOutcome::Error
-            }
-            Ok(_) => crate::activity::ActivityOutcome::Success,
-            Err(_) if cancellation.is_cancelled() => crate::activity::ActivityOutcome::Cancelled,
-            Err(_) => crate::activity::ActivityOutcome::Error,
-        },
+        latency_ms,
+        outcome,
         reason: result
             .as_ref()
             .err()
@@ -611,7 +646,7 @@ async fn tools_call_inner(
 pub fn server_capabilities(router: &ToolRouter, ctx: &dyn DownstreamContext) -> ServerCapabilities {
     let call = ctx.downstream_call_context();
     project_capabilities(
-        router.synthesized_capabilities_for_client(call.client_type),
+        router.capabilities_for_view(call.client_type, call.client_key.as_deref()),
         &call,
         ctx.modern_task_client().is_some() && router.supports_tasks_for_client(call.client_type),
     )
@@ -666,10 +701,22 @@ pub(crate) fn project_capabilities(
             capabilities.logging = None;
             capabilities.experimental = None;
             capabilities.extensions = None;
+            if call.transport == crate::downstream_identity::DownstreamTransport::Ipc {
+                // Only HTTP owns a subscriptions/listen stream.
+                if let Some(tools) = &mut capabilities.tools {
+                    tools.list_changed = None;
+                }
+                if let Some(prompts) = &mut capabilities.prompts {
+                    prompts.list_changed = None;
+                }
+                if let Some(resources) = &mut capabilities.resources {
+                    resources.list_changed = None;
+                }
+            }
             if let Some(resources) = capabilities.resources.as_mut() {
                 resources.subscribe = None;
             }
-            if modern_tasks && allows(&[MethodFamily::Tasks]) {
+            if modern_tasks && capabilities.tools.is_some() && allows(&[MethodFamily::Tasks]) {
                 capabilities
                     .extensions
                     .get_or_insert_with(Default::default)

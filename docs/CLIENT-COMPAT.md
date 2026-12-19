@@ -110,7 +110,7 @@ Bridge clients initially see one tool:
 
 - `plug__search_tools`
 
-The intended bridge flow is `plug__search_tools` -> direct call to the real routed tool name. Search returns ranked matching tool definitions, loads those matches into a bounded session working set, evicts the oldest loaded tools when necessary, and emits a targeted `tools/list_changed` notification so the client can refresh the callable tool list.
+The intended bridge flow is `plug__search_tools` -> direct call to the real routed tool name. Search returns compact ranked matches (`include_schemas: true` also returns definitions), loads those matches into a bounded session working set, evicts the oldest loaded tools when necessary, and emits a targeted `tools/list_changed` notification so the client can refresh the callable tool list.
 
 Deprecated `meta_tool_mode = true` is separate from bridge mode. It keeps the legacy meta-tool contract for compatibility, including `plug__invoke_tool`, but OpenCode/default bridge mode does not expose that wrapper.
 
