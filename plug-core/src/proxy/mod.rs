@@ -777,6 +777,15 @@ impl DownstreamCallContext {
         self.admit(self.decide(family, false))
     }
 
+    /// A client may speak modern MCP with a grant limited to ordinary tools.
+    /// Never advertise interactive input on behalf of such a caller.
+    fn single_round_tools(&self) -> bool {
+        self.protocol_era == crate::protocol::ProtocolEra::Legacy
+            || !self
+                .decide(crate::admission::MethodFamily::Continuations, true)
+                .is_allowed()
+    }
+
     fn authorize_continuation(&self) -> Result<(), rmcp::ErrorData> {
         self.admit(self.decide(crate::admission::MethodFamily::Continuations, true))
     }
@@ -1581,12 +1590,7 @@ impl ToolRouter {
             }));
         };
 
-        if upstream_era == crate::protocol::ProtocolEra::Modern
-            && downstream.protocol_era == crate::protocol::ProtocolEra::Modern
-        {
-            // A modern upstream may require another round even when this first
-            // request carries no continuation fields. Admit durable ownership
-            // before the initial tool can produce side effects.
+        if upstream_era == crate::protocol::ProtocolEra::Modern && has_continuation {
             downstream.authorize_continuation()?;
         }
 
@@ -3375,7 +3379,7 @@ impl ToolRouter {
         let mut chain_expires_at = std::time::Instant::now() + MRTR_CHAIN_TTL;
         let mut reservation = None;
 
-        let single_round = context.protocol_era == crate::protocol::ProtocolEra::Legacy
+        let single_round = context.single_round_tools()
             && matches!(kind, continuations::ContinuationKind::NativeToolRound);
         if responses.is_some() || state.is_some() {
             if single_round {
@@ -3885,10 +3889,12 @@ impl ToolRouter {
             // request id exists to cancel.
             let mut options = PeerRequestOptions::default();
             options.meta = extension_meta.clone().map(RequestMetaObject);
+            let single_round = downstream
+                .as_ref()
+                .is_none_or(DownstreamCallContext::single_round_tools);
             if _held_through_the_call.protocol_era == crate::protocol::ProtocolEra::Modern {
-                // rmcp otherwise sends Plug's own interactive capabilities. A legacy
-                // caller can consume only a final answer, even through invoke_tool.
-                let caps = if era == crate::protocol::ProtocolEra::Legacy {
+                // rmcp otherwise sends Plug's own interactive capabilities.
+                let caps = if single_round {
                     Some(ClientCapabilities::default())
                 } else {
                     downstream
@@ -4118,7 +4124,7 @@ impl ToolRouter {
                         .map(Into::into)
                 }
                 Ok(ServerResult::InputRequiredResult(response)) => {
-                    if era == crate::protocol::ProtocolEra::Legacy {
+                    if single_round {
                         // Never replay a possibly effectful call or expose an
                         // upstream continuation to a client that cannot resume it.
                         finish(Some(true), Some(false));
@@ -4588,7 +4594,7 @@ impl ToolRouter {
 
             if let Some(context) = downstream.as_ref() {
                 self.ensure_tool_round_supported(target, context, false, false)?;
-                if context.protocol_era == crate::protocol::ProtocolEra::Modern {
+                if !context.single_round_tools() {
                     let (route, _) = self.tool_route_identity(target)?;
                     if self
                         .server_manager

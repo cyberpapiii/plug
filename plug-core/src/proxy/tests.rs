@@ -3185,6 +3185,66 @@ async fn full_continuation_count_and_byte_capacity_prevents_upstream_invocation(
 }
 
 #[tokio::test]
+async fn tools_only_oauth_grant_allows_modern_calls_but_never_continuations() {
+    let sm = Arc::new(ServerManager::new());
+    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
+    let state = SubscribableUpstreamState::new(&[]);
+    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
+    sm.replace_server("modern", upstream).await;
+    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
+
+    let principal =
+        crate::types::PrincipalId::downstream_oauth("https://issuer.example", "client", "plug");
+    let context = DownstreamCallContext::http(
+        "modern-session",
+        RequestId::from(NumberOrString::Number(9)),
+        ClientType::Unknown,
+    )
+    .with_authorization(principal, ["tools:read".to_owned()])
+    .with_protocol(
+        crate::protocol::ProtocolEra::Modern,
+        crate::protocol::MODERN_PROTOCOL_VERSION,
+    );
+
+    let tool = "Modern__tool";
+    context
+        .authorize(crate::admission::MethodFamily::ToolsCall)
+        .unwrap();
+    router
+        .ensure_tool_round_supported(tool, &context, false, false)
+        .unwrap();
+    let denied = router
+        .ensure_tool_round_supported(tool, &context, true, false)
+        .unwrap_err();
+    assert_eq!(denied.code, ErrorCode(-32005));
+    let call = || {
+        router.call_tool_round_with_context(
+            CallToolRequestParams::new(tool),
+            None,
+            Some(context.clone()),
+        )
+    };
+    assert!(matches!(
+        call().await.unwrap(),
+        CallToolResponse::Complete(_)
+    ));
+    assert_eq!(
+        *state.last_caps.lock().unwrap(),
+        Some(ClientCapabilities::default())
+    );
+    state
+        .tool_requires_input
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let denied = call().await.unwrap_err();
+    assert_eq!(denied.data.unwrap()["retryable"], false);
+    assert_eq!(
+        state.tool_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(router.continuation_registry.len(), 0);
+}
+
+#[tokio::test]
 async fn default_oauth_grant_allows_plain_tool_call_to_modern_upstream() {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));

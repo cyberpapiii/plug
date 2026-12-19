@@ -37,8 +37,10 @@ initialization. `modern` requires discovery. Omitted or `legacy` keeps the
 old handshake even when the global switch is on. Check the negotiated version
 in server status after reconnecting. Legacy and modern clients can share
 ordinary synchronous tools. Keep servers on legacy if callers need background
-tasks or interactive callbacks through legacy clients. Only modern clients can
-answer a modern input request. Plug never retries a tool to switch protocols.
+tasks or interactive callbacks through legacy clients. Only modern clients with
+`continuations:complete` can answer a modern input request. Existing grants
+with just `tools:read` can run ordinary calls without signing in again.
+Plug never retries a tool to switch protocols.
 Apply upstream protocol changes when affected calls are idle.
 
 ## Servers
