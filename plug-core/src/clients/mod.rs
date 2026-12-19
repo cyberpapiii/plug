@@ -587,7 +587,14 @@ impl ClientTarget {
 pub fn is_connect_args<S: AsRef<str>>(args: &[S]) -> bool {
     match args {
         [connect] => connect.as_ref() == "connect",
-        [connect, flag, _target] => connect.as_ref() == "connect" && flag.as_ref() == "--client",
+        [connect, flag, _target] => {
+            connect.as_ref() == "connect" && matches!(flag.as_ref(), "--client" | "--server")
+        }
+        [connect, client, _, server, _] => {
+            connect.as_ref() == "connect"
+                && client.as_ref() == "--client"
+                && server.as_ref() == "--server"
+        }
         _ => false,
     }
 }

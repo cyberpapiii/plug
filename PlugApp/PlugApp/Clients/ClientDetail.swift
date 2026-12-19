@@ -5,6 +5,8 @@ import SwiftUI
 /// settings are the first thing on the page; the servers it can use follow.
 struct ClientDetail: View {
     let entry: ClientEntry
+    var linkedApp: LinkableApp?
+    var changeServers: (() -> Void)?
     let tools: ToolCatalog
     /// The places the Runs on menu offers.
     let places: [String]
@@ -25,6 +27,8 @@ struct ClientDetail: View {
 
     init(
         entry: ClientEntry,
+        linkedApp: LinkableApp? = nil,
+        changeServers: (() -> Void)? = nil,
         tools: ToolCatalog,
         places: [String],
         canMutate: Bool,
@@ -33,6 +37,8 @@ struct ClientDetail: View {
         run: @escaping (PlugIntent) -> Void
     ) {
         self.entry = entry
+        self.linkedApp = linkedApp
+        self.changeServers = changeServers
         self.tools = tools
         self.places = places
         self.canMutate = canMutate
@@ -52,6 +58,12 @@ struct ClientDetail: View {
 
             Section {
                 header
+                if let linkedApp, linkedApp.linked, let changeServers {
+                    LabeledContent("Gets") {
+                        Text(linkedApp.linkedServers.isEmpty ? "All of Plug" : linkedApp.linkedServers.joined(separator: ", ") + ", each on its own")
+                        Button("Change…", action: changeServers).disabled(!canMutate)
+                    }
+                }
                 if let command = entry.signInCommand {
                     ProblemNote(
                         title: "\(entry.name) needs to sign in again.",
@@ -63,7 +75,7 @@ struct ClientDetail: View {
                 if let key = entry.placeKey, entry.group != .notUsing {
                     runsOn(key: key)
                 }
-                if let toolLoading, entry.group != .notUsing {
+                if let toolLoading, entry.group != .notUsing, linkedApp?.linkedServers.isEmpty != false {
                     loadingPicker(toolLoading)
                     if toolLoadingWaits {
                         RestartNote(run: run)

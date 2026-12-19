@@ -78,10 +78,21 @@ async fn get_oauth_authorization_server_metadata(
 }
 
 async fn get_oauth_protected_resource_metadata(
+    uri: axum::http::Uri,
     State(manager): State<DownstreamOauthManager>,
 ) -> impl IntoResponse {
+    let resource = match uri
+        .path()
+        .strip_prefix(&format!("{}/", paths::PROTECTED_RESOURCE_METADATA_FOR_MCP))
+    {
+        Some(part) if crate::config::server_from_segment(part).is_some() => {
+            format!("{}/{part}", manager.resource())
+        }
+        Some(_) => return StatusCode::NOT_FOUND.into_response(),
+        None => manager.resource(),
+    };
     let response = Json(json!({
-        "resource": manager.resource(),
+        "resource": resource,
         "authorization_servers": [manager.base_url()],
         "scopes_supported": resource_scopes(manager.scopes()),
         "bearer_methods_supported": ["header"],
@@ -110,6 +121,7 @@ async fn oauth_register(
 }
 
 async fn oauth_authorize(
+    gateway: Option<axum::Extension<std::sync::Arc<crate::proxy::ToolRouter>>>,
     State(manager): State<DownstreamOauthManager>,
     headers: HeaderMap,
     params: Result<Query<OAuthAuthorizeParams>, QueryRejection>,
@@ -125,6 +137,23 @@ async fn oauth_authorize(
             return oauth_error_response(&DownstreamOauthError::InvalidAuthorizationRequest);
         }
     };
+    if let Some(segment) = params
+        .resource
+        .strip_prefix(&format!("{}/", manager.resource()))
+    {
+        let available = crate::config::server_from_segment(segment).is_some_and(|server| {
+            gateway.as_ref().is_some_and(|router| {
+                router
+                    .server_manager()
+                    .server_statuses()
+                    .iter()
+                    .any(|s| s.server_id == server)
+            })
+        });
+        if !available {
+            return oauth_error_response(&DownstreamOauthError::InvalidResource);
+        }
+    }
     match manager
         .begin_authorization(AuthorizationRequest {
             response_type: &params.response_type,
@@ -354,7 +383,20 @@ async fn oauth_token(
     // A refresh token is already bound to this resource, and a client that
     // renews before it has read the metadata again leaves the field out.
     let renewing = params.get("grant_type").map(String::as_str) == Some("refresh_token");
-    let own_resource = manager.resource().to_string();
+    let own_resource = if renewing && !params.contains_key("resource") {
+        manager
+            .refresh_resource(
+                client_id,
+                params
+                    .get("refresh_token")
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+            )
+            .await
+            .unwrap_or_else(|| manager.resource())
+    } else {
+        manager.resource()
+    };
     let Some(resource) = params.get("resource").or(renewing.then_some(&own_resource)) else {
         return oauth_error_response(&DownstreamOauthError::InvalidResource);
     };
@@ -694,6 +736,10 @@ pub(super) fn router(manager: DownstreamOauthManager) -> Router {
         )
         .route(
             paths::PROTECTED_RESOURCE_METADATA_FOR_MCP,
+            get(get_oauth_protected_resource_metadata),
+        )
+        .route(
+            &format!("{}/{{server}}", paths::PROTECTED_RESOURCE_METADATA_FOR_MCP),
             get(get_oauth_protected_resource_metadata),
         )
         .route(paths::REGISTER, post(oauth_register))

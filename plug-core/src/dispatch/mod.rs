@@ -140,7 +140,17 @@ pub async fn handle(
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, McpError> {
-    match handle_typed(router, ctx, method, params).await? {
+    handle_selected(router, ctx, method, params, None).await
+}
+
+pub async fn handle_selected(
+    router: &Arc<ToolRouter>,
+    ctx: &dyn DownstreamContext,
+    method: &str,
+    params: Option<Value>,
+    server: Option<&str>,
+) -> Result<Value, McpError> {
+    match handle_selected_typed(router, ctx, method, params, server).await? {
         Reply::Tools(page) => to_value(page),
         Reply::Json(value) => Ok(value),
     }
@@ -159,7 +169,18 @@ pub async fn handle_typed(
     method: &str,
     params: Option<Value>,
 ) -> Result<Reply, McpError> {
+    handle_selected_typed(router, ctx, method, params, None).await
+}
+
+pub async fn handle_selected_typed(
+    router: &Arc<ToolRouter>,
+    ctx: &dyn DownstreamContext,
+    method: &str,
+    mut params: Option<Value>,
+    server: Option<&str>,
+) -> Result<Reply, McpError> {
     let mut call = ctx.downstream_call_context();
+    call.selected_server = server.map(Arc::from);
     let era = call.protocol_era;
     if era == ProtocolEra::Modern {
         let mut caps = params
@@ -192,17 +213,109 @@ pub async fn handle_typed(
         ProtocolEra::Legacy => method.strip_prefix(LEGACY_METHOD_PREFIX).unwrap_or(method),
         ProtocolEra::Modern => method,
     };
+    if let Some(server) = server {
+        let key = call.client_key.as_deref();
+        if !router.client_may_use_server(key, server) {
+            return Err(McpError::invalid_params("unknown server", None));
+        }
+        match method {
+            "initialize" | "server/discover" => {
+                let upstream = router
+                    .server_manager()
+                    .get_upstream(server)
+                    .ok_or_else(|| McpError::invalid_params("server unavailable", None))?;
+                let info = upstream.client.peer().peer_info();
+                let caps = project_capabilities(
+                    ServerCapabilities::builder()
+                        .enable_tools()
+                        .enable_tool_list_changed()
+                        .build(),
+                    &call,
+                    false,
+                );
+                let mut identity = info
+                    .as_ref()
+                    .and_then(|i| i.server_info.clone())
+                    .unwrap_or_else(|| {
+                        rmcp::model::Implementation::new(server, env!("CARGO_PKG_VERSION"))
+                    });
+                identity.name = server.to_owned();
+                identity.icons = upstream
+                    .upstream
+                    .as_ref()
+                    .and_then(|meta| meta.icons.clone());
+                let mut value = if method == "initialize" {
+                    legacy_only(era, method)?;
+                    to_value(initialize_result(caps).with_server_info(identity))?
+                } else {
+                    modern_only(era, method)?;
+                    let mut result = DiscoverResult::new(
+                        crate::protocol::supported_downstream_protocol_versions(true),
+                        caps,
+                    );
+                    result.set_server_info(identity);
+                    to_value(result)?
+                };
+                if let Some(instructions) = info.as_ref().and_then(|i| i.instructions.as_ref()) {
+                    value["instructions"] = Value::String(instructions.clone());
+                }
+                if era == ProtocolEra::Modern && ctx.events_discoverable() {
+                    advertise_events(&mut value);
+                }
+                return Ok(Reply::Json(value));
+            }
+            "tools/list" | "ping" => {}
+            "tools/call" => {
+                let args = params
+                    .as_mut()
+                    .ok_or_else(|| McpError::invalid_params("missing tool", None))?;
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| router.listed_name(server, name))
+                    .filter(|name| router.client_may_use_tool(key, name))
+                    .ok_or_else(|| McpError::invalid_params("unknown server tool", None))?;
+                if args.get("task").is_some()
+                    || args
+                        .get("_meta")
+                        .and_then(|m| m.get(crate::protocol::LEGACY_TASK_REQUEST_KEY))
+                        .is_some()
+                {
+                    return Err(McpError::invalid_params(
+                        "server entries require direct calls",
+                        None,
+                    ));
+                }
+                args["name"] = Value::String(name);
+            }
+            _ => {
+                return Err(McpError::new(
+                    ErrorCode::METHOD_NOT_FOUND,
+                    "method unavailable on this server",
+                    None,
+                ));
+            }
+        }
+    }
     if method == "tools/list" {
         call.authorize(MethodFamily::ToolsList)?;
         let session_key = ctx
             .session_bound()
             .then(|| call.transport.lazy_session_key(&call.client_id));
-        let mut page = router.list_tools_page_for_client_session(
-            call.client_type,
-            session_key.as_deref(),
-            call.client_key.as_deref(),
-            optional_params::<PaginatedRequestParams>(params, method)?,
-        )?;
+        let mut page = if let Some(server) = server {
+            router.server_tool_page(
+                server,
+                call.client_key.as_deref(),
+                optional_params(params, method)?,
+            )?
+        } else {
+            router.list_tools_page_for_client_session(
+                call.client_type,
+                session_key.as_deref(),
+                call.client_key.as_deref(),
+                optional_params::<PaginatedRequestParams>(params, method)?,
+            )?
+        };
         if era == ProtocolEra::Legacy {
             page.result_type = None;
             page.ttl_ms = None;
@@ -216,6 +329,11 @@ pub async fn handle_typed(
         ProtocolEra::Modern => crate::protocol::rewrite_modern_result(&mut result),
     }
     Ok(Reply::Json(result))
+}
+
+fn advertise_events(result: &mut Value) {
+    result["capabilities"]["extensions"]["io.modelcontextprotocol/events"] = serde_json::json!({});
+    result["capabilities"]["events"] = serde_json::json!({});
 }
 
 async fn route(
@@ -245,10 +363,7 @@ async fn route(
             let mut result = to_value(result)?;
             // rmcp's `ServerCapabilities` has no field for MCP Events.
             if ctx.events_discoverable() {
-                result["capabilities"]["extensions"]["io.modelcontextprotocol/events"] =
-                    serde_json::json!({});
-                // Retain the original discovery field for installed webhook consumers.
-                result["capabilities"]["events"] = serde_json::json!({});
+                advertise_events(&mut result);
             }
             Ok(result)
         }
@@ -493,13 +608,14 @@ async fn tools_call(
         .map_err(|error| McpError::invalid_params(format!("tools/call: {error}"), None))?;
     // A legacy client asks for a task by the SEP-1686 `task` parameter,
     // carried under `LEGACY_TASK_REQUEST_KEY` once rewritten.
-    let task_requested = match era {
-        ProtocolEra::Modern => can_be_task(router, ctx, &call, params.name.as_ref()),
-        ProtocolEra::Legacy => params
-            .meta
-            .as_ref()
-            .is_some_and(|meta| meta.contains_key(crate::protocol::LEGACY_TASK_REQUEST_KEY)),
-    };
+    let task_requested = call.selected_server.is_none()
+        && match era {
+            ProtocolEra::Modern => can_be_task(router, ctx, &call, params.name.as_ref()),
+            ProtocolEra::Legacy => params
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key(crate::protocol::LEGACY_TASK_REQUEST_KEY)),
+        };
 
     let started = std::time::Instant::now();
     let client = call.client_id.to_string();

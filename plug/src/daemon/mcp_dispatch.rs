@@ -65,12 +65,20 @@ pub(super) async fn dispatch_mcp_request(
     // with less than the daemon has.
     ctx.engine.wait_until_ready().await;
     let context = ipc_context(ctx, session_id, request_context);
+    let (server, method) = match method
+        .strip_prefix("plug/server/")
+        .and_then(|s| s.split_once('/'))
+    {
+        Some((server, method)) => (Some(server), method),
+        None => (None, method),
+    };
     IpcResponse::from_mcp_result(
-        plug_core::dispatch::handle_typed(
+        plug_core::dispatch::handle_selected_typed(
             ctx.engine.tool_router(),
             &context,
             method,
             params.cloned(),
+            server,
         )
         .await,
     )

@@ -3163,16 +3163,13 @@ async fn test_oauth_server_can_start_when_initialized_notification_is_rejected()
                 .all(|header| header == "Bearer access-token-1"),
             "expected startup requests to continue using the valid bearer token"
         );
-        assert_eq!(
-            snapshot.mcp_methods,
-            [
-                "initialize",
-                "notifications/initialized",
-                "tools/list",
-                "tasks/list"
-            ],
-            "expected startup to exercise initialize, the initialized notification, tools/list, then the bounded legacy-task capability probe"
-        );
+        // The two probes run concurrently after the handshake.
+        let methods = snapshot.mcp_methods;
+        assert_eq!(methods.len(), 4, "{methods:?}");
+        assert_eq!(&methods[..2], ["initialize", "notifications/initialized"]);
+        let mut probes = methods[2..].to_vec();
+        probes.sort();
+        assert_eq!(probes, ["tasks/list", "tools/list"]);
     })
     .await;
 }
@@ -4331,4 +4328,113 @@ async fn an_openapi_document_becomes_a_server() {
 
     engine.shutdown().await;
     fixture.abort();
+}
+
+#[tokio::test]
+async fn picked_server_http_preserves_one_connection_and_isolates_the_session() {
+    let mut config = Config::default();
+    for name in ["mail", "docs", "extra", "calendar"] {
+        config
+            .servers
+            .insert(name.into(), mock_server("echo,search,read,write,send"));
+    }
+    let engine = Engine::new(config);
+    engine.start().await;
+    let router = engine.tool_router();
+    let peer = router.server_manager().get_upstream("mail").unwrap();
+    let app = build_router(Arc::new(HttpState::new(
+        router.clone(),
+        Arc::new(plug_core::session::SessionStore::new(1800, 100)),
+        CancellationToken::new(),
+    )));
+    let request = |path: &str, session: Option<&str>, method: &str, params: serde_json::Value| {
+        let mut req = HttpRequest::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION);
+        if let Some(id) = session {
+            req = req.header(HTTP_SESSION_ID_HEADER, id);
+        }
+        req.body(Body::from(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+        ))
+        .unwrap()
+    };
+    let mut sizes = Vec::new();
+    for path in ["/mcp", "/mcp/mail"] {
+        let init = app.clone().oneshot(request(path,None,"initialize",serde_json::json!({"protocolVersion":HTTP_PROTOCOL_VERSION,"capabilities":{},"clientInfo":{"name":"test","version":"1"}}))).await.unwrap();
+        let session = init.headers()[HTTP_SESSION_ID_HEADER]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = axum::body::to_bytes(init.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let hello: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let list = app
+            .clone()
+            .oneshot(request(
+                path,
+                Some(&session),
+                "tools/list",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(list.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let tools = page["result"]["tools"].as_array().unwrap();
+        sizes.push((tools.len(), bytes.len()));
+        if path == "/mcp" {
+            continue;
+        }
+        assert_eq!(hello["result"]["serverInfo"]["name"], "mail");
+        assert!(
+            tools
+                .iter()
+                .all(|t| !t["name"].as_str().unwrap().contains("__"))
+        );
+        for other in ["/mcp", "/mcp/docs"] {
+            let resp = app
+                .clone()
+                .oneshot(request(
+                    other,
+                    Some(&session),
+                    "tools/list",
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 404);
+        }
+        for name in ["echo", "Docs__echo", "plug__invoke_tool"] {
+            let reply = app
+                .clone()
+                .oneshot(request(
+                    path,
+                    Some(&session),
+                    "tools/call",
+                    serde_json::json!({"name":name,"arguments":{"input":"http-picked"}}),
+                ))
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply.get("result").is_some(), name == "echo", "{reply}");
+        }
+    }
+    eprintln!("combined and picked (tools, bytes) = {sizes:?}");
+    assert_eq!((sizes[0].0, sizes[1].0), (20, 5));
+    assert!(sizes[1].1 < sizes[0].1);
+    assert!(Arc::ptr_eq(
+        &peer,
+        &router.server_manager().get_upstream("mail").unwrap()
+    ));
+    drop(peer);
+    engine.shutdown().await;
 }

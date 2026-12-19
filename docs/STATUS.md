@@ -19,12 +19,9 @@ Agreed with the owner on 2026-10-05. Reordered with the owner on 2026-10-06.
 Remove a line when it lands.
 
 1. Paper cuts. None open. Add them here as the owner reports them.
-2. Single servers served on their own, beside the one Plug endpoint, so a
-   client can mix its own connectors with only the servers it lacks. Comes
-   out of the allow list. Issue #304.
-3. Plug into Plug: several Plugs feeding one, each remote server shown as
+2. Plug into Plug: several Plugs feeding one, each remote server shown as
    its own server and marked with its machine. Design first. Issue #302.
-4. Agents set up their own events (owner, 2026-10-06; parked by the owner
+3. Agents set up their own events (owner, 2026-10-06; parked by the owner
    until the lines above are in): Plug tools, and
    the same in `plug events`, for a client to create, list, change, and
    remove events for itself, on this Mac or remote, with no approval step.

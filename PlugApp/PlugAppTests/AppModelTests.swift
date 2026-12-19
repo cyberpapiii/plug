@@ -1198,7 +1198,7 @@ private struct FailingAppLinker: AppLinking {
     static let message = "Claude Code's settings file is read-only."
 
     func apps() async throws -> [LinkableApp] { [] }
-    func link(target: String, overNetwork: Bool) async throws {
+    func link(target: String, overNetwork: Bool, servers: [String]) async throws {
         throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: Self.message])
     }
     func unlink(target: String) async throws {

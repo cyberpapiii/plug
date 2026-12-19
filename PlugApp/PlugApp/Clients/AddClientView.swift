@@ -114,17 +114,17 @@ enum AddClient {
     }
 
     /// The settings entry most clients take, for pasting whole.
-    static func settingsEntry(command: String, target: String? = nil) -> String {
-        entry(["command": command, "args": arguments(target: target)])
+    static func settingsEntry(command: String, target: String? = nil, server: String? = nil) -> String {
+        entry(["command": command, "args": arguments(target: target) + (server.map { ["--server", $0] } ?? [])], server: server)
     }
 
-    static func settingsEntry(address: String) -> String {
-        entry(["url": address])
+    static func settingsEntry(address: String, server: String? = nil) -> String {
+        entry(["url": address], server: server)
     }
 
-    private static func entry(_ plug: [String: Any]) -> String {
+    private static func entry(_ plug: [String: Any], server: String?) -> String {
         let data = try? JSONSerialization.data(
-            withJSONObject: ["mcpServers": ["plug": plug]],
+            withJSONObject: ["mcpServers": [server ?? "plug": plug]],
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         )
         return data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
@@ -161,6 +161,10 @@ struct AddClientView: View {
     let model: AppModel
     /// Nil while the first step is showing.
     @State private var choice: AddClient.Choice?
+    var editing: LinkableApp?
+    @State private var picking = false
+    @State private var selected: Set<String> = []
+    private var selection: [String] { picking ? selected.sorted() : [] }
     @State private var way = AddClient.Way.onThisMac
     @State private var copied: String?
     /// What the owner calls a client Plug has no entry for.
@@ -190,11 +194,11 @@ struct AddClientView: View {
 
     var body: some View {
         SheetFrame(
-            title: "Add Client",
+            title: editing == nil ? "Add Client" : "Change Servers",
             subtitle: "An app that uses your servers, like Claude or Cursor.",
             failure: failure,
             extra: {
-                if choice != nil {
+                if choice != nil && editing == nil {
                     Button("Back") {
                         choice = nil
                         copied = nil
@@ -213,7 +217,10 @@ struct AddClientView: View {
             .clipped()
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.32), value: choice)
-        .task { await model.actions.loadConnectableApps() }
+        .task {
+            if let editing { pick(.app(editing.target)) }
+            await model.actions.loadConnectableApps()
+        }
     }
 
     // MARK: - Step 1: which client
@@ -298,6 +305,10 @@ struct AddClientView: View {
     private func pick(_ picked: AddClient.Choice) {
         copied = nil
         failure = nil
+        let current = apps.first { picked == .app($0.target) } ?? editing
+        selected = Set(current?.linkedServers ?? [])
+        picking = !selected.isEmpty
+        way = current?.overNetwork == true ? .network : .onThisMac
         choice = picked
     }
 
@@ -347,7 +358,29 @@ struct AddClientView: View {
                         }
                     }
                 }
-                Section { step }
+                Section {
+                    Picker("Gets", selection: $picking) {
+                        Text("All of Plug").tag(false)
+                        Text("Pick servers").tag(true)
+                    }.pickerStyle(.segmented)
+                    if picking {
+                        ForEach(model.situation.servers.map(\.name).sorted(), id: \.self) { name in
+                            Toggle(name, isOn: Binding(
+                                get: { selected.contains(name) },
+                                set: { on in
+                                    if on { selected.insert(name) } else { selected.remove(name) }
+                                }
+                            )).toggleStyle(.checkbox)
+                        }
+                        caption(chosenWay == .network
+                            ? "Each server has its own address and sign-in."
+                            : "Each server appears under its own name and shares its connection with Plug.")
+                    }
+                }
+                Section {
+                    if picking && selected.isEmpty { caption("Choose at least one server.") }
+                    else { step }
+                }
             }
             .formStyle(.grouped)
             .fixedSize(horizontal: false, vertical: true)
@@ -362,18 +395,27 @@ struct AddClientView: View {
         }
     }
 
+    private var nextStep: AddClient.Step {
+        let step = AddClient.step(chosen, way: chosenWay, apps: apps, address: address)
+        if case let .done(target) = step,
+           Set(apps.first(where: { $0.target == target })?.linkedServers ?? []) != Set(selection) {
+            return .write(target: target)
+        }
+        return step
+    }
+
     @ViewBuilder private var step: some View {
-        switch AddClient.step(chosen, way: chosenWay, apps: apps, address: address) {
+        switch nextStep {
         case let .write(target):
             let name = chosenName ?? target
             HStack(spacing: Metric.snug) {
-                caption("Plug adds itself to \(name)'s settings.")
+                caption("Update \(name)'s MCP settings. Other connectors stay in place.")
                 Spacer(minLength: 0)
                 if model.actions.busyApps.contains(target) {
                     WaitingDots()
                 } else {
-                    Button("Add to \(name)") {
-                        Task { await model.actions.setAppLinked(target, true, overNetwork: chosenWay == .network) }
+                    Button(editing == nil ? "Add to \(name)" : "Save") {
+                        Task { await model.actions.setAppLinked(target, true, overNetwork: chosenWay == .network, servers: selection) }
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -390,15 +432,20 @@ struct AddClientView: View {
             }
             .transition(.opacity)
         case .command:
-            paste(
-                label: "Command",
-                value: ([command] + AddClient.arguments(target: customTarget)).joined(separator: " "),
-                entry: AddClient.settingsEntry(command: command, target: customTarget)
-            )
-            caption("\(notFoundNote)In \(chosenName ?? "the client")'s MCP settings, add a server that runs this command. \(namingNote)")
+            ForEach(picking ? selection : [""], id: \.self) { name in
+                let server = name.isEmpty ? nil : name
+                let args = [command] + AddClient.arguments(target: customTarget) + (server.map { ["--server", $0] } ?? [])
+                paste(label: server ?? "Command", value: args.map(Self.quote).joined(separator: " "),
+                      entry: AddClient.settingsEntry(command: command, target: customTarget, server: server))
+            }
+            caption("\(notFoundNote)Add each command in the client's MCP settings. \(namingNote)")
         case .address:
             if let address {
-                paste(label: "Address", value: address, entry: AddClient.settingsEntry(address: address))
+                ForEach(picking ? selection : [""], id: \.self) { name in
+                    let server = name.isEmpty ? nil : name
+                    let endpoint = server.flatMap { URL(string: address)?.appending(path: $0).absoluteString } ?? address
+                    paste(label: server ?? "Address", value: endpoint, entry: AddClient.settingsEntry(address: endpoint, server: server))
+                }
                 caption("\(notFoundNote)\(AddClient.addressAdvice(address, name: chosenName)) \(namingNote)")
             } else {
                 caption("Plug is not running. Start it, then open this again.")
@@ -445,6 +492,11 @@ struct AddClientView: View {
         }
     }
 
+    private static func quote(_ word: String) -> String {
+        if word.allSatisfy({ $0.isLetter || $0.isNumber || "-_/.".contains($0) }) { return word }
+        return "'" + word.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private func paste(label: String, value: String, entry: String) -> some View {
         VStack(alignment: .leading, spacing: Metric.tight) {
             // The whole value shows, however long: it is the thing to paste.
@@ -467,10 +519,10 @@ struct AddClientView: View {
     }
 
     private func copyButton(_ title: String, _ text: String) -> some View {
-        Button(copied == title ? "Copied" : title) {
+        Button(copied == text ? "Copied" : title) {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
-            copied = title
+            copied = text
             keepName()
         }
     }

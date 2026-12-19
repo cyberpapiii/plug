@@ -27,6 +27,13 @@ pub(super) async fn validate_bearer_auth(
     mut req: Request,
     next: Next,
 ) -> Result<Response, HttpError> {
+    let segment = req.uri().path().strip_prefix("/mcp/").map(str::to_owned);
+    let selected = match segment.as_deref() {
+        Some(part) => {
+            Some(crate::config::server_from_segment(part).ok_or(HttpError::SessionNotFound)?)
+        }
+        None => None,
+    };
     let auth_status = match &state.auth {
         HttpAuth::Open => AuthStatus::NoAuthRequired,
         HttpAuth::Bearer(expected) => {
@@ -37,24 +44,37 @@ pub(super) async fn validate_bearer_auth(
             AuthStatus::Authenticated(None)
         }
         HttpAuth::Oauth(manager) => {
+            let resource = match &segment {
+                Some(server) => format!("{}/{server}", manager.resource()),
+                None => manager.resource(),
+            };
             let claims = match bearer_token(req.headers()) {
-                Some(token) => {
-                    manager
-                        .validate_access_token_for(token, &manager.resource())
-                        .await
-                }
+                Some(token) => manager.validate_access_token_for(token, &resource).await,
                 None => None,
             };
             let Some(claims) = claims else {
                 let advertised_scopes = resource_scopes(manager.scopes());
                 return Err(HttpError::UnauthorizedWithMetadata {
-                    metadata_url: manager.url(paths::PROTECTED_RESOURCE_METADATA),
+                    metadata_url: match &segment {
+                        Some(server) => format!(
+                            "{}/{server}",
+                            manager.url(paths::PROTECTED_RESOURCE_METADATA_FOR_MCP)
+                        ),
+                        None => manager.url(paths::PROTECTED_RESOURCE_METADATA),
+                    },
                     scope: (!advertised_scopes.is_empty()).then(|| advertised_scopes.join(" ")),
                 });
             };
             AuthStatus::Authenticated(Some(claims))
         }
     };
+    if let Ok(id) = super::session_binding::extract_session_id(req.headers())
+        && !state.sessions.matches_server(&id, selected.as_deref())
+    {
+        return Err(HttpError::SessionNotFound);
+    }
+    req.extensions_mut()
+        .insert(super::server::SelectedServer(selected));
     req.extensions_mut().insert(auth_status);
     Ok(next.run(req).await)
 }

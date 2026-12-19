@@ -69,64 +69,32 @@ should use `protocol`.
 The per-server values are:
 
 - `legacy`: use only the earlier `initialize` lifecycle.
-- `auto`: try `server/discover`, then fall back only when the upstream returns
-  the JSON-RPC method-not-found error.
+- `auto`: try `server/discover`. RMCP can fall back to legacy initialization
+  when discovery is unsupported or times out. Other failures can stop startup.
 - `modern`: require `server/discover`; do not fall back to legacy behavior.
 
-Plug pins RMCP exactly to `3.1.0`. That SDK foundation supports
+Plug pins RMCP exactly to `3.16.0`. That SDK foundation supports
 both protocol eras, but Plug still uses explicit gates and tests
 because the SDK upgrade alone cannot validate Plug's routing, ownership, OAuth,
 task, subscription, and reverse-request behavior.
 
 ## Safe activation
 
-Start with one known modern upstream. Do not enable every server at once. An
-upstream-only canary proves discovery, catalog, and health behavior; legacy
-clients cannot call that modern upstream's tools.
+Start downstream. In the existing `[http]` table, set
+`modern_downstream_enabled = true`. This gate covers HTTP and stdio.
+The client must request the modern protocol on its next connection.
+Existing legacy clients can continue to use their configured legacy servers.
+See [settings](../SETTINGS.md#opt-into-mcp-2026-07-28) for the exact keys.
 
-1. Back up the config (`~/Library/Application Support/plug/config.toml` on
-   macOS, `~/.config/plug/config.toml` on Linux).
-2. Add the global upstream gate and set one HTTP server to `auto`:
+To test discovery upstream, choose an idle server whose callers all support
+modern MCP. Set `modern_upstream_enabled = true` at the top of the file
+and `protocol = "auto"` in that server's table. Plug watches the settings
+file and may replace the affected connection. Leave other servers on legacy.
 
-   ```toml
-   modern_upstream_enabled = true
-
-   [http]
-   modern_downstream_enabled = false
-
-   [servers.modern-example]
-   transport = "http"
-   url = "https://example.com/mcp"
-   protocol = "auto"
-   ```
-
-3. Validate before saving the final change:
-
-   ```sh
-   plug config check
-   ```
-
-4. Plug applies the change by itself. If it does not, use Settings, Files,
-   Reload in the app.
-5. Check health and the selected protocol:
-
-   ```sh
-   plug status --output json
-   ```
-
-6. Exercise discovery, catalogs, resources, prompts, and authentication against
-   the canary server before changing another server. Tool calls require a
-   modern downstream canary as well.
-
-Enable modern downstream HTTP only when you have a real modern client to test:
-
-```toml
-[http]
-modern_downstream_enabled = true
-```
-
-This does not disable legacy downstream clients. It admits the additional
-modern lifecycle on the HTTP endpoint.
+Validate with `plug config check`. Inspect the selected protocol in
+`plug status --output json` after reload. Verify an ordinary read through a
+modern client before changing another upstream. A named server link uses
+the same upstream connection and protocol as the combined endpoint.
 
 ## Rollback
 
@@ -223,17 +191,16 @@ does not advertise the Apps/UI capability and does not render applications.
 - Modern downstream negotiation is available behind the same global gate for
   HTTP, stdio, and daemon IPC; real installed clients remain on the legacy path
   until they actually request the modern protocol.
-- `subscriptions/listen` remains unadvertised and unavailable. The ownership
-  and quota foundations are not the same as a completed listener lifecycle.
+- Modern HTTP supports `subscriptions/listen` for catalog changes. Stdio
+  and upstream subscription forwarding remain unavailable.
 - Legacy-downstream calls into modern upstream tools are rejected before
   effects. Modern-downstream calls into legacy upstream multi-round tools and
   task-plus-modern-upstream calls are also suppressed. Only native synchronous
   modern-to-modern continuation is supported.
 - MCP Apps/UI capability advertisement is suppressed even when related metadata
   is preserved.
-- Plug does not synthesize list-result cache directives. A merged catalog spans
-  multiple upstreams and cannot safely invent one TTL or cache scope after the
-  original page and principal provenance has been lost.
+- Modern synthesized catalogs use private cache scope and zero TTL. A merged
+  catalog cannot inherit one upstream’s cache lifetime.
 - Both modern gates remain off by default until official or reference
   conformance peers and at least one independent real client and server validate
   the complete lifecycle.

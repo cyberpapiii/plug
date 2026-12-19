@@ -2,9 +2,38 @@
 
 This is the definitive reference for every AI client's MCP behavior, quirks, and requirements. `plug` must handle ALL of these correctly.
 
+## Link individual servers
+
+In **Add Client**, choose **All of Plug** or **Pick servers**. Change a linked
+app from its client page with **Gets → Change**. Selecting individual servers
+replaces that app's combined entry. A native connector with the same name
+stays in place and the Plug entry gets a `plug-` prefix.
+
+```sh
+plug link cursor --yes --server mail --server docs
+plug link cursor --yes --transport http --server mail
+plug link cursor --yes
+```
+
+The last command restores the combined link. Let the client reread its
+settings when its current work is done. For manual setup, copy **Server
+address** from its page, or run `plug connect --server mail` over stdio.
+Use the exact configured name. After a rename, relink each named entry.
+
+A named endpoint like `/mcp/mail` lists only the selected server's tools,
+without prefixes or Plug search. The same allow list, blocks, activity,
+health, concurrency limits and upstream sign-in apply. The named surface
+supports direct tools and authorized watches. Use the combined endpoint
+for prompts, resources, tasks and gateway-wide event sources.
+
+Each remote OAuth address needs its own approval. A named token cannot be
+used at another address, even on the same host. A shared bearer works at
+every address. A named link controls presentation and does not replace
+access rules. Neither link type requires modern mode.
+
 ## Current Naming Contract
 
-`plug` intentionally keeps the current mixed routed naming model:
+The combined endpoint uses the following names.
 
 - most servers use `ServerName__tool_name`
 - the `workspace` server is decomposed into sub-service prefixes such as `Gmail__...` and `GoogleDocs__...`
@@ -13,7 +42,7 @@ Treat this as current truth when reasoning about client display behavior.
 
 ## Icon Display Contract
 
-`plug` advertises Plug's own icon in top-level `initialize.serverInfo.icons` because clients connect to Plug as the parent MCP server. Upstream server icons are source metadata, not replacements for Plug's top-level identity.
+The combined endpoint advertises Plug's own icon in top-level `initialize.serverInfo.icons` because clients connect to Plug as the parent MCP server. Upstream server icons are source metadata, not replacements for Plug's top-level identity.
 
 Plug advertises PNG icons first (`16x16` through `512x512`) and keeps the SVG as a final fallback. These top-level Plug icons are embedded as `data:` URIs so clients do not need to fetch Plug branding from GitHub during initialize. This matches the practical client compatibility shape of the MCP spec: clients that render icons must support PNG/JPEG, while SVG support is optional.
 

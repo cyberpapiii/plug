@@ -91,9 +91,15 @@ pub fn consent_page(consent: &ConsentRequest, owner_enrolled: bool) -> Response 
         CONSENT_JAVASCRIPT,
     ));
     let lifetime_minutes = AUTH_REQUEST_LIFETIME_SECS / 60;
-    let head = page_head(&format!("Allow {client_name} to use Plug?"));
+    let destination = consent
+        .resource
+        .rsplit_once("/mcp/")
+        .and_then(|(_, part)| crate::config::server_from_segment(part))
+        .map(|name| html_escape(&name))
+        .unwrap_or_else(|| "Plug".into());
+    let head = page_head(&format!("Allow {client_name} to use {destination}?"));
     let html = format!(
-        "{head}<main id=\"consent\" data-consent-id=\"{}\" data-csrf-token=\"{}\" data-challenge-endpoint=\"{}\" data-decision-endpoint=\"{}\"><h1>Allow {client_name} to use Plug?</h1><p><strong>{client_name}</strong></p><p>{identity}</p><section aria-labelledby=\"destination-heading\"><h2 id=\"destination-heading\">Connection destination</h2><p>Callback: <strong>{}</strong></p><details><summary>Show full callback address</summary><code>{}</code></details>{callback_warning}</section><section aria-labelledby=\"resource-heading\"><h2 id=\"resource-heading\">Plug resource</h2><p>Plug MCP server</p><code>{}</code></section><section aria-labelledby=\"permissions-heading\"><h2 id=\"permissions-heading\">Permissions</h2><ul>{scopes}</ul></section><p>This request expires in {lifetime_minutes} minutes.</p>{allow}<button id=\"deny\" type=\"button\">Deny</button><p id=\"status\" role=\"status\" aria-live=\"polite\"></p><noscript>This page needs JavaScript to verify your passkey. Enable JavaScript and reload this page.</noscript></main><script src=\"{script_url}\"></script></body></html>",
+        "{head}<main id=\"consent\" data-consent-id=\"{}\" data-csrf-token=\"{}\" data-challenge-endpoint=\"{}\" data-decision-endpoint=\"{}\"><h1>Allow {client_name} to use {destination}?</h1><p><strong>{client_name}</strong></p><p>{identity}</p><section aria-labelledby=\"destination-heading\"><h2 id=\"destination-heading\">Connection destination</h2><p>Callback: <strong>{}</strong></p><details><summary>Show full callback address</summary><code>{}</code></details>{callback_warning}</section><section aria-labelledby=\"resource-heading\"><h2 id=\"resource-heading\">Plug resource</h2><p>{destination} MCP server</p><code>{}</code></section><section aria-labelledby=\"permissions-heading\"><h2 id=\"permissions-heading\">Permissions</h2><ul>{scopes}</ul></section><p>This request expires in {lifetime_minutes} minutes.</p>{allow}<button id=\"deny\" type=\"button\">Deny</button><p id=\"status\" role=\"status\" aria-live=\"polite\"></p><noscript>This page needs JavaScript to verify your passkey. Enable JavaScript and reload this page.</noscript></main><script src=\"{script_url}\"></script></body></html>",
         html_escape(&consent.consent_id),
         html_escape(&consent.csrf_token),
         paths::CONSENT_CHALLENGE,

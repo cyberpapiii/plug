@@ -14,10 +14,12 @@ Modes:
   inventory               Validate and summarize checked-in evidence (default)
   local                   Run focused local protocol-pair regressions
   self-test               Check selector failure detection without running Cargo
+  reference               Run both revisions on an isolated SSE-corrected fixture
+  reference-raw           Run both revisions with original upstream responses
   official-legacy-server  Run pinned stable suite against an existing endpoint
   official-modern-server  Run pinned stable suite against an existing endpoint
 
-External modes require PLUG_MCP_CONFORMANCE_URL. They do not start or configure
+The official-* modes require PLUG_MCP_CONFORMANCE_URL. They do not start or configure
 Plug and are deliberately excluded from default repository gates.
 EOF
 }
@@ -200,6 +202,7 @@ run_external_server() {
 
 mode=${1:-inventory}
 case "$mode" in
+  reference|reference-raw) python3 "$repo_root/scripts/mcp-reference.py" "$mode" ;;
   inventory) summarize_inventory ;;
   local) run_local ;;
   self-test) run_self_test ;;

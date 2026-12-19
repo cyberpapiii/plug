@@ -8,6 +8,19 @@ import XCTest
 final class CLIReportTests: XCTestCase {
     private let executable = URL(fileURLWithPath: "/Applications/Plug.app/Contents/Resources/plug")
 
+    func testPickedServersKeepTheirNamesAndUseOneLinkCommand() async throws {
+        let runner = StubProcessRunner(result: try .golden("clients.json"))
+        let links = AppLinkService(runner: runner, executable: executable)
+        try await links.link(target: "cursor", overNetwork: true, servers: ["mail", "docs"])
+        let commands = await runner.arguments
+        XCTAssertEqual(commands, [["link", "cursor", "--yes", "--transport", "http", "--output", "json", "--server", "mail", "--server", "docs"]])
+        let settings = AddClient.settingsEntry(command: "/bin/plug", server: "mail")
+        let json = try JSONSerialization.jsonObject(with: Data(settings.utf8)) as? [String: [String: [String: Any]]]
+        XCTAssertEqual(json?["mcpServers"]?["mail"]?["args"] as? [String], ["connect", "--server", "mail"])
+        let app = try JSONDecoder().decode(LinkableApp.self, from: Data(#"{"target":"cursor","linked_servers":["mail","docs"]}"#.utf8))
+        XCTAssertEqual(app.linkedServers, ["mail", "docs"])
+    }
+
     func testTheClientListIsReadAsPrinted() async throws {
         let runner = StubProcessRunner(result: try .golden("clients.json"))
         let apps = try await AppLinkService(runner: runner, executable: executable).apps()

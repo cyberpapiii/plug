@@ -123,6 +123,9 @@ async fn settle() {
 #[tokio::test]
 async fn a_change_reaches_the_subscriber_and_the_first_result_does_not() {
     let (_dir, events, access, sender) = fixture();
+    assert!(events.belongs_to("mail.inbox", "mail"));
+    assert!(!events.belongs_to("mail.inbox", "docs"));
+    assert!(!events.belongs_to("mail.unknown", "mail"));
     events.subscribe("client", &params()).await.unwrap();
 
     events.check(&watch()).await.unwrap();

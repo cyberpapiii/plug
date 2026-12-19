@@ -50,6 +50,7 @@ struct SessionState {
     pending_notifications: VecDeque<SseEvent>,
     replay_events: VecDeque<SseEvent>,
     next_event_id: u64,
+    selected_server: Option<String>,
     client_type: crate::types::ClientType,
     grant: Option<String>,
     still_allowed: Option<crate::session::AccessCheck>,
@@ -140,6 +141,7 @@ impl SessionStore {
                 pending_notifications: VecDeque::new(),
                 replay_events: VecDeque::new(),
                 next_event_id: 1,
+                selected_server: None,
                 client_type: crate::types::ClientType::Unknown,
                 grant: None,
                 still_allowed: None,
@@ -634,6 +636,20 @@ impl SessionStore {
         });
         Self::send_replay_events(&mut entry, &active_sender, last_event_id);
         Ok(seen_through)
+    }
+
+    pub(crate) fn select_server(&self, id: &str, server: &str) -> Result<(), SessionError> {
+        self.sessions
+            .get_mut(id)
+            .ok_or(SessionError::NotFound)?
+            .selected_server = Some(server.to_owned());
+        Ok(())
+    }
+
+    pub(crate) fn matches_server(&self, id: &str, server: Option<&str>) -> bool {
+        self.sessions
+            .get(id)
+            .map_or(server.is_none(), |s| s.selected_server.as_deref() == server)
     }
 
     pub fn set_client_type(

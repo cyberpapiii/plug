@@ -569,7 +569,43 @@ impl super::ToolRouter {
         request: Option<PaginatedRequestParams>,
     ) -> Result<ListToolsResult, McpError> {
         let tools = self.list_tools_for_client_session(client_type, session_key, client_key);
-        let mut request = request;
+        Self::tool_page(&tools, request)
+    }
+
+    pub(crate) fn server_tool_page(
+        &self,
+        server: &str,
+        key: Option<&str>,
+        request: Option<PaginatedRequestParams>,
+    ) -> Result<ListToolsResult, McpError> {
+        let snapshot = self.cache.load_full();
+        let access = self.client_access.load_full();
+        let policy = key.and_then(|key| access.get(key));
+        let tools: Vec<_> = snapshot
+            .tools_by_server
+            .get(server)
+            .into_iter()
+            .flatten()
+            .filter_map(|&index| {
+                let tool = &snapshot.tools_all[index];
+                let (_, original) = snapshot.routes.get(tool.name.as_ref())?;
+                if policy.is_some_and(|p| {
+                    !p.permits_tool(&snapshot, &tool.name, &self.config.prefix_delimiter)
+                }) {
+                    return None;
+                }
+                let mut tool = tool.clone();
+                tool.name = original.to_string().into();
+                Some(tool)
+            })
+            .collect();
+        Self::tool_page(&tools, request)
+    }
+
+    fn tool_page(
+        tools: &[Tool],
+        mut request: Option<PaginatedRequestParams>,
+    ) -> Result<ListToolsResult, McpError> {
         let revision = || {
             use std::hash::{Hash, Hasher};
             let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -589,7 +625,7 @@ impl super::ToolRouter {
             }
             *cursor = offset.to_owned();
         }
-        paginated_result("tools/list", &tools, request, |tools, next_cursor| {
+        paginated_result("tools/list", tools, request, |tools, next_cursor| {
             let next_cursor = next_cursor.map(|offset| format!("{offset}.{}", revision()));
             ListToolsResult {
                 meta: None,

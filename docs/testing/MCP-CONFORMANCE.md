@@ -105,32 +105,16 @@ papered over with a custom local mock.
 
 ## Disposable two-revision server check
 
-Use the [TypeScript reference server](https://github.com/modelcontextprotocol/conformance/tree/42652fa94e5797dab97380c765564ecb2d4ccbbe/examples/servers/typescript)
-at the linked commit. In a disposable directory with only its package files
-and everything-server.ts, run `npm ci --ignore-scripts`. Bind app.listen to
-`Number(PORT), '127.0.0.1'`. Run the fixture with a clean environment and
-an unused local port, for example in a separate terminal.
+Run `scripts/check-mcp-conformance.sh reference` with Python 3, Node, npm,
+patch and Cargo. This downloads the pinned [TypeScript reference server](https://github.com/modelcontextprotocol/conformance/tree/42652fa94e5797dab97380c765564ecb2d4ccbbe/examples/servers/typescript)
+into a temporary directory, verifies its files, and binds it to a random
+loopback port. The two gateways are disposable. No installed daemon is used.
 
-```sh
-env -i HOME="$PWD" PATH="$PATH" PORT=38941 node --import tsx everything-server.ts
-```
-
-From Plug's root run
-
-```sh
-PLUG_CONFORMANCE_FIXTURE_PORT=38941 cargo test --workspace --locked \
-  --test integration_tests official_mcp_server_suites -- --ignored --nocapture
-```
-
-The harness creates two temporary HTTP gateways, one per era, without
-installing Plug or attaching to a running daemon. Stop the fixture afterward.
-
-With the reference responses unchanged, the legacy suite passed 72/72 and
-modern passed 113/114. The upstream `test_streaming_elicitation` writes two
-JSON messages as one application/json response. Plug rejects trailing data.
-To reproduce the separate valid-stream run, change only that upstream handler
-to text/event-stream, prefix both JSON messages with `data: `, end each with
-`\n\n`, and use `progress: 50` and `progressToken: meta?.progressToken ?? 'token-abc'`
-in the progress notification. With that fixture the same unmodified runner
-passed 72/72 and 114/114. Report both variants separately. These counts
-cover server scenarios only. Keep the modern gate off for unverified peers.
+The example's `test_streaming_elicitation` sends two JSON messages in a
+single application/json response. [The fixture patch](../../scripts/mcp-reference-sse.patch)
+gives it SSE framing, a progress field and the request's progress token.
+The official runner and assertions remain unchanged. The corrected run
+passed 72/72 and 114/114. Use `scripts/check-mcp-conformance.sh reference-raw`
+to compare the original responses (72/72 and 113/114). The raw command
+propagates the failing exit status. Retire the patch when the upstream
+example passes both suites on its own.
