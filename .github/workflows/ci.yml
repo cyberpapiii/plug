@@ -6,12 +6,16 @@ on:
   pull_request:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Each main push has a distinct diff. A later push cannot cover it.
+  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
   classify:
     name: Classify changes
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -22,14 +26,30 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - id: proof
+        if: github.event_name == 'push' && github.run_attempt == 1
+        name: Check for a verified PR merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.before }}
+        run: |
+          if url=$(./scripts/verified-pr.sh "$BASE_SHA" "$GITHUB_SHA"); then
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+            echo "Same base and tree tested in [PR CI]($url)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No matching proof. Running the selected checks."
+          fi
       - id: paths
-        name: Decide which validation lanes are needed
+        name: Classify checkout ${{ github.sha }}
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        # Rules live in scripts/classify-changes.sh so the local `scripts/dev.sh`
-        # gate runs exactly the lanes this job would demand.
-        run: ./scripts/classify-changes.sh "${BASE_SHA}" "${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+        run: |
+          if [[ "${{ steps.proof.outputs.verified }}" == true ]]; then
+            printf 'rust=false\napp=false\ne2e=false\n' >> "$GITHUB_OUTPUT"
+          else
+            ./scripts/classify-changes.sh "$BASE_SHA" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
 
   check:
     name: Check (fmt + clippy)
@@ -187,18 +207,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Fail if any lane failed or was cancelled
-        shell: bash
+      - name: Require every selected job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          set -euo pipefail
-          bad=$(jq -r 'to_entries
-            | map(select(.value.result == "failure" or .value.result == "cancelled"))
-            | map("\(.key): \(.value.result)")
-            | join(", ")' <<<"$RESULTS")
-          if [[ -n "$bad" ]]; then
-            echo "failing lanes: $bad" >&2
-            exit 1
-          fi
-          echo "all lanes succeeded or were skipped"
+          jq -e '
+            .classify.outputs as $lanes |
+            def passed($job; $lane):
+              if $lane == "true" then .[$job].result == "success"
+              else $lane == "false" and .[$job].result == "skipped" end;
+            .classify.result == "success" and
+            passed("check"; $lanes.rust) and
+            passed("test-linux"; $lanes.rust) and
+            passed("test-macos"; $lanes.rust) and
+            passed("browser-oauth"; $lanes.e2e) and
+            passed("test-macos-app"; $lanes.app)
+          ' <<< "$RESULTS" || { echo "$RESULTS"; exit 1; }

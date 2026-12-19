@@ -87,7 +87,7 @@ while IFS= read -r path; do
       e2e=true
       ;;
     scripts/check-app-architecture.sh | scripts/test-app.sh) app=true ;;
-    .github/workflows/* | scripts/classify-changes.sh)
+    .github/workflows/* | scripts/classify-changes.sh | scripts/verified-pr.sh)
       rust=true
       app=true
       e2e=true
