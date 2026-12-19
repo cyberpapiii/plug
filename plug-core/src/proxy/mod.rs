@@ -4463,7 +4463,36 @@ impl ToolRouter {
                 "error": "query must include searchable text"
             }));
         }
-        let query_phrase = tokens.join(" ");
+        let mut queries = vec![(tokens.join(" "), tokens)];
+        if let Some(extra) = arguments.as_ref().and_then(|a| a.get("additional_queries")) {
+            let items = extra.as_array().filter(|v| v.len() <= 3).ok_or_else(|| {
+                McpError::invalid_params("expected up to three additional queries", None)
+            })?;
+            for item in items {
+                let value = item
+                    .as_str()
+                    .filter(|s| s.chars().count() <= 256)
+                    .ok_or_else(|| {
+                        McpError::invalid_params("expected a query of at most 256 characters", None)
+                    })?;
+                let terms = tokenize_search_query(value);
+                if terms.is_empty() {
+                    return Err(McpError::invalid_params("empty additional query", None));
+                }
+                if !queries.iter().any(|(_, t)| *t == terms) {
+                    queries.push((terms.join(" "), terms));
+                }
+            }
+        }
+        let scope = arguments
+            .as_ref()
+            .and_then(|a| a.get("server_id"))
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| McpError::invalid_params("expected a server ID", None))
+            })
+            .transpose()?;
 
         let limit = arguments
             .as_ref()
@@ -4476,22 +4505,49 @@ impl ToolRouter {
         let access = self.client_access.load();
         let policy = client_key.and_then(|key| access.get(key));
         let index = self.search_index_for(&snapshot);
-        let mut ranked = Vec::new();
+        let mut groups = vec![Vec::new(); queries.len()];
         for entry in &index.entries {
-            let Some(score) = score_normalized_match(&entry.text, &query_phrase, &tokens) else {
-                continue;
-            };
-            // Before the cut to `limit`, so a blocked match cannot crowd out
-            // one the client may use.
-            if policy.is_some_and(|rules| {
-                !rules.permits_tool(&snapshot, &entry.tool_name, &self.config.prefix_delimiter)
-            }) {
+            if scope.is_some_and(|id| id != entry.server_id)
+                || policy.is_some_and(|rules| {
+                    !rules.permits_tool(&snapshot, &entry.tool_name, &self.config.prefix_delimiter)
+                })
+            {
                 continue;
             }
-            ranked.push((score, entry.server_id.as_str(), entry.tool_name.as_str()));
+            for ((phrase, terms), group) in queries.iter().zip(&mut groups) {
+                if let Some(score) = score_normalized_match(&entry.text, phrase, terms) {
+                    group.push((score, entry.server_id.as_str(), entry.tool_name.as_str()));
+                }
+            }
         }
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(b.2)));
-        ranked.truncate(limit);
+        for group in &mut groups {
+            let order = |a: &(i64, &str, &str), b: &(i64, &str, &str)| {
+                b.0.cmp(&a.0).then_with(|| a.2.cmp(b.2))
+            };
+            if group.len() > limit {
+                group.select_nth_unstable_by(limit, order);
+                group.truncate(limit);
+            }
+            group.sort_unstable_by(order);
+        }
+        let mut ranked = Vec::with_capacity(limit);
+        let mut groups: Vec<_> = groups.into_iter().map(Vec::into_iter).collect();
+        while ranked.len() < limit {
+            let before = ranked.len();
+            for group in &mut groups {
+                if let Some(hit) =
+                    group.find(|hit| !ranked.iter().any(|&(_, _, name)| name == hit.2))
+                {
+                    ranked.push(hit);
+                    if ranked.len() == limit {
+                        break;
+                    }
+                }
+            }
+            if ranked.len() == before {
+                break;
+            }
+        }
 
         let bridge = downstream.is_some_and(|ctx| {
             matches!(
@@ -4513,12 +4569,20 @@ impl ToolRouter {
                 continue;
             };
             let canonical_name = tool.name.to_string();
-            matches.push(serde_json::json!({
-                "name": canonical_name.clone(),
-                "server_id": server_id,
-                "description": tool.description.as_deref().unwrap_or(""),
-                "score": score,
-            }));
+            let description = tool.description.as_deref().unwrap_or("");
+            let mut hit =
+                serde_json::json!({"name":canonical_name,"server_id":server_id,"score":score});
+            if !include_schemas && description.len() > 384 {
+                let mut end = 384;
+                while !description.is_char_boundary(end) {
+                    end -= 1;
+                }
+                hit["description"] = serde_json::json!(&description[..end]);
+                hit["description_truncated"] = serde_json::json!(true);
+            } else {
+                hit["description"] = serde_json::json!(description);
+            }
+            matches.push(hit);
             available_tools.push(canonical_name);
             if include_schemas {
                 tools.push(tool.clone());

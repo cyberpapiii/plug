@@ -759,6 +759,38 @@ fn search_tools_returns_matches() {
         .with_indexes(),
     ));
 
+    let find = |args: serde_json::Value| {
+        let result = router
+            .handle_search_tools(args.as_object().cloned(), None)
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        data["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        find(serde_json::json!({"query":"git","additional_queries":["slack","git"],"limit":2})),
+        vec!["git__commit", "slack__send"]
+    );
+    assert_eq!(
+        find(serde_json::json!({"query":"git","server_id":"slack","additional_queries":["send"]})),
+        vec!["slack__send"]
+    );
+    assert!(find(serde_json::json!({"query":"git","server_id":"unknown"})).is_empty());
+    for bad in [
+        serde_json::json!({"query":"git","additional_queries":["a","b","c","d"]}),
+        serde_json::json!({"query":"git","server_id":true}),
+    ] {
+        assert!(
+            router
+                .handle_search_tools(bad.as_object().cloned(), None)
+                .is_err()
+        );
+    }
     // Search by name
     let mut args = serde_json::Map::new();
     args.insert("query".to_string(), serde_json::json!("git"));
@@ -5513,4 +5545,52 @@ fn malformed_upstream_results_do_not_echo_payloads() {
         source,
     });
     assert_eq!(error.message, "invalid upstream tools/call result");
+}
+
+#[test]
+fn grouped_search_applies_each_clients_rules_before_ranking() {
+    let router = router_with_client_blocks(RouterConfig::default());
+    let args = serde_json::json!({"query":"git","additional_queries":["slack"],"limit":1});
+    for (client, expected) in [("cursor", "slack__post"), ("pi", "git__commit")] {
+        let ctx = context_for(Some(client));
+        let result = router
+            .handle_search_tools(args.as_object().cloned(), Some(&ctx))
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(data["matches"][0]["name"], expected);
+        assert_eq!(data["tools"][0]["name"], expected);
+    }
+}
+
+#[test]
+fn bridge_preview_bounds_unicode_and_preserves_full_definition() {
+    let router = ToolRouter::new(Arc::new(ServerManager::new()), RouterConfig::default());
+    let description = format!("x{}", "🍎".repeat(1000));
+    store_plain_tools_snapshot(
+        &router,
+        vec![Tool::new(
+            "git__commit",
+            description.clone(),
+            Arc::default(),
+        )],
+    );
+    let ctx = DownstreamCallContext::ipc("test", RequestId::Number(1), ClientType::OpenCode, None);
+    let run = |full| {
+        let args = serde_json::json!({"query":"commit","include_schemas":full});
+        let res = router
+            .handle_search_tools(args.as_object().cloned(), Some(&ctx))
+            .unwrap();
+        let text = &res.content[0].as_text().unwrap().text;
+        let data: serde_json::Value = serde_json::from_str(text).unwrap();
+        (data, text.len())
+    };
+    let (compact, size) = run(false);
+    let (full, original) = run(true);
+    let hit = &compact["matches"][0];
+    assert_eq!(hit["description_truncated"], true);
+    assert!(hit["description"].as_str().unwrap().len() <= 384);
+    assert_eq!(full["tools"][0]["description"], description);
+    assert!(size < original / 5);
+    eprintln!("long description compact={size}, full={original}");
 }
