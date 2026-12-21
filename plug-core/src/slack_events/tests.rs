@@ -119,6 +119,60 @@ async fn ingest(events: &SlackEvents, value: Value) -> Result<Value, EventError>
 }
 
 #[tokio::test]
+async fn explicit_permanent_slack_subscription_survives_restart_and_respects_revocation() {
+    let (dir, events, access, sender) = fixture();
+    let mut request = params();
+    request["ttlMs"] = Value::Null;
+    let result = events.subscribe("existing-client", &request).await.unwrap();
+    assert_eq!(result.get("refreshBefore"), Some(&Value::Null));
+    drop(events);
+    let events = SlackEvents::open(
+        config(),
+        "fake-signing-secret".to_owned().into(),
+        &dir.path().join("events"),
+        access.clone(),
+        sender.clone(),
+    )
+    .unwrap();
+    let mut cfg = crate::config::Config::default();
+    cfg.http.slack_events = Some(config());
+    let mut status = crate::events::EventStatus::configured(&cfg).pop().unwrap();
+    events.describe_slack(&mut status).await;
+    assert_eq!(status.expiration, "never");
+    assert_eq!(status.listeners[0].expires, None);
+    assert!(status.listeners[0].renewed.is_some());
+    ingest(&events, envelope("Ev1", "<@U456> canary", None))
+        .await
+        .unwrap();
+    sender.status.store(503, Ordering::SeqCst);
+    events.deliver_one().await.unwrap();
+    events.describe_slack(&mut status).await;
+    assert!(
+        status.listeners[0]
+            .failure
+            .as_ref()
+            .unwrap()
+            .contains("503")
+    );
+    assert_eq!(status.listeners[0].queued, 1);
+    events.state().await.queue[0].next_at = 0;
+    sender.status.store(200, Ordering::SeqCst);
+    events.deliver_one().await.unwrap();
+    events.describe_slack(&mut status).await;
+    assert!(status.listeners[0].delivered.is_some());
+    assert!(status.listeners[0].failure.is_none());
+    let json = serde_json::to_string(&status).unwrap();
+    assert!(!json.contains("whsec_") && !json.contains("canary") && !json.contains("callback"));
+    ingest(&events, envelope("Ev2", "<@U456> second", None))
+        .await
+        .unwrap();
+    access.set(Access::Denied);
+    events.deliver_one().await.unwrap();
+    assert!(events.state().await.subscriptions.is_empty());
+    assert_eq!(sender.calls.lock().await.len(), 3);
+}
+
+#[tokio::test]
 async fn mention_reply_dedupe_restart_and_unsubscribe() {
     let (dir, events, access, sender) = fixture();
     let subscribed = events

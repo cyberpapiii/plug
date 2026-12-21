@@ -136,13 +136,7 @@ async fn event_statuses(
         format!("Could not read live status from Plug ({why}); showing the settings file.")
     });
     let config = plug_core::config::load_config(config_path)?;
-    let mut statuses: Vec<EventStatus> = config
-        .events
-        .watch
-        .iter()
-        .map(EventStatus::waiting)
-        .collect();
-    statuses.sort_by(|a, b| a.name.cmp(&b.name));
+    let statuses = EventStatus::configured(&config);
     Ok((statuses, note))
 }
 
@@ -203,22 +197,38 @@ pub(crate) async fn cmd_event_list(
     }
     for status in &statuses {
         println!("  {}", style(&status.name).bold());
-        let tool = status.tool.as_deref().unwrap_or("-");
-        let every = status.every_secs.map(format_duration).unwrap_or_default();
-        println!(
-            "    {}",
-            style(format!(
-                "{tool} on {}, every {every}; {} listening",
-                status.server,
-                match status.subscribers {
-                    0 => "no client".to_string(),
-                    1 => "1 client".to_string(),
-                    n => format!("{n} clients"),
-                }
-            ))
-            .dim()
-        );
-        println!("    {}", health_line(status));
+        if let Some(tool) = &status.tool {
+            let every = status.every_secs.map(format_duration).unwrap_or_default();
+            println!("    {tool} on {}, every {every}", status.server);
+            println!("    {}", health_line(status));
+        }
+        println!("    Expiration policy: {}", status.expiration);
+        if let Some(problem) = &status.problem {
+            println!("    {problem}");
+        } else if status.subscribers == 0 {
+            println!("    No subscribers. Start a trigger in the receiving app.");
+        }
+        for listener in &status.listeners {
+            let expires = listener.expires.map_or_else(
+                || "never".into(),
+                |at| {
+                    format!(
+                        "in {}",
+                        format_duration(at.saturating_sub(plug_core::events::now()))
+                    )
+                },
+            );
+            println!(
+                "    {}: expires {expires}, renewed {}, delivered {}, {} queued",
+                listener.client,
+                ago(listener.renewed),
+                ago(listener.delivered),
+                listener.queued
+            );
+            if let Some(problem) = &listener.failure {
+                println!("    {problem}");
+            }
+        }
     }
     Ok(())
 }

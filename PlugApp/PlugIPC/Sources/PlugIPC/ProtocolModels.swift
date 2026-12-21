@@ -205,7 +205,15 @@ public struct DownstreamClient: Codable, Identifiable, Equatable, Sendable {
     public var isUnfinished: Bool { !signedIn && lastUsedAt == nil }
 }
 
-/// One event a client can subscribe to, and how it is doing.
+public struct EventListener: Codable, Equatable, Sendable {
+    public let client: String
+    public let expires: UInt64?
+    public let renewed: UInt64?
+    public let delivered: UInt64?
+    public let failure: String?
+    public let queued: Int
+}
+
 public struct EventStatus: Codable, Identifiable, Equatable, Sendable {
     public var id: String { name }
     /// `<server>.<name>`.
@@ -220,6 +228,9 @@ public struct EventStatus: Codable, Identifiable, Equatable, Sendable {
     /// Unix seconds of the last change that became an event.
     public let lastChanged: UInt64?
     public let subscribers: Int
+    public let listeners: [EventListener]?
+    public let expiration: String?
+    public let problem: String?
 
     public init(
         name: String,
@@ -229,7 +240,10 @@ public struct EventStatus: Codable, Identifiable, Equatable, Sendable {
         state: WatchState = .waiting,
         lastChecked: UInt64? = nil,
         lastChanged: UInt64? = nil,
-        subscribers: Int = 0
+        subscribers: Int = 0,
+        listeners: [EventListener]? = nil,
+        expiration: String? = nil,
+        problem: String? = nil
     ) {
         self.name = name
         self.server = server
@@ -239,6 +253,9 @@ public struct EventStatus: Codable, Identifiable, Equatable, Sendable {
         self.lastChecked = lastChecked
         self.lastChanged = lastChanged
         self.subscribers = subscribers
+        self.listeners = listeners
+        self.expiration = expiration
+        self.problem = problem
     }
 
 }
@@ -855,6 +872,7 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
     /// Start watching a tool. The daemon checks the tool before it saves.
     case addWatch(WatchConfig)
     case removeWatch(event: String)
+    case setEventExpiration(event: String, setting: String)
     /// How a kind of client is given its tools, by its slug. `auto` removes
     /// the client's own setting.
     case setToolLoading(client: String, setting: String)
@@ -910,6 +928,10 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
             try c.encode(target, forKey: .target); try c.encode(blocked, forKey: .blocked)
         case let .addWatch(watch):
             try c.encode("AddWatch", forKey: .type); try c.encode(watch, forKey: .watch)
+        case let .setEventExpiration(event, setting):
+            try c.encode("SetEventExpiration", forKey: .type)
+            try c.encode(event, forKey: .event)
+            try c.encode(setting, forKey: .setting)
         case let .removeWatch(event):
             try c.encode("RemoveWatch", forKey: .type); try c.encode(event, forKey: .event)
         case let .setToolLoading(client, setting):

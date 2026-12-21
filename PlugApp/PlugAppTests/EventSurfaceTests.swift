@@ -30,6 +30,13 @@ final class EventSurfaceTests: XCTestCase {
         XCTAssertFalse(event.canRemove)
         XCTAssertEqual(event.source, "Sent by slack")
         XCTAssertEqual(event.listenerLine, "Nobody")
+        XCTAssertEqual(event.stateWord, "Waiting for a subscriber")
+        let revoked = EventFacts(EventStatus(
+            name: "slack.ditto_message", server: "slack", expiration: "never", problem: "Access revoked"
+        ))
+        XCTAssertEqual(revoked.stateWord, "Needs attention")
+        XCTAssertTrue(revoked.needsAttention)
+        XCTAssertEqual(revoked.expiration, "never")
     }
 
     func testIntervalsAndAgesReadAsWords() {

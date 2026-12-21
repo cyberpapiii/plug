@@ -599,7 +599,18 @@
           "name": "slack.message",
           "server": "slack",
           "state": "watching",
-          "subscribers": 1
+          "subscribers": 1,
+          "listeners": [
+            {
+              "client": "ChatGPT",
+              "expires": null,
+              "renewed": 1700000000,
+              "delivered": 1700000100,
+              "failure": null,
+              "queued": 0
+            }
+          ],
+          "expiration": "never"
         }
       ],
       "client_address": "https://plug.example.com/mcp",

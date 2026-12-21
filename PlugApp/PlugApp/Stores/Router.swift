@@ -257,6 +257,8 @@ struct PlugIntentRunner {
         case .addWatch:
             router.section = .events
             router.sheet = .addWatch
+        case let .setEventExpiration(event, setting):
+            perform("change subscription expiration", .mutate(.setEventExpiration(event: event, setting: setting)))
         case let .removeWatch(event):
             perform("stop watching \(event)", .mutate(.removeWatch(event: event)))
         case .importServers:

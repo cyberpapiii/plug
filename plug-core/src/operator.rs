@@ -97,6 +97,10 @@ pub enum OperatorMutation {
     AddWatch {
         watch: crate::events::WatchConfig,
     },
+    SetEventExpiration {
+        event: String,
+        setting: String,
+    },
     /// Stop watching, by event name (`<server>.<name>`).
     RemoveWatch {
         event: String,
@@ -366,7 +370,19 @@ pub fn apply_operator_mutation_knowing(
             }
             OperatorMutationResult::server(None)
         }
+        OperatorMutation::SetEventExpiration { event, setting } => {
+            if event == crate::config::SLACK_EVENT_NAME && config.http.slack_events.is_none() {
+                anyhow::bail!("Slack events are not configured");
+            }
+            config.events.expiration.insert(event, setting);
+            let errors = config.events.validate();
+            if !errors.is_empty() {
+                anyhow::bail!(errors.join("; "));
+            }
+            OperatorMutationResult::server(None)
+        }
         OperatorMutation::RemoveWatch { event } => {
+            config.events.expiration.remove(&event);
             let before = config.events.watch.len();
             config
                 .events
@@ -793,7 +809,11 @@ fn rename_server(
     }
     for watch in &mut config.events.watch {
         if watch.server == old_name {
+            let policy = config.events.expiration.remove(&watch.event_name());
             watch.server = new_name.to_string();
+            if let Some(policy) = policy {
+                config.events.expiration.insert(watch.event_name(), policy);
+            }
         }
     }
     Ok(summary)
@@ -1764,13 +1784,33 @@ command = "mail-mcp"
         let add = |watch| apply_operator_mutation(&path, OperatorMutation::AddWatch { watch });
 
         let (config, _) = add(watch("inbox", "mail")).unwrap();
+        let set = |setting: &str| {
+            apply_operator_mutation(
+                &path,
+                OperatorMutation::SetEventExpiration {
+                    event: "mail.inbox".into(),
+                    setting: setting.into(),
+                },
+            )
+        };
+        assert!(set("0").is_err());
+        assert!(set("forever").is_err());
+        set("7200").unwrap();
+        assert_eq!(
+            crate::config::load_config(Some(&path))
+                .unwrap()
+                .events
+                .policy("mail.inbox"),
+            "7200"
+        );
+        assert_eq!(config.events.policy("mail.inbox"), "automatic");
         assert_eq!(config.events.watch.len(), 1);
         assert!(add(watch("inbox", "mail")).is_err(), "same event twice");
         assert!(add(watch("inbox", "gone")).is_err(), "unknown server");
         assert!(add(watch("In Box", "mail")).is_err(), "bad name");
 
         let reloaded = crate::config::load_config(Some(&path)).unwrap();
-        assert_eq!(reloaded.events, config.events);
+        assert_eq!(reloaded.events.watch, config.events.watch);
 
         let remove = |event: &str| {
             apply_operator_mutation(

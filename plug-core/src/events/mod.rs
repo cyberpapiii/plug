@@ -20,7 +20,7 @@ pub(crate) use delivery::{hmac_sha256, validate_url};
 pub use hub::Access;
 pub(crate) use hub::subscription_id;
 pub(crate) use hub::{Hub, Pending, Source, SourceState, State, Subscription};
-pub use watch::{EventStatus, WatchAccess, WatchEvents, WatchHealth};
+pub use watch::{EventStatus, Listener, WatchAccess, WatchEvents, WatchHealth};
 
 pub(crate) const DAY: u64 = 86_400;
 

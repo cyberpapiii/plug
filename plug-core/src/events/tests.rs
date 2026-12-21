@@ -332,6 +332,7 @@ async fn a_state_file_that_cannot_be_written_stops_events_until_restart() {
 #[test]
 fn config_rejects_bad_names_short_intervals_and_duplicates() {
     let bad = EventsConfig {
+        expiration: Default::default(),
         watch: vec![
             WatchConfig {
                 name: "Bad Name".into(),
@@ -346,6 +347,7 @@ fn config_rejects_bad_names_short_intervals_and_duplicates() {
     assert_eq!(errors.len(), 3, "{errors:?}");
     assert!(
         EventsConfig {
+            expiration: Default::default(),
             watch: vec![watch()]
         }
         .validate()

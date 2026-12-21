@@ -107,6 +107,7 @@ final class GoldenPayloadTests: XCTestCase {
                 everySecs: 60,
                 allowWrites: true
             ))),
+            "set_event_expiration": mutate(.setEventExpiration(event: "workspace.inbox", setting: "3600")),
             "remove_watch": mutate(.removeWatch(event: "workspace.inbox")),
             "restart_server": op(.restartServer(serverID: "workspace")),
             "reload": op(.reload),
@@ -250,6 +251,11 @@ final class GoldenPayloadTests: XCTestCase {
         XCTAssertEqual(events[0].lastChanged, 1_700_000_000)
         XCTAssertNil(events[1].lastChanged)
         XCTAssertEqual(events[5].subscribers, 5)
+        XCTAssertEqual(events[6].expiration, "never")
+        let listener = try XCTUnwrap(events[6].listeners?.first)
+        XCTAssertEqual(listener.client, "ChatGPT")
+        XCTAssertNil(listener.expires)
+        XCTAssertEqual(listener.delivered, 1_700_000_100)
         XCTAssertNil(events[6].tool)
         XCTAssertNil(events[6].everySecs)
         XCTAssertEqual(snapshot.clientAddress, "https://plug.example.com/mcp")

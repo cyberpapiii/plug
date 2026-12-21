@@ -1,7 +1,7 @@
 //! The config of Plug's events: the tools it watches, the Slack source, and
 //! what `http` needs before remote clients can subscribe.
 use crate::unix_seconds as unix_now;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -25,6 +25,9 @@ pub struct EventsConfig {
     /// Tools watched for change. Each one is an event clients can subscribe to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch: Vec<WatchConfig>,
+    /// Event name to "automatic", "never", or a maximum in seconds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expiration: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,11 +60,36 @@ impl WatchConfig {
 
 impl EventsConfig {
     pub fn is_empty(&self) -> bool {
-        self.watch.is_empty()
+        self.watch.is_empty() && self.expiration.is_empty()
+    }
+
+    pub fn policy(&self, event: &str) -> &str {
+        self.expiration
+            .get(event)
+            .map(String::as_str)
+            .unwrap_or(if event == SLACK_EVENT_NAME {
+                "never"
+            } else {
+                "automatic"
+            })
     }
 
     pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
+        for (event, policy) in &self.expiration {
+            if event != SLACK_EVENT_NAME && !self.watch.iter().any(|w| w.event_name() == *event) {
+                errors.push(format!("unknown event '{event}' in events.expiration"));
+            }
+            if !matches!(policy.as_str(), "automatic" | "never")
+                && !policy
+                    .parse::<u64>()
+                    .is_ok_and(|n| (1..=315_360_000).contains(&n))
+            {
+                errors.push(format!(
+                    "events.expiration '{event}' needs automatic, never, or 1 to 315360000 seconds"
+                ));
+            }
+        }
         let mut names = HashSet::new();
         for watch in &self.watch {
             let event = watch.event_name();

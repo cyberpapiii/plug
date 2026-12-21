@@ -8,7 +8,7 @@ line here when it lands. Anything bigger than a line belongs in a GitHub issue.
 - Slack event delivery (`docs/slack-mcp-events.md`) is merged and running on
   one Mac. Unproven: the dot answering a delivered event in the same thread,
   delivery from public channels the owner has not joined, and unattended
-  renewal of the one-day subscription.
+  renewal of finite subscriptions.
   On 2026-10-03, Ditto replied to Rob's Plug test in the same Slack thread
   and reported receiving the event. The reply alone does not independently
   prove the transport path or later unattended renewal.

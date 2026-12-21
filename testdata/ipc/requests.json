@@ -383,6 +383,18 @@
       }
     }
   },
+  "set_event_expiration": {
+    "type": "Operator",
+    "auth_token": "golden-auth-token",
+    "request": {
+      "type": "Mutate",
+      "mutation": {
+        "type": "SetEventExpiration",
+        "event": "workspace.inbox",
+        "setting": "3600"
+      }
+    }
+  },
   "set_modern_protocol": {
     "type": "Operator",
     "auth_token": "golden-auth-token",
