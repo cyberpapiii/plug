@@ -40,7 +40,8 @@ pub struct Engine {
     supervision: Arc<Supervision>,
     health: Monitor,
     reload_lock: Mutex<()>,
-    /// The watch engine, once the daemon has opened it. See `crate::events`.
+    /// Event sources opened by the daemon. See `crate::events`.
+    slack_events: std::sync::OnceLock<Arc<crate::slack_events::SlackEvents>>,
     watch_events: std::sync::OnceLock<Arc<crate::events::WatchEvents>>,
     /// Whether `start` has finished bringing every configured upstream up.
     ///
@@ -105,6 +106,7 @@ impl Engine {
                 supervision,
                 health,
                 reload_lock: Mutex::new(()),
+                slack_events: std::sync::OnceLock::new(),
                 watch_events: std::sync::OnceLock::new(),
                 ready: watch::channel(false).0,
             }
@@ -522,17 +524,21 @@ impl Engine {
         self.watch_events.get()
     }
 
-    /// Every configured watch in `config`, with what this run knows about it.
+    pub fn set_slack_events(&self, events: Arc<crate::slack_events::SlackEvents>) {
+        let _ = self.slack_events.set(events);
+    }
+
     pub async fn event_statuses(&self, config: &Config) -> Vec<crate::events::EventStatus> {
-        let mut statuses = Vec::new();
-        for watch in &config.events.watch {
-            let mut status = crate::events::EventStatus::waiting(watch);
-            if let Some(events) = self.watch_events() {
-                events.describe(&mut status).await;
+        let mut statuses = crate::events::EventStatus::configured(config);
+        for status in &mut statuses {
+            if status.tool.is_none() {
+                if let Some(events) = self.slack_events.get() {
+                    events.describe_slack(status).await;
+                }
+            } else if let Some(events) = self.watch_events() {
+                events.describe(status).await;
             }
-            statuses.push(status);
         }
-        statuses.sort_by(|a, b| a.name.cmp(&b.name));
         statuses
     }
 
@@ -980,6 +986,12 @@ impl RuntimeWatchAccess {
 
 #[async_trait::async_trait]
 impl crate::events::WatchAccess for RuntimeWatchAccess {
+    fn policy(&self, event: &str) -> String {
+        self.engine
+            .upgrade()
+            .map(|engine| engine.config().events.policy(event).to_owned())
+            .unwrap_or_default()
+    }
     fn watches(&self) -> Vec<crate::events::WatchConfig> {
         let Some(engine) = self.engine.upgrade() else {
             return Vec::new();

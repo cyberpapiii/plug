@@ -109,8 +109,10 @@ before it holds `events:subscribe`. Subscribe and unsubscribe then answer HTTP
 and the protected-resource metadata, so the client can request incremental
 consent. Every other client sees nothing of this event.
 
-A subscription lasts at most one day. Refresh it before the advertised
-`refreshBefore`.
+Slack defaults to **Never expire when requested**. Pass `ttlMs: null` to
+request a permanent subscription. If `refreshBefore` is a timestamp, the
+client must renew before then. Only a null response means no renewal is
+needed. See [expiration settings](events.md#expiration).
 
 ## Durability and failure behavior
 

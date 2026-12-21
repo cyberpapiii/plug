@@ -342,6 +342,7 @@ enum PlugIntent: Equatable, Sendable {
     case addClient
     case addWatch
     case removeWatch(event: String)
+    case setEventExpiration(event: String, setting: String)
     case openWindow(AppSection)
     case openSettings
     case showGuide

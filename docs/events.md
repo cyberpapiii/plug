@@ -78,9 +78,31 @@ oauth_scopes = ["tools:read", "events:subscribe"]
 ```
 
 The client subscribes with `events/subscribe`, names a webhook URL and a
-signing secret, and Plug posts each event there, signed. A subscription lasts
-at most one day unless the client refreshes it. Delivery retries up to eight
-times with growing waits, then gives up on that event.
+signing secret, and Plug posts each event there, signed. Delivery retries
+up to eight times with growing waits, then gives up on that event.
+
+## Expiration
+
+Select an event in **Events** to see who is subscribed, the actual deadline,
+and the last delivery. Save a policy there or set it in config.
+
+```toml
+[events.expiration]
+"slack.ditto_message" = "never"
+"gmail.inbox" = "604800" # seven days, for a configured watch
+```
+
+- **Automatic** (default for watches) honors a requested duration and
+  otherwise grants one day.
+- **Never expire when requested** (default for Slack) also grants a permanent
+  subscription when the client explicitly sends `ttlMs: null`. Omitting
+  `ttlMs` still gives one day.
+- **Custom** sets a default and maximum in seconds, from 1 to 315360000.
+  All finite grants are limited to ten years and respect shorter requests.
+
+Changes apply on subscription or renewal. To change an existing permanent
+subscription, have the client resubscribe. A client must renew before any
+timestamp in `refreshBefore`. A null deadline still requires valid access.
 
 ## Limits
 

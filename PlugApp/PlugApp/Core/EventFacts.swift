@@ -16,6 +16,12 @@ struct EventFacts: Identifiable, Equatable, Sendable {
     let lastChecked: UInt64?
     let lastChanged: UInt64?
     let listeners: Int
+    let subscriptions: [EventListener]
+    let expiration: String?
+    let problem: String?
+    var needsAttention: Bool {
+        health.needsAttention || problem != nil || subscriptions.contains { $0.failure != nil }
+    }
 
     init(_ status: EventStatus) {
         name = status.name
@@ -26,6 +32,9 @@ struct EventFacts: Identifiable, Equatable, Sendable {
         lastChecked = status.lastChecked
         lastChanged = status.lastChanged
         listeners = status.subscribers
+        subscriptions = status.listeners ?? []
+        expiration = status.expiration
+        problem = status.problem
     }
 
     /// Only a watch can be stopped from here.
@@ -48,7 +57,8 @@ struct EventFacts: Identifiable, Equatable, Sendable {
 
     /// How the watch is doing, in a word or two for a row.
     var stateWord: String {
-        guard tool != nil else { return "Sent by \(server)" }
+        if needsAttention { return "Needs attention" }
+        guard tool != nil else { return listeners == 0 ? "Waiting for a subscriber" : listenerLine }
         switch health {
         case .watching: return "Watching"
         case .waiting: return "Waiting for the first check"

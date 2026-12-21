@@ -55,7 +55,14 @@ pub struct Subscription {
     secret: SecretString,
     old_secret: Option<SecretString>,
     old_secret_until: u64,
+    /// u64::MAX keeps the on-disk numeric format and is never sent as a date.
     pub(crate) expires: u64,
+    #[serde(default)]
+    renewed: Option<u64>,
+    #[serde(default)]
+    delivered: Option<u64>,
+    #[serde(default)]
+    failure: Option<String>,
     pub(super) verified_until: u64,
 }
 
@@ -219,6 +226,7 @@ pub trait Source: Send + Sync + Sized + 'static {
     }
     fn discoverable_to(&self, client_id: &str) -> bool;
     fn catalog(&self, client_id: &str) -> Vec<Value>;
+    fn policy(&self, event: &str) -> String;
     fn owns(&self, event: &str) -> bool;
     /// An unscoped source belongs only to the combined gateway.
     fn belongs_to(&self, _event: &str, _server: &str) -> bool {
@@ -368,6 +376,34 @@ impl<S: Source> Hub<S> {
 
     pub(crate) fn is_degraded(&self) -> bool {
         self.degraded.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn describe_listeners(&self, status: &mut super::EventStatus) {
+        let state = self.state.lock().await;
+        status.problem = if self.is_degraded() {
+            Some("Cannot save delivery state. Check disk access and restart Plug.".into())
+        } else if !self.source.accepts(&state.source) {
+            Some("Slack access was revoked. Reconnect the Slack installation.".into())
+        } else {
+            None
+        };
+        status.listeners = state
+            .live(now())
+            .filter(|s| s.event == status.name)
+            .map(|s| super::Listener {
+                client: s.client_id.clone(),
+                expires: (s.expires != u64::MAX).then_some(s.expires),
+                renewed: s.renewed,
+                delivered: s.delivered,
+                failure: s.failure.clone(),
+                queued: state
+                    .queue
+                    .iter()
+                    .filter(|p| p.subscription_id == s.id)
+                    .count(),
+            })
+            .collect();
+        status.subscribers = status.listeners.len();
     }
 
     /// Tell delivery an event was queued.
@@ -541,6 +577,14 @@ impl<S: Source> Hub<S> {
                 Access::Unavailable => return self.retry_later(&pending, timestamp).await,
             }
         }
+        // Access checks may outlast a short grant.
+        let timestamp = now();
+        if subscription.expires <= timestamp {
+            let mut state = self.state.lock().await;
+            let mut next = state.clone();
+            next.end_subscriptions(|s| s.expires <= timestamp);
+            return self.commit(&mut state, next);
+        }
         let old = subscription
             .old_secret
             .as_ref()
@@ -570,6 +614,25 @@ impl<S: Source> Hub<S> {
         } else {
             !next.retry(&pending, now())
         };
+        if let Some(sub) = next
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == subscription.id)
+        {
+            if accepted {
+                sub.delivered = Some(now());
+                sub.failure = None;
+            } else {
+                let reason =
+                    status.map_or_else(|| "Network error".to_owned(), |n| format!("HTTP {n}"));
+                let help = if given_up {
+                    "Event dropped. Check the receiving app."
+                } else {
+                    "Plug will retry."
+                };
+                sub.failure = Some(format!("{reason}. {help}"));
+            }
+        }
         // 410 Gone: the receiver says the subscription itself is over.
         if status == Some(410) {
             next.end_subscriptions(|s| s.id == subscription.id);
@@ -596,7 +659,21 @@ impl<S: Source> Hub<S> {
     async fn retry_later(&self, pending: &Pending, at: u64) -> Result<(), EventError> {
         let mut state = self.state.lock().await;
         let mut next = state.clone();
-        next.retry(pending, at);
+        let retrying = next.retry(pending, at);
+        if let Some(sub) = next
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == pending.subscription_id)
+        {
+            sub.failure = Some(
+                if retrying {
+                    "Access check unavailable. Plug will retry."
+                } else {
+                    "Event dropped. Check sign-in and server access."
+                }
+                .into(),
+            );
+        }
         self.commit(&mut state, next)
     }
 
@@ -658,7 +735,7 @@ impl<S: Source> EventSource for Hub<S> {
             .as_str()
             .ok_or_else(|| invalid("signing secret is required"))?;
         signing_key(secret)?;
-        let ttl = ttl_secs(params.get("ttlMs"))?;
+        let ttl = ttl_secs(params.get("ttlMs"), &self.source.policy(&target.event))?;
         let _gate = self.delivery_gate.write().await;
         self.require(client_id, &target.event).await?;
         let current = {
@@ -713,14 +790,17 @@ impl<S: Source> EventSource for Hub<S> {
             secret: secret.to_owned().into(),
             old_secret,
             old_secret_until,
-            expires: timestamp + ttl,
+            expires: ttl.map_or(u64::MAX, |t| timestamp + t),
+            renewed: Some(timestamp),
+            delivered: live.and_then(|s| s.delivered),
+            failure: live.and_then(|s| s.failure.clone()),
             verified_until: verified_until.unwrap_or(timestamp + VERIFIED_SECS),
         });
         self.commit(&mut state, next)?;
         self.wake();
         Ok(json!({
             "id": target.id,
-            "refreshBefore": iso_time(timestamp + ttl)?,
+            "refreshBefore": ttl.map(|t| iso_time(timestamp + t)).transpose()?,
             "cursor": null,
             "truncated": false,
         }))
@@ -747,21 +827,27 @@ impl<S: Source> EventSource for Hub<S> {
     }
 }
 
-/// The lifetime to grant, in whole seconds. Always finite, including for
-/// `ttlMs: null`, and rounded down so it is never more than was asked.
-fn ttl_secs(ttl_ms: Option<&Value>) -> Result<u64, EventError> {
-    let ms = match ttl_ms {
-        None | Some(Value::Null) => DAY * 1000,
-        Some(v) => v
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| invalid("ttlMs must be positive or null"))?
-            .min(DAY * 1000),
+/// Only an explicit null permits an indefinite grant. A duration supplied
+/// by the client is an upper bound even under the "never" policy.
+fn ttl_secs(ttl_ms: Option<&Value>, policy: &str) -> Result<Option<u64>, EventError> {
+    let cap = match policy {
+        "automatic" | "never" => 315_360_000,
+        value => value.parse::<u64>().map_err(|_| unavailable())?,
     };
-    if ms < 1000 {
+    let requested = match ttl_ms {
+        Some(Value::Null) if policy == "never" => return Ok(None),
+        None | Some(Value::Null) if matches!(policy, "automatic" | "never") => DAY,
+        None | Some(Value::Null) => cap,
+        Some(v) => {
+            v.as_u64()
+                .ok_or_else(|| invalid("ttlMs must be positive or null"))?
+                / 1000
+        }
+    };
+    if requested == 0 {
         return Err(invalid("minimum supported ttlMs is 1000"));
     }
-    Ok(ms / 1000)
+    Ok(Some(requested.min(cap)))
 }
 
 fn same_secret(subscription: &Subscription, secret: &str) -> bool {
@@ -786,4 +872,30 @@ fn check_private(path: &Path, directory: bool) -> anyhow::Result<()> {
         "unsafe event state permissions"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    #[test]
+    fn client_duration_is_a_ceiling_and_only_null_can_be_permanent() {
+        assert_eq!(ttl_secs(None, "never").unwrap(), Some(DAY));
+        assert_eq!(
+            ttl_secs(Some(&Value::Null), "automatic").unwrap(),
+            Some(DAY)
+        );
+        assert_eq!(ttl_secs(Some(&Value::Null), "never").unwrap(), None);
+        assert_eq!(ttl_secs(Some(&json!(1500)), "never").unwrap(), Some(1));
+        assert_eq!(
+            ttl_secs(Some(&json!(172800000)), "automatic").unwrap(),
+            Some(2 * DAY)
+        );
+        assert_eq!(ttl_secs(None, "600").unwrap(), Some(600));
+        assert_eq!(ttl_secs(Some(&Value::Null), "600").unwrap(), Some(600));
+        assert_eq!(ttl_secs(Some(&json!(700000)), "600").unwrap(), Some(600));
+        assert_eq!(ttl_secs(Some(&json!(1000)), "600").unwrap(), Some(1));
+        for value in [json!(0), json!(999), json!(-1), json!("forever")] {
+            assert!(ttl_secs(Some(&value), "never").is_err());
+        }
+    }
 }

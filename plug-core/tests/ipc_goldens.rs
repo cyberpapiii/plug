@@ -334,6 +334,13 @@ fn requests() -> BTreeMap<&'static str, IpcRequest> {
             }),
         ),
         (
+            "set_event_expiration",
+            mutate(OperatorMutation::SetEventExpiration {
+                event: "workspace.inbox".into(),
+                setting: "3600".into(),
+            }),
+        ),
+        (
             "remove_watch",
             mutate(OperatorMutation::RemoveWatch {
                 event: "workspace.inbox".to_string(),
@@ -585,6 +592,9 @@ fn snapshot() -> OperatorSnapshot {
                 last_checked: Some(1_700_000_100 + index as u64),
                 last_changed: (index % 2 == 0).then_some(1_700_000_000),
                 subscribers: index,
+                listeners: vec![],
+                expiration: String::new(),
+                problem: None,
             })
             .chain([EventStatus {
                 name: "slack.message".to_string(),
@@ -595,6 +605,16 @@ fn snapshot() -> OperatorSnapshot {
                 last_checked: None,
                 last_changed: None,
                 subscribers: 1,
+                listeners: vec![plug_core::events::Listener {
+                    client: "ChatGPT".into(),
+                    expires: None,
+                    renewed: Some(1_700_000_000),
+                    delivered: Some(1_700_000_100),
+                    failure: None,
+                    queued: 0,
+                }],
+                expiration: "never".into(),
+                problem: None,
             }])
             .collect(),
         client_address: Some("https://plug.example.com/mcp".to_string()),

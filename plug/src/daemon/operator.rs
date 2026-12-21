@@ -247,7 +247,7 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
         })
         .collect();
     let client_blocks = client_blocks(&config, &configured_servers, ctx.engine.tool_router());
-    let events = ctx.engine.event_statuses(&config).await;
+    let mut events = ctx.engine.event_statuses(&config).await;
     let mut server_statuses = ctx.engine.server_manager().server_statuses();
     strip_upstream_icons(&mut server_statuses);
     let upstream_auth = auth_status_from_statuses(ctx, &server_statuses).await;
@@ -258,6 +258,15 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
         ),
         None => (Vec::new(), Vec::new()),
     };
+    for listener in events.iter_mut().flat_map(|event| &mut event.listeners) {
+        listener.client = downstream_clients
+            .iter()
+            .find(|client| client.client_id == listener.client)
+            .map_or_else(
+                || "Unknown client".into(),
+                |client| client.client_name.clone(),
+            );
+    }
     // Compared as Plug loads it at start, so an environment override
     // or a `$NAME` in the file does not look like a pending change.
     let restart_pending = plug_core::config::load_config(Some(&ctx.config_path))

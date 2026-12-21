@@ -62,6 +62,12 @@ impl RuntimeAccess {
 }
 #[async_trait::async_trait]
 impl EventAccess for RuntimeAccess {
+    fn policy(&self) -> String {
+        self.engine
+            .upgrade()
+            .map(|engine| engine.config().events.policy(super::EVENT_NAME).to_owned())
+            .unwrap_or_default()
+    }
     fn enabled(&self) -> bool {
         self.engine.upgrade().is_some_and(|engine| {
             let config = engine.config();

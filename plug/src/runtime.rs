@@ -65,6 +65,7 @@ fn build_configured_http_runtime(
         let events = open()
             .inspect_err(|error| tracing::error!(%error, "Slack events unavailable"))
             .ok()?;
+        engine.set_slack_events(Arc::clone(&events));
         events.spawn(engine.cancel_token().clone());
         Some(events)
     });

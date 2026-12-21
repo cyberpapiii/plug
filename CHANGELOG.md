@@ -9,6 +9,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- Choose subscription expiration per event in Events. Slack accepts permanent subscriptions when requested. Events and `plug events` show Slack alongside tool watches, with client deadlines, delivery history, queued events and failures.
+
 - Server details and `plug servers` show the negotiated MCP revision and explain legacy selection, including discovery timeouts and rejection codes.
 
 - Search up to four related tool queries together with `plug__search_tools`. Use `server_id` to narrow the results. Bridge clients receive bounded description previews and can request full schemas.

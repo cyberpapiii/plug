@@ -293,7 +293,7 @@ struct PanelView: View {
     @ViewBuilder private var eventsSection: some View {
         let events = facts.events
         if !events.isEmpty {
-            let failing = events.filter(\.health.needsAttention).count
+            let failing = events.filter(\.needsAttention).count
             PanelSection(title: "Events", open: { send(.openWindow(.events)) }) {
                 HStack(spacing: Metric.snug) {
                     Circle()

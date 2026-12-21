@@ -41,6 +41,9 @@ const SIGNATURE_WINDOW_SECS: u64 = 300;
 pub trait EventAccess: Send + Sync {
     /// Checks current config before ingress/discovery without any network request.
     fn enabled(&self) -> bool;
+    fn policy(&self) -> String {
+        "never".into()
+    }
     /// Recheck current downstream grant and current Slack account/channel visibility.
     async fn check(&self, channel: Option<&str>) -> Access;
 }
@@ -95,6 +98,13 @@ fn scope_arguments() -> Value {
 }
 
 impl Hub<SlackSource> {
+    pub(crate) async fn describe_slack(&self, status: &mut crate::events::EventStatus) {
+        if self.source().access.enabled() {
+            status.state = crate::events::WatchHealth::Watching;
+            self.describe_listeners(status).await;
+        }
+    }
+
     pub fn open(
         config: SlackEventsConfig,
         source_secret: crate::types::SecretString,
@@ -189,6 +199,10 @@ impl Source for SlackSource {
                 "message_ts":{"type":"string"},"thread_ts":{"type":"string"},"text":{"type":"string"},
                 "url":{"type":"string"},"reason":{"type":"string","enum":["mention","thread_reply"]}},
                 "required":["team_id","channel_id","user_id","message_ts","thread_ts","text","url","reason"],"additionalProperties":false}})]
+    }
+
+    fn policy(&self, _event: &str) -> String {
+        self.access.policy()
     }
 
     fn owns(&self, event: &str) -> bool {

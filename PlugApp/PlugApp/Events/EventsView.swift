@@ -27,7 +27,7 @@ struct EventsView: View {
 
     private static func summary(of all: [EventFacts]) -> String? {
         guard !all.isEmpty else { return nil }
-        return PlugSituation.eventsSummary(count: all.count, failing: all.filter(\.health.needsAttention).count)
+        return PlugSituation.eventsSummary(count: all.count, failing: all.filter(\.needsAttention).count)
     }
 
     private var serverNames: Set<String> { Set(model.situation.servers.map(\.name)) }
@@ -82,6 +82,7 @@ struct EventsView: View {
                             event: selected,
                             now: now,
                             canMutate: model.canMutate,
+                            save: { run(.setEventExpiration(event: selected.name, setting: $0)) },
                             showServer: serverNames.contains(selected.server)
                                 ? { run(.reveal(server: selected.server)) }
                                 : nil
@@ -138,14 +139,14 @@ struct EventsView: View {
 /// An event's state as one glyph, in the same symbols a server's state uses.
 /// The words beside it say the same thing, so it is hidden from VoiceOver.
 private struct EventGlyph: View {
-    let health: EventFacts.Health
+    let event: EventFacts
     var large = false
 
     var body: some View {
         Group {
-            if health.needsAttention {
+            if event.needsAttention {
                 PlugIcon(.needsYou, size: size).foregroundStyle(StatusColor.needsYou)
-            } else if health == .waiting {
+            } else if event.health == .waiting || event.listeners == 0 {
                 PlugIcon(.starting, size: size).foregroundStyle(StatusColor.quiet)
             } else {
                 PlugIcon(.working, size: size).foregroundStyle(StatusColor.working)
@@ -167,7 +168,7 @@ private struct EventRow: View, Equatable {
 
     var body: some View {
         HStack(spacing: Metric.tight) {
-            EventGlyph(health: event.health)
+            EventGlyph(event: event)
             VStack(alignment: .leading, spacing: Metric.hairline) {
                 Text(event.name)
                     .lineLimit(2)
@@ -189,6 +190,7 @@ private struct EventDetail: View {
     let event: EventFacts
     let now: UInt64
     let canMutate: Bool
+    let save: (String) -> Void
     /// Nil when the server is not one Plug can show.
     let showServer: (() -> Void)?
     let stop: () -> Void
@@ -197,16 +199,54 @@ private struct EventDetail: View {
         DetailForm {
             Section {
                 DetailHeader(title: event.name, subtitle: event.stateWord) {
-                    EventGlyph(health: event.health, large: true)
+                    EventGlyph(event: event, large: true)
                 } controls: {
                     if event.canRemove {
                         Button("Stop Watching…", role: .destructive, action: stop)
                             .disabled(!canMutate)
                     }
                 }
+                if let problem = event.problem { ProblemNote(title: problem) }
                 if event.health.needsAttention {
                     ProblemNote(title: event.healthLine(now: now))
                 }
+            }
+            Section {
+                if event.subscriptions.isEmpty {
+                    if event.problem == nil {
+                        Text(event.listeners == 0
+                             ? "No active subscription. Ask the receiving app to start a trigger for this event."
+                             : event.listenerLine)
+                    } else {
+                        Text("Delivery status unavailable.")
+                    }
+                }
+                ForEach(event.subscriptions.indices, id: \.self) { index in
+                    let listener = event.subscriptions[index]
+                    VStack(alignment: .leading, spacing: Metric.tight) {
+                        Text(listener.client).font(.headline)
+                        LabeledContent("Expires", value: listener.expires.map {
+                            Date(timeIntervalSince1970: TimeInterval($0)).formatted(date: .abbreviated, time: .shortened)
+                        } ?? "Never")
+                        LabeledContent("Registered or renewed", value: listener.renewed.map {
+                            EventFacts.ago($0, now: now)
+                        } ?? "Unknown")
+                        LabeledContent("Last accepted", value: listener.delivered.map {
+                            EventFacts.ago($0, now: now)
+                        } ?? "No receipt yet")
+                        if listener.queued > 0 { LabeledContent("Queued", value: String(listener.queued)) }
+                        if let failure = listener.failure { ProblemNote(title: failure) }
+                    }
+                }
+            } header: {
+                SectionLabel(text: "Delivery")
+            } footer: {
+                Text("Accepted means the receiving app acknowledged the event. Its task may still be running.")
+            }
+            if let policy = event.expiration {
+                ExpirationEditor(policy: policy, save: save)
+                    .id([event.name, policy])
+                    .disabled(!canMutate)
             }
             if event.tool != nil, !event.health.needsAttention {
                 Section {
@@ -240,7 +280,6 @@ private struct EventDetail: View {
                 if let everySecs = event.everySecs {
                     LabeledContent("Checks", value: EventFacts.interval(everySecs).capitalizedFirst)
                 }
-                LabeledContent("Clients", value: event.listenerLine)
                 LabeledContent("Full name") {
                     Text(event.name)
                         .font(.body.monospaced())
@@ -249,8 +288,64 @@ private struct EventDetail: View {
             } header: {
                 SectionLabel(text: "Details")
             } footer: {
-                Text("Network clients can listen for this event and get each new result.")
+                if event.tool == nil {
+                    Text("Public Slack mentions of your Dot and human replies in tracked threads. Excludes your own messages, bots and DMs.")
+                }
             }
+        }
+    }
+}
+
+private struct ExpirationEditor: View {
+    let policy: String
+    let save: (String) -> Void
+    @State private var mode: String
+    @State private var amount: String
+    @State private var unit: UInt64
+
+    init(policy: String, save: @escaping (String) -> Void) {
+        self.policy = policy
+        self.save = save
+        let custom = UInt64(policy) != nil
+        _mode = State(initialValue: custom ? "custom" : policy)
+        let seconds: UInt64 = UInt64(policy) ?? 86400
+        let scales: [UInt64] = [86400, 3600, 60]
+        let scale: UInt64 = scales.first(where: { seconds.isMultiple(of: $0) }) ?? 1
+        _unit = State(initialValue: scale)
+        _amount = State(initialValue: String(seconds / scale))
+    }
+
+    private var setting: String? {
+        guard mode == "custom" else { return mode }
+        guard let value = UInt64(amount), value > 0, value <= 315_360_000 / unit else { return nil }
+        return String(value * unit)
+    }
+
+    var body: some View {
+        Section {
+            Picker("Expiration", selection: $mode) {
+                Text("Automatic").tag("automatic")
+                Text("Never expire when requested").tag("never")
+                Text("Custom maximum").tag("custom")
+            }
+            if mode == "custom" {
+                TextField("Maximum", text: $amount)
+                Picker("Unit", selection: $unit) {
+                    Text("Days").tag(UInt64(86400))
+                    Text("Hours").tag(UInt64(3600))
+                    Text("Minutes").tag(UInt64(60))
+                    Text("Seconds").tag(UInt64(1))
+                }
+                if setting == nil { Text("Enter a whole number from 1 to \(315_360_000 / unit).").foregroundStyle(.secondary) }
+            }
+            Button("Save expiration") {
+                if let setting { save(setting) }
+            }
+            .disabled(setting == nil || setting == policy)
+        } header: {
+            SectionLabel(text: "Subscription policy")
+        } footer: {
+            Text("Applies at registration or renewal. A shorter client request always wins. Automatic and Never both default to one day if the client leaves the duration blank. Only an explicit request can make a subscription permanent.")
         }
     }
 }

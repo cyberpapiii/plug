@@ -39,6 +39,17 @@ pub enum WatchHealth {
     TooLarge,
 }
 
+/// Operator data only. Never include a callback address, secret, or payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listener {
+    pub client: String,
+    pub expires: Option<u64>,
+    pub renewed: Option<u64>,
+    pub delivered: Option<u64>,
+    pub failure: Option<String>,
+    pub queued: usize,
+}
+
 /// One event a client can subscribe to, and how it is doing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventStatus {
@@ -60,9 +71,41 @@ pub struct EventStatus {
     pub last_changed: Option<u64>,
     #[serde(default)]
     pub subscribers: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listeners: Vec<Listener>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expiration: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 impl EventStatus {
+    pub fn configured(config: &crate::config::Config) -> Vec<Self> {
+        let mut rows: Vec<_> = config.events.watch.iter().map(Self::waiting).collect();
+        if config.http.slack_events.is_some() {
+            rows.push(Self {
+                name: crate::config::SLACK_EVENT_NAME.into(),
+                server: crate::config::SLACK_SERVER.into(),
+                tool: None,
+                every_secs: None,
+                state: WatchHealth::Waiting,
+                last_checked: None,
+                last_changed: None,
+                subscribers: 0,
+                listeners: vec![],
+                expiration: String::new(),
+                problem: None,
+            });
+        }
+        for row in &mut rows {
+            row.expiration = config.events.policy(&row.name).to_owned();
+            row.problem =
+                Some("Receiver unavailable. Check Plug’s event configuration and logs.".into());
+        }
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        rows
+    }
+
     /// A configured watch nothing is known about yet.
     pub fn waiting(watch: &WatchConfig) -> Self {
         Self {
@@ -74,6 +117,9 @@ impl EventStatus {
             last_checked: None,
             last_changed: None,
             subscribers: 0,
+            listeners: vec![],
+            expiration: String::new(),
+            problem: None,
         }
     }
 }
@@ -95,6 +141,9 @@ pub(super) struct Checked {
 pub trait WatchAccess: Send + Sync {
     /// The watches in the current config. Empty when events are not possible.
     fn watches(&self) -> Vec<WatchConfig>;
+    fn policy(&self, _event: &str) -> String {
+        "automatic".into()
+    }
     /// Whether `client_id` is kept from neither the watch's server nor the
     /// tool it watches. An event carries that tool's result.
     fn may_use(&self, client_id: &str, watch: &WatchConfig) -> bool;
@@ -187,6 +236,10 @@ impl Source for WatchSource {
     fn belongs_to(&self, event: &str, server: &str) -> bool {
         self.watch(event)
             .is_some_and(|watch| watch.server == server)
+    }
+
+    fn policy(&self, event: &str) -> String {
+        self.access.policy(event)
     }
 
     fn owns(&self, event: &str) -> bool {
@@ -305,12 +358,9 @@ impl Hub<WatchSource> {
             status.last_checked = checked.last_checked;
             status.last_changed = checked.last_changed;
         }
-        status.subscribers = self
-            .state()
-            .await
-            .live(now())
-            .filter(|s| s.event == status.name)
-            .count();
+        if self.owns(&status.name) {
+            self.describe_listeners(status).await;
+        }
     }
 
     /// Start a check of each of `watches` whose time has come and note in
