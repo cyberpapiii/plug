@@ -605,6 +605,8 @@
               "client": "ChatGPT",
               "expires": null,
               "renewed": 1700000000,
+              "client_request": "No expiration",
+              "renewals": 2,
               "delivered": 1700000100,
               "failure": null,
               "queued": 0

@@ -112,7 +112,9 @@ consent. Every other client sees nothing of this event.
 Slack defaults to **Never expire when requested**. Pass `ttlMs: null` to
 request a permanent subscription. If `refreshBefore` is a timestamp, the
 client must renew before then. Only a null response means no renewal is
-needed. See [expiration settings](events.md#expiration).
+needed. For a client that leaves the lifetime to Plug and can accept a null
+deadline, opt into **Never expire by default** and have the client resubscribe.
+See [expiration settings and compatibility](events.md#expiration).
 
 ## Durability and failure behavior
 

@@ -45,6 +45,10 @@ pub struct Listener {
     pub client: String,
     pub expires: Option<u64>,
     pub renewed: Option<u64>,
+    #[serde(default)]
+    pub client_request: Option<String>,
+    #[serde(default)]
+    pub renewals: u64,
     pub delivered: Option<u64>,
     pub failure: Option<String>,
     pub queued: usize,

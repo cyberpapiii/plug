@@ -1795,6 +1795,14 @@ command = "mail-mcp"
         };
         assert!(set("0").is_err());
         assert!(set("forever").is_err());
+        set("permanent").unwrap();
+        assert_eq!(
+            crate::config::load_config(Some(&path))
+                .unwrap()
+                .events
+                .policy("mail.inbox"),
+            "permanent"
+        );
         set("7200").unwrap();
         assert_eq!(
             crate::config::load_config(Some(&path))

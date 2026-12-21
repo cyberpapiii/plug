@@ -255,6 +255,8 @@ final class GoldenPayloadTests: XCTestCase {
         let listener = try XCTUnwrap(events[6].listeners?.first)
         XCTAssertEqual(listener.client, "ChatGPT")
         XCTAssertNil(listener.expires)
+        XCTAssertEqual(listener.clientRequest, "No expiration")
+        XCTAssertEqual(listener.renewals, 2)
         XCTAssertEqual(listener.delivered, 1_700_000_100)
         XCTAssertNil(events[6].tool)
         XCTAssertNil(events[6].everySecs)

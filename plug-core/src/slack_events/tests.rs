@@ -6,10 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
 /// Answers every access check with what it holds.
-struct FakeAccess(std::sync::Mutex<Access>);
+struct FakeAccess(std::sync::Mutex<Access>, AtomicBool);
 impl FakeAccess {
     fn allowed() -> Self {
-        Self(std::sync::Mutex::new(Access::Allowed))
+        Self(
+            std::sync::Mutex::new(Access::Allowed),
+            AtomicBool::new(false),
+        )
     }
     fn set(&self, access: Access) {
         *self.0.lock().unwrap() = access;
@@ -17,6 +20,14 @@ impl FakeAccess {
 }
 #[async_trait::async_trait]
 impl EventAccess for FakeAccess {
+    fn policy(&self) -> String {
+        if self.1.load(Ordering::SeqCst) {
+            "permanent"
+        } else {
+            "never"
+        }
+        .into()
+    }
     fn enabled(&self) -> bool {
         true
     }
@@ -170,6 +181,56 @@ async fn explicit_permanent_slack_subscription_survives_restart_and_respects_rev
     events.deliver_one().await.unwrap();
     assert!(events.state().await.subscriptions.is_empty());
     assert_eq!(sender.calls.lock().await.len(), 3);
+}
+
+#[tokio::test]
+async fn slack_reports_the_requested_lifetime_separately_from_the_grant() {
+    let (_dir, events, access, _sender) = fixture();
+    let mut cfg = crate::config::Config::default();
+    cfg.http.slack_events = Some(config());
+    let mut status = crate::events::EventStatus::configured(&cfg).pop().unwrap();
+    let mut request = params();
+    let first = events.subscribe("existing-client", &request).await.unwrap();
+    events.describe_slack(&mut status).await;
+    let listener = &status.listeners[0];
+    assert_eq!(listener.client_request.as_deref(), Some("Server default"));
+    assert_eq!(listener.renewals, 0);
+    assert_eq!(
+        listener.expires.unwrap() - listener.renewed.unwrap(),
+        crate::events::DAY
+    );
+    access.1.store(true, Ordering::SeqCst);
+    request["ttlMs"] = json!(86400000);
+    let second = events.subscribe("existing-client", &request).await.unwrap();
+    assert_eq!(first["id"], second["id"]);
+    events.describe_slack(&mut status).await;
+    assert_eq!(status.listeners.len(), 1);
+    let listener = &status.listeners[0];
+    assert_eq!(listener.client_request.as_deref(), Some("86400000 ms"));
+    assert_eq!(listener.renewals, 1);
+    assert_eq!(
+        listener.expires.unwrap() - listener.renewed.unwrap(),
+        crate::events::DAY
+    );
+    request["ttlMs"] = Value::Null;
+    let third = events.subscribe("existing-client", &request).await.unwrap();
+    assert_eq!(third.get("refreshBefore"), Some(&Value::Null));
+    events.describe_slack(&mut status).await;
+    assert_eq!(status.listeners.len(), 1);
+    let listener = &status.listeners[0];
+    assert_eq!(listener.client_request.as_deref(), Some("No expiration"));
+    assert_eq!(listener.renewals, 2);
+    assert_eq!(listener.expires, None);
+    let fourth = events
+        .subscribe("existing-client", &params())
+        .await
+        .unwrap();
+    assert_eq!(fourth.get("refreshBefore"), Some(&Value::Null));
+    events.describe_slack(&mut status).await;
+    let listener = &status.listeners[0];
+    assert_eq!(listener.client_request.as_deref(), Some("Server default"));
+    assert_eq!(listener.renewals, 3);
+    assert_eq!(listener.expires, None);
 }
 
 #[tokio::test]

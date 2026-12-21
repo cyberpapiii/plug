@@ -27,6 +27,12 @@ pub(crate) enum EventCommands {
         #[arg(long)]
         allow_writes: bool,
     },
+    /// Set the lifetime for new subscriptions and renewals
+    Expiration {
+        event: String,
+        /// automatic, never (on request), permanent (also when omitted), or the maximum in seconds
+        setting: String,
+    },
     /// Stop watching, by event name
     Unwatch {
         /// The event, as `plug events` lists it
@@ -225,6 +231,12 @@ pub(crate) async fn cmd_event_list(
                 ago(listener.delivered),
                 listener.queued
             );
+            if let Some(request) = &listener.client_request {
+                println!(
+                    "    Client requested: {request}. In-place renewals: {}",
+                    listener.renewals
+                );
+            }
             if let Some(problem) = &listener.failure {
                 println!("    {problem}");
             }
