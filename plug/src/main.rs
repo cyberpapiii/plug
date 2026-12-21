@@ -667,6 +667,16 @@ async fn run() -> anyhow::Result<()> {
             .await?
         }
         Some(Commands::Events {
+            command: Some(commands::events::EventCommands::Expiration { event, setting }),
+        }) => {
+            commands::apply_operator_mutation(
+                cli.config.as_ref(),
+                plug_core::operator::OperatorMutation::SetEventExpiration { event, setting },
+            )
+            .await?;
+            crate::ui::print_success_line("Expiration saved for new subscriptions and renewals.");
+        }
+        Some(Commands::Events {
             command: Some(commands::events::EventCommands::Unwatch { event }),
         }) => commands::events::cmd_event_unwatch(cli.config.as_ref(), event).await?,
         Some(Commands::Tools {

@@ -59,6 +59,11 @@ pub struct Subscription {
     pub(crate) expires: u64,
     #[serde(default)]
     renewed: Option<u64>,
+    // Retain only the validated lifetime, never the subscription request.
+    #[serde(default)]
+    client_request: Option<String>,
+    #[serde(default)]
+    renewals: u64,
     #[serde(default)]
     delivered: Option<u64>,
     #[serde(default)]
@@ -394,6 +399,8 @@ impl<S: Source> Hub<S> {
                 client: s.client_id.clone(),
                 expires: (s.expires != u64::MAX).then_some(s.expires),
                 renewed: s.renewed,
+                client_request: s.client_request.clone(),
+                renewals: s.renewals,
                 delivered: s.delivered,
                 failure: s.failure.clone(),
                 queued: state
@@ -792,6 +799,12 @@ impl<S: Source> EventSource for Hub<S> {
             old_secret_until,
             expires: ttl.map_or(u64::MAX, |t| timestamp + t),
             renewed: Some(timestamp),
+            client_request: Some(match params.get("ttlMs") {
+                None => "Server default".into(),
+                Some(Value::Null) => "No expiration".into(),
+                Some(ms) => format!("{ms} ms"),
+            }),
+            renewals: live.map_or(0, |s| s.renewals.saturating_add(1)),
             delivered: live.and_then(|s| s.delivered),
             failure: live.and_then(|s| s.failure.clone()),
             verified_until: verified_until.unwrap_or(timestamp + VERIFIED_SECS),
@@ -827,15 +840,16 @@ impl<S: Source> EventSource for Hub<S> {
     }
 }
 
-/// Only an explicit null permits an indefinite grant. A duration supplied
-/// by the client is an upper bound even under the "never" policy.
+/// A numeric request is always a ceiling. Only the operator's explicit
+/// permanent policy also grants an indefinite lifetime on omission.
 fn ttl_secs(ttl_ms: Option<&Value>, policy: &str) -> Result<Option<u64>, EventError> {
     let cap = match policy {
-        "automatic" | "never" => 315_360_000,
+        "automatic" | "never" | "permanent" => 315_360_000,
         value => value.parse::<u64>().map_err(|_| unavailable())?,
     };
     let requested = match ttl_ms {
         Some(Value::Null) if policy == "never" => return Ok(None),
+        None | Some(Value::Null) if policy == "permanent" => return Ok(None),
         None | Some(Value::Null) if matches!(policy, "automatic" | "never") => DAY,
         None | Some(Value::Null) => cap,
         Some(v) => {
@@ -878,8 +892,12 @@ fn check_private(path: &Path, directory: bool) -> anyhow::Result<()> {
 mod lifetime_tests {
     use super::*;
     #[test]
-    fn client_duration_is_a_ceiling_and_only_null_can_be_permanent() {
+    fn only_explicit_operator_opt_in_makes_omission_permanent_and_numeric_limits_always_win() {
         assert_eq!(ttl_secs(None, "never").unwrap(), Some(DAY));
+        assert_eq!(ttl_secs(None, "permanent").unwrap(), None);
+        assert_eq!(ttl_secs(Some(&Value::Null), "permanent").unwrap(), None);
+        assert_eq!(ttl_secs(Some(&json!(1500)), "permanent").unwrap(), Some(1));
+        assert_eq!(ttl_secs(None, "automatic").unwrap(), Some(DAY));
         assert_eq!(
             ttl_secs(Some(&Value::Null), "automatic").unwrap(),
             Some(DAY)
@@ -896,6 +914,7 @@ mod lifetime_tests {
         assert_eq!(ttl_secs(Some(&json!(1000)), "600").unwrap(), Some(1));
         for value in [json!(0), json!(999), json!(-1), json!("forever")] {
             assert!(ttl_secs(Some(&value), "never").is_err());
+            assert!(ttl_secs(Some(&value), "permanent").is_err());
         }
     }
 }

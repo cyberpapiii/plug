@@ -225,6 +225,10 @@ private struct EventDetail: View {
                     let listener = event.subscriptions[index]
                     VStack(alignment: .leading, spacing: Metric.tight) {
                         Text(listener.client).font(.headline)
+                        if let request = listener.clientRequest {
+                            LabeledContent("Client requested", value: request)
+                            LabeledContent("Renewals", value: String(listener.renewals ?? 0))
+                        }
                         LabeledContent("Expires", value: listener.expires.map {
                             Date(timeIntervalSince1970: TimeInterval($0)).formatted(date: .abbreviated, time: .shortened)
                         } ?? "Never")
@@ -326,6 +330,7 @@ private struct ExpirationEditor: View {
             Picker("Expiration", selection: $mode) {
                 Text("Automatic").tag("automatic")
                 Text("Never expire when requested").tag("never")
+                Text("Never expire by default").tag("permanent")
                 Text("Custom maximum").tag("custom")
             }
             if mode == "custom" {
@@ -345,7 +350,12 @@ private struct ExpirationEditor: View {
         } header: {
             SectionLabel(text: "Subscription policy")
         } footer: {
-            Text("Applies at registration or renewal. A shorter client request always wins. Automatic and Never both default to one day if the client leaves the duration blank. Only an explicit request can make a subscription permanent.")
+            Text("Applies at registration or renewal. A shorter client request always wins.")
+            if mode == "permanent" {
+                Text("A blank duration keeps delivery active until unsubscribe or loss of access. Some clients require a deadline.")
+            } else if mode == "never" || mode == "automatic" {
+                Text("A blank duration grants one day.")
+            }
         }
     }
 }

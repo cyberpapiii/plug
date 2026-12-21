@@ -84,7 +84,14 @@ up to eight times with growing waits, then gives up on that event.
 ## Expiration
 
 Select an event in **Events** to see who is subscribed, the actual deadline,
-and the last delivery. Save a policy there or set it in config.
+and the last delivery. The client request shows whether the client left the
+duration to Plug, requested no expiration, or specified a limit in milliseconds.
+The renewal count increases only when a client refreshes the same active
+subscription. For subscriptions created before this information was recorded,
+the request appears after the next refresh.
+
+Save a policy in Events, run `plug events expiration slack.ditto_message permanent`,
+or set it in config.
 
 ```toml
 [events.expiration]
@@ -96,7 +103,13 @@ and the last delivery. Save a policy there or set it in config.
   otherwise grants one day.
 - **Never expire when requested** (default for Slack) also grants a permanent
   subscription when the client explicitly sends `ttlMs: null`. Omitting
-  `ttlMs` still gives one day.
+  `ttlMs` gives one day.
+- **Never expire by default** (`permanent`, opt-in) also grants no deadline
+  when the client leaves the duration blank. This extends the
+  [OpenAI Events contract](https://developers.openai.com/plugins/build/mcp-events#manage-subscriptions),
+  which reserves a null deadline for explicit null requests. Verify the client
+  accepts this before relying on it. Numeric requests still limit delivery.
+  Unsubscribing, revoking access and callback rejection with HTTP 410 still stop it.
 - **Custom** sets a default and maximum in seconds, from 1 to 315360000.
   All finite grants are limited to ten years and respect shorter requests.
 

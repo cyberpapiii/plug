@@ -209,6 +209,8 @@ public struct EventListener: Codable, Equatable, Sendable {
     public let client: String
     public let expires: UInt64?
     public let renewed: UInt64?
+    public let clientRequest: String?
+    public let renewals: UInt64?
     public let delivered: UInt64?
     public let failure: String?
     public let queued: Int

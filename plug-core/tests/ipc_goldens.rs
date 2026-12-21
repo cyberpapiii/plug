@@ -609,6 +609,8 @@ fn snapshot() -> OperatorSnapshot {
                     client: "ChatGPT".into(),
                     expires: None,
                     renewed: Some(1_700_000_000),
+                    client_request: Some("No expiration".into()),
+                    renewals: 2,
                     delivered: Some(1_700_000_100),
                     failure: None,
                     queued: 0,

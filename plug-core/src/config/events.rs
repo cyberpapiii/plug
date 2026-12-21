@@ -25,7 +25,7 @@ pub struct EventsConfig {
     /// Tools watched for change. Each one is an event clients can subscribe to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch: Vec<WatchConfig>,
-    /// Event name to "automatic", "never", or a maximum in seconds.
+    /// Event name to "automatic", "never", "permanent", or a maximum in seconds.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expiration: BTreeMap<String, String>,
 }
@@ -80,13 +80,13 @@ impl EventsConfig {
             if event != SLACK_EVENT_NAME && !self.watch.iter().any(|w| w.event_name() == *event) {
                 errors.push(format!("unknown event '{event}' in events.expiration"));
             }
-            if !matches!(policy.as_str(), "automatic" | "never")
+            if !matches!(policy.as_str(), "automatic" | "never" | "permanent")
                 && !policy
                     .parse::<u64>()
                     .is_ok_and(|n| (1..=315_360_000).contains(&n))
             {
                 errors.push(format!(
-                    "events.expiration '{event}' needs automatic, never, or 1 to 315360000 seconds"
+                    "events.expiration '{event}' needs automatic, never, permanent, or 1 to 315360000 seconds"
                 ));
             }
         }
