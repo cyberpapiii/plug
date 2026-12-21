@@ -308,8 +308,9 @@ private struct ExpirationEditor: View {
         self.save = save
         let custom = UInt64(policy) != nil
         _mode = State(initialValue: custom ? "custom" : policy)
-        let seconds = UInt64(policy) ?? 86400
-        let scale = [UInt64(86400), 3600, 60, 1].first { seconds % $0 == 0 } ?? 1
+        let seconds: UInt64 = UInt64(policy) ?? 86400
+        let scales: [UInt64] = [86400, 3600, 60]
+        let scale: UInt64 = scales.first(where: { seconds.isMultiple(of: $0) }) ?? 1
         _unit = State(initialValue: scale)
         _amount = State(initialValue: String(seconds / scale))
     }
