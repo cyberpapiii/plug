@@ -366,7 +366,7 @@ struct RootView: View {
         if model.isLoadingInitialData || model.initialDataUnavailable { return false }
         let verdict = model.verdict
         if verdict.tone == .good || verdict.tone == .busy { return false }
-        return verdict.primary?.intent != .present(.addServer)
+        return verdict.cause != .noServers
     }
 
     /// The sidebar always has one section selected.

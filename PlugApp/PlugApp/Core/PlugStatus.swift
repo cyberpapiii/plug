@@ -159,14 +159,6 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
     }
 }
 
-/// What the menu bar icon is made of: Plug's mark, awake or asleep, whether
-/// it is busy looking around, and the badge on its corner, if any.
-struct MenuBarMark: Hashable, Sendable {
-    let awake: Bool
-    var working = false
-    let badge: String?
-}
-
 /// One connected client as the menu bar panel draws it.
 struct ConnectedClient: Equatable, Sendable {
     let target: String
@@ -209,20 +201,17 @@ struct PlugSituation: Equatable, Sendable {
     /// The connected clients, with the name and picture the Clients list
     /// gives each, so the panel shows them the same way.
     let connectedClients: [ConnectedClient]
-    let version: String
 
     init(
         setup: Setup = .ready,
         runtime: Runtime = .stopped,
         servers: [ServerFacts] = [],
-        connectedClients: [ConnectedClient] = [],
-        version: String = ""
+        connectedClients: [ConnectedClient] = []
     ) {
         self.setup = setup
         self.runtime = runtime
         self.servers = servers
         self.connectedClients = connectedClients
-        self.version = version
     }
 
     var connectedApps: Int { connectedClients.count }
@@ -237,6 +226,8 @@ struct PlugSituation: Equatable, Sendable {
     /// The servers that are turned off. The panel still shows them, dimmed,
     /// so a server someone is looking for is never missing.
     var offServers: [ServerFacts] { servers.filter { !$0.enabled } }
+
+    var runningCount: String { "\(workingServers.count) of \(activeServers.count) servers running" }
 
     /// The line under the menu bar panel's servers: how many are up and what
     /// they offer, or how far along they are while they start.
@@ -293,252 +284,5 @@ struct PlugSituation: Equatable, Sendable {
         let tools = totalTools
         let summary = "\(count) \(count == 1 ? "server" : "servers") · \(tools) \(tools == 1 ? "tool" : "tools")"
         return lastKnown(summary, stale: stale)
-    }
-}
-
-// MARK: - Verdict
-
-/// The one sentence Plug says about itself, everywhere it speaks. The menu bar
-/// icon, the popover headline, and the window banner all render this value, so
-/// the app can never contradict itself.
-struct Verdict: Equatable, Sendable {
-    enum Tone: Equatable, Sendable {
-        case good
-        case quiet
-        case busy
-        case attention
-        case blocked
-    }
-
-    struct Button: Equatable, Sendable {
-        let title: String
-        let intent: PlugIntent
-
-        init(_ title: String, _ intent: PlugIntent) {
-            self.title = title
-            self.intent = intent
-        }
-    }
-
-    let tone: Tone
-    let title: String
-    let detail: String?
-    let primary: Button?
-    let secondary: Button?
-    /// The face Plug's character wears while it says this.
-    let mood: PlugMood
-
-    init(
-        tone: Tone,
-        mood: PlugMood? = nil,
-        title: String,
-        detail: String? = nil,
-        primary: Button? = nil,
-        secondary: Button? = nil
-    ) {
-        self.tone = tone
-        self.mood = mood ?? PlugMood(tone)
-        self.title = title
-        self.detail = detail
-        self.primary = primary
-        self.secondary = secondary
-    }
-}
-
-// MARK: - Builder
-
-/// Turns a situation into the single verdict.
-/// The order of the checks below is the product: the most blocking, most
-/// specific, most actionable thing wins, and only one thing ever speaks.
-enum PlugVerdict {
-    static func verdict(for situation: PlugSituation) -> Verdict {
-        if let setupVerdict = setupVerdict(for: situation.setup) { return setupVerdict }
-        if let runtimeVerdict = runtimeVerdict(for: situation.runtime) { return runtimeVerdict }
-        return serverVerdict(for: situation)
-    }
-
-    private static func setupVerdict(for setup: PlugSituation.Setup) -> Verdict? {
-        switch setup {
-        case .ready:
-            return nil
-        case .settingUp:
-            return Verdict(
-                tone: .busy,
-                title: "Setting up…",
-                detail: "Finishing installation."
-            )
-        case .needsPermission:
-            // Leftover launchd still lands here. CLI leftover copy is
-            // LEFTOVER_LAUNCHD_ADOPT_SENTENCE, not this verdict.
-            return Verdict(
-                tone: .attention,
-                title: "Plug needs permission to run in the background",
-                detail: "Without it, your clients cannot reach any servers.",
-                primary: .init("Allow", .allowBackgroundRunning)
-            )
-        case let .needsRepair(detail):
-            return Verdict(
-                tone: .attention,
-                mood: .worried,
-                title: "Plug needs repair",
-                detail: detail,
-                primary: .init("Repair", .repairInstallation)
-            )
-        case let .blocked(detail, hasLog):
-            return Verdict(
-                tone: .blocked,
-                title: "Setup incomplete",
-                detail: detail,
-                primary: .init("Try Again", .repairInstallation),
-                secondary: hasLog ? .init("Show Logs", .showRepairLog) : nil
-            )
-        }
-    }
-
-    private static func runtimeVerdict(for runtime: PlugSituation.Runtime) -> Verdict? {
-        switch runtime {
-        case .running:
-            return nil
-        case .starting:
-            return Verdict(
-                tone: .busy,
-                title: "Starting…",
-                detail: "Connecting to servers."
-            )
-        case .reconnecting:
-            return Verdict(
-                tone: .busy,
-                title: "Reconnecting…",
-                detail: "Waiting for Plug to start."
-            )
-        case .restarting:
-            return Verdict(
-                tone: .busy,
-                title: "Restarting…",
-                detail: "Connected clients pick Plug back up on their own."
-            )
-        case .unresponsive:
-            return Verdict(
-                tone: .blocked,
-                mood: .worried,
-                title: "Plug is not responding",
-                detail: "The background service is still running, but stopped answering.",
-                primary: .init("Restart Plug", .restartService),
-                secondary: .init("Try Again", .reconnect)
-            )
-        case .stopped:
-            return Verdict(
-                tone: .blocked,
-                mood: .out,
-                title: "Plug is not running",
-                detail: "Your clients cannot reach any servers until Plug starts.",
-                primary: .init("Start Plug", .reconnect),
-                secondary: .init("Run Checkup", .checkup)
-            )
-        case .off:
-            return Verdict(
-                tone: .quiet,
-                title: "Plug is off",
-                detail: "Turn Plug on to make tools available to your clients.",
-                primary: .init("Turn On", .setServiceEnabled(true))
-            )
-        case .versionMismatch:
-            return Verdict(
-                tone: .attention,
-                title: "Restart Plug to finish updating",
-                detail: "The new version is installed.",
-                primary: .init("Restart Plug", .reconnect)
-            )
-        }
-    }
-
-    private static func serverVerdict(for situation: PlugSituation) -> Verdict {
-        let troubled = situation.troubledServers
-        let active = situation.activeServers
-
-        if active.isEmpty {
-            return Verdict(
-                tone: .attention,
-                mood: .curious,
-                title: "No servers yet",
-                detail: "Add a server to make tools available.",
-                primary: .init("Add Server…", .present(.addServer))
-            )
-        }
-
-        if troubled.count == 1, let only = troubled.first {
-            switch only.health {
-            case .signInNeeded:
-                return Verdict(
-                    tone: .attention,
-                    title: "\(only.name) needs sign-in",
-                    detail: only.isSigningIn
-                        ? "Finish signing in with your browser."
-                        : "All other servers are running.",
-                    primary: only.fix,
-                    secondary: only.cancelSignIn
-                )
-            default:
-                return Verdict(
-                    tone: .attention,
-                    mood: .worried,
-                    title: "\(only.name) is \(only.health.label.lowercased())",
-                    detail: only.health == .notLoaded
-                        ? only.problem
-                        : only.error ?? "All other servers are running.",
-                    primary: only.fix
-                )
-            }
-        }
-
-        if troubled.count > 1 {
-            let signIns = troubled.filter { $0.health == .signInNeeded }.count
-            let detail: String = signIns == troubled.count
-                ? "All are waiting for sign-in."
-                : "\(situation.workingServers.count) of \(active.count) servers running."
-            return Verdict(
-                tone: .attention,
-                mood: signIns == troubled.count ? .needsYou : .dizzy,
-                title: "\(troubled.count) servers need attention",
-                detail: detail,
-                secondary: .init("Run Checkup", .checkup)
-            )
-        }
-
-        if active.contains(where: \.health.isSettling) {
-            return Verdict(
-                tone: .busy,
-                title: "Starting servers…",
-                detail: "\(situation.workingServers.count) of \(active.count) ready."
-            )
-        }
-
-        return Verdict(
-            tone: .good,
-            title: "All servers running",
-            detail: readyDetail(for: situation)
-        )
-    }
-
-    private static func readyDetail(for situation: PlugSituation) -> String {
-        let servers = situation.activeServers.count
-        let serverWord = servers == 1 ? "server" : "servers"
-        let tools = situation.totalTools
-        guard tools > 0 else { return "\(servers) \(serverWord)" }
-        let toolWord = tools == 1 ? "tool" : "tools"
-        return "\(servers) \(serverWord) · \(tools) \(toolWord)"
-    }
-
-    /// The menu bar icon: Plug's mark, asleep when Plug is off, and a badge on
-    /// its corner when something is happening or wrong. Shape carries the state, not colour, so it
-    /// stays readable in a monochrome menu bar and for colour-blind eyes.
-    static func menuBarMark(for verdict: Verdict) -> MenuBarMark {
-        switch verdict.tone {
-        case .good: MenuBarMark(awake: true, badge: nil)
-        case .quiet: MenuBarMark(awake: false, badge: nil)
-        case .busy: MenuBarMark(awake: true, working: true, badge: "ellipsis.circle.fill")
-        case .attention: MenuBarMark(awake: true, badge: "exclamationmark.circle.fill")
-        case .blocked: MenuBarMark(awake: true, badge: "xmark.circle.fill")
-        }
     }
 }

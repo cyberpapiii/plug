@@ -162,6 +162,34 @@ final class PlugVerdictTests: XCTestCase {
         XCTAssertEqual(verdict.primary?.intent, .present(.addServer))
     }
 
+    /// Turned off is not the same as never added.
+    func testEveryServerTurnedOffIsNotNoServers() {
+        let situation = PlugSituation(
+            runtime: .running, servers: [server("a", health: .off, enabled: false)]
+        )
+        let verdict = PlugVerdict.verdict(for: situation)
+        XCTAssertEqual(verdict.title, "All servers are off")
+        XCTAssertEqual(verdict.detail, "Turn one on to make tools available.")
+        XCTAssertNil(verdict.primary)
+        XCTAssertNil(trouble(situation), "the panel shows the servers themselves")
+    }
+
+    func testTheOtherServersAreOnlyRunningWhenTheyAre() {
+        func detail(_ health: ServerHealth, others: [ServerFacts]) -> String? {
+            PlugVerdict.verdict(
+                for: PlugSituation(runtime: .running, servers: [server("a", health: health)] + others)
+            ).detail
+        }
+        for health in [ServerHealth.signInNeeded, .down] {
+            XCTAssertEqual(detail(health, others: [server("b")]), "All other servers are running.")
+            XCTAssertEqual(
+                detail(health, others: [server("b"), server("c", health: .starting)]),
+                "Other servers are still starting."
+            )
+            XCTAssertNil(detail(health, others: []))
+        }
+    }
+
     func testEveryProblemCarriesItsOwnFix() {
         XCTAssertEqual(server("Notion", health: .signInNeeded).fix?.intent, .signIn(server: "Notion"))
         XCTAssertEqual(server("Notion", health: .signInNeeded).fix?.title, "Sign In")

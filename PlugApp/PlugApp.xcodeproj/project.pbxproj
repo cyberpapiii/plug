@@ -73,6 +73,7 @@
 		8883A2B336402FFF22DEF8F9 /* DaemonServiceManagerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3F68EF174B192F68A0B332E /* DaemonServiceManagerTests.swift */; };
 		8B342D5AE21A351508F60580 /* Kept.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FD0212100C90977C0003802 /* Kept.swift */; };
 		8C15CA89C310137DC8DACB7E /* FirstRunGuideTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA30E8D16DB931FB22189B76 /* FirstRunGuideTests.swift */; };
+		8C58D4ACB1A0C51679A761C8 /* PlugVerdict.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3394B6F867D01BD5A75728B /* PlugVerdict.swift */; };
 		8D15AF8A80C7EF6C8C1372FD /* AddAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6904150E3E88BB44913F2231 /* AddAccountView.swift */; };
 		9228ED25AFF9DF11E40DB9A5 /* LaunchdJobInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CAB42C1F360F1A84DAA29ED /* LaunchdJobInspector.swift */; };
 		9263B9DB0E85D3D9246BCB9C /* legacy_plug_programs.json in Resources */ = {isa = PBXBuildFile; fileRef = 4F07A06B57DCC09047B6E29D /* legacy_plug_programs.json */; };
@@ -220,6 +221,7 @@
 		CF8A59E95B1BAE0B2AEFFA66 /* PreferenceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreferenceStore.swift; sourceTree = "<group>"; };
 		CFB5F14F3555D871E8C3F254 /* TestSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestSocket.swift; sourceTree = "<group>"; };
 		D3386E4BD7635FC4E33D53AA /* agent-setup.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "agent-setup.md"; sourceTree = "<group>"; };
+		D3394B6F867D01BD5A75728B /* PlugVerdict.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlugVerdict.swift; sourceTree = "<group>"; };
 		D594C9C8A9E633E346F46C33 /* ClientDetail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientDetail.swift; sourceTree = "<group>"; };
 		D5F30B9BDD40BF87EACD202D /* PlugPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlugPaths.swift; sourceTree = "<group>"; };
 		D7CB6DA0C714078356E50B50 /* PlugVerdictTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlugVerdictTests.swift; sourceTree = "<group>"; };
@@ -290,6 +292,7 @@
 				A552375E860DA0B44307D3EC /* PlugMood.swift */,
 				D5F30B9BDD40BF87EACD202D /* PlugPaths.swift */,
 				FBC2D67DE9038B09D240E689 /* PlugStatus.swift */,
+				D3394B6F867D01BD5A75728B /* PlugVerdict.swift */,
 				8C6821515ABD49E1CF6DD496 /* ServerDraftParser.swift */,
 				986F9437A70D647D6D7BF9FB /* ServerName.swift */,
 				7E4992C088CE31961C6537D0 /* ToolCatalog.swift */,
@@ -800,6 +803,7 @@
 				12A35C74598F87BEC6396C64 /* PlugPaths.swift in Sources */,
 				F762470FA24AB181FB13685B /* PlugPopover.swift in Sources */,
 				2BDB05EE41EE0B5B2AD98F97 /* PlugStatus.swift in Sources */,
+				8C58D4ACB1A0C51679A761C8 /* PlugVerdict.swift in Sources */,
 				20E8C6CFC38BFBC48EA1D52B /* PreferenceStore.swift in Sources */,
 				75BCE5314896FF21812B2100 /* ProcessRunner.swift in Sources */,
 				F852530409D8C43702EBBBD6 /* ReconciliationGate.swift in Sources */,

@@ -164,8 +164,7 @@ final class AppModel {
                 setup: key.setup,
                 runtime: key.runtime,
                 servers: serverFacts,
-                connectedClients: clientRoster.connectedClients(names: clientNames),
-                version: snapshot.runtimeVersion
+                connectedClients: clientRoster.connectedClients(names: clientNames)
             )
         }
     }
