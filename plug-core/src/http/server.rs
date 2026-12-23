@@ -45,7 +45,7 @@ use crate::session::{OpenSession, SessionEnd, SessionStore};
 pub(super) const SESSION_ID_HEADER: &str = "Mcp-Session-Id";
 
 pub(super) const PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
-pub(super) const PLUG_TRACE_ID_HEADER: &str = "x-plug-trace-id";
+const PLUG_TRACE_ID_HEADER: &str = "x-plug-trace-id";
 
 use crate::protocol::{
     EraRefusal, ProtocolEra, SUPPORTED_PROTOCOL_VERSION, classify_http_request_era,
@@ -215,7 +215,7 @@ impl HttpState {
 
     /// End a session and release what Plug holds for it. Returns whether it
     /// was open.
-    pub(crate) async fn end_session(&self, session_id: &str, why: SessionEnd) -> bool {
+    async fn end_session(&self, session_id: &str, why: SessionEnd) -> bool {
         if !self.sessions.end(session_id, why) {
             return false;
         }
@@ -305,7 +305,7 @@ fn validate_routing_headers(headers: &HeaderMap) -> Result<(), HttpError> {
     Ok(())
 }
 
-pub(super) async fn post_mcp(
+async fn post_mcp(
     axum::Extension(resource): axum::Extension<Resource>,
     State(state): State<Arc<HttpState>>,
     axum::Extension(caller): axum::Extension<Caller>,
@@ -509,7 +509,7 @@ fn validate_legacy_protocol_version(headers: &HeaderMap) -> Result<(), HttpError
 
 /// The trace a request belongs to: the W3C `traceparent` it carries, else
 /// the id a Plug client sent, else a new one.
-pub(super) fn extract_trace_id(headers: &HeaderMap) -> String {
+fn extract_trace_id(headers: &HeaderMap) -> String {
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
     if let Some(trace_id) = header(TRACEPARENT_HEADER)
         .filter(|value| crate::extension_envelope::valid_traceparent(value))
@@ -525,7 +525,7 @@ pub(super) fn extract_trace_id(headers: &HeaderMap) -> String {
     crate::proxy::new_trace_id()
 }
 
-pub(super) async fn get_mcp(
+async fn get_mcp(
     axum::Extension(resource): axum::Extension<Resource>,
     State(state): State<Arc<HttpState>>,
     axum::Extension(caller): axum::Extension<Caller>,
@@ -560,7 +560,7 @@ pub(super) async fn get_mcp(
     Ok(finish(sse.into_response(), ProtocolEra::Legacy, true))
 }
 
-pub(super) async fn delete_mcp(
+async fn delete_mcp(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
@@ -842,7 +842,7 @@ async fn handle_request(
     }
 }
 
-pub(super) fn dispatch_message(
+fn dispatch_message(
     outcome: Result<serde_json::Value, McpError>,
     request_id: RequestId,
 ) -> ServerJsonRpcMessage {

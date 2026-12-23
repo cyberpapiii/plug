@@ -978,14 +978,14 @@ impl CompositeCredentialStore {
     }
 
     /// Return the full cached credential bundle, if one has been hydrated in-process.
-    pub fn cached_credentials(&self) -> Option<StoredCredentials> {
+    fn cached_credentials(&self) -> Option<StoredCredentials> {
         let guard = self.cache.load();
         let cached = guard.as_ref().as_ref()?;
         Some(cached.credentials.clone())
     }
 
     /// Prime the in-memory cache with credentials obtained from another trusted path.
-    pub fn hydrate_credentials(&self, creds: &StoredCredentials) {
+    fn hydrate_credentials(&self, creds: &StoredCredentials) {
         self.update_cache(creds);
     }
 

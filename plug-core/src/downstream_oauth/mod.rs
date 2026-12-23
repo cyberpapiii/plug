@@ -52,7 +52,7 @@ const REFRESH_REUSE_LEEWAY_SECS: u64 = REFRESH_TOKEN_LIFETIME_SECS;
 /// How long a registration lasts after it was last used.
 pub const REGISTRATION_LIFETIME_SECS: u64 = 90 * 24 * 3600;
 /// How long a registration whose sign-in never finished lasts.
-pub const UNACTIVATED_REGISTRATION_LIFETIME_SECS: u64 = 3600;
+const UNACTIVATED_REGISTRATION_LIFETIME_SECS: u64 = 3600;
 const MAX_REGISTRATIONS: usize = 100;
 const REGISTRATION_RATE_WINDOW_SECS: u64 = 3600;
 const MAX_REGISTRATIONS_PER_WINDOW: usize = 10;
@@ -113,7 +113,7 @@ pub(crate) fn inspect_owner_enrollment_in_dir(
     config: &DownstreamOauthConfig,
     state_dir: &std::path::Path,
 ) -> OwnerEnrollmentStatus {
-    let path = owner_enrollment_state_path_in_dir(config, state_dir);
+    let path = state_file_path_in_dir(config, state_dir);
     match read_state_file(&path) {
         Ok(None) => OwnerEnrollmentStatus::NotEnrolled,
         Ok(Some(state)) => match state.owner_credentials.len() {
@@ -132,11 +132,11 @@ pub struct DownstreamOauthManager {
     state: Arc<Mutex<DownstreamOauthState>>,
     /// Whether each registered client is still let in. A flag that is lowered
     /// is never raised again: a client that comes back gets a new one. Only
-    /// `commit_state` changes this and `family_ended`.
+    /// `commit_state` changes this and `sign_ins`.
     principal_lifecycles: Arc<dashmap::DashMap<String, Arc<AtomicBool>>>,
     /// One flag per sign-in a token has been checked under, set when that
     /// sign-in is revoked so work admitted under it stops.
-    family_ended: Arc<dashmap::DashMap<String, Arc<SignIn>>>,
+    sign_ins: Arc<dashmap::DashMap<String, Arc<SignIn>>>,
     registration_rate: Arc<Mutex<HashMap<String, VecDeque<u64>>>>,
     state_path: Arc<PathBuf>,
     durability_degraded: Arc<AtomicBool>,
@@ -279,7 +279,7 @@ pub struct PrincipalLifecycleLease {
     client_active: Arc<AtomicBool>,
     /// The sign-in this token descends from, which can end while the client
     /// itself stays registered.
-    family_ended: Arc<SignIn>,
+    sign_in: Arc<SignIn>,
 }
 
 /// One sign-in, shared by everything opened under it.
@@ -304,7 +304,7 @@ impl SignIn {
 
 impl PrincipalLifecycleLease {
     pub fn is_active(&self) -> bool {
-        self.client_active.load(Ordering::SeqCst) && !self.family_ended.is_over()
+        self.client_active.load(Ordering::SeqCst) && !self.sign_in.is_over()
     }
 
     #[cfg(test)]
@@ -313,7 +313,7 @@ impl PrincipalLifecycleLease {
         sign_in.lasts_until(u64::MAX);
         Self {
             client_active: Arc::new(AtomicBool::new(true)),
-            family_ended: Arc::new(sign_in),
+            sign_in: Arc::new(sign_in),
         }
     }
 
@@ -703,7 +703,7 @@ impl DownstreamOauthManager {
         config: DownstreamOauthConfig,
         state_dir: &std::path::Path,
     ) -> Result<Self, DownstreamOauthError> {
-        let path = state_file_path_in_dir(&config, state_dir, STATE_VERSION);
+        let path = state_file_path_in_dir(&config, state_dir);
         let state_lock = acquire_state_lock(&path)?;
         Self::new_with_state_path_and_lock(config, path, state_lock)
     }
@@ -744,7 +744,7 @@ impl DownstreamOauthManager {
             owner_security,
             state: Arc::new(Mutex::new(state)),
             principal_lifecycles: Arc::new(principal_lifecycles),
-            family_ended: Arc::default(),
+            sign_ins: Arc::default(),
             registration_rate: Arc::new(Mutex::new(HashMap::new())),
             state_path: Arc::new(state_path),
             durability_degraded: Arc::new(AtomicBool::new(false)),
@@ -806,7 +806,7 @@ impl DownstreamOauthManager {
         let kept: HashSet<&str> = next.grants().map(|grant| grant.family_id).collect();
         for grant in live.grants() {
             if !kept.contains(grant.family_id) {
-                self.family_ended
+                self.sign_ins
                     .entry(grant.family_id.to_string())
                     .or_default()
                     .ended
@@ -824,11 +824,11 @@ impl DownstreamOauthManager {
                 .entry(client_id.clone())
                 .or_insert_with(|| Arc::new(AtomicBool::new(true)));
         }
-        self.family_ended
+        self.sign_ins
             .retain(|family_id, _| kept.contains(family_id.as_str()));
         // What is open under a sign-in lasts as long as its newest token.
         for grant in next.grants() {
-            if let Some(sign_in) = self.family_ended.get(grant.family_id) {
+            if let Some(sign_in) = self.sign_ins.get(grant.family_id) {
                 sign_in.lasts_until(grant.expires_at);
             }
         }
@@ -979,12 +979,8 @@ impl DownstreamOauthManager {
         clients
     }
 
-    /// Whether `client_id` still holds a live access or refresh grant for
-    /// this resource that carries `scope`.
-    pub async fn holds_live_grant(&self, client_id: &str, scope: &str) -> bool {
-        self.holds_grant_for(client_id, scope, None).await
-    }
-
+    /// Whether `client_id` holds a live grant carrying `scope` that is good at
+    /// the combined address or, when one is named, at `server`'s.
     pub(crate) async fn holds_grant_for(
         &self,
         client_id: &str,
@@ -1011,7 +1007,7 @@ impl DownstreamOauthManager {
     /// Whether `grant` still lets its holder in: it has not run out, its
     /// client is registered and not revoked, and neither the client's
     /// principal nor the sign-in the grant came from has ended.
-    /// `validate_access_token_for`, `holds_live_grant` and `list_clients` all
+    /// `validate_access_token_for`, `holds_grant_for` and `list_clients` all
     /// decide by this.
     fn grant_is_live(&self, state: &DownstreamOauthState, grant: &Grant<'_>, now: u64) -> bool {
         grant.expires_at > now
@@ -1025,7 +1021,7 @@ impl DownstreamOauthManager {
                 .get(grant.client_id)
                 .is_some_and(|active| active.load(Ordering::SeqCst))
             && !self
-                .family_ended
+                .sign_ins
                 .get(grant.family_id)
                 .is_some_and(|sign_in| sign_in.is_over())
     }
@@ -1310,9 +1306,9 @@ impl DownstreamOauthManager {
                 let active = self.principal_lifecycles.get(&record.client_id)?;
                 let lease = PrincipalLifecycleLease {
                     client_active: Arc::clone(active.value()),
-                    family_ended: {
+                    sign_in: {
                         let sign_in = Arc::clone(
-                            self.family_ended
+                            self.sign_ins
                                 .entry(record.family_id.clone())
                                 .or_default()
                                 .value(),
@@ -1806,24 +1802,16 @@ fn opaque_value() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn state_file_path_in_dir(
+pub(crate) fn state_file_path_in_dir(
     config: &DownstreamOauthConfig,
     state_dir: &std::path::Path,
-    version: u8,
 ) -> PathBuf {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(config.public_base_url.trim_end_matches('/').as_bytes());
     state_dir.join(format!(
-        "issuer-v{version}-{}.json",
+        "issuer-v{STATE_VERSION}-{}.json",
         hex::encode(&digest[..8])
     ))
-}
-
-pub(crate) fn owner_enrollment_state_path_in_dir(
-    config: &DownstreamOauthConfig,
-    state_dir: &std::path::Path,
-) -> PathBuf {
-    state_file_path_in_dir(config, state_dir, STATE_VERSION)
 }
 
 /// Whether only its owner can read or write the state file. Anyone else
@@ -3312,7 +3300,7 @@ mod tests {
         let authenticator = BrowserAuthenticator::new();
         enroll_owner(&manager, &authenticator).await;
         drop(manager);
-        let path = owner_enrollment_state_path_in_dir(&config, &state_dir);
+        let path = state_file_path_in_dir(&config, &state_dir);
         let mut state: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).expect("read state"))
                 .expect("valid state JSON");
@@ -3340,7 +3328,7 @@ mod tests {
         let authenticator = BrowserAuthenticator::new();
         enroll_owner(&manager, &authenticator).await;
         drop(manager);
-        let path = owner_enrollment_state_path_in_dir(&config, &state_dir);
+        let path = state_file_path_in_dir(&config, &state_dir);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
             .expect("weaken state permissions");
 
@@ -3624,17 +3612,17 @@ mod tests {
         assert!(signed_in(manager.list_clients().await));
         assert!(
             manager
-                .holds_live_grant(&client.client_id, "tools:read")
+                .holds_grant_for(&client.client_id, "tools:read", None)
                 .await
         );
 
-        let sign_in = &open.principal_lifecycle.family_ended;
+        let sign_in = &open.principal_lifecycle.sign_in;
         sign_in.ended.store(true, Ordering::SeqCst);
 
         assert!(!signed_in(manager.list_clients().await));
         assert!(
             !manager
-                .holds_live_grant(&client.client_id, "tools:read")
+                .holds_grant_for(&client.client_id, "tools:read", None)
                 .await
         );
         assert!(
@@ -3659,7 +3647,7 @@ mod tests {
         };
         // It lasts as long as the refresh token, not only the hour the
         // access token has.
-        let sign_in = Arc::clone(&open.principal_lifecycle.family_ended);
+        let sign_in = Arc::clone(&open.principal_lifecycle.sign_in);
         assert!(
             sign_in.until.load(Ordering::SeqCst) >= epoch_secs() + REFRESH_TOKEN_LIFETIME_SECS - 5
         );

@@ -17,7 +17,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-pub(super) fn check_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
+fn check_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
     bearer_token(headers).is_some_and(|token| crate::auth::verify_auth_token(token, expected))
 }
 

@@ -19,7 +19,7 @@ pub(super) fn discovery_router(state: Arc<HttpState>) -> Router {
         .with_state(state)
 }
 
-pub(super) async fn get_server_card(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
+async fn get_server_card(State(state): State<Arc<HttpState>>) -> impl IntoResponse {
     let mut remote = json!({
         "type": "streamable-http",
         "url": "/mcp",

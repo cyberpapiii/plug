@@ -27,9 +27,9 @@ use crate::config::{Expiration, Lifetime};
 use crate::types::SecretString;
 
 const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_QUEUE: usize = 128;
+const MAX_QUEUE: usize = 128;
 /// Sends of one event before it is dropped.
-pub(crate) const MAX_ATTEMPTS: u32 = 8;
+const MAX_ATTEMPTS: u32 = 8;
 /// The longest wait between two sends of one event.
 const MAX_BACKOFF_SECS: u64 = 300;
 /// How long a replaced secret keeps signing beside the new one.

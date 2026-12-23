@@ -78,10 +78,10 @@ mod os {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) const LINUX_KEYRING_PREFIX: &str = "keyring-rs:";
+    const LINUX_KEYRING_PREFIX: &str = "keyring-rs:";
 
     #[cfg(target_os = "linux")]
-    pub(super) fn linux_keyring_store()
+    fn linux_keyring_store()
     -> platform_keyring::Result<std::sync::Arc<linux_keyutils_keyring_store::Store>> {
         linux_keyutils_keyring_store::Store::new_with_configuration(
             &std::collections::HashMap::from([("prefix", LINUX_KEYRING_PREFIX)]),

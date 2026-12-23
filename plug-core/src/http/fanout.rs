@@ -138,7 +138,7 @@ pub(super) fn notification_to_sse_message(
 
 /// Whether a session opened under `grant` may be sent `notification`. See
 /// [`crate::proxy::ToolRouter::client_may_be_told`].
-pub(super) fn may_be_told(
+fn may_be_told(
     router: &crate::proxy::ToolRouter,
     grant: Option<&str>,
     notification: &ProtocolNotification,

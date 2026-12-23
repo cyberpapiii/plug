@@ -78,7 +78,7 @@ impl DownstreamBridge for HttpBridge {
 
 /// Send a reverse JSON-RPC request to an HTTP client via its SSE stream and
 /// await the response posted back via POST.
-pub(super) async fn send_http_client_request(
+async fn send_http_client_request(
     state: &HttpState,
     session_id: &str,
     request: ServerRequest,

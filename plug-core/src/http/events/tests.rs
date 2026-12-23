@@ -39,8 +39,12 @@ impl crate::events::EventDelivery for EchoEventDelivery {
 async fn slack_events_http_requires_selected_client_scope_and_live_grant() {
     let manager = isolated_oauth_manager(vec!["events:subscribe".into(), "tools:read".into()]);
     let (client, tokens) = issue_test_oauth_grant(&manager, "events:subscribe").await;
-    assert!(manager.holds_live_grant(&client, "events:subscribe").await);
-    assert!(!manager.holds_live_grant(&client, "tools:read").await);
+    assert!(
+        manager
+            .holds_grant_for(&client, "events:subscribe", None)
+            .await
+    );
+    assert!(!manager.holds_grant_for(&client, "tools:read", None).await);
     let wrong_token = issue_test_oauth_token(&manager, "events:subscribe").await;
     let no_scope_token = issue_test_oauth_token(&manager, "tools:read").await;
     let dir = tempfile::tempdir().unwrap();
@@ -136,7 +140,11 @@ async fn slack_events_http_requires_selected_client_scope_and_live_grant() {
         json!({})
     );
     assert!(manager.revoke_client(&client).await.unwrap());
-    assert!(!manager.holds_live_grant(&client, "events:subscribe").await);
+    assert!(
+        !manager
+            .holds_grant_for(&client, "events:subscribe", None)
+            .await
+    );
     let mut req = modern_request("events/list", json!({}));
     req.headers_mut().insert(
         header::AUTHORIZATION,

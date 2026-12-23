@@ -87,19 +87,10 @@ impl EventStatus {
     pub fn configured(config: &crate::config::Config) -> Vec<Self> {
         let mut rows: Vec<_> = config.events.watch.iter().map(Self::waiting).collect();
         if config.http.slack_events.is_some() {
-            rows.push(Self {
-                name: crate::config::SLACK_EVENT_NAME.into(),
-                server: crate::config::SLACK_SERVER.into(),
-                tool: None,
-                every_secs: None,
-                state: WatchHealth::Waiting,
-                last_checked: None,
-                last_changed: None,
-                subscribers: 0,
-                listeners: vec![],
-                expiration: String::new(),
-                problem: None,
-            });
+            rows.push(Self::unknown(
+                crate::config::SLACK_EVENT_NAME.into(),
+                crate::config::SLACK_SERVER.into(),
+            ));
         }
         for row in &mut rows {
             row.expiration = config.events.policy_as_written(&row.name);
@@ -113,10 +104,18 @@ impl EventStatus {
     /// A configured watch nothing is known about yet.
     pub fn waiting(watch: &WatchConfig) -> Self {
         Self {
-            name: watch.event_name(),
-            server: watch.server.clone(),
             tool: Some(watch.tool.clone()),
             every_secs: Some(watch.every_secs),
+            ..Self::unknown(watch.event_name(), watch.server.clone())
+        }
+    }
+
+    fn unknown(name: String, server: String) -> Self {
+        Self {
+            name,
+            server,
+            tool: None,
+            every_secs: None,
             state: WatchHealth::Waiting,
             last_checked: None,
             last_changed: None,
