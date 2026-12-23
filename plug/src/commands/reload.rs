@@ -21,7 +21,6 @@ pub(crate) async fn cmd_reload(output: &OutputFormat) -> anyhow::Result<()> {
                 ));
             }
         }
-        plug_core::ipc::IpcResponse::Ok => {}
         other => return Err(crate::ipc_client::unexpected(other)),
     }
     Ok(())

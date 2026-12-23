@@ -465,7 +465,8 @@ fn startup_timeout() -> anyhow::Error {
     )
 }
 
-pub async fn ensure_started(config_path: Option<&Path>) -> anyhow::Result<bool> {
+/// Start the daemon if it is not running. Returns whether it had to.
+pub async fn ensure_started(config_path: Option<&PathBuf>) -> anyhow::Result<bool> {
     ensure_service_enabled(&plug_core::paths::marker(SERVICE_DISABLED_MARKER))?;
     if daemon_running().await {
         return Ok(false);
@@ -493,7 +494,7 @@ pub async fn ensure_started(config_path: Option<&Path>) -> anyhow::Result<bool> 
             if state.loaded {
                 launchctl(&["bootout", &job])?;
             }
-            install_cli_plist(&state.plist_path, config_path)?;
+            install_cli_plist(&state.plist_path, config_path.map(PathBuf::as_path))?;
             launchctl(&[
                 "bootstrap",
                 &domain,

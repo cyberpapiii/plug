@@ -85,7 +85,7 @@ impl DaemonProxySession {
         let mut connection = match Connection::open().await {
             Ok(connection) => connection,
             Err(IpcClientError::NotRunning) => {
-                crate::service::ensure_started(config_path.map(PathBuf::as_path)).await?;
+                crate::service::ensure_started(config_path).await?;
                 Connection::open().await.map_err(|_| {
                     anyhow::anyhow!("launchd reported success but daemon socket is unavailable")
                 })?

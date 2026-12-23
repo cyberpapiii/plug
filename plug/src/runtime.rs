@@ -120,22 +120,11 @@ fn build_configured_http_runtime(
     })
 }
 
-pub(crate) async fn ensure_daemon_with_feedback(
-    config_path: Option<&std::path::PathBuf>,
-    announce: bool,
-) -> anyhow::Result<bool> {
-    let started = crate::service::ensure_started(config_path.map(|path| path.as_path())).await?;
-    if started && announce {
-        print_info_line("Started background service.");
-    }
-    Ok(started)
-}
-
 pub(crate) async fn cmd_start(
     config_path: Option<&std::path::PathBuf>,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
-    let started = crate::service::ensure_started(config_path.map(|path| path.as_path())).await?;
+    let started = crate::service::ensure_started(config_path).await?;
 
     if matches!(output, OutputFormat::Json) {
         println!(
@@ -758,7 +747,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_daemon_with_feedback_returns_false_when_daemon_is_already_running() {
+    async fn ensure_started_returns_false_when_daemon_is_already_running() {
         let config_path = plug_core::paths::test::scratch("pr").join("config.toml");
         std::fs::write(&config_path, "").expect("write config");
         let engine = plug_core::engine::Engine::new(plug_core::config::Config::default());
@@ -769,9 +758,9 @@ mod tests {
 
         crate::ipc_client::wait_for_daemon(&mut daemon_handle).await;
 
-        let started = ensure_daemon_with_feedback(Some(&config_path), false)
+        let started = crate::service::ensure_started(Some(&config_path))
             .await
-            .expect("ensure_daemon_with_feedback should succeed");
+            .expect("ensure_started should succeed");
         assert!(
             !started,
             "already-running daemon should not report fresh start"

@@ -340,7 +340,7 @@ fn cmd_slack_event_credential(command: SlackEventCredentialCommands) -> anyhow::
 /// file it was started with; only a plain command may start one.
 async fn ensure_daemon(config_path: Option<&PathBuf>) -> anyhow::Result<()> {
     if config_path.is_none() {
-        crate::runtime::ensure_daemon_with_feedback(None, false).await?;
+        crate::service::ensure_started(None).await?;
     }
     Ok(())
 }
