@@ -177,7 +177,7 @@ enum Commands {
     /// Add, change, remove, or switch a server on and off
     Server {
         #[command(subcommand)]
-        command: ServerCommands,
+        command: commands::servers::ServerCommands,
     },
     #[command(display_order = 13, hide = true)]
     /// Internal: start the stdio adapter AI clients invoke
@@ -271,121 +271,6 @@ pub(crate) enum ConfigCommands {
     Check,
     /// Print the resolved downstream configuration without secrets
     Resolved,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ServerCommands {
-    /// Add a server (prompts for anything not given)
-    Add {
-        /// Server name
-        name: Option<String>,
-        /// Command that starts a stdio server
-        #[arg(long)]
-        command: Option<String>,
-        /// URL of an HTTP or SSE server
-        #[arg(long)]
-        url: Option<String>,
-        /// Comma-separated arguments for the command
-        #[arg(long, value_delimiter = ',')]
-        args: Vec<String>,
-        /// Environment variable as KEY=VALUE; repeat for more
-        #[arg(long = "env")]
-        env: Vec<String>,
-        /// Upstream transport: stdio, http, or sse
-        #[arg(long)]
-        transport: Option<String>,
-        /// Upstream auth for HTTP or SSE servers: none, bearer, or oauth
-        #[arg(long)]
-        auth: Option<String>,
-        /// Token sent as a bearer token (with --auth bearer)
-        #[arg(long)]
-        bearer_token: Option<String>,
-        /// Pre-registered OAuth client ID (with --auth oauth)
-        #[arg(long)]
-        oauth_client_id: Option<String>,
-        /// Comma-separated OAuth scopes to request
-        #[arg(long, value_delimiter = ',')]
-        oauth_scopes: Option<Vec<String>>,
-        /// Add the server switched off
-        #[arg(long)]
-        disabled: bool,
-        /// Turn an HTTP API into a server: the URL or file of its OpenAPI
-        /// document. --url overrides where the API lives
-        #[arg(long, value_name = "URL_OR_FILE")]
-        openapi: Option<String>,
-        /// Comma-separated operations of the API to expose (with --openapi);
-        /// `*` is a wildcard
-        #[arg(long, value_delimiter = ',')]
-        operations: Vec<String>,
-        /// Where the API wants the token from --bearer-token (with
-        /// --openapi): `bearer`, `header:<name>`, or `query:<name>`. Left
-        /// out, the OpenAPI document decides
-        #[arg(long, value_name = "PLACE")]
-        token_in: Option<String>,
-    },
-    /// Remove a server from the config
-    Remove {
-        /// Server name
-        name: Option<String>,
-        /// Remove without asking
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Add a server again for a second account, as <server>-<account>
-    AddAccount {
-        /// The server that is already configured
-        server: String,
-        /// A short name for the account: lowercase letters and digits
-        account: String,
-    },
-    /// Change a server's command, URL, env, or auth
-    Edit {
-        /// Server name
-        name: Option<String>,
-        /// Command that starts a stdio server
-        #[arg(long)]
-        command: Option<String>,
-        /// URL of an HTTP or SSE server
-        #[arg(long)]
-        url: Option<String>,
-        /// Comma-separated arguments for the command
-        #[arg(long, value_delimiter = ',')]
-        args: Option<Vec<String>>,
-        /// Environment variable as KEY=VALUE; repeat for more
-        #[arg(long = "env")]
-        env: Vec<String>,
-        /// Comma-separated environment variable names to remove
-        #[arg(long = "unset-env", value_delimiter = ',')]
-        unset_env: Vec<String>,
-        /// Upstream transport: stdio, http, or sse
-        #[arg(long)]
-        transport: Option<String>,
-        /// Upstream auth for HTTP or SSE servers: none, bearer, or oauth
-        #[arg(long)]
-        auth: Option<String>,
-        /// Token sent as a bearer token (with --auth bearer)
-        #[arg(long)]
-        bearer_token: Option<String>,
-        /// Pre-registered OAuth client ID (with --auth oauth)
-        #[arg(long)]
-        oauth_client_id: Option<String>,
-        /// Comma-separated OAuth scopes to request
-        #[arg(long, value_delimiter = ',')]
-        oauth_scopes: Option<Vec<String>>,
-    },
-    /// Switch a server on
-    #[command(name = "on", alias = "enable")]
-    Enable { name: Option<String> },
-    /// Switch a server off; it stays in the settings file
-    #[command(name = "off", alias = "disable")]
-    Disable { name: Option<String> },
-    /// Rename a server (carries over OAuth credentials, client rules, and watches)
-    Rename {
-        /// Current server name
-        old_name: String,
-        /// New server name
-        new_name: String,
-    },
 }
 
 #[derive(Subcommand)]

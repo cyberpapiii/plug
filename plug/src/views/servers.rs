@@ -199,18 +199,24 @@ pub(crate) fn print_configured_servers(
     }
 }
 
-/// `plug servers` as JSON from the config alone.
+/// `plug servers` as JSON from the config alone, without the secrets the file
+/// may hold.
 pub(crate) fn configured_servers_json(
     config: &plug_core::config::Config,
     availability: DaemonQueryAvailability,
 ) -> serde_json::Value {
+    let servers: std::collections::BTreeMap<_, _> = config
+        .servers
+        .iter()
+        .map(|(name, server)| (name, server.redacted()))
+        .collect();
     let server_inventory = config
         .servers
         .iter()
         .map(|(server_id, server)| {
             serde_json::json!({
                 "server_id": server_id,
-                "config": server,
+                "config": server.redacted(),
                 "source": plug_core::ipc::IpcServerSourceInfo::from_config(server),
                 "trust": plug_core::ipc::IpcTrustInfo::for_server(server_id, Some(server)),
             })
@@ -220,7 +226,7 @@ pub(crate) fn configured_servers_json(
         "runtime_available": false,
         "status_source": super::status_source(availability),
         "daemon_running": availability.daemon_reachable(),
-        "servers": config.servers,
+        "servers": servers,
         "server_inventory": server_inventory,
     })
 }
