@@ -65,7 +65,6 @@ fn build_configured_http_runtime(
         let events = open()
             .inspect_err(|error| tracing::error!(%error, "Slack events unavailable"))
             .ok()?;
-        engine.set_slack_events(Arc::clone(&events));
         events.spawn(engine.cancel_token().clone());
         Some(events)
     });
@@ -75,14 +74,15 @@ fn build_configured_http_runtime(
     let watch_events = downstream_oauth.clone().and_then(|oauth| {
         plug_core::events::WatchEvents::open(
             &plug_core::paths::events_dir().join("watch"),
-            Arc::new(plug_core::engine::RuntimeWatchAccess::new(engine, oauth)),
+            Arc::new(plug_core::watch_access::RuntimeWatchAccess::new(
+                engine, oauth,
+            )),
             Arc::new(plug_core::events::HttpsDelivery),
         )
         .inspect_err(|error| tracing::warn!(%error, "watch events unavailable"))
         .ok()
     });
     if let Some(events) = &watch_events {
-        engine.set_watch_events(Arc::clone(events));
         events.spawn(engine.cancel_token().clone());
     }
     let event_sources: Vec<Arc<dyn plug_core::events::EventSource>> = slack_events
@@ -90,6 +90,7 @@ fn build_configured_http_runtime(
         .map(|events| events as Arc<dyn plug_core::events::EventSource>)
         .chain(watch_events.map(|events| events as Arc<dyn plug_core::events::EventSource>))
         .collect();
+    engine.set_event_sources(event_sources.clone());
 
     let auth = match (downstream_oauth.clone(), auth_token) {
         (Some(manager), _) => plug_core::http::server::HttpAuth::Oauth(manager),

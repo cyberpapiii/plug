@@ -148,7 +148,7 @@ async fn explicit_permanent_slack_subscription_survives_restart_and_respects_rev
     let mut cfg = crate::config::Config::default();
     cfg.http.slack_events = Some(config());
     let mut status = crate::events::EventStatus::configured(&cfg).pop().unwrap();
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert_eq!(status.expiration, "never");
     assert_eq!(status.listeners[0].expires, None);
     assert!(status.listeners[0].renewed.is_some());
@@ -157,7 +157,7 @@ async fn explicit_permanent_slack_subscription_survives_restart_and_respects_rev
         .unwrap();
     sender.status.store(503, Ordering::SeqCst);
     events.deliver_one().await.unwrap();
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert!(
         status.listeners[0]
             .failure
@@ -169,7 +169,7 @@ async fn explicit_permanent_slack_subscription_survives_restart_and_respects_rev
     events.state().await.queue[0].next_at = 0;
     sender.status.store(200, Ordering::SeqCst);
     events.deliver_one().await.unwrap();
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert!(status.listeners[0].delivered.is_some());
     assert!(status.listeners[0].failure.is_none());
     let json = serde_json::to_string(&status).unwrap();
@@ -191,7 +191,7 @@ async fn slack_reports_the_requested_lifetime_separately_from_the_grant() {
     let mut status = crate::events::EventStatus::configured(&cfg).pop().unwrap();
     let mut request = params();
     let first = events.subscribe("existing-client", &request).await.unwrap();
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     let listener = &status.listeners[0];
     assert_eq!(listener.client_request.as_deref(), Some("Server default"));
     assert_eq!(listener.renewals, 0);
@@ -203,7 +203,7 @@ async fn slack_reports_the_requested_lifetime_separately_from_the_grant() {
     request["ttlMs"] = json!(86400000);
     let second = events.subscribe("existing-client", &request).await.unwrap();
     assert_eq!(first["id"], second["id"]);
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert_eq!(status.listeners.len(), 1);
     let listener = &status.listeners[0];
     assert_eq!(listener.client_request.as_deref(), Some("86400000 ms"));
@@ -215,7 +215,7 @@ async fn slack_reports_the_requested_lifetime_separately_from_the_grant() {
     request["ttlMs"] = Value::Null;
     let third = events.subscribe("existing-client", &request).await.unwrap();
     assert_eq!(third.get("refreshBefore"), Some(&Value::Null));
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert_eq!(status.listeners.len(), 1);
     let listener = &status.listeners[0];
     assert_eq!(listener.client_request.as_deref(), Some("No expiration"));
@@ -226,7 +226,7 @@ async fn slack_reports_the_requested_lifetime_separately_from_the_grant() {
         .await
         .unwrap();
     assert_eq!(fourth.get("refreshBefore"), Some(&Value::Null));
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     let listener = &status.listeners[0];
     assert_eq!(listener.client_request.as_deref(), Some("Server default"));
     assert_eq!(listener.renewals, 3);

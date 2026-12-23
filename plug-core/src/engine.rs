@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, ServerConfig};
+use crate::events::{EventSource, EventStatus};
 use crate::health::{Monitor, Reconnect, Recovery};
 use crate::operator::KeyChange;
 use crate::proxy::{RouterConfig, ToolRouter};
@@ -46,8 +47,7 @@ pub struct Engine {
     health: Monitor,
     reload_lock: Mutex<()>,
     /// Event sources opened by the daemon. See `crate::events`.
-    slack_events: std::sync::OnceLock<Arc<crate::slack_events::SlackEvents>>,
-    watch_events: std::sync::OnceLock<Arc<crate::events::WatchEvents>>,
+    event_sources: std::sync::OnceLock<Vec<Arc<dyn EventSource>>>,
     /// Whether `start` has finished bringing every configured upstream up.
     ///
     /// The daemon binds its IPC socket before `start` runs, so callers that
@@ -148,8 +148,7 @@ impl Engine {
                 supervision,
                 health,
                 reload_lock: Mutex::new(()),
-                slack_events: std::sync::OnceLock::new(),
-                watch_events: std::sync::OnceLock::new(),
+                event_sources: std::sync::OnceLock::new(),
                 ready: watch::channel(false).0,
             }
         })
@@ -556,29 +555,17 @@ impl Engine {
         self.health.recover(server_id);
     }
 
-    /// Hand the engine the watch events the daemon opened, so operator
+    /// Hand the engine the event sources the daemon opened, so operator
     /// requests can report on them.
-    pub fn set_watch_events(&self, events: Arc<crate::events::WatchEvents>) {
-        let _ = self.watch_events.set(events);
+    pub fn set_event_sources(&self, sources: Vec<Arc<dyn EventSource>>) {
+        let _ = self.event_sources.set(sources);
     }
 
-    pub fn watch_events(&self) -> Option<&Arc<crate::events::WatchEvents>> {
-        self.watch_events.get()
-    }
-
-    pub fn set_slack_events(&self, events: Arc<crate::slack_events::SlackEvents>) {
-        let _ = self.slack_events.set(events);
-    }
-
-    pub async fn event_statuses(&self, config: &Config) -> Vec<crate::events::EventStatus> {
-        let mut statuses = crate::events::EventStatus::configured(config);
+    pub async fn event_statuses(&self, config: &Config) -> Vec<EventStatus> {
+        let mut statuses = EventStatus::configured(config);
         for status in &mut statuses {
-            if status.tool.is_none() {
-                if let Some(events) = self.slack_events.get() {
-                    events.describe_slack(status).await;
-                }
-            } else if let Some(events) = self.watch_events() {
-                events.describe(status).await;
+            for source in self.event_sources.get().into_iter().flatten() {
+                source.describe(status).await;
             }
         }
         statuses
@@ -937,98 +924,6 @@ impl Recovery for Engine {
 
     fn recover_server(&self, server: &str) {
         Engine::recover_server(self, server);
-    }
-}
-
-/// What a watch reads: the live config, grants, and servers. Nothing is
-/// copied into event storage: every check goes to the running daemon.
-pub struct RuntimeWatchAccess {
-    engine: Weak<Engine>,
-    oauth: crate::downstream_oauth::DownstreamOauthManager,
-}
-
-impl RuntimeWatchAccess {
-    pub fn new(
-        engine: &Arc<Engine>,
-        oauth: crate::downstream_oauth::DownstreamOauthManager,
-    ) -> Self {
-        Self {
-            engine: Arc::downgrade(engine),
-            oauth,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::events::WatchAccess for RuntimeWatchAccess {
-    fn policy(&self, event: &str) -> String {
-        self.engine
-            .upgrade()
-            .map(|engine| engine.config().events.policy(event).to_owned())
-            .unwrap_or_default()
-    }
-    fn watches(&self) -> Vec<crate::events::WatchConfig> {
-        let Some(engine) = self.engine.upgrade() else {
-            return Vec::new();
-        };
-        let config = engine.config();
-        if !crate::events::events_possible(&config.http) {
-            return Vec::new();
-        }
-        config
-            .events
-            .watch
-            .iter()
-            .filter(|watch| {
-                config
-                    .servers
-                    .get(&watch.server)
-                    .is_some_and(|server| server.enabled)
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn may_use(&self, client_id: &str, watch: &crate::events::WatchConfig) -> bool {
-        self.engine.upgrade().is_some_and(|engine| {
-            engine.tool_router().client_may_watch(
-                Some(&crate::downstream_identity::grant_client_key(client_id)),
-                &watch.server,
-                &watch.tool,
-            )
-        })
-    }
-
-    async fn permits(&self, client_id: &str, watch: &crate::events::WatchConfig) -> bool {
-        self.may_use(client_id, watch)
-            && self
-                .oauth
-                .holds_grant_for(client_id, crate::events::EVENT_SCOPE, Some(&watch.server))
-                .await
-    }
-
-    fn tool(&self, watch: &crate::events::WatchConfig) -> Option<(String, bool)> {
-        self.engine
-            .upgrade()?
-            .tool_router()
-            .watched_tool(&watch.server, &watch.tool)
-    }
-
-    async fn call(
-        &self,
-        tool_name: &str,
-        arguments: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<serde_json::Value, String> {
-        let engine = self.engine.upgrade().ok_or("Plug is stopping")?;
-        let result = engine
-            .tool_router()
-            .call_tool(tool_name, Some(arguments))
-            .await
-            .map_err(|error| format!("the call failed with code {}", error.code.0))?;
-        if result.is_error == Some(true) {
-            return Err("the tool returned an error".into());
-        }
-        serde_json::to_value(&result).map_err(|_| "the result is not JSON".into())
     }
 }
 

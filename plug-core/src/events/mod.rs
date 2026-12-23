@@ -57,6 +57,9 @@ pub trait EventSource: Send + Sync {
     }
     async fn subscribe(&self, client_id: &str, params: &Value) -> Result<Value, EventError>;
     async fn unsubscribe(&self, client_id: &str, params: &Value) -> Result<Value, EventError>;
+    /// Fill in what this run knows about `status`, when the event it is about
+    /// is this source's. A source that has stopped still says why.
+    async fn describe(&self, status: &mut EventStatus);
     /// The path where the source takes events pushed to it from outside.
     fn ingest_path(&self) -> Option<&'static str>;
     async fn ingest(&self, headers: &HeaderMap, body: &[u8]) -> Result<Value, EventError>;

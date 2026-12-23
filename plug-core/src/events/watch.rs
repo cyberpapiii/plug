@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::hub::{Access, Hub, Pending, Source, SourceState, subscription_id};
 use crate::config::{MIN_WATCH_SECS, WatchConfig};
 
-use super::{EventDelivery, EventError, EventSource, invalid, now, unavailable};
+use super::{EventDelivery, EventError, invalid, now, unavailable};
 
 /// How many watched tools are called at once. The rest wait their turn.
 pub(super) const CHECKS_AT_ONCE: usize = 8;
@@ -290,6 +290,20 @@ impl Source for WatchSource {
         state.baselines.len() != before
     }
 
+    fn describe(&self, status: &mut EventStatus) -> bool {
+        // A watch the engine is not running has no state worth showing.
+        if self.watch(&status.name).is_none() {
+            return false;
+        }
+        let checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(checked) = checked.get(&status.name) {
+            status.state = checked.state;
+            status.last_checked = checked.last_checked;
+            status.last_changed = checked.last_changed;
+        }
+        true
+    }
+
     fn start(hub: &Arc<Hub<Self>>, cancel: &CancellationToken) {
         let hub = Arc::clone(hub);
         let cancel = cancel.clone();
@@ -345,26 +359,6 @@ impl Hub<WatchSource> {
             check_slots: Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)),
         };
         Hub::load(dir, source, sender)
-    }
-
-    /// Fill in what this run knows about `status`'s watch.
-    pub async fn describe(&self, status: &mut EventStatus) {
-        let checked = self
-            .source()
-            .checked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&status.name)
-            .copied();
-        // A watch the engine is not running has no state worth showing.
-        if let Some(checked) = checked.filter(|_| self.owns(&status.name)) {
-            status.state = checked.state;
-            status.last_checked = checked.last_checked;
-            status.last_changed = checked.last_changed;
-        }
-        if self.owns(&status.name) {
-            self.describe_listeners(status).await;
-        }
     }
 
     /// Start a check of each of `watches` whose time has come and note in

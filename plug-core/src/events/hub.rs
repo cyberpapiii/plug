@@ -20,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::delivery::{signed_headers, signing_key};
 use super::{
-    DAY, EventDelivery, EventError, EventSource, MAX_BODY, callback_error, denied, invalid,
-    iso_time, now, unavailable, validate_url,
+    DAY, EventDelivery, EventError, EventSource, EventStatus, MAX_BODY, callback_error, denied,
+    invalid, iso_time, now, unavailable, validate_url,
 };
 use crate::types::SecretString;
 
@@ -270,6 +270,9 @@ pub trait Source: Send + Sync + Sized + 'static {
     ) -> Result<Value, EventError> {
         Err(invalid("this event source takes nothing from outside"))
     }
+    /// Fill in how the event `status` is about is doing. Returns whether this
+    /// source makes it and it is on.
+    fn describe(&self, status: &mut EventStatus) -> bool;
     /// Start whatever makes the source's events, until `cancel` fires.
     fn start(_hub: &Arc<Hub<Self>>, _cancel: &CancellationToken) {}
 }
@@ -383,7 +386,7 @@ impl<S: Source> Hub<S> {
         self.degraded.load(Ordering::Acquire)
     }
 
-    pub(crate) async fn describe_listeners(&self, status: &mut super::EventStatus) {
+    async fn describe_listeners(&self, status: &mut EventStatus) {
         let state = self.state.lock().await;
         status.problem = if self.is_degraded() {
             Some("Cannot save delivery state. Check disk access and restart Plug.".into())
@@ -829,6 +832,12 @@ impl<S: Source> EventSource for Hub<S> {
             self.commit(&mut state, next)?;
         }
         Ok(json!({}))
+    }
+
+    async fn describe(&self, status: &mut EventStatus) {
+        if self.source.describe(status) {
+            self.describe_listeners(status).await;
+        }
     }
 
     fn ingest_path(&self) -> Option<&'static str> {

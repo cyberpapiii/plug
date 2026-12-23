@@ -327,6 +327,13 @@ async fn a_state_file_that_cannot_be_written_stops_events_until_restart() {
     assert!(events.subscribe("client", &params()).await.is_err());
     assert!(events.deliver_one().await.is_ok());
     assert_eq!(delivered(&sender).await.len(), 0);
+    let mut status = EventStatus::waiting(&watch());
+    events.describe(&mut status).await;
+    assert_eq!(
+        status.problem.as_deref(),
+        Some("Cannot save delivery state. Check disk access and restart Plug.")
+    );
+    assert_eq!(status.subscribers, 1);
 }
 
 #[test]

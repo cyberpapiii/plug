@@ -19,8 +19,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::events::{
-    Access, DAY, EventDelivery, EventError, Hub, MAX_BODY, Pending, Source, SourceState, State,
-    Subscription, denied, hmac_sha256, invalid, now, subscription_id, unavailable,
+    Access, DAY, EventDelivery, EventError, EventStatus, Hub, MAX_BODY, Pending, Source,
+    SourceState, State, Subscription, WatchHealth, denied, hmac_sha256, invalid, now,
+    subscription_id, unavailable,
 };
 
 pub use crate::config::{SLACK_EVENT_NAME as EVENT_NAME, SlackEventsConfig};
@@ -98,13 +99,6 @@ fn scope_arguments() -> Value {
 }
 
 impl Hub<SlackSource> {
-    pub(crate) async fn describe_slack(&self, status: &mut crate::events::EventStatus) {
-        if self.source().access.enabled() {
-            status.state = crate::events::WatchHealth::Watching;
-            self.describe_listeners(status).await;
-        }
-    }
-
     pub fn open(
         config: SlackEventsConfig,
         source_secret: crate::types::SecretString,
@@ -246,6 +240,14 @@ impl Source for SlackSource {
 
     async fn admits(&self, channel: &str) -> Access {
         self.access.check(Some(channel)).await
+    }
+
+    fn describe(&self, status: &mut EventStatus) -> bool {
+        let running = self.owns(&status.name) && self.access.enabled();
+        if running {
+            status.state = WatchHealth::Watching;
+        }
+        running
     }
 
     /// Returns a URL-verification response or an empty event acknowledgement.
