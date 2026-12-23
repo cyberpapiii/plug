@@ -29,7 +29,7 @@ use plug_core::ipc::{
 };
 use plug_core::legacy_tasks::CreateTaskResult as LegacyCreateTaskResult;
 
-use session::{DaemonProxySession, DaemonVersionMismatch};
+use session::{DaemonLink, DaemonProxySession, DaemonVersionMismatch, SessionIdentity};
 
 const DAEMON_PING_INTERVAL: Duration = Duration::from_secs(1);
 /// Max silence (no frames of ANY kind) on a locked read before the daemon is
@@ -110,16 +110,15 @@ fn read_watchdog() -> Duration {
     READ_WATCHDOG
 }
 
-/// The daemon session the proxy is registered as.
-#[derive(Clone)]
-struct SessionIdentity {
-    session_id: String,
-    cancellation_capability: ipc::IpcCancellationCapability,
-}
-
 struct SharedConnection {
     server: Option<String>,
-    conn: Mutex<ProxyConnection>,
+    /// The mux every request currently goes through.
+    ///
+    /// Held only to read or replace this: requests clone it and release the
+    /// lock before they write, so they run concurrently. A reconnect holds it
+    /// for the whole re-registration and replay, so no request reaches the new
+    /// session before its state is restored.
+    conn: Mutex<Arc<DaemonMux>>,
     /// Handed to each new `DaemonMux` so its reader can reach this struct
     /// without keeping it alive.
     self_ref: std::sync::Weak<SharedConnection>,
@@ -133,22 +132,8 @@ struct SharedConnection {
     /// `plug connect --client`, sent again on every reconnect.
     link_target: Option<String>,
     capabilities: std::sync::RwLock<ServerCapabilities>,
-    /// Downstream peer — set during initialize, used to forward logging
-    /// notifications pushed by the daemon over IPC.
-    peer: std::sync::OnceLock<Peer<RoleServer>>,
-    /// Whether the downstream client advertises roots capability.
-    roots_supported: std::sync::atomic::AtomicBool,
-    /// Notifications received during daemon session establishment before the
-    /// downstream peer exists. Flushed after initialize.
-    pending_daemon_notifications: std::sync::Mutex<Vec<IpcResponse>>,
-    /// Client-negotiated session state the daemon does not persist across a
-    /// restart (see `ReplayState`). Replayed onto the fresh daemon session
-    /// in `replay_session_state_locked` after every successful reconnect.
-    ///
-    /// Lock ordering: `conn` is always acquired before `replay` whenever both
-    /// are needed. Only the reconnect path needs both. Every other site locks
-    /// `replay` alone, after its own round trip has released `conn`.
-    replay: Mutex<ReplayState>,
+    /// Never held across an await.
+    host: std::sync::Mutex<HostState>,
     modern_downstream_enabled: std::sync::atomic::AtomicBool,
 }
 
@@ -169,8 +154,26 @@ impl SharedConnection {
             .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
+    fn host(&self) -> std::sync::MutexGuard<'_, HostState> {
+        self.host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn peer(&self) -> Option<Peer<RoleServer>> {
+        self.host().peer.clone()
+    }
+
     /// Apply one push from the daemon.
     async fn apply_push(&self, push: IpcResponse) {
+        if let Some((peer, push)) = self.accept_push(push) {
+            notify_peer(&peer, push).await;
+        }
+    }
+
+    /// Do what `push` asks of the proxy itself, and return it when it is for a
+    /// host that is ready. One for a host that is not waits for `host_ready`.
+    fn accept_push(&self, push: IpcResponse) -> Option<(Peer<RoleServer>, IpcResponse)> {
         if self.server.is_some()
             && !matches!(
                 push,
@@ -180,32 +183,114 @@ impl SharedConnection {
                     | IpcResponse::CancelledNotification { .. }
             )
         {
-            return;
+            return None;
         }
         match push {
-            IpcResponse::ModernDownstreamGateChanged { enabled } => self.set_modern_gate(enabled),
+            IpcResponse::ModernDownstreamGateChanged { enabled } => {
+                self.set_modern_gate(enabled);
+                None
+            }
             // Plug-internal, with no MCP notification to forward.
             IpcResponse::AuthStateChanged { server_id, state } => {
                 tracing::info!(server = %server_id, state = ?state, "auth state changed (IPC push)");
+                None
             }
             push => {
-                if let Some(peer) = self.peer.get() {
-                    notify_peer(peer, push).await;
+                let mut host = self.host();
+                match host.peer.clone() {
+                    Some(peer) => Some((peer, push)),
+                    None => {
+                        if host.waiting.len() == MAX_WAITING_PUSHES {
+                            host.waiting.pop_front();
+                        }
+                        host.waiting.push_back(push);
+                        None
+                    }
                 }
             }
         }
     }
 
-    async fn flush_pending_daemon_notifications(&self) {
-        let pending = std::mem::take(
-            &mut *self
-                .pending_daemon_notifications
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for push in pending {
-            self.apply_push(push).await;
+    /// The host finished `initialize`: send it what waited, then let pushes
+    /// through directly.
+    async fn host_ready(&self, peer: &Peer<RoleServer>) {
+        loop {
+            let next = {
+                let mut host = self.host();
+                let next = host.waiting.pop_front();
+                if next.is_none() {
+                    host.peer.get_or_insert_with(|| peer.clone());
+                }
+                next
+            };
+            match next {
+                Some(push) => notify_peer(peer, push).await,
+                None => return,
+            }
         }
+    }
+}
+
+/// Pushes kept for a host that has not finished `initialize`. The oldest go
+/// first, so one that never does cannot grow this without limit.
+const MAX_WAITING_PUSHES: usize = 256;
+
+/// What is known of the host, which outlives any one daemon session.
+#[derive(Default)]
+struct HostState {
+    /// Set once `initialize` finishes.
+    peer: Option<Peer<RoleServer>>,
+    /// Pushes that arrived before there was a `peer`.
+    waiting: std::collections::VecDeque<IpcResponse>,
+    /// The name it gave in `initialize`, sent again with every registration.
+    client_name: Option<String>,
+    capabilities: Option<ClientCapabilities>,
+    subscriptions: HashSet<String>,
+    log_level: Option<LoggingLevel>,
+}
+
+impl HostState {
+    fn has_roots(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.roots.is_some())
+    }
+
+    /// The requests that tell a fresh daemon session what this host has
+    /// negotiated, each with what it restores.
+    fn replay(&self, session_id: &str) -> Vec<(&'static str, IpcRequest)> {
+        let mut requests = Vec::new();
+        if let Some(capabilities) = &self.capabilities {
+            requests.push((
+                "client capabilities",
+                IpcRequest::UpdateCapabilities {
+                    session_id: session_id.to_string(),
+                    capabilities: Box::new(capabilities.clone()),
+                },
+            ));
+        }
+        let subscriptions: Vec<_> = self.subscriptions.iter().cloned().collect();
+        for uris in subscriptions.chunks(ipc::MAX_RESTORED_SUBSCRIPTIONS) {
+            requests.push((
+                "subscriptions",
+                IpcRequest::RestoreResourceSubscriptions {
+                    session_id: session_id.to_string(),
+                    uris: uris.to_vec(),
+                },
+            ));
+        }
+        if let Some(level) = self.log_level {
+            requests.push((
+                "log level",
+                IpcRequest::McpRequest {
+                    session_id: session_id.to_string(),
+                    method: "logging/setLevel".to_string(),
+                    params: Some(serde_json::json!({ "level": level })),
+                    context: None,
+                },
+            ));
+        }
+        requests
     }
 }
 
@@ -252,31 +337,6 @@ async fn notify_peer(peer: &Peer<RoleServer>, push: IpcResponse) {
     }
 }
 
-/// The mux connection every request currently goes through.
-///
-/// `conn` is held only to read or replace this: requests clone `mux` and
-/// release the lock before they write, so they run concurrently. A reconnect
-/// holds it for the whole re-registration and replay, so no request reaches
-/// the new session before its state is restored.
-struct ProxyConnection {
-    client_info: Option<String>,
-    mux: Arc<DaemonMux>,
-}
-
-impl ProxyConnection {
-    fn start(session: DaemonProxySession, listener: std::sync::Weak<dyn MuxListener>) -> Self {
-        Self {
-            client_info: session.client_info,
-            mux: DaemonMux::start(
-                session.reader,
-                session.writer,
-                session.request_ceiling,
-                listener,
-            ),
-        }
-    }
-}
-
 // ──────────────────────── Multiplexed daemon connection ─────────────────────────
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -303,7 +363,7 @@ impl MuxListener for SharedConnection {
         id: u64,
         request: IpcClientRequest,
     ) -> BoxFuture<'_, IpcClientResponse> {
-        Box::pin(answer_reverse_request(self.peer.get(), id, request))
+        Box::pin(answer_reverse_request(self.peer(), id, request))
     }
 }
 
@@ -350,12 +410,12 @@ impl Drop for DaemonMux {
 }
 
 impl DaemonMux {
-    fn start(
-        reader: tokio::net::unix::OwnedReadHalf,
-        writer: tokio::net::unix::OwnedWriteHalf,
-        ceiling: Duration,
-        listener: std::sync::Weak<dyn MuxListener>,
-    ) -> Arc<Self> {
+    fn start(link: DaemonLink, listener: std::sync::Weak<dyn MuxListener>) -> Arc<Self> {
+        let DaemonLink {
+            reader,
+            writer,
+            request_ceiling: ceiling,
+        } = link;
         // Leave room for heartbeat, cancellation and reverse replies even at full admission.
         let (outbound, outbound_rx) =
             tokio::sync::mpsc::channel(ipc::MAX_CONCURRENT_REQUESTS_PER_CONNECTION + 8);
@@ -696,15 +756,6 @@ fn reconnect_error(error: anyhow::Error) -> McpError {
     McpError::internal_error(format!("daemon reconnect failed: {error}"), None)
 }
 
-/// Client-negotiated session state replayed onto a fresh daemon session after
-/// reconnect (capabilities, subscriptions, log level).
-#[derive(Default)]
-struct ReplayState {
-    client_capabilities: Option<ClientCapabilities>,
-    subscriptions: HashSet<String>,
-    log_level: Option<LoggingLevel>,
-}
-
 /// MCP server handler that proxies all requests through the daemon via IPC.
 ///
 /// Holds a persistent IPC connection to the daemon, established by
@@ -763,36 +814,31 @@ impl IpcProxyHandler {
     }
 
     fn selected(
-        mut session: DaemonProxySession,
+        session: DaemonProxySession,
         config_path: Option<PathBuf>,
         server: Option<String>,
     ) -> Self {
-        let pending_daemon_notifications =
-            std::sync::Mutex::new(std::mem::take(&mut session.pending_notifications));
-        let identity = SessionIdentity {
-            session_id: session.session_id.clone(),
-            cancellation_capability: session.cancellation_capability.clone(),
-        };
         let shared =
             Arc::new_cyclic(
                 |self_ref: &std::sync::Weak<SharedConnection>| SharedConnection {
                     server,
-                    capabilities: std::sync::RwLock::new(session.capabilities.clone()),
-                    client_id: session.client_id.clone(),
+                    capabilities: std::sync::RwLock::new(session.capabilities),
+                    client_id: session.client_id,
                     modern_downstream_enabled: std::sync::atomic::AtomicBool::new(
                         session.modern_downstream_enabled,
                     ),
-                    link_target: session.link_target.clone(),
-                    conn: Mutex::new(ProxyConnection::start(session, self_ref.clone())),
+                    link_target: session.link_target,
+                    conn: Mutex::new(DaemonMux::start(session.link, self_ref.clone())),
                     self_ref: self_ref.clone(),
-                    identity: std::sync::RwLock::new(identity),
+                    identity: std::sync::RwLock::new(session.identity),
                     config_path,
-                    peer: std::sync::OnceLock::new(),
-                    roots_supported: std::sync::atomic::AtomicBool::new(false),
-                    pending_daemon_notifications,
-                    replay: Mutex::new(ReplayState::default()),
+                    host: std::sync::Mutex::default(),
                 },
             );
+        for push in session.pushes {
+            // There is no host yet, so each one is applied or left waiting.
+            let _ = shared.accept_push(push);
+        }
         let heartbeat = tokio::spawn(Self::heartbeat_loop(shared.clone()));
         Self { shared, heartbeat }
     }
@@ -939,7 +985,7 @@ impl IpcProxyHandler {
     /// progress, so a request never reaches a session before its replay.
     async fn current_connection(shared: &SharedConnection) -> (String, Arc<DaemonMux>) {
         let conn = shared.conn.lock().await;
-        (shared.session_id(), Arc::clone(&conn.mux))
+        (shared.session_id(), Arc::clone(&conn))
     }
 
     /// Reconnect after `failed` broke, unless a concurrent request already
@@ -949,10 +995,10 @@ impl IpcProxyHandler {
         failed: &Arc<DaemonMux>,
     ) -> Result<(String, Arc<DaemonMux>), McpError> {
         let mut conn = shared.conn.lock().await;
-        if Arc::ptr_eq(&conn.mux, failed) {
+        if Arc::ptr_eq(&conn, failed) {
             Self::refresh_session(shared, &mut conn).await?;
         }
-        Ok((shared.session_id(), Arc::clone(&conn.mux)))
+        Ok((shared.session_id(), Arc::clone(&conn)))
     }
 
     /// `session_round_trip` for callers that hold only the shared connection,
@@ -1048,12 +1094,13 @@ impl IpcProxyHandler {
 
     async fn refresh_session(
         shared: &SharedConnection,
-        conn: &mut ProxyConnection,
+        conn: &mut Arc<DaemonMux>,
     ) -> Result<(), McpError> {
+        let client_name = shared.host().client_name.clone();
         let session = DaemonProxySession::establish(
             shared.config_path.as_ref(),
             shared.client_id.clone(),
-            conn.client_info.clone(),
+            client_name,
             shared.link_target.clone(),
         )
         .await
@@ -1061,27 +1108,28 @@ impl IpcProxyHandler {
         *shared
             .capabilities
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = session.capabilities.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session.capabilities;
         shared.set_modern_gate(session.modern_downstream_enabled);
         *shared
             .identity
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = SessionIdentity {
-            session_id: session.session_id.clone(),
-            cancellation_capability: session.cancellation_capability.clone(),
-        };
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session.identity;
+        // Before the new connection is read, so its later pushes come after.
+        for push in session.pushes {
+            shared.apply_push(push).await;
+        }
         let replaced = std::mem::replace(
             conn,
-            ProxyConnection::start(session, shared.self_ref.clone()),
+            DaemonMux::start(session.link, shared.self_ref.clone()),
         );
         // Requests still waiting on the old connection fail over to the new
         // one through their own retry policy.
-        replaced.mux.close(TransportFailure {
+        replaced.close(TransportFailure {
             message: "daemon session replaced by reconnect".to_string(),
             reconnectable: true,
             never_sent: false,
         });
-        Self::replay_session_state_locked(shared, conn).await;
+        Self::replay_host_state(shared, conn).await;
         Self::catch_the_host_up(shared);
         Ok(())
     }
@@ -1092,61 +1140,27 @@ impl IpcProxyHandler {
     /// on its own task: the caller holds `shared.conn`, which the roots round
     /// trip needs.
     fn catch_the_host_up(shared: &SharedConnection) {
-        let (Some(shared), Some(peer)) = (shared.self_ref.upgrade(), shared.peer.get().cloned())
-        else {
+        let (Some(shared), Some(peer)) = (shared.self_ref.upgrade(), shared.peer()) else {
             return;
         };
         tokio::spawn(async move {
             let _ = peer.notify_tool_list_changed().await;
             let _ = peer.notify_resource_list_changed().await;
             let _ = peer.notify_prompt_list_changed().await;
-            if shared
-                .roots_supported
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
+            if shared.host().has_roots() {
                 refresh_roots_via_daemon(&shared, &peer).await;
             }
         });
     }
 
-    /// Replay `ReplayState` onto a fresh session. Caller already holds
-    /// `shared.conn`, so no other request reaches the session first.
-    /// Replay failures are logged and do not fail reconnect.
-    async fn replay_session_state_locked(shared: &SharedConnection, conn: &ProxyConnection) {
-        let replay = shared.replay.lock().await;
-        let session_id = shared.session_id();
-
-        if let Some(caps) = replay.client_capabilities.clone() {
-            let request = IpcRequest::UpdateCapabilities {
-                session_id: session_id.clone(),
-                capabilities: Box::new(caps),
-            };
-            if let Err(e) = Self::send_replay_request(&conn.mux, &request).await {
-                tracing::warn!(error = %e, "reconnect: failed to replay client capabilities");
-            }
-        }
-
-        let subscriptions: Vec<_> = replay.subscriptions.iter().cloned().collect();
-        for uris in subscriptions.chunks(ipc::MAX_RESTORED_SUBSCRIPTIONS) {
-            let request = IpcRequest::RestoreResourceSubscriptions {
-                session_id: session_id.clone(),
-                uris: uris.to_vec(),
-            };
-            if let Err(e) = Self::send_replay_request(&conn.mux, &request).await {
-                tracing::warn!(error = %e, "reconnect: failed to replay subscriptions");
-            }
-        }
-
-        if let Some(level) = replay.log_level {
-            let params = serde_json::json!({ "level": level });
-            let request = IpcRequest::McpRequest {
-                session_id,
-                method: "logging/setLevel".to_string(),
-                params: Some(params),
-                context: None,
-            };
-            if let Err(e) = Self::send_replay_request(&conn.mux, &request).await {
-                tracing::warn!(error = %e, "reconnect: failed to replay log level");
+    /// Tell a fresh session what the host has negotiated. The caller holds
+    /// `shared.conn`, so no other request reaches the session first. A failure
+    /// is logged and does not fail the reconnect.
+    async fn replay_host_state(shared: &SharedConnection, mux: &DaemonMux) {
+        let requests = shared.host().replay(&shared.session_id());
+        for (what, request) in requests {
+            if let Err(error) = Self::send_replay_request(mux, &request).await {
+                tracing::warn!(%error, "reconnect: failed to replay {what}");
             }
         }
     }
@@ -1154,7 +1168,7 @@ impl IpcProxyHandler {
     /// Send a single replay request on the fresh connection and classify the
     /// result as success/failure, without ever calling
     /// `refresh_session`/`session_round_trip` (see
-    /// `replay_session_state_locked`).
+    /// `replay_host_state`).
     async fn send_replay_request(mux: &DaemonMux, request: &IpcRequest) -> Result<(), String> {
         match mux.round_trip(request).await {
             Ok(IpcResponse::Ok) => Ok(()),
@@ -1172,13 +1186,10 @@ impl IpcProxyHandler {
     /// notification that prompted this has returned.
     fn refresh_roots_in_background(&self) {
         let shared = Arc::clone(&self.shared);
-        if !shared
-            .roots_supported
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if !shared.host().has_roots() {
             return;
         }
-        if let Some(peer) = shared.peer.get().cloned() {
+        if let Some(peer) = shared.peer() {
             tokio::spawn(async move {
                 refresh_roots_via_daemon(&shared, &peer).await;
             });
@@ -1189,7 +1200,7 @@ impl IpcProxyHandler {
 /// Answer a reverse request from the daemon during an active tool call by
 /// asking the downstream peer.
 async fn answer_reverse_request(
-    peer: Option<&Peer<RoleServer>>,
+    peer: Option<Peer<RoleServer>>,
     id: u64,
     request: IpcClientRequest,
 ) -> IpcClientResponse {
@@ -1280,7 +1291,12 @@ impl ServerHandler for IpcProxyHandler {
                 ),
                 "client connected via IPC proxy"
             );
-            self.shared.conn.lock().await.client_info = Some(client_name.clone());
+            let capabilities = request.capabilities.clone();
+            {
+                let mut host = self.shared.host();
+                host.client_name = Some(client_name.clone());
+                host.capabilities = Some(capabilities.clone());
+            }
 
             // Forward client info to daemon for client-type-aware tool filtering
             if let Err(e) = self
@@ -1295,13 +1311,7 @@ impl ServerHandler for IpcProxyHandler {
                 tracing::warn!(error = %e, "failed to update session client info");
             }
 
-            self.shared.roots_supported.store(
-                request.capabilities.roots.is_some(),
-                std::sync::atomic::Ordering::SeqCst,
-            );
-
             // Forward client capabilities to daemon for reverse-request gating
-            let capabilities = request.capabilities.clone();
             match self
                 .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
                     IpcRequest::UpdateCapabilities {
@@ -1311,10 +1321,7 @@ impl ServerHandler for IpcProxyHandler {
                 })
                 .await
             {
-                Ok(IpcResponse::Ok) => {
-                    self.shared.replay.lock().await.client_capabilities =
-                        Some(capabilities.clone());
-                }
+                Ok(IpcResponse::Ok) => {}
                 Ok(other) => {
                     tracing::warn!(response = ?other, "unexpected IPC response updating session capabilities");
                 }
@@ -1335,8 +1342,7 @@ impl ServerHandler for IpcProxyHandler {
                     })
                     .await?;
                 let info: InitializeResult = decode_mcp(reply, "initialize")?;
-                let _ = self.shared.peer.set(context.peer.clone());
-                self.shared.flush_pending_daemon_notifications().await;
+                self.shared.host_ready(&context.peer).await;
                 context.peer.set_peer_info(request);
                 return Ok(info);
             }
@@ -1367,8 +1373,7 @@ impl ServerHandler for IpcProxyHandler {
                 }
             }
 
-            let _ = self.shared.peer.set(context.peer.clone());
-            self.shared.flush_pending_daemon_notifications().await;
+            self.shared.host_ready(&context.peer).await;
 
             context.peer.set_peer_info(request);
             Ok(self.get_info())
@@ -1551,7 +1556,7 @@ impl ServerHandler for IpcProxyHandler {
             let params = serde_json::json!({ "level": request.level });
             self.forward::<_, serde_json::Value>("logging/setLevel", Some(params), &context)
                 .await?;
-            self.shared.replay.lock().await.log_level = Some(request.level);
+            self.shared.host().log_level = Some(request.level);
             Ok(())
         }
     }
@@ -1596,12 +1601,7 @@ impl ServerHandler for IpcProxyHandler {
             self.forward::<_, serde_json::Value>("resources/subscribe", Some(&request), &context)
                 .await?;
             // Only a successful subscribe is replayed.
-            self.shared
-                .replay
-                .lock()
-                .await
-                .subscriptions
-                .insert(request.uri.clone());
+            self.shared.host().subscriptions.insert(request.uri);
             Ok(())
         }
     }
@@ -1616,12 +1616,7 @@ impl ServerHandler for IpcProxyHandler {
                 .await?;
             // A failed unsubscribe must not stop the subscription from being
             // replayed after a future reconnect.
-            self.shared
-                .replay
-                .lock()
-                .await
-                .subscriptions
-                .remove(&request.uri);
+            self.shared.host().subscriptions.remove(&request.uri);
             Ok(())
         }
     }
@@ -3057,7 +3052,7 @@ mod tests {
                 .await
                 .expect("a push during setup must not fail it");
         assert!(matches!(
-            session.pending_notifications.as_slice(),
+            session.pushes.as_slice(),
             [IpcResponse::ResourceUpdatedNotification { params }]
                 if params["uri"] == "file:///changed"
         ));
@@ -3164,7 +3159,7 @@ mod tests {
     /// only redo OperatorHandshake+Register+Capabilities.
     /// Returns once the daemon side has answered the final `Capabilities`
     /// refresh, matching the point at which production populates
-    /// `shared.peer`.
+    /// `shared.host`.
     async fn drive_fake_daemon_initialize(
         stream: UnixStream,
         session_id: &str,
@@ -3204,6 +3199,99 @@ mod tests {
                 other => panic!("unexpected request during fake daemon initialize: {other:?}"),
             }
         }
+    }
+
+    /// Whenever a push arrives, it is applied: before the host initializes it
+    /// waits for the host, and during a reconnect's setup it is not lost.
+    #[tokio::test]
+    async fn pushes_reach_the_host_from_before_initialize_and_from_a_reconnect() {
+        async fn push_change(stream: &mut (impl tokio::io::AsyncWrite + Unpin), uri: &str) {
+            let push = IpcResponse::ResourceUpdatedNotification {
+                params: serde_json::json!({ "uri": uri }),
+            };
+            ipc::send_response(stream, &push).await.expect("send push");
+        }
+        let listener = bind_fake_daemon_socket();
+        let (drop_first, dropped) = tokio::sync::oneshot::channel::<()>();
+        let daemon_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept 1");
+            let (mut reader, mut writer, _) = fake_daemon_handshake(stream, "session-1").await;
+            // The first request of `initialize` shows the proxy is running;
+            // its peer is set only after the last one.
+            fake_read_frame(&mut reader)
+                .await
+                .expect("read UpdateSession")
+                .expect("connection open");
+            push_change(&mut writer, "file:///before").await;
+            fake_send(&mut writer, &IpcResponse::Ok).await.expect("ack");
+            let answer_until_closed =
+                async |mut reader: OwnedReadHalf, mut writer: OwnedWriteHalf| {
+                    while let Ok(Some(frame)) = fake_read_frame(&mut reader).await {
+                        let reply = match serde_json::from_slice(&frame).expect("parse request") {
+                            IpcRequest::Ping { .. } => IpcResponse::Pong,
+                            IpcRequest::Capabilities { .. } => IpcResponse::Capabilities {
+                                capabilities: serde_json::json!({}),
+                            },
+                            _ => IpcResponse::Ok,
+                        };
+                        if fake_send(&mut writer, &reply).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+            tokio::select! {
+                () = answer_until_closed(reader, writer) => panic!("proxy hung up"),
+                _ = dropped => {}
+            }
+
+            let (mut stream, _) = listener.accept().await.expect("accept 2");
+            push_change(&mut stream, "file:///during").await;
+            ipc::send_response(
+                &mut stream,
+                &IpcResponse::ModernDownstreamGateChanged { enabled: true },
+            )
+            .await
+            .expect("send gate push");
+            let (reader, writer, _) = fake_daemon_handshake(stream, "session-2").await;
+            answer_until_closed(reader, writer).await;
+        });
+
+        let session = DaemonProxySession::establish(None, "client-pushes".into(), None, None)
+            .await
+            .expect("establish daemon proxy session");
+        let proxy = IpcProxyHandler::new(session, None);
+        let shared = Arc::clone(&proxy.shared);
+        let (server_transport, client_transport) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let server = proxy.serve(server_transport).await.expect("serve proxy");
+            let _ = server.waiting().await;
+        });
+        let host = ResourceNotifyClient {
+            notify: Arc::default(),
+            uri: Arc::default(),
+        };
+        let _client = host
+            .clone()
+            .serve(client_transport)
+            .await
+            .expect("connect host");
+        let heard = async |uri: &str| {
+            tokio::time::timeout(Duration::from_secs(5), host.notify.notified())
+                .await
+                .unwrap_or_else(|_| panic!("the host never heard about {uri}"));
+            assert_eq!(host.uri.lock().await.as_deref(), Some(uri));
+        };
+
+        heard("file:///before").await;
+        drop_first.send(()).expect("drop the first connection");
+        heard("file:///during").await;
+        assert!(
+            shared
+                .modern_downstream_enabled
+                .load(std::sync::atomic::Ordering::Acquire),
+            "a gate push during a reconnect was lost"
+        );
+        daemon_task.abort();
     }
 
     #[tokio::test]
@@ -3614,17 +3702,17 @@ mod tests {
         let session = DaemonProxySession::establish(None, "client-caps".to_string(), None, None)
             .await
             .expect("establish daemon proxy session");
-        let initial_session_id = session.session_id.clone();
+        let initial_session_id = session.identity.session_id.clone();
         let proxy = IpcProxyHandler::new(session, None);
         proxy.heartbeat.abort();
 
         // Seed the replay state as if a downstream client had already
         // negotiated these capabilities via initialize() before the
         // restart. The full initialize()-driven capture path (production
-        // code recording `ReplayState::client_capabilities`) is covered
+        // code recording `HostState::capabilities`) is covered
         // end-to-end by `malformed_frame_is_reconnectable_failure`; this
         // test isolates the replay-on-reconnect behavior itself.
-        proxy.shared.replay.lock().await.client_capabilities = Some(negotiated_capabilities);
+        proxy.shared.host().capabilities = Some(negotiated_capabilities);
 
         let response = proxy
             .session_round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
@@ -3694,9 +3782,7 @@ mod tests {
 
         proxy
             .shared
-            .replay
-            .lock()
-            .await
+            .host()
             .subscriptions
             .insert("test://resource".to_string());
 
@@ -3754,7 +3840,7 @@ mod tests {
             .expect("establish daemon proxy session");
         let proxy = IpcProxyHandler::new(session, None);
         proxy.heartbeat.abort();
-        proxy.shared.replay.lock().await.subscriptions = uris.clone();
+        proxy.shared.host().subscriptions = uris.clone();
 
         proxy
             .session_round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
@@ -3837,9 +3923,7 @@ mod tests {
 
         proxy
             .shared
-            .replay
-            .lock()
-            .await
+            .host()
             .subscriptions
             .insert("test://rejected".to_string());
 
@@ -4087,7 +4171,7 @@ mod tests {
         proxy.heartbeat.abort();
 
         // The connection is known dead before the request is made.
-        let mux = Arc::clone(&proxy.shared.conn.lock().await.mux);
+        let mux = Arc::clone(&*proxy.shared.conn.lock().await);
         mux.close(TransportFailure {
             message: "daemon connection closed".to_string(),
             reconnectable: true,
@@ -4474,9 +4558,11 @@ mod tests {
         let (client, daemon) = UnixStream::pair().expect("socket pair");
         let (reader, writer) = client.into_split();
         let mux = DaemonMux::start(
-            reader,
-            writer,
-            Duration::from_secs(10),
+            DaemonLink {
+                reader,
+                writer,
+                request_ceiling: Duration::from_secs(10),
+            },
             std::sync::Weak::<SharedConnection>::new(),
         );
         let call = tokio::spawn({
