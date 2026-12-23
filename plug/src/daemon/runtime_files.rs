@@ -17,20 +17,12 @@ fn set_file_permissions_0600(path: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("failed to set permissions on {}", path.display()))
 }
 
-/// How long to keep retrying a contended PID-file lock before concluding that
-/// another daemon owns it.
-///
-/// `ipc_client::daemon_state` probes the same lock by taking it and letting it go
-/// again, and every status surface calls that probe. A real daemon holds the
-/// lock for its whole life, so retrying cannot mistake one for a probe; without
-/// the retry, a `plug status` that happened to land in the same microsecond as
-/// a cold start would fail that start outright.
+/// How long to retry a contended lock before concluding that another daemon
+/// owns it. `ipc_client::daemon_state` takes the same lock for a moment to
+/// probe it; a real daemon holds it for its whole life.
 const LOCK_CONTENTION_WINDOW: Duration = Duration::from_millis(100);
 
-/// Take the singleton lock, tolerating the momentary contention a probe causes.
-///
-/// `WouldBlock` past the window means another daemon holds it; any other error
-/// is a real I/O failure and is surfaced as such.
+/// `WouldBlock` past the window means another daemon holds it.
 fn lock_with_retry(file: &std::fs::File, pid_path: &Path, window: Duration) -> anyhow::Result<()> {
     let deadline = Instant::now() + window;
     loop {
@@ -54,8 +46,6 @@ fn lock_with_retry(file: &std::fs::File, pid_path: &Path, window: Duration) -> a
     }
 }
 
-/// Acquire an exclusive lock on the PID file, returning the locked file handle.
-///
 /// Dropping the handle releases the lock.
 fn acquire_pid_lock(pid_path: &Path) -> anyhow::Result<std::fs::File> {
     use std::os::unix::fs::MetadataExt;
@@ -183,10 +173,9 @@ mod tests {
 
     #[test]
     fn pid_lock_survives_the_momentary_hold_a_status_probe_takes() {
-        // `ipc_client::daemon_state` takes the lock and lets it go again, and every
-        // status surface calls it. A start that collided with one used to fail
-        // outright. The window is passed explicitly so the assertion is about
-        // retrying at all, not about how a loaded machine schedules threads.
+        // `ipc_client::daemon_state` takes the lock and lets it go again, and a
+        // start that collides with one must not fail. The window is explicit so
+        // the result does not depend on how a loaded machine schedules threads.
         let temp = plug_core::paths::test::scratch("daemon-pid-lock-probe");
         let pid_file = temp.join("plug.pid");
 
@@ -215,20 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn pid_lock_still_refuses_a_second_daemon_that_keeps_holding_it() {
-        let temp = plug_core::paths::test::scratch("daemon-pid-lock-held");
-        let pid_file = temp.join("plug.pid");
-
-        let _held = acquire_pid_lock(&pid_file).expect("first pid lock");
-        let error = acquire_pid_lock(&pid_file).expect_err("second pid lock must fail");
-        assert!(
-            error.to_string().contains("already running"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn acquire_pid_lock_does_not_truncate_existing_file_on_failed_relock() {
+    fn a_second_daemon_is_refused_and_leaves_the_pid_file_alone() {
         let temp = plug_core::paths::test::scratch("daemon-pid-lock");
         let pid_file = temp.join("plug.pid");
 
@@ -239,8 +215,11 @@ mod tests {
             "first lock should write the current pid"
         );
 
-        let second = acquire_pid_lock(&pid_file);
-        assert!(second.is_err(), "second pid lock should fail");
+        let error = acquire_pid_lock(&pid_file).expect_err("second pid lock must fail");
+        assert!(
+            error.to_string().contains("already running"),
+            "unexpected error: {error}"
+        );
 
         let after_failed_relock =
             std::fs::read_to_string(&pid_file).expect("read pid after failed relock");
@@ -302,10 +281,8 @@ mod tests {
         drop(winning_lock);
     }
 
-    /// `serve_until` binds the IPC socket while upstreams are still starting.
     /// `Engine::start` waits on third-party server processes, so a socket bound
-    /// after it makes a healthy cold start look like an absent daemon for as
-    /// long as the slowest upstream takes.
+    /// after it would make a healthy cold start look like an absent daemon.
     #[tokio::test]
     async fn ipc_socket_is_bound_while_upstream_startup_is_still_running() {
         // `/bin/sleep` never completes an MCP handshake, so this start stays in

@@ -3,7 +3,6 @@ use dialoguer::{MultiSelect, Select};
 
 use crate::OutputFormat;
 use crate::commands::config::load_editable_config;
-use crate::runtime::ensure_daemon_with_feedback;
 use crate::ui::{
     can_prompt_interactively, cli_prompt_theme, print_banner, print_info_line, print_label_value,
     print_success_line,
@@ -83,7 +82,7 @@ async fn tool_patterns_for_server(
         }
         None
     } else {
-        ensure_daemon_with_feedback(None, false).await?;
+        crate::service::ensure_started(None).await?;
         match crate::ipc_client::request(plug_core::ipc::IpcRequest::ListTools)
             .await
             .map_err(crate::ipc_client::IpcClientError::without_code)?
@@ -191,7 +190,9 @@ pub(crate) async fn cmd_tool_disable(
     let (_, config) = load_editable_config(config_path)?;
 
     if patterns.is_empty() {
-        ensure_daemon_with_feedback(config_path, true).await?;
+        if crate::service::ensure_started(config_path).await? {
+            print_info_line("Started background service.");
+        }
         let mut all_tools: Vec<String> = if let Ok(plug_core::ipc::IpcResponse::Tools { tools }) =
             crate::ipc_client::request(plug_core::ipc::IpcRequest::ListTools).await
         {

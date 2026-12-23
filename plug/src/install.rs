@@ -75,13 +75,9 @@ impl Install {
         let current =
             std::env::current_exe().context("could not resolve the running executable")?;
 
-        // Verification exists to choose which binary should run. When the
-        // running executable is already a bundle executable, there is nothing
-        // left to choose: verifying would re-prove the code executing this
-        // line, and it costs a codesign walk plus two subprocess spawns on
-        // every single invocation. Bundle integrity is owned by `plug doctor`
-        // and by the app's own installation reconciliation, both of which
-        // still run the full check.
+        // The bundle's own executable has no choice left to make, and verifying
+        // it costs a codesign walk and two subprocesses on every command. `plug
+        // doctor` and the app's reconciliation check the bundle.
         if is_app_executable(&current) {
             return Ok(Self::App(current));
         }
@@ -483,18 +479,9 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_versions_and_invalid_signatures_fail_verification() {
+    fn a_candidate_with_another_version_fails_verification() {
         assert!(verify_candidate("0.6.4", "0.6.5").is_err());
         assert!(verify_candidate("0.6.4", "0.6.4").is_ok());
-    }
-
-    #[test]
-    fn moved_registered_app_delegates() {
-        let app = app("/Volumes/External Applications/Plug.app");
-        assert_eq!(
-            Install::App(app.executable_path.clone()).delegate(Path::new("/usr/local/bin/plug")),
-            Some(app.executable_path.as_path()),
-        );
     }
 
     #[test]

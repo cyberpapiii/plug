@@ -23,10 +23,8 @@ jobs:
 
       - run: rustup target add ${{ matrix.target }}
 
-      # A cache saved on one tag is invisible to the next tag, so a release
-      # build could never hit its own cache. The warm-release-cache job in
-      # ci.yml seeds this key on main when dependency inputs change. Restore it
-      # here and never save (a tag-scoped save would only be dead weight).
+      # A cache saved on one tag is invisible to the next, so warm-release-cache
+      # in ci.yml seeds this one on main and a release only restores it.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: plug-app-universal
@@ -41,9 +39,8 @@ jobs:
           retention-days: 1
 
   archive-app:
-    # Runs beside build-daemon. The archive is unsigned and its daemon is a
-    # placeholder that build-app replaces before it signs, so the app no
-    # longer waits for the daemon to compile.
+    # Runs beside build-daemon: the archive is unsigned, and its daemon is a
+    # placeholder that build-app replaces before it signs.
     name: Archive Plug.app
     # Liquid Glass is compiled behind `#if compiler(>=6.2)`. macOS 15 runners
     # use an older Xcode and silently ship the fallback interface instead.

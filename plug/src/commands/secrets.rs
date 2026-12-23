@@ -95,7 +95,7 @@ async fn move_keys(config_path: Option<&std::path::PathBuf>) -> anyhow::Result<(
         config_path.is_none(),
         "`plug secret move` works on the config Plug is running, not on --config"
     );
-    crate::runtime::ensure_daemon_with_feedback(None, false).await?;
+    crate::service::ensure_started(None).await?;
     let (moved, left) =
         match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::MoveKeysToKeychain)
             .await

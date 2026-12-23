@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 # Build Plug.app and run its app and PlugIPC suites in one Xcode test action.
 #
-# One implementation, two callers: the CI `Test (Plug.app)` job and the local
-# `scripts/dev.sh` gate. This exists because the correct invocation used to live
-# only in ci.yml, and a plain `xcodebuild test` run by hand fails five fixture
-# tests with an unhelpful `NSCocoaErrorDomain Code=259`. The unit suite compares
-# the host bundle version against the embedded daemon, so the build has to carry
-# the workspace version the way a release build does. Nobody should have to know
-# that to run the tests.
+# The CI `Test (Plug.app)` job and `scripts/dev.sh` both call it. The unit suite
+# compares the host bundle's version with the embedded daemon's, so the build
+# has to carry the workspace version; a plain `xcodebuild test` fails five
+# fixture tests with `NSCocoaErrorDomain Code=259`.
 #
 # Usage:
 #   scripts/test-app.sh              signed local build, every test
@@ -15,8 +12,7 @@
 #
 # --unsigned is what CI passes. `UnifiedReconciliationFixtureTests` needs a
 # Developer ID host bundle and an embedded SMAppService, which an ephemeral
-# runner cannot provide, so signing and those fixtures are one condition rather
-# than two flags that can be set inconsistently.
+# runner cannot provide.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,7 +23,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --unsigned) unsigned=true ;;
     -h | --help)
-      sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,/^[^#]/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *)

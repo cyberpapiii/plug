@@ -176,11 +176,11 @@ pub(crate) fn remove_link(
     }))
 }
 
-/// Classify a stdio `plug` entry without executing its configured command.
+/// Judge a stdio `plug` entry without running its command.
 ///
-/// Repair is intentionally limited to paths that can only reasonably be a
-/// Plug installation. A bare `plug` command or an arbitrary executable might
-/// be another program, so it remains untouched.
+/// Repair is limited to paths that can only be a Plug installation. A bare
+/// `plug` or any other executable might be another program, so it is left
+/// alone.
 pub fn classify_plug_client_command(
     command: &str,
     args: &[String],
@@ -344,6 +344,15 @@ pub(crate) fn inspect_link(
 mod tests {
     use super::*;
 
+    /// Where `cargo install` puts `plug`, a recognized legacy command.
+    fn cargo_command() -> String {
+        dirs::home_dir()
+            .expect("test home directory")
+            .join(".cargo/bin/plug")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[test]
     fn repair_content_preserves_canonical_and_unknown_json_entries() {
         let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
@@ -376,11 +385,7 @@ mod tests {
     #[test]
     fn repair_content_updates_legacy_json_toml_and_yaml_without_losing_neighbors() {
         let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let cargo_command = dirs::home_dir()
-            .expect("test home directory")
-            .join(".cargo/bin/plug")
-            .to_string_lossy()
-            .into_owned();
+        let cargo_command = cargo_command();
         let fixtures = vec![
             (
                 ClientTarget::Cursor,
@@ -410,11 +415,7 @@ mod tests {
     #[test]
     fn repair_rejects_invalid_args_and_updates_the_same_json_container_it_parsed() {
         let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let cargo_command = dirs::home_dir()
-            .expect("test home directory")
-            .join(".cargo/bin/plug")
-            .to_string_lossy()
-            .into_owned();
+        let cargo_command = cargo_command();
         let invalid_args = format!(
             r#"{{"mcpServers":{{"plug":{{"command":"{cargo_command}","args":["connect",7]}}}}}}"#
         );
@@ -466,11 +467,7 @@ mod tests {
     #[test]
     fn repair_preserves_toml_and_yaml_comments_outside_repaired_fields() {
         let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let cargo_command = dirs::home_dir()
-            .expect("test home directory")
-            .join(".cargo/bin/plug")
-            .to_string_lossy()
-            .into_owned();
+        let cargo_command = cargo_command();
         let fixtures = vec![
             (
                 ClientTarget::CodexCli,
@@ -497,11 +494,7 @@ mod tests {
     #[test]
     fn repair_replaces_complete_multiline_toml_and_yaml_args_values() {
         let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let cargo_command = dirs::home_dir()
-            .expect("test home directory")
-            .join(".cargo/bin/plug")
-            .to_string_lossy()
-            .into_owned();
+        let cargo_command = cargo_command();
         let fixtures = vec![
             (
                 ClientTarget::CodexCli,

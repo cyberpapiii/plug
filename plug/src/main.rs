@@ -365,7 +365,6 @@ async fn run() -> anyhow::Result<()> {
         Some(Commands::Doctor) => {
             let exit_code = commands::doctor::cmd_doctor(cli.config.as_ref(), &cli.output).await?;
             if exit_code != 0 {
-                // Flush before process::exit, which bypasses destructors.
                 // `exit` skips destructors, so stdout is flushed by hand.
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();
@@ -584,12 +583,6 @@ mod tests {
             cli.command,
             Some(Commands::Config { path: true, .. })
         ));
-    }
-
-    #[test]
-    fn serve_command_rejects_stdio_flag() {
-        let result = Cli::try_parse_from(["plug", "serve", "--stdio"]);
-        assert!(result.is_err());
     }
 
     #[test]

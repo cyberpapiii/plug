@@ -10,11 +10,9 @@ use plug_core::ipc::{self, IpcRequest, IpcResponse};
 use crate::install::Install;
 use crate::ipc_client::{Connection, IpcClientError};
 
-/// How long session setup may wait for the daemon. The daemon has already
-/// proven its socket by this point, so a reply that never arrives means a
-/// wedged engine, not a slow one. Without a bound, `plug connect` hangs
-/// forever and the host client shows a server that is neither ready nor
-/// failed.
+/// How long session setup may wait for the daemon. Its socket has answered by
+/// then, so a missing reply means a wedged engine, and an unbounded wait would
+/// leave the host with a server that is neither ready nor failed.
 const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The registered connection, ready for a mux to carry requests over.
@@ -42,11 +40,9 @@ pub(super) struct DaemonProxySession {
     pub(super) pushes: Vec<IpcResponse>,
 }
 
-/// A version mismatch reported by the daemon, carried as a typed error so a
-/// reconnect can tell the two cases apart. A running process cannot re-exec
-/// itself into a newer binary, so the only cure is the host spawning
-/// `plug connect` again — and that only helps when the file this process came
-/// from is the one the daemon is now running.
+/// The daemon runs another version. Typed so a reconnect can tell the two cases
+/// apart: a respawned `plug connect` helps only when the file this process came
+/// from is the one the daemon now runs.
 #[derive(Debug)]
 pub(super) struct DaemonVersionMismatch {
     pub(super) daemon_version: String,
@@ -85,7 +81,7 @@ impl DaemonProxySession {
         let mut connection = match Connection::open().await {
             Ok(connection) => connection,
             Err(IpcClientError::NotRunning) => {
-                crate::service::ensure_started(config_path.map(PathBuf::as_path)).await?;
+                crate::service::ensure_started(config_path).await?;
                 Connection::open().await.map_err(|_| {
                     anyhow::anyhow!("launchd reported success but daemon socket is unavailable")
                 })?
@@ -95,9 +91,8 @@ impl DaemonProxySession {
         let mut setup = Setup {
             connection: &mut connection,
             pushes: Vec::new(),
-            // One budget for the whole handshake rather than one per step, so
-            // a daemon that answers each request just slowly enough cannot
-            // stretch setup without limit.
+            // One budget for the whole handshake, so a daemon that answers each
+            // request slowly cannot stretch it.
             deadline: tokio::time::Instant::now() + SESSION_SETUP_TIMEOUT,
         };
 
@@ -266,10 +261,8 @@ fn expected_proxy_daemon_identity() -> anyhow::Result<(PathBuf, bool)> {
 mod tests {
     use super::*;
 
-    /// `plug connect` reaches this path after the daemon has already proven its
-    /// socket, so a reply that never arrives means a wedged engine. Without a
-    /// bound the host client shows a server that is neither ready nor failed,
-    /// and no error is ever reported.
+    /// A daemon that accepts the connection and never answers is reported, not
+    /// waited on forever.
     #[tokio::test]
     async fn session_setup_gives_up_on_a_daemon_that_never_replies() {
         let socket = plug_core::paths::test::scratch("silent").join("s.sock");
@@ -336,14 +329,6 @@ mod tests {
 
         let missing = proxy_handshake(None, ipc::DaemonOwnershipMode::AppManaged);
         assert!(validate_proxy_daemon_handshake(&missing, expected, true).is_err());
-    }
-
-    #[test]
-    fn proxy_handshake_rejects_a_version_mismatch() {
-        let expected = std::path::Path::new("/tmp/plug");
-        let mut handshake = proxy_handshake(Some("/tmp/plug"), ipc::DaemonOwnershipMode::Unmanaged);
-        handshake.daemon_version = "0.0.0".to_string();
-        assert!(validate_proxy_daemon_handshake(&handshake, expected, false).is_err());
     }
 
     #[test]

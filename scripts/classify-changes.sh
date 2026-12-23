@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # Decide which validation lanes a change set needs.
 #
-# One implementation, two callers: the CI `classify` job and the local
-# `scripts/dev.sh` gate. Keeping it in one file is deliberate. A second copy
-# of these rules would drift, and the local gate would start disagreeing with
-# the gate that actually blocks a merge.
+# The CI `classify` job and `scripts/dev.sh` both call it, so the local gate
+# agrees with the one that blocks a merge.
 #
 # Usage:
 #   scripts/classify-changes.sh <base-ref> [head-ref]
@@ -40,7 +38,7 @@ case "$mode" in
     fi
     ;;
   -h | --help)
-    sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^[^#]/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
     exit 0
     ;;
   *)

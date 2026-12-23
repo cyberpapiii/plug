@@ -34,11 +34,8 @@ fn parity_from_result_json(payload: &serde_json::Value) -> ParityOutcome {
     }
 }
 
-/// Full-capability mock upstream for the cross-transport parity matrix: tools,
-/// resources, resource templates, prompts, and completion, so every method
-/// family has real routed content to compare across transports. Both
-/// transport drivers build their engine from this identical config so the
-/// only variable in a parity row is the downstream transport.
+/// A mock with content for every method family, so there is something to
+/// compare.
 fn parity_mock_config() -> plug_core::config::ServerConfig {
     ipc_harness_mock_config_with(
         "echo",
@@ -59,16 +56,11 @@ fn parity_mock_engine() -> Arc<Engine> {
     Engine::new(config)
 }
 
-/// HTTP: drive a `tools/call` through the real axum router and return the raw
-/// JSON-RPC response. Thin wrapper over `http_method_response` preserved for
-/// the task-augmentation tests that pass a `task` field in `params`.
 async fn http_tools_call_response(params: serde_json::Value) -> serde_json::Value {
     http_method_response("tools/call", params).await
 }
 
-/// HTTP: drive an arbitrary MCP method through the real axum router (tower
-/// oneshot, no real port) with the given `params` value and return the raw
-/// JSON-RPC response. The method-generic driver used by the parity matrix.
+/// Drive one method through the real axum router, without a port.
 async fn http_method_response(method: &str, params: serde_json::Value) -> serde_json::Value {
     use tower::ServiceExt as _;
 
@@ -130,7 +122,6 @@ async fn http_method_response(method: &str, params: serde_json::Value) -> serde_
     json
 }
 
-/// HTTP: drive a plain (non-task) tools/call and normalize to a ParityOutcome.
 async fn parity_http(tool: &str, arguments: serde_json::Value) -> ParityOutcome {
     let json =
         http_tools_call_response(serde_json::json!({ "name": tool, "arguments": arguments })).await;
@@ -143,7 +134,6 @@ async fn parity_http(tool: &str, arguments: serde_json::Value) -> ParityOutcome 
     }
 }
 
-/// IPC: drive tools/call through the real daemon socket loop.
 async fn parity_ipc(tool: &str, arguments: serde_json::Value) -> ParityOutcome {
     // The same full-capability upstream as `parity_mock_engine`, so the only
     // variable in a parity row is the transport.
@@ -155,14 +145,6 @@ async fn parity_ipc(tool: &str, arguments: serde_json::Value) -> ParityOutcome {
         other => panic!("unexpected IPC response: {other:?}"),
     }
 }
-
-// ── Method-generic parity drivers ────────────────────────────────────────
-//
-// The `tools/call` drivers above stay as the characterization guard. These
-// generic drivers extend the matrix to every other method family: each takes
-// a JSON-RPC `method` + `params`, drives it through the real transport against
-// the shared full-capability mock upstream, and normalizes to a transport-
-// agnostic `MethodOutcome` (a result JSON, or an error code).
 
 /// Normalized cross-transport outcome for any MCP method: either a result
 /// object or an error code. JSON object equality ignores key order.
@@ -183,7 +165,6 @@ fn method_outcome_from_payload(payload: &serde_json::Value) -> MethodOutcome {
     }
 }
 
-/// HTTP: drive an arbitrary method through the real axum router and normalize.
 async fn parity_http_call(method: &str, params: serde_json::Value) -> MethodOutcome {
     let json = http_method_response(method, params).await;
     if let Some(err) = json.get("error") {
@@ -195,7 +176,6 @@ async fn parity_http_call(method: &str, params: serde_json::Value) -> MethodOutc
     }
 }
 
-/// IPC: drive an arbitrary method through the real daemon socket loop.
 async fn parity_ipc_call(method: &str, params: serde_json::Value) -> MethodOutcome {
     let mut harness = IpcTestHarness::start_with_config(parity_mock_config()).await;
     let resp = harness.call(method, params).await;
@@ -206,9 +186,8 @@ async fn parity_ipc_call(method: &str, params: serde_json::Value) -> MethodOutco
     }
 }
 
-/// Drive `method`+`params` through both transports and assert the normalized
-/// outcomes are identical, returning the agreed outcome for any further
-/// method-specific assertions. The core parity gate for a method.
+/// Drive a method through both transports, assert the outcomes agree, and
+/// return the outcome.
 async fn assert_parity(method: &str, params: serde_json::Value) -> MethodOutcome {
     let http = parity_http_call(method, params.clone()).await;
     let ipc = parity_ipc_call(method, params.clone()).await;
@@ -223,7 +202,6 @@ async fn parity_tools_call_success_matches_across_transports() {
     let ipc = parity_ipc("Mock__echo", args.clone()).await;
 
     assert_eq!(http, ipc, "http vs ipc success divergence");
-    // And it must actually be the echo success, not a coincidental match.
     match &http {
         ParityOutcome::Success { text, is_error } => {
             assert!(!is_error, "echo should not be an error result");
@@ -262,20 +240,17 @@ async fn parity_tools_call_empty_name_matches_across_transports() {
 /// task on both transports.
 #[tokio::test]
 async fn parity_task_augmented_call_creates_a_task_on_http_and_ipc() {
-    // HTTP: the direct path also creates a plug-side passthrough task.
     let http_json = http_tools_call_response(serde_json::json!({
         "name": "Mock__echo",
         "arguments": {},
         "task": {}
     }))
     .await;
-    // A CreateTaskResult is carried under result.task with a taskId.
     assert!(
         http_json["result"].get("task").is_some(),
         "http task-augmented call should create a task, got {http_json}"
     );
 
-    // IPC: the direct path creates a plug-side passthrough task.
     let mut harness = IpcTestHarness::start("echo").await;
     let ipc_resp = harness
         .call_tool_params(serde_json::json!({
@@ -288,23 +263,15 @@ async fn parity_task_augmented_call_creates_a_task_on_http_and_ipc() {
     let IpcResponse::McpResponse { payload } = ipc_resp else {
         panic!("expected IPC McpResponse, got {ipc_resp:?}");
     };
-    // CreateTaskResult carries a `task` object with a taskId.
     assert!(
         payload.get("task").is_some(),
         "ipc task-augmented call should create a task, got {payload}"
     );
 }
 
-// ── Method-family parity rows ────────────────────────────────────────────
-//
-// Each row drives one method through HTTP and IPC against the shared
-// full-capability mock and asserts the decoded results agree, plus a light
-// content check so a coincidental error on both can't pass as success.
-// Routed names use the "Mock" server prefix (server "mock" -> "Mock__name").
-// The fixtures fit in one page (PAGE_SIZE = 500), so list results carry no
-// cursor; first-page parity still asserts nextCursor agreement.
+// The fixtures fit in one page (PAGE_SIZE = 500), so the lists carry no cursor.
+// Each row also checks content, or an error on both sides would pass.
 
-/// Collect `name`-field values from a result array at `key`.
 fn result_names(json: &serde_json::Value, key: &str) -> Vec<String> {
     json[key]
         .as_array()
@@ -398,9 +365,7 @@ async fn parity_resources_read_unknown_uri_matches_across_transports() {
     // Unknown URI is rejected by the shared router before any upstream call,
     // so both transports must surface the identical error code.
     let params = serde_json::json!({ "uri": "file:///does/not/exist" });
-    // assert_parity already proves the transports agree on the code;
-    // pin the absolute value too (InvalidRequest -> -32600) so a uniform
-    // drift to a different-but-equal code can't pass silently.
+    // Agreement alone would miss both transports moving to another code.
     match assert_parity("resources/read", params).await {
         MethodOutcome::Error { code } => assert_eq!(code, -32600, "unknown-uri error code"),
         other => panic!("expected resources/read error, got {other:?}"),
@@ -441,8 +406,6 @@ async fn parity_prompts_get_matches_across_transports() {
 #[tokio::test]
 async fn parity_prompts_get_unknown_matches_across_transports() {
     let params = serde_json::json!({ "name": "Mock__nonexistent" });
-    // Pin the absolute code (InvalidRequest -> -32600) in addition to the
-    // cross-transport agreement assert_parity enforces.
     match assert_parity("prompts/get", params).await {
         MethodOutcome::Error { code } => assert_eq!(code, -32600, "unknown-prompt error code"),
         other => panic!("expected prompts/get error, got {other:?}"),
@@ -474,10 +437,8 @@ async fn parity_completion_complete_matches_across_transports() {
     }
 }
 
-// ── Subscribe/unsubscribe lifecycle parity ───────────────────────────────
-//
-// Each call is a fresh session, so the unsubscribe row also exercises the
-// idempotent (not-currently-subscribed) path.
+// Each call is a fresh session, so the unsubscribe row covers a URI that was
+// never subscribed.
 
 fn assert_empty_ok(outcome: MethodOutcome, label: &str) {
     match outcome {

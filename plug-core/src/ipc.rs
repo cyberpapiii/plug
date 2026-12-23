@@ -2113,4 +2113,13 @@ mod tests {
         assert_eq!(resp_json["type"], "Capabilities");
         assert!(resp_json["capabilities"]["tools"].is_object());
     }
+
+    /// The length comes from the peer, so it is checked before any allocation.
+    #[tokio::test]
+    async fn a_frame_over_the_limit_is_rejected() {
+        let error = read_frame(&mut &(MAX_FRAME_SIZE + 1).to_be_bytes()[..])
+            .await
+            .expect_err("an oversized frame must not be read");
+        assert!(error.to_string().contains("frame too large"), "{error}");
+    }
 }

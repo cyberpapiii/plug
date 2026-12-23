@@ -26,7 +26,7 @@ pub(crate) async fn apply_operator_mutation(
         return Ok(plug_core::operator::apply_operator_mutation(path, mutation)?.1);
     }
 
-    crate::runtime::ensure_daemon_with_feedback(None, false).await?;
+    crate::service::ensure_started(None).await?;
     let request = plug_core::ipc::OperatorRequest::Mutate {
         mutation: Box::new(mutation),
         secret_store: None,

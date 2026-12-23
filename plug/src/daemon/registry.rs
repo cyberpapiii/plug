@@ -1,18 +1,16 @@
-//! Client registry — tracks proxy client sessions connected to the daemon.
+//! Which proxy clients are connected to the daemon.
 
 use std::time::Instant;
 
 use dashmap::DashMap;
 use rmcp::model::ClientCapabilities;
 
-/// Tracks proxy client sessions connected to the daemon.
 pub struct ClientRegistry {
     sessions: DashMap<String, ClientSession>,
     /// The one live session of each client id.
     client_sessions: DashMap<String, String>,
 }
 
-/// Metadata for a connected proxy client.
 struct ClientSession {
     client_id: String,
     client_info: Option<String>,
@@ -55,19 +53,20 @@ impl ClientRegistry {
         }
     }
 
-    /// Register a live local client, returning the assigned session ID.
-    ///
-    /// The Unix socket and connection lifetime are the resource boundary. Each
-    /// connection is automatically deregistered when its socket closes, while a
-    /// reconnect with the same stable client ID replaces the prior session.
+    /// Register a live local client and return its session id. A client id that
+    /// registers again replaces its earlier session.
     ///
     /// `host` is the program that started the connector, when it reported one.
+    /// `link_target` is what the connector says it was linked as. One that is
+    /// neither a client `plug link` accepts nor one the owner named is dropped,
+    /// so a key is never invented from free text.
     pub(super) fn register_hosted(
         &self,
         client_id: String,
         client_info: Option<String>,
         adapter_version: Option<String>,
         host: Option<plug_core::downstream_identity::ClientHost>,
+        link_target: Option<&str>,
     ) -> RegistrationResult {
         let session_id = uuid::Uuid::new_v4().to_string();
         let cancellation_capability = format!(
@@ -95,7 +94,7 @@ impl ClientRegistry {
                 client_info,
                 adapter_version,
                 host,
-                link_target: None,
+                link_target: link_target.and_then(plug_core::downstream_identity::link_target_key),
                 connected_at: Instant::now(),
                 capabilities: ClientCapabilities::default(),
                 cancellation_capability: cancellation_capability.clone(),
@@ -115,7 +114,7 @@ impl ClientRegistry {
         client_info: Option<String>,
         adapter_version: Option<String>,
     ) -> RegistrationResult {
-        self.register_hosted(client_id, client_info, adapter_version, None)
+        self.register_hosted(client_id, client_info, adapter_version, None, None)
     }
 
     /// Deregister a client session. Returns its client id when no session
@@ -134,22 +133,8 @@ impl ClientRegistry {
             .map(|(client_id, _)| client_id)
     }
 
-    /// Whether a session holds `client_id`.
     pub(super) fn has_client(&self, client_id: &str) -> bool {
         self.client_sessions.contains_key(client_id)
-    }
-
-    /// Record the target the connector says it was linked as. One that is
-    /// neither a client `plug link` accepts nor one the owner named is
-    /// dropped, so a key is never invented from free text.
-    pub(super) fn set_link_target(&self, session_id: &str, link_target: Option<&str>) {
-        let Some(target) = link_target.and_then(plug_core::downstream_identity::link_target_key)
-        else {
-            return;
-        };
-        if let Some(mut entry) = self.sessions.get_mut(session_id) {
-            entry.link_target = Some(target);
-        }
     }
 
     /// The key this session's settings are stored under.
@@ -157,7 +142,6 @@ impl ClientRegistry {
         self.sessions.get(session_id)?.client_key()
     }
 
-    /// Update client_info for an existing session.
     pub(super) fn update_client_info(&self, session_id: &str, client_info: String) -> bool {
         if let Some(mut entry) = self.sessions.get_mut(session_id) {
             entry.client_info = Some(client_info);
@@ -175,7 +159,6 @@ impl ClientRegistry {
             .map_or(plug_core::types::ClientType::Unknown, |s| s.client_type())
     }
 
-    /// Get the stable client_id for a session.
     pub(super) fn client_id(&self, session_id: &str) -> Option<String> {
         self.sessions.get(session_id).map(|s| s.client_id.clone())
     }
@@ -190,12 +173,10 @@ impl ClientRegistry {
         })
     }
 
-    /// Number of currently connected clients.
     pub(super) fn count(&self) -> usize {
         self.sessions.len()
     }
 
-    /// Update the MCP client capabilities for a session.
     pub(super) fn update_capabilities(
         &self,
         session_id: &str,
@@ -209,7 +190,6 @@ impl ClientRegistry {
         }
     }
 
-    /// Get the MCP client capabilities for a session.
     pub(super) fn capabilities(&self, session_id: &str) -> Option<ClientCapabilities> {
         self.sessions
             .get(session_id)
@@ -220,7 +200,6 @@ impl ClientRegistry {
         self.sessions.contains_key(session_id)
     }
 
-    /// Every live session, in no particular order.
     pub(super) fn list_live_sessions(&self) -> Vec<plug_core::ipc::IpcLiveSessionInfo> {
         self.sessions
             .iter()
@@ -261,6 +240,7 @@ mod tests {
                 Some("codex-desktop".to_string()),
                 None,
                 None,
+                None,
             );
         }
 
@@ -276,10 +256,12 @@ mod tests {
             Some("claude-code".to_string()),
             None,
             None,
+            None,
         );
         let second = registry.register_hosted(
             "client-123".to_string(),
             Some("claude-code".to_string()),
+            None,
             None,
             None,
         );
@@ -307,10 +289,12 @@ mod tests {
             Some("claude-code".to_string()),
             None,
             None,
+            None,
         );
         let second = registry.register_hosted(
             "client-123".to_string(),
             Some("claude-code".to_string()),
+            None,
             None,
             None,
         );
@@ -336,6 +320,7 @@ mod tests {
             Some("mcp".to_string()),
             None,
             Some(host.clone()),
+            None,
         );
 
         assert_eq!(registry.list_live_sessions()[0].host, Some(host));
@@ -350,6 +335,7 @@ mod tests {
             Some("claude-code".to_string()),
             Some("0.6.5".to_string()),
             None,
+            None,
         );
 
         assert_eq!(
@@ -360,20 +346,25 @@ mod tests {
     #[test]
     fn a_session_is_keyed_by_how_it_was_linked_before_what_it_reports() {
         let registry = ClientRegistry::new();
-        let session = registry
-            .register(
-                "client".to_string(),
-                Some("cursor-vscode".to_string()),
-                None,
-            )
-            .session_id;
+        let register = |link_target| {
+            registry
+                .register_hosted(
+                    "client".to_string(),
+                    Some("cursor-vscode".to_string()),
+                    None,
+                    None,
+                    link_target,
+                )
+                .session_id
+        };
+        let session = register(None);
         assert_eq!(registry.client_key(&session).as_deref(), Some("cursor"));
 
         // Not a target `plug link` writes: nothing changes.
-        registry.set_link_target(&session, Some("../etc"));
+        let session = register(Some("../etc"));
         assert_eq!(registry.client_key(&session).as_deref(), Some("cursor"));
 
-        registry.set_link_target(&session, Some("claude-code"));
+        let session = register(Some("claude-code"));
         assert_eq!(
             registry.client_key(&session).as_deref(),
             Some("claude-code")

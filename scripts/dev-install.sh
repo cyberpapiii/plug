@@ -20,7 +20,7 @@ cd "$repo_root"
 
 case "${1:-}" in
   -h | --help)
-    sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^[^#]/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
     exit 0
     ;;
   --build-only|"") ;;
@@ -34,9 +34,8 @@ source "$repo_root/scripts/lib/app-build.sh"
 # shellcheck source=scripts/lib/sign-app.sh
 source "$repo_root/scripts/lib/sign-app.sh"
 
-# Cargo never deletes what it built for older versions of the source, so the
-# target directory only grows: it reached 159 GB. When it passes the limit this
-# clears it, and the build that follows takes a few minutes longer once.
+# Cargo never deletes what it built for older sources, so the target directory
+# only grows. Clearing it makes the build that follows a few minutes longer.
 trim_build_cache() {
   local limit_gb=40 used_kb dir="${CARGO_TARGET_DIR:-target}"
   [[ -d "$dir" ]] || return 0

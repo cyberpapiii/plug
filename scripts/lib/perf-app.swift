@@ -31,8 +31,6 @@ func median(_ values: [Double]) -> Double {
     return sorted[sorted.count / 2]
 }
 
-// MARK: Processes
-
 /// Asks the kernel, not `NSWorkspace`: without a run loop its list of running
 /// apps never changes, and this tool quits and opens Plug.
 func plugPID() -> pid_t? {
@@ -80,8 +78,6 @@ func idle(_ label: String, seconds: Double, pids: [(String, pid_t)]) {
         row("Memory, \(name), \(label)", String(format: "%.0f MB", end.footprintMB))
     }
 }
-
-// MARK: Accessibility
 
 func value(_ element: AXUIElement, _ name: String) -> AnyObject? {
     var result: AnyObject?
@@ -314,8 +310,6 @@ extension Plug {
     }
 }
 
-// MARK: Launch
-
 func open() {
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -394,8 +388,6 @@ func launch(runs: Int) {
     line("Open the window: usable", reopenReady)
 }
 
-// MARK: Long session
-
 /// Uses the window the way a person would for `minutes`, and reports memory
 /// along the way.
 func soak(minutes: Double, daemon: pid_t?) {
@@ -428,8 +420,6 @@ func soak(minutes: Double, daemon: pid_t?) {
         row("Memory after \(Int(minutes)) minutes of use, daemon", String(format: "%.0f MB (started at %.0f)", daemonEnd, daemonStart))
     }
 }
-
-// MARK: Main
 
 guard AXIsProcessTrusted() else {
     note("perf-app: this terminal needs Accessibility permission (System Settings, Privacy & Security)")

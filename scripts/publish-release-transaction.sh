@@ -123,8 +123,6 @@ else
 fi
 rm -f "$release_error"
 
-is_draft=false
-is_prerelease=true
 release_was_published=false
 if [[ "$release_exists" == true ]]; then
   is_draft="$(jq -r '.isDraft // false' <<<"$release_json")"
@@ -137,8 +135,6 @@ if [[ "$release_exists" == true ]]; then
   elif [[ "$is_draft" == true ]]; then
     echo "Reusing draft release $TAG as prerelease"
     gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
-    is_draft=false
-    is_prerelease=true
   else
     echo "Reusing prerelease $TAG"
   fi

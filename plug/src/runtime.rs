@@ -120,22 +120,11 @@ fn build_configured_http_runtime(
     })
 }
 
-pub(crate) async fn ensure_daemon_with_feedback(
-    config_path: Option<&std::path::PathBuf>,
-    announce: bool,
-) -> anyhow::Result<bool> {
-    let started = crate::service::ensure_started(config_path.map(|path| path.as_path())).await?;
-    if started && announce {
-        print_info_line("Started background service.");
-    }
-    Ok(started)
-}
-
 pub(crate) async fn cmd_start(
     config_path: Option<&std::path::PathBuf>,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
-    let started = crate::service::ensure_started(config_path.map(|path| path.as_path())).await?;
+    let started = crate::service::ensure_started(config_path).await?;
 
     if matches!(output, OutputFormat::Json) {
         println!(
@@ -180,6 +169,10 @@ pub(crate) async fn serve_until(
     let config_path = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(Some(&config_path))?;
     preflight_http_bind(&config.http)?;
+    // Made before any server is spawned: a child forked between a socket's
+    // creation and its close-on-exec flag inherits it, and would hold the port
+    // for as long as it lives.
+    let http_socket = http_socket(http_addr(&config.http)?)?;
     let engine = plug_core::engine::Engine::for_file(config, config_path);
 
     // The IPC socket binds at once; local clients see servers arrive through
@@ -211,7 +204,7 @@ pub(crate) async fn serve_until(
         if started.is_err() {
             anyhow::bail!("daemon startup ended without reporting a result");
         }
-        serve_router(http_router, &http_config, cancel.clone())
+        serve_router(http_socket, http_router, &http_config, cancel.clone())
             .await
             .map(Some)
     };
@@ -355,7 +348,12 @@ fn resolve_downstream_bearer_token(
     Ok(Some(Arc::<str>::from(token.as_str())))
 }
 
-fn check_http_bind(addr: SocketAddr) -> std::io::Result<()> {
+fn http_addr(http: &plug_core::config::HttpConfig) -> anyhow::Result<SocketAddr> {
+    Ok(format!("{}:{}", http.bind_address, http.port).parse()?)
+}
+
+/// An unbound socket for serving HTTP on `addr`.
+fn http_socket(addr: SocketAddr) -> std::io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::STREAM,
@@ -363,13 +361,19 @@ fn check_http_bind(addr: SocketAddr) -> std::io::Result<()> {
     )?;
     #[cfg(unix)]
     socket.set_reuse_address(true)?;
-    socket.bind(&addr.into())
+    #[cfg(target_os = "macos")]
+    close_on_fork(&socket)?;
+    Ok(socket)
+}
+
+fn check_http_bind(addr: SocketAddr) -> std::io::Result<()> {
+    http_socket(addr)?.bind(&addr.into())
 }
 
 // CLOEXEC leaves the listener open in a child until it finishes looking up
 // its executable. Darwin's FD_CLOFORK (sys/fcntl.h) closes it at fork instead.
 #[cfg(target_os = "macos")]
-fn close_on_fork(socket: &std::net::TcpListener) -> std::io::Result<()> {
+fn close_on_fork(socket: &socket2::Socket) -> std::io::Result<()> {
     use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
     const CLOFORK: FdFlags = FdFlags::from_bits_retain(2);
     match fcntl_setfd(socket, fcntl_getfd(socket)? | CLOFORK) {
@@ -379,8 +383,8 @@ fn close_on_fork(socket: &std::net::TcpListener) -> std::io::Result<()> {
     }
 }
 
-// A fork before the flag was set, or on a kernel without it, can retain a
-// copy past Axum's shutdown. Check replacement readiness without listening.
+// A fork on a kernel without the flag can retain a copy past Axum's shutdown.
+// Check replacement readiness without listening.
 async fn wait_for_http_release(addr: SocketAddr) -> anyhow::Result<()> {
     tokio::time::timeout(daemon::CLOSE_GRACE, async {
         loop {
@@ -398,22 +402,25 @@ async fn wait_for_http_release(addr: SocketAddr) -> anyhow::Result<()> {
 }
 
 fn preflight_http_bind(http: &plug_core::config::HttpConfig) -> anyhow::Result<()> {
-    let addr: SocketAddr = format!("{}:{}", http.bind_address, http.port).parse()?;
+    let addr = http_addr(http)?;
     check_http_bind(addr)
         .map_err(|error| anyhow::anyhow!("failed to bind downstream HTTP address {addr}: {error}"))
 }
 
-/// Serve HTTP until `cancel` fires, and return the address it was bound to.
+/// Serve HTTP on `socket` until `cancel` fires, and return the address it was
+/// bound to.
 async fn serve_router(
+    socket: socket2::Socket,
     router: Router,
     http: &plug_core::config::HttpConfig,
     cancel: CancellationToken,
 ) -> anyhow::Result<SocketAddr> {
-    let addr: SocketAddr = format!("{}:{}", http.bind_address, http.port).parse()?;
-    let listener = std::net::TcpListener::bind(addr)
+    let addr = http_addr(http)?;
+    socket
+        .bind(&addr.into())
+        .and_then(|()| socket.listen(128))
         .with_context(|| format!("failed to bind HTTP on {addr}"))?;
-    #[cfg(target_os = "macos")]
-    close_on_fork(&listener)?;
+    let listener = std::net::TcpListener::from(socket);
     let addr = listener.local_addr()?;
     tracing::info!(%addr, tls = http.tls_enabled(), "serving HTTP");
     serve_listener(listener, router, http, cancel).await?;
@@ -649,12 +656,17 @@ mod tests {
         sse.write_all(sse_request.as_bytes())
             .await
             .expect("write sse request");
-        let mut buf = vec![0_u8; 1024];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(1), sse.read(&mut buf))
-            .await
-            .expect("sse read timeout")
-            .expect("read sse bytes");
-        let sse_response = String::from_utf8_lossy(&buf[..n]).to_string();
+        // The headers and the priming event may come in separate reads.
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !String::from_utf8_lossy(&received).contains("id: 0") {
+                let n = sse.read_buf(&mut received).await.expect("read sse bytes");
+                assert_ne!(n, 0, "the stream ended before its priming event");
+            }
+        })
+        .await
+        .expect("no priming event");
+        let sse_response = String::from_utf8_lossy(&received);
         assert!(
             sse_response.contains("200 OK"),
             "unexpected sse response: {sse_response}"
@@ -662,10 +674,6 @@ mod tests {
         assert!(
             sse_response.contains("text/event-stream"),
             "missing sse content type: {sse_response}"
-        );
-        assert!(
-            sse_response.contains("id: 0"),
-            "missing sse priming event: {sse_response}"
         );
 
         cancel.cancel();
@@ -679,15 +687,20 @@ mod tests {
         assert!(token.is_none());
     }
 
+    /// A listener other machines can reach needs a token, and it is the one
+    /// on disk that clients are given.
     #[test]
-    fn resolve_downstream_bearer_token_auto_loopback_no_public_base_url_disables_auth() {
+    fn resolve_downstream_bearer_token_auto_off_loopback_returns_the_stored_token() {
         let http = plug_core::config::HttpConfig {
-            auth_mode: plug_core::config::DownstreamAuthMode::Auto,
-            public_base_url: None,
+            bind_address: "0.0.0.0".to_string(),
             ..plug_core::config::HttpConfig::default()
         };
-        let token = resolve_downstream_bearer_token(&http).expect("resolve token");
-        assert!(token.is_none());
+        let token = resolve_downstream_bearer_token(&http)
+            .expect("resolve token")
+            .expect("a token is required");
+        let path = plug_core::auth::http_auth_token_path(http.port);
+        let stored = plug_core::auth::load_or_generate_token(&path).expect("stored token");
+        assert_eq!(&*token, stored.as_str());
     }
 
     #[test]
@@ -758,7 +771,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_daemon_with_feedback_returns_false_when_daemon_is_already_running() {
+    async fn ensure_started_returns_false_when_daemon_is_already_running() {
         let config_path = plug_core::paths::test::scratch("pr").join("config.toml");
         std::fs::write(&config_path, "").expect("write config");
         let engine = plug_core::engine::Engine::new(plug_core::config::Config::default());
@@ -769,9 +782,9 @@ mod tests {
 
         crate::ipc_client::wait_for_daemon(&mut daemon_handle).await;
 
-        let started = ensure_daemon_with_feedback(Some(&config_path), false)
+        let started = crate::service::ensure_started(Some(&config_path))
             .await
-            .expect("ensure_daemon_with_feedback should succeed");
+            .expect("ensure_started should succeed");
         assert!(
             !started,
             "already-running daemon should not report fresh start"

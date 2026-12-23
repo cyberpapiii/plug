@@ -30,15 +30,10 @@ fn server_config(path: &std::path::Path, name: &str) -> IpcResponse {
     }
 }
 
-/// Drop upstream branding icons from an operator snapshot's server statuses.
-///
-/// An icon is a base64 data URI, and a server that advertises a large one makes
-/// its status entry dwarf every other server in the snapshot combined. The
-/// snapshot is polled every couple of seconds to show health, tool counts and
-/// live sessions; branding is not part of that and no operator client reads it
-/// here. Tool listings still carry icons, which is where a client renders them,
-/// and `plug servers --output json` reads the unmodified statuses from the
-/// separate `Status` request.
+/// Drop the servers' icons from an operator snapshot. An icon is a base64 data
+/// URI that can outweigh everything else in it, the snapshot is polled every
+/// couple of seconds, and its readers show none. Tool listings and `plug
+/// servers --output json` still carry them.
 fn strip_upstream_icons(statuses: &mut [plug_core::types::ServerStatus]) {
     for status in statuses {
         if let Some(upstream) = status.upstream.as_mut() {
@@ -496,8 +491,6 @@ mod tests {
         assert_eq!(opencode.automatic, LazyToolMode::Bridge);
     }
 
-    /// One server advertising a large icon can outweigh every other server in
-    /// the snapshot, and the snapshot is polled every couple of seconds.
     #[test]
     fn operator_server_statuses_carry_no_upstream_icons() {
         let icon = rmcp::model::Icon::new(format!("data:image/png;base64,{}", "A".repeat(8192)))
@@ -586,9 +579,8 @@ allowed_servers = ["slack"]
         );
     }
 
-    /// The app polls this snapshot every few seconds. A config.toml saved
-    /// mid-edit used to fail the whole snapshot and blank the app while the
-    /// daemon kept serving its last good config.
+    /// A config.toml saved mid-edit must not blank the app while the daemon
+    /// keeps serving its last good config.
     #[tokio::test]
     async fn operator_snapshot_survives_an_unparsable_config_file() {
         let config_path = temp_config_path("snapshot-bad-config");
@@ -627,8 +619,8 @@ allowed_servers = ["slack"]
         clear_store(&server_name).await;
     }
 
-    /// The app and `plug auth clients revoke` revoke over the socket. That
-    /// used to end the client's sessions but leave the tasks it owned.
+    /// Revoking over the socket, as the app and `plug auth clients revoke` do,
+    /// also ends the tasks the client owned.
     #[tokio::test]
     async fn revoking_a_client_over_ipc_ends_its_sessions_and_its_tasks() {
         let mut config = plug_core::config::Config::default();

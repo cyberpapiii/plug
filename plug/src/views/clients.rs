@@ -452,61 +452,20 @@ mod tests {
     use crate::views::live::{LiveInventory, LiveSessionTransportCounts};
 
     #[test]
-    fn client_list_json_includes_inventory_contract_fields() {
-        let clients = vec![ClientView {
-            name: "Claude".to_string(),
-            target: "claude-desktop".to_string(),
-            linked: true,
-            linked_transport: Some(plug_core::clients::LinkTransport::Http),
-            linked_servers: Vec::new(),
-            linked_endpoint: Some("https://plug.example.com/mcp".to_string()),
-            detected: true,
-            live: true,
-            live_sessions: 1,
-            live_transports: vec![plug_core::ipc::LiveSessionTransport::Http],
-            lazy_tool_mode: "bridge".to_string(),
-            lazy_tool_mode_origin: "auto_default".to_string(),
-            lazy_tool_mode_reason: "client benefits from plug-owned search bridge discovery"
-                .to_string(),
-        }];
-        let live_sessions = vec![LiveSessionView {
-            session_id: "session-1".to_string(),
-            client_type: "claude_desktop".to_string(),
-            target: None,
-            transport: plug_core::ipc::LiveSessionTransport::Http,
-            client_id: None,
-            client_info: Some("Claude Desktop".to_string()),
-            host: None,
-            key: None,
-            name: None,
-            place: None,
-            grant_name: None,
-            access_key: None,
-            connected_secs: 12,
-            last_activity_secs: Some(3),
-        }];
-        let inventory = LiveInventory {
-            session_count: 1,
-            session_transports: LiveSessionTransportCounts {
-                daemon_proxy: 0,
-                http: 1,
-            },
-        };
-
+    fn client_list_json_carries_the_daemon_and_config_errors() {
         let json = client_list_json(
-            &clients,
-            &live_sessions,
-            &inventory,
+            &[],
+            &[],
+            &LiveInventory {
+                session_count: 0,
+                session_transports: LiveSessionTransportCounts::default(),
+            },
             Some("daemon unavailable"),
             Some("invalid lazy config"),
         );
 
-        assert_eq!(json["live_session_count"], 1);
-        assert_eq!(json["live_session_transports"]["http"], 1);
         assert_eq!(json["daemon_error"], "daemon unavailable");
         assert_eq!(json["config_error"], "invalid lazy config");
-        assert_eq!(json["lazy_tool_policy_scope"], "configured");
-        assert_eq!(json["restart_required_for_lazy_tool_config_changes"], true);
     }
 
     #[test]

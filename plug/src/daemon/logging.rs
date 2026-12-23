@@ -2,10 +2,8 @@ use std::time::Duration;
 
 use super::ensure_dir;
 
-/// Set up file logging with daily rotation for daemon mode.
-///
-/// Returns the non-blocking guard that MUST be held for the daemon's lifetime.
-/// Must be called BEFORE any other tracing subscriber is initialized.
+/// Log to daily files. Hold the returned guard for the daemon's lifetime, and
+/// call this before any other tracing subscriber is set.
 pub fn setup_file_logging(
     log_directory: &std::path::Path,
     filter: tracing_subscriber::EnvFilter,
@@ -129,8 +127,8 @@ mod tests {
         assert_eq!(text, "after\n");
     }
 
-    /// Daily logs used to be kept forever. Pruning must keep the file names
-    /// `scripts/perf.sh` globs and leave other files in the directory alone.
+    /// Pruning must keep the file names `scripts/perf.sh` globs and leave other
+    /// files in the directory alone.
     #[test]
     fn daily_log_appender_prunes_old_logs_and_keeps_names() {
         let dir = plug_core::paths::test::scratch("log-retention");
