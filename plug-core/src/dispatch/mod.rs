@@ -29,7 +29,6 @@ use crate::proxy::{DownstreamCallContext, ToolRouter};
 use crate::tasks::{OwnerLivenessProbe, TaskOwner};
 use crate::types::ClientType;
 
-/// What the dispatcher needs to know about the caller of one request.
 pub trait DownstreamContext: Send + Sync {
     /// Who is calling, in which era, with what trust.
     fn downstream_call_context(&self) -> DownstreamCallContext;
@@ -42,10 +41,7 @@ pub trait DownstreamContext: Send + Sync {
     /// Who owns the durable tasks this caller creates.
     fn task_owner(&self) -> Result<TaskOwner, McpError>;
 
-    /// Re-checked by `enqueue_tool_task` after it registers its owner-create
-    /// guard, closing the race where the owner's session is torn down entirely
-    /// before the enqueue registers anything (see the check site in
-    /// `proxy::tasks`).
+    /// See the check in `proxy::tasks`.
     fn owner_liveness_probe(&self) -> Option<OwnerLivenessProbe> {
         None
     }
@@ -191,7 +187,6 @@ pub async fn handle(
             .transpose()
             .map_err(|_| McpError::invalid_params("invalid client capabilities", None))?
             .unwrap_or_default();
-        // Forward only the input kinds the gateway actually bridges.
         caps.experimental = None;
         caps.extra.clear();
         caps.extensions = None;
@@ -686,8 +681,7 @@ async fn tools_call_inner(
     params: CallToolRequestParams,
     task_requested: bool,
 ) -> Result<ToolCallOutcome, McpError> {
-    // Admit unknown metadata once, before routing, task creation, buffering,
-    // or forwarding. Typed MCP fields remain owned by their typed adapters.
+    // Checked once, before anything acts on the call.
     let extensions = crate::types::ExtensionEnvelope::from_peer_meta(params.meta.as_deref())
         .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
     let progress_token = params.progress_token();

@@ -678,11 +678,7 @@ impl super::ToolRouter {
         }
     }
 
-    /// Subscribe a downstream client to resource updates for a given URI.
-    ///
-    /// On the first subscriber for a URI, forwards the subscribe request to the
-    /// upstream server. Returns an error if the upstream does not support subscriptions
-    /// or the resource URI is unknown.
+    /// Subscribe a downstream client to `uri`.
     pub async fn subscribe_resource(
         &self,
         uri: &str,
@@ -785,19 +781,16 @@ mod tests {
     }
 
     impl MockUpstream {
-        /// Both upstream calls complete immediately (gates start open).
         fn new() -> Arc<Self> {
             Self::with_gates(true, true)
         }
 
-        /// The upstream `subscribe` call parks until the test opens the
-        /// gate; `unsubscribe` still completes immediately.
+        /// The upstream `subscribe` parks until the test opens the gate.
         fn with_closed_subscribe_gate() -> Arc<Self> {
             Self::with_gates(false, true)
         }
 
-        /// The upstream `unsubscribe` call parks until the test opens the
-        /// gate; `subscribe` still completes immediately.
+        /// The upstream `unsubscribe` parks until the test opens the gate.
         fn with_closed_unsubscribe_gate() -> Arc<Self> {
             Self::with_gates(true, false)
         }
@@ -825,8 +818,7 @@ mod tests {
             self.unsubscribe_calls.load(Ordering::SeqCst)
         }
 
-        /// Stand in for the same upstream having dropped and redialed: same
-        /// server id, new connection identity.
+        /// The same server on a new connection.
         fn simulate_reconnect(&self) {
             self.connection_generation.fetch_add(1, Ordering::SeqCst);
         }
@@ -839,8 +831,6 @@ mod tests {
             self.log.lock().unwrap().clone()
         }
 
-        /// Discards call history accumulated during test setup so later
-        /// assertions only see the sequence under test.
         fn clear_log(&self) {
             self.log.lock().unwrap().clear();
         }
@@ -940,10 +930,8 @@ mod tests {
         let a = tokio::spawn(async move { reg_a.subscribe("file:///x", client("a"), "srv").await });
         entered.await;
 
-        // B piggybacks on A's in-flight (still pending) transition.
         let reg_b = Arc::clone(&registry);
         let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
-        // Give B a chance to reach the piggyback branch before we release.
         tokio::task::yield_now().await;
 
         mock.subscribe_gate.open();
@@ -988,8 +976,6 @@ mod tests {
         let mock = MockUpstream::with_closed_unsubscribe_gate();
         owners.serve("srv", &mock);
 
-        // A subscribes successfully first (subscribe gate is open, completes
-        // immediately; only the unsubscribe gate starts closed).
         registry
             .subscribe("file:///x", client("a"), "srv")
             .await
@@ -997,19 +983,14 @@ mod tests {
         assert_eq!(mock.subscribe_call_count(), 1);
         mock.clear_log();
 
-        // Now the unsubscribe upstream call is parked mid-flight.
         let entered_unsub = mock.unsubscribe_entered.notified();
         let reg_a = Arc::clone(&registry);
         reg_a.unsubscribe("file:///x", &client("a"));
         entered_unsub.await;
 
-        // B subscribes while the drain is still in flight upstream.
         let reg_b = Arc::clone(&registry);
         let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
 
-        // B must not be able to complete while the drain's unsubscribe call
-        // is still parked — give it every opportunity to (incorrectly) race
-        // ahead before we assert it hasn't.
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
@@ -1046,7 +1027,6 @@ mod tests {
         registry.unsubscribe("file:///x", &client("a"));
         entered.await;
 
-        // Poll for the fire-and-forget drain to finish removing the entry.
         for _ in 0..50 {
             if registry.is_empty() {
                 break;
@@ -1070,16 +1050,11 @@ mod tests {
             .unwrap();
         mock.clear_log();
 
-        // A disconnects; cleanup starts a drain whose upstream unsubscribe
-        // is parked on the closed gate.
         let entered_unsub = mock.unsubscribe_entered.notified();
         let target = client("a");
         registry.cleanup_target(&target);
         entered_unsub.await;
 
-        // B subscribes the same URI while the cleanup drain is mid-flight:
-        // it must start a fresh generation serialized behind the drain, not
-        // race it.
         let reg_b = Arc::clone(&registry);
         let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
         for _ in 0..5 {
@@ -1103,8 +1078,7 @@ mod tests {
         let members = registry.members_snapshot("file:///x").unwrap();
         assert_eq!(members, HashSet::from([client("b")]));
 
-        // Probe that B's fresh-generation entry landed Active: a repeat
-        // subscribe returns immediately without another upstream call.
+        // A repeat subscribe makes no upstream call when the entry is active.
         registry
             .subscribe("file:///x", client("b"), "srv")
             .await
@@ -1123,15 +1097,11 @@ mod tests {
         let a = tokio::spawn(async move { reg_a.subscribe("file:///x", client("a"), "srv").await });
         entered.await;
 
-        // A disconnects while its subscribe transition is still parked
-        // upstream: cleanup removes the last member from the Pending entry
-        // and must queue a drain rather than skipping it.
         let target = client("a");
         registry.cleanup_target(&target);
 
-        // Release the in-flight subscribe; the queued drain must then
-        // unsubscribe upstream and remove the member-less entry instead of
-        // leaving an Active zombie leaked upstream forever.
+        // The queued drain must undo the subscribe, or it stays upstream
+        // forever.
         mock.subscribe_gate.open();
         let _ = a.await.unwrap();
 
@@ -1161,26 +1131,19 @@ mod tests {
         let a = tokio::spawn(async move { reg_a.subscribe("file:///x", client("a"), "srv").await });
         entered_sub.await;
 
-        // A route refresh prunes the URI while A's subscribe transition is
-        // parked upstream: the entry (same generation) is marked Draining
-        // and the prune's drain queues on the transition lock.
         let reg_prune = Arc::clone(&registry);
         let prune = tokio::spawn(async move {
             reg_prune.prune_unrouted(&HashMap::new()).await;
         });
         tokio::task::yield_now().await;
 
-        // Let A's transition complete while the prune drain is parked on
-        // the closed unsubscribe gate INSIDE the transition lock.
         let entered_unsub = mock.unsubscribe_entered.notified();
         mock.subscribe_gate.open();
         let _ = a.await.unwrap();
         entered_unsub.await;
 
-        // B subscribes now. The completed subscribe transition must NOT
-        // have flipped the Draining marker back to Active — B has to start
-        // a fresh generation serialized behind the drain, not piggyback on
-        // a transient Active slot the drain is about to remove.
+        // The finished subscribe must not have made the draining entry active
+        // again.
         let reg_b = Arc::clone(&registry);
         let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
         for _ in 0..5 {
@@ -1199,8 +1162,6 @@ mod tests {
         let members = registry.members_snapshot("file:///x").unwrap();
         assert_eq!(members, HashSet::from([client("b")]));
 
-        // Probe that B's entry landed Active: a repeat subscribe returns
-        // immediately without another upstream call.
         registry
             .subscribe("file:///x", client("b"), "srv")
             .await
@@ -1219,12 +1180,9 @@ mod tests {
         let a = tokio::spawn(async move { reg_a.subscribe("file:///x", client("a"), "srv").await });
         entered.await;
 
-        // Drop A's own call (simulating a cancelled/disconnected caller).
         a.abort();
         let _ = a.await;
 
-        // B piggy-backs on the SAME still-in-flight transition — proving the
-        // detached transition task survived A's cancellation.
         let reg_b = Arc::clone(&registry);
         let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
         tokio::task::yield_now().await;
@@ -1249,9 +1207,6 @@ mod tests {
         mock.clear_log();
 
         let entered = mock.unsubscribe_entered.notified();
-        // unsubscribe() is fire-and-forget already — spawning it and then
-        // aborting the spawn simulates a caller whose own request future got
-        // dropped; the drain lives in its own detached task regardless.
         let reg_drain = Arc::clone(&registry);
         let outer = tokio::spawn(async move {
             reg_drain.unsubscribe("file:///x", &client("a"));
@@ -1289,7 +1244,6 @@ mod tests {
             reg_rebind.reconcile("file:///x").await.unwrap();
         });
 
-        // Wait until the rebind has at least started (old unsubscribe issued).
         for _ in 0..50 {
             if old_mock.unsubscribe_call_count() >= 1 {
                 break;
@@ -1298,8 +1252,6 @@ mod tests {
         }
         assert_eq!(old_mock.unsubscribe_call_count(), 1);
 
-        // A concurrent subscribe attempt for the same URI while the rebind
-        // holds the transition lock must not race ahead of it.
         let reg_c = Arc::clone(&registry);
         let c = tokio::spawn(async move {
             reg_c
@@ -1321,10 +1273,8 @@ mod tests {
         assert_eq!(registry.len(), 1);
     }
 
-    /// Equivalent rebinds queued behind the URI transition lock must share
-    /// one authoritative outcome. Generation-bumping the second used to
-    /// supersede the first, whose waiter returned `Ok` before the winning
-    /// migration failed and removed the entry.
+    /// Moves queued behind one another must share one outcome, or the first
+    /// reports success before the last fails and removes the entry.
     #[tokio::test]
     async fn equivalent_concurrent_rebinds_share_authoritative_failure() {
         let (registry, owners) = registry();
@@ -1339,10 +1289,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Park all transition tasks, then poll each rebind future once. Each
-        // poll completes the synchronous classification before waiting on
-        // its transition result. Equivalent migrations must share that
-        // authoritative result rather than generation-bumping each other.
+        // One poll takes each move past its synchronous part, to where it
+        // waits.
         owners.publish_route("new-server");
         let transition_lock = registry.transition_lock("file:///x");
         let guard = transition_lock.lock().await;
@@ -1388,20 +1336,14 @@ mod tests {
             .unwrap();
         assert_eq!(old_mock.subscribe_call_count(), 1);
 
-        // The last member leaves: the entry is now zero-member Draining with
-        // a queued drain that has not been polled yet (current-thread
-        // runtime; neither `unsubscribe` nor the code below yields before
-        // `rebind` runs its synchronous mutation).
+        // The drain is spawned and has not been polled: nothing yields before
+        // the reconcile below.
         registry.unsubscribe("file:///x", &client("a"));
 
-        // A route refresh rebinds the URI old -> new while the entry is
-        // empty. The guard must drain against the old owner instead of
-        // reviving the entry onto the new owner.
         owners.publish_route("new-server");
         registry.reconcile("file:///x").await.unwrap();
 
-        // The superseded original drain is a total no-op; give it a chance
-        // to (incorrectly) do anything before asserting.
+        // Give the superseded drain a chance to do something wrong.
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
@@ -1423,12 +1365,9 @@ mod tests {
         assert_eq!(new_mock.unsubscribe_call_count(), 0);
     }
 
-    /// Manifestation: a downstream unsubscribe landing after `refresh_tools`
-    /// published its new snapshot resolves the NEW owner from the route
-    /// cache and hands that (wrong) handle to the drain. The drain must
-    /// instead unsubscribe the recorded owner — the server actually holding
-    /// the upstream subscription — and the subsequent rebind must find the
-    /// entry gone and never touch the new owner.
+    /// The catalog already routes the resource to a new server when its last
+    /// member leaves. The drain must release the server that holds the
+    /// subscription.
     #[tokio::test]
     async fn drain_prefers_recorded_owner_over_route_resolved_fallback() {
         let old_mock = MockUpstream::new();
@@ -1445,9 +1384,6 @@ mod tests {
         assert_eq!(old_mock.subscribe_call_count(), 1);
 
         owners.publish_route("new-server");
-        // The last member unsubscribes with a handle resolved from the
-        // already-published new snapshot (the wrong upstream). Recorded
-        // owner must win.
         registry.unsubscribe("file:///x", &client("a"));
 
         for _ in 0..50 {
@@ -1468,19 +1404,14 @@ mod tests {
             "drain must not hit the route-resolved fallback"
         );
 
-        // The refresh's rebind then finds no entry and must not resubscribe
-        // anywhere (the invisible-orphan half of the manifestation).
         registry.reconcile("file:///x").await.unwrap();
         assert_eq!(new_mock.subscribe_call_count(), 0);
         assert_eq!(old_mock.unsubscribe_call_count(), 1);
     }
 
-    /// Manifestation: a downstream subscribe racing a route-refresh prune
-    /// (prunes run BEFORE the new snapshot is published) resolves the OLD
-    /// route and re-creates the entry on the old owner; the published
-    /// snapshot then has no route for the URI. The recorded owner must let
-    /// a later routeless drain (fallback handle `None`) still unsubscribe
-    /// the old owner instead of silently leaking the upstream subscription.
+    /// A subscribe between a prune and the publishing of the routes lands on
+    /// the old server. A later drain, with no route left, must still release
+    /// it.
     #[tokio::test]
     async fn racing_subscribe_during_prune_records_owner_for_routeless_drain() {
         let mock = MockUpstream::with_closed_unsubscribe_gate();
@@ -1493,8 +1424,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Route refresh prunes the URI; its drain parks inside the upstream
-        // unsubscribe call.
         let entered_unsub = mock.unsubscribe_entered.notified();
         let reg_prune = Arc::clone(&registry);
         let prune = tokio::spawn(async move {
@@ -1502,9 +1431,6 @@ mod tests {
         });
         entered_unsub.await;
 
-        // B subscribes in the window, resolving the old (pre-publish)
-        // route: fresh generation on the old owner, queued behind the
-        // drain.
         let reg_b = Arc::clone(&registry);
         let b = tokio::spawn(async move {
             reg_b
@@ -1523,9 +1449,6 @@ mod tests {
             HashSet::from([client("b")])
         );
 
-        // The published snapshot has no route for the URI, so B's eventual
-        // unsubscribe arrives with no fallback handle at all. The recorded
-        // owner must still drain the old owner.
         registry.unsubscribe("file:///x", &client("b"));
         for _ in 0..50 {
             if registry.is_empty() {
@@ -1541,17 +1464,9 @@ mod tests {
         );
     }
 
-    /// Two upstreams, one URI. A drain is marked for `s1` and a new subscriber
-    /// lands before the drain task is ever polled, so the drain finds its
-    /// generation replaced and makes no upstream call. If the new subscriber
-    /// resolves to `s2`, nothing else records `s1` anywhere — the superseding
-    /// subscribe has to release it or `s1` keeps a `resources/subscribe`
-    /// forever.
-    ///
-    /// The race is deterministic here rather than timing-dependent: the
-    /// Draining classification and entry replacement inside `subscribe` are
-    /// synchronous, so they complete before the detached drain task gets its
-    /// first poll.
+    /// A new subscriber lands on `s2` before the drain of `s1` is first polled.
+    /// The drain finds itself replaced and does nothing, so the subscribe must
+    /// release `s1`.
     #[tokio::test]
     async fn different_owner_supersede_releases_the_displaced_upstream() {
         let s1 = MockUpstream::new();
@@ -1567,7 +1482,6 @@ mod tests {
             .unwrap();
         assert_eq!(s1.subscribe_call_count(), 1);
 
-        // Marks the entry Draining and spawns the drain, which has not run yet.
         registry.unsubscribe("file:///x", &client("a"));
 
         registry
@@ -1587,17 +1501,14 @@ mod tests {
             HashSet::from([client("b")])
         );
 
-        // Let the superseded drain finish; it must not double-release.
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }
         assert_eq!(s1.unsubscribe_call_count(), 1);
     }
 
-    /// The same-owner variant deliberately does not release: the drain and the
-    /// new subscribe target the same upstream, so dropping the subscription
-    /// only to immediately re-add it would risk a failed resubscribe for no
-    /// gain. One redundant `subscribe` is the accepted cost.
+    /// Releasing first would risk a failed resubscribe for no gain, so one
+    /// redundant `subscribe` is accepted.
     #[tokio::test]
     async fn same_owner_supersede_does_not_release_the_upstream() {
         let mock = MockUpstream::new();
@@ -1643,7 +1554,6 @@ mod tests {
             t.await.unwrap();
         }
 
-        // Drain the fire-and-forget unsubscribes.
         for _ in 0..200 {
             if registry.is_empty() {
                 break;
@@ -1673,11 +1583,8 @@ mod tests {
         (registry, owners, a, b)
     }
 
-    /// An upstream that drops and redials under the same server id leaves
-    /// every route unchanged, and its new connection has no subscription.
-    /// Resubscribing must not unsubscribe first: only the replacement
-    /// connection answers to that id, it never had the subscription, and a
-    /// failed release drops the local subscribers.
+    /// Only the new connection answers to the server's id, and it never had the
+    /// subscription. Releasing it first would fail and drop the subscribers.
     #[tokio::test]
     async fn a_same_id_reconnect_resubscribes_once_without_unsubscribing() {
         let (registry, owners, mock, _) = subscribed_on_a().await;
@@ -1704,9 +1611,6 @@ mod tests {
         );
     }
 
-    /// A second downstream subscriber arriving after a same-id reconnect
-    /// must not be answered from the entry's stale `Active` state: doing so
-    /// returns success for a subscription that no upstream is holding.
     #[tokio::test]
     async fn subscribe_after_reconnect_does_not_short_circuit_on_active() {
         let (registry, owners) = registry();
@@ -1732,9 +1636,6 @@ mod tests {
         );
     }
 
-    /// The same second subscriber on a connection that has NOT been replaced
-    /// still short-circuits -- the reconnect check must not turn every
-    /// piggybacking subscribe into a redundant upstream round trip.
     #[tokio::test]
     async fn subscribe_on_a_live_connection_still_short_circuits() {
         let (registry, owners) = registry();
@@ -1757,8 +1658,7 @@ mod tests {
         );
     }
 
-    /// The skew a subscribe landing while a refresh runs leaves behind, and
-    /// also what a resource without a route gaining one elsewhere looks like.
+    /// Left behind by a subscribe that lands while a refresh runs.
     #[tokio::test]
     async fn an_owner_the_route_left_is_released_and_the_new_one_subscribed() {
         let (registry, owners, a, b) = subscribed_on_a().await;

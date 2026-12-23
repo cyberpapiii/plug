@@ -194,11 +194,9 @@ impl ToolTable {
     }
 }
 
-/// Atomically-swapped catalog, built once at `refresh_tools()` time, so a
-/// listing reads it without rebuilding.
+/// One catalog, built whole by `refresh_tools`.
 #[derive(Clone)]
 pub(crate) struct RouterSnapshot {
-    /// Every routed tool, priority-sorted.
     pub tools: ToolTable,
     /// What a Bridge client is listed before it loads any tool: Plug's
     /// search tool, unless `disabled_tools` hides it.
@@ -206,11 +204,8 @@ pub(crate) struct RouterSnapshot {
     /// What a legacy meta-tool client is listed, less what `disabled_tools`
     /// hides.
     pub legacy_meta_tools: Arc<Vec<Tool>>,
-    /// Routed resources for downstream list responses.
     pub resources_all: Arc<Vec<Resource>>,
-    /// Routed resource templates for downstream list responses.
     pub resource_templates_all: Arc<Vec<ResourceTemplate>>,
-    /// Routed prompts for downstream list responses.
     pub prompts_all: Arc<Vec<Prompt>>,
     /// Canonical resource URI → upstream server.
     pub resource_routes: HashMap<String, String>,
@@ -342,10 +337,8 @@ pub(super) fn build_snapshot(
             &mut template.title,
             &mut template.icons,
         );
-        // Keep template ownership beside exact resource routes. Readers
-        // resolve exact URIs first, then match these RFC 6570-shaped keys.
-        // This makes a template advertised by Plug actually usable rather
-        // than returning `resource not found` for every expansion.
+        // Templates are routed beside exact URIs. Readers try the exact URI
+        // first.
         resource_routes
             .entry(template.uri_template.clone())
             .or_insert(server);
@@ -445,7 +438,6 @@ fn build_tools(
         let declared = tool.annotations.clone();
         let inferred = crate::enrichment::normalize_annotations(&mut tool, &named.name);
         let own = std::mem::replace(&mut tool.name, Cow::Owned(named.wire));
-        // Display titles follow the same disambiguation path as wire names.
         apply_canonical_tool_title(
             &mut tool,
             crate::tool_naming::generate_title(&named.prefix, &named.name),

@@ -1,8 +1,5 @@
-//! Plug-owned wire model for the legacy SEP-1686 task protocol.
-//!
-//! RMCP 3.x implements the incompatible SEP-2663 task extension. Plug keeps
-//! these types at the legacy adapter boundary so upgrading the SDK cannot
-//! silently change the JSON spoken to existing clients and servers.
+//! The wire types of the legacy SEP-1686 task protocol. rmcp 3.x implements the
+//! incompatible SEP-2663 instead.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -210,18 +207,12 @@ impl GetTaskPayloadResult {
     }
 }
 
-/// Build an RMCP custom request while preserving the legacy method and params
-/// verbatim. RMCP 3.x no longer models SEP-1686's `tasks/list` and
-/// `tasks/result`, and its SEP-2663 response types are deliberately
-/// incompatible with the old task wire shapes. `CustomRequest` is the SDK's
-/// supported raw-method escape hatch and works uniformly over stdio,
-/// Streamable HTTP, and legacy SSE transports.
+/// A request rmcp has no type for, sent as given.
 pub fn request(method: impl Into<String>, params: Option<Value>) -> ClientRequest {
     ClientRequest::CustomRequest(CustomRequest::new(method, params))
 }
 
-/// Convert the internal task-call marker back to SEP-1686's top-level
-/// `params.task` field before the request crosses the upstream wire.
+/// Move the task marker back to SEP-1686's top-level `params.task` field.
 pub fn call_tool_params(mut params: CallToolRequestParams) -> Result<Value, serde_json::Error> {
     let task = params
         .meta

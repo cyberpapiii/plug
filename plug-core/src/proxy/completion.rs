@@ -8,8 +8,8 @@ impl super::ToolRouter {
             .ok_or_else(|| server_unavailable(server_id))
     }
 
-    // A restricted client must not be able to distinguish a forbidden
-    // catalog entry from one that does not exist, even if its server is down.
+    // A client must not be able to tell an entry it is kept from from one that
+    // does not exist, even when the server is down.
     pub(super) fn resource_upstream(
         &self,
         uri: &str,
@@ -201,8 +201,6 @@ impl super::ToolRouter {
         Ok(result)
     }
 
-    /// Forward a `completion/complete` request to the correct upstream server
-    /// based on the reference type (prompt name or resource URI).
     pub async fn complete_request(
         &self,
         mut params: CompleteRequestParams,
@@ -253,8 +251,6 @@ pub(super) fn resolve_resource_route(
     }
     template_route(routes, uri)
         .or_else(|| {
-            // A skill's files need not be listed: its server's name in the
-            // URI is the route.
             skills::named_server(uri)
                 .filter(|server| routes.values().any(|listed| listed == server))
                 .map(str::to_string)
@@ -262,10 +258,9 @@ pub(super) fn resolve_resource_route(
         .or_else(|| skills::only_server(routes, uri))
 }
 
-/// The one server whose advertised template matches `uri`. The matcher
-/// implements the useful MCP subset of RFC 6570 without accepting
-/// cross-server fallbacks: simple variables stay within one path segment,
-/// while reserved (`+`) and fragment (`#`) expansions may contain slashes.
+/// The one server whose advertised template matches `uri`. A simple variable
+/// stays within one path segment; reserved (`+`) and fragment (`#`) expansions
+/// may contain slashes.
 fn template_route(routes: &std::collections::HashMap<String, String>, uri: &str) -> Option<String> {
     let mut matches = routes
         .iter()

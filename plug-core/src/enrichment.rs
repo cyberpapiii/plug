@@ -580,8 +580,6 @@ fn more_cautious(declared: Option<bool>, guessed: Option<bool>, cautious: bool) 
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;

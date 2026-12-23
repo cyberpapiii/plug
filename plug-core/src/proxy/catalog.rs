@@ -1,12 +1,11 @@
 use super::*;
 
-/// Retained extension metadata from one upstream across one catalog refresh.
-/// Descriptor schemas and ordinary fields are not counted or limited here.
+/// How much extension metadata one upstream may add to one catalog. Descriptors
+/// themselves are not counted.
 pub(crate) const MAX_CATALOG_METADATA_BYTES_PER_UPSTREAM: usize = 256 * 1024;
 
-/// One refresh-local budget shared by tools, resources, templates, and prompts.
-/// Once an upstream exhausts its budget, all later descriptor metadata from
-/// that upstream is dropped while the descriptors themselves remain intact.
+/// One refresh's budget, over tools, resources, templates and prompts. Past it
+/// an upstream's metadata is dropped and its descriptors stay.
 #[derive(Default)]
 pub(crate) struct CatalogMetadataBudget {
     retained_bytes: HashMap<String, usize>,
@@ -50,10 +49,9 @@ impl CatalogMetadataBudget {
     }
 }
 
-/// Apply the shared peer-extension policy before a catalog descriptor is
-/// cloned into Plug's cache. Invalid peer metadata is dropped as one unit;
-/// neither keys nor values are included in diagnostics. Returns the encoded
-/// size of what was admitted.
+/// Keep the extension metadata a peer may send, or none when any of it is
+/// invalid; the log names neither keys nor values. Returns the encoded size of
+/// what is kept.
 pub(crate) fn admit_catalog_meta(meta: &mut Option<MetaObject>, surface: &'static str) -> usize {
     match crate::types::ExtensionEnvelope::from_peer_catalog_meta(meta.as_ref()) {
         Ok(envelope) => {
@@ -75,8 +73,8 @@ pub(crate) fn admit_resource_contents_meta(contents: &mut ResourceContents) {
         | ResourceContents::BlobResourceContents { meta, .. } => {
             admit_catalog_meta(meta, "resource-content");
         }
-        // RMCP marks this enum non-exhaustive; a future variant must add an
-        // explicit metadata arm before that RMCP version is adopted.
+        // rmcp marks this enum non-exhaustive: a new variant needs an arm of
+        // its own.
         _ => {}
     }
 }
@@ -99,8 +97,7 @@ pub(crate) fn admit_content_block_meta(content: &mut ContentBlock) {
         ContentBlock::ResourceLink(resource) => {
             admit_catalog_meta(&mut resource.meta, "resource-link");
         }
-        // See the ResourceContents note above. Current RMCP variants are all
-        // covered explicitly.
+        // As above.
         _ => {}
     }
 }
@@ -212,14 +209,9 @@ pub(crate) fn paginated_result<T: Clone, R>(
     Ok(build(items[start..end].to_vec(), next_cursor))
 }
 
-/// Cache directives for Plug's synthesized multi-upstream catalog pages.
-///
-/// Modern MCP requires `ttlMs` and `cacheScope` on cacheable complete list
-/// results. Plug's merged view is not a pass-through of any single upstream
-/// page, so it must not advertise a longer TTL or a public scope. `ttl_ms = 0`
-/// means clients must revalidate; `private` keeps principal-filtered catalogs
-/// out of shared caches. Legacy responses strip these fields in
-/// [`crate::protocol::rewrite_legacy_result`].
+/// Cache directives for Plug's list pages, which modern MCP requires. The
+/// merged view depends on the client, so it is `private` and must be
+/// revalidated.
 pub(crate) const SYNTHESIZED_CATALOG_TTL_MS: u64 = 0;
 
 pub(crate) fn synthesized_catalog_cache_scope() -> rmcp::model::CacheScope {
@@ -609,7 +601,6 @@ impl super::ToolRouter {
             .map(|tool| tool.server_id().to_string())
     }
 
-    /// Every routed tool, with where it goes and its risk annotations.
     pub fn list_all_tools_with_risk(&self) -> Vec<Arc<RoutedTool>> {
         self.cache.load().tools.iter().cloned().collect()
     }
@@ -745,12 +736,7 @@ impl super::ToolRouter {
         Arc::new(tools)
     }
 
-    /// Number of resource URIs with at least one active downstream subscriber.
-    /// Read-side observability; also lets tests assert that a degraded upstream's
-    /// subscriptions survive a catalog refresh rather than being pruned.
-    ///
-    /// Counts tracked URIs regardless of transition state (Pending/Active/
-    /// Draining).
+    /// How many resource URIs are subscribed to upstream or about to be.
     pub fn active_subscription_count(&self) -> usize {
         self.resource_subscriptions.len()
     }

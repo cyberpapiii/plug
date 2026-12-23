@@ -157,8 +157,8 @@ impl ServerManager {
         self.idle_slack().map(drop)
     }
 
-    // Serialize the idle check and the map swap with dispatch. No await or
-    // network I/O inside either lock. The incumbent stays published on error.
+    // The idle check and the map swap happen under the lock calls register
+    // with.
     fn publish_slack(
         &self,
         expected: u64,

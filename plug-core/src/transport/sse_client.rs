@@ -62,15 +62,9 @@ pub struct LegacySseTransportConfig {
     /// The server answers on the stream, so the POST itself only hands the
     /// message over.
     pub timeout: Duration,
-    /// Called when the server re-advertises a *different* POST endpoint after a
-    /// stream reconnect.
-    ///
-    /// The retry loop reconnects on its own and never rebuilds anything above
-    /// it, so without this the layers that hold per-session state — resource
-    /// subscriptions above all — have no way to learn the session they
-    /// registered against is gone. An unchanged endpoint is left silent on
-    /// purpose: `last-event-id` is sent on every redial, and a server that
-    /// answers with the same endpoint is resuming, not minting a new session.
+    /// Called when the server names a different POST endpoint after a redial:
+    /// the session, and every subscription in it, is gone. The same endpoint
+    /// means a resumed session, since every redial carries `last-event-id`.
     pub session_observer: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -224,7 +218,7 @@ impl Worker for LegacySseWorker {
         let _ = initialize.responder.send(Ok(()));
 
         // Legacy SSE servers can send notifications before the initialize
-        // response arrives; buffer them so startup stays lossless.
+        // response.
         let mut buffered_preinitialize_messages = VecDeque::new();
         let initialize_response = loop {
             tokio::select! {
@@ -323,15 +317,8 @@ fn deliver_notification_best_effort(
     }
 }
 
-/// Publish a newly advertised POST endpoint, notifying the session observer if
-/// it replaced a different one.
-///
-/// A changed endpoint is the only evidence this transport gets that a reconnect
-/// produced a new server session rather than a resumed one. The first endpoint
-/// of a connection replaces nothing and is therefore never a replacement, and a
-/// redial answered with the same endpoint is treated as a resume — the redial
-/// carries `last-event-id`, so a server that meant to start over would have to
-/// say so by moving the endpoint.
+/// Take a newly advertised POST endpoint. Tells the session observer when it
+/// replaced a different one.
 fn publish_endpoint(
     endpoint_tx: &tokio::sync::watch::Sender<Option<Arc<str>>>,
     endpoint: Arc<str>,
@@ -803,8 +790,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// A server that never answers a POST holds a message for the server's
-    /// own timeout, not a fixed one.
     #[tokio::test]
     async fn a_post_gives_up_after_the_configured_timeout() {
         let app = axum::Router::new().route(

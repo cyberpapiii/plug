@@ -17,9 +17,8 @@ fn expected_legacy_meta_tool_names() -> Vec<&'static str> {
 
 #[test]
 fn http_call_contexts_are_untrusted_until_an_adapter_opts_in() {
-    // HTTP is the internet-reachable transport. A context that reaches policy
-    // without an adapter having declared how the caller authenticated must be
-    // able to do nothing, not everything.
+    // HTTP is the internet-reachable transport. A context whose adapter never
+    // said how the caller signed in must be able to do nothing.
     for context in [
         DownstreamCallContext::http("bare-session", RequestId::Number(2), ClientType::Unknown),
         DownstreamCallContext::http("bare-session", RequestId::Number(3), ClientType::Unknown)
@@ -37,7 +36,6 @@ fn http_call_contexts_are_untrusted_until_an_adapter_opts_in() {
         );
     }
 
-    // The two explicit opt-ins still work, so no legitimate caller regresses.
     let bearer = DownstreamCallContext::http(
         "oauth-session",
         RequestId::Number(4),
@@ -77,7 +75,6 @@ fn http_call_contexts_are_untrusted_until_an_adapter_opts_in() {
         "a loopback listener that requires no auth keeps full local access"
     );
 
-    // IPC is local by construction and must stay trusted.
     let context = DownstreamCallContext::ipc(
         "ipc-client",
         RequestId::Number(7),
@@ -284,15 +281,13 @@ async fn a_notice_after_a_refresh_starts_another() {
     let (router, state) = router_with_resource_server(&["memory://a"]).await;
     let mut rx = router.subscribe_notifications();
 
-    // First refresh cycle.
     state.set_resources(&["memory://b"]);
     router.schedule_catalog_refresh();
     tokio::time::advance(LIST_CHANGED_REFRESH_DEBOUNCE).await;
     let first = rx.recv().await.expect("first notification");
     assert_eq!(first, ProtocolNotification::ResourceListChanged);
 
-    // A flag left set (the regression) would silently drop every future
-    // refresh.
+    // A flag left set would drop every later refresh.
     state.set_resources(&["memory://c"]);
     router.schedule_catalog_refresh();
     tokio::time::advance(LIST_CHANGED_REFRESH_DEBOUNCE).await;
@@ -425,16 +420,12 @@ fn priority_sort_orders_correctly() {
         Arc::new(serde_json::Map::new()),
     );
 
-    // Priority tool should come before non-priority
     assert_eq!(priority_sort(&a, &b, &priority), std::cmp::Ordering::Less);
-    // Non-priority after priority
     assert_eq!(
         priority_sort(&b, &a, &priority),
         std::cmp::Ordering::Greater
     );
-    // Higher priority before lower priority
     assert_eq!(priority_sort(&a, &c, &priority), std::cmp::Ordering::Less);
-    // Same priority: alphabetical
     assert_eq!(priority_sort(&b, &b, &priority), std::cmp::Ordering::Equal);
 
     let d = Tool::new(
@@ -693,9 +684,8 @@ async fn catalog_revisions_of_two_daemons_never_meet() {
 
 #[test]
 fn standard_client_sees_full_catalog_when_filtering_disabled_and_unknown_is_lazy() {
-    // A client whose own lazy policy is Standard must get the full catalog
-    // when filtering is disabled, even if the global policy (which the
-    // Unknown client resolves to) hides tools behind the search bridge.
+    // The Unknown client resolves to the global policy, which hides tools
+    // behind the search bridge.
     let sm = Arc::new(ServerManager::new());
     let mut lazy_tools = LazyToolsConfig {
         mode: crate::types::LazyToolSetting::Bridge,
@@ -731,7 +721,6 @@ fn standard_client_sees_full_catalog_when_filtering_disabled_and_unknown_is_lazy
         names,
         vec!["fixture__tool_0", "fixture__tool_1", "fixture__tool_2"]
     );
-    // The bridge client itself still gets the bridge surface.
     let bridge_names = router
         .list_tools_for_client_session(ClientType::Unknown, None, None)
         .iter()
@@ -813,7 +802,6 @@ fn search_tools_returns_matches() {
                 .is_err()
         );
     }
-    // Search by name
     let mut args = serde_json::Map::new();
     args.insert("query".to_string(), serde_json::json!("git"));
     let result = router.handle_search_tools(Some(args), None).unwrap();
@@ -821,14 +809,12 @@ fn search_tools_returns_matches() {
     assert!(text.contains("git__commit"));
     assert!(text.contains("git__push"));
 
-    // Search by natural multi-token description
     let mut args = serde_json::Map::new();
     args.insert("query".to_string(), serde_json::json!("send slack message"));
     let result = router.handle_search_tools(Some(args), None).unwrap();
     let text = format!("{result:?}");
     assert!(text.contains("slack__send"));
 
-    // No matches
     let mut args = serde_json::Map::new();
     args.insert("query".to_string(), serde_json::json!("nonexistent"));
     let result = router.handle_search_tools(Some(args), None).unwrap();
@@ -1948,7 +1934,7 @@ fn route_upstream_logging_message_filters_below_threshold() {
     let router = ToolRouter::new(sm, RouterConfig::default());
     let mut rx = router.subscribe_logging();
 
-    // Default level is Warning — debug should be filtered
+    // The default level is Warning.
     router.route_upstream_logging_message(
         "github",
         LoggingMessageNotificationParam::new(LoggingLevel::Debug, serde_json::json!("debug noise")),
@@ -1967,7 +1953,7 @@ fn set_client_log_level_changes_effective_level() {
     router.set_client_log_level("client-a", LoggingLevel::Debug);
     assert_eq!(router.log_level(), LoggingLevel::Debug);
 
-    // Client B sets Error — most permissive (Debug) should win
+    // The most permissive level wins.
     router.set_client_log_level("client-b", LoggingLevel::Error);
     assert_eq!(router.log_level(), LoggingLevel::Debug);
 
@@ -2035,9 +2021,6 @@ fn logging_channel_is_separate_from_control_channel() {
     );
 }
 
-// ── Roots cache tests ──────────────────────────────────────────────
-
-/// Helper to construct `Root`, which rmcp marks `#[non_exhaustive]`.
 fn make_root(uri: &str, name: Option<&str>) -> Root {
     serde_json::from_value(serde_json::json!({
         "uri": uri,
@@ -2210,8 +2193,6 @@ fn clear_roots_removes_from_union() {
     assert_eq!(result.roots[0].uri, "file:///project-2");
 }
 
-// ── Upstream request ownership tests ───────────────────────────────
-
 #[test]
 fn test_route_upstream_progress_restores_downstream_token() {
     let sm = Arc::new(ServerManager::new());
@@ -2318,13 +2299,6 @@ fn mrtr_pair_policy_activates_only_native_modern_rounds() {
     assert!(!mrtr_pair_supported(Modern, Modern, false, true));
 }
 
-// ─── refresh_tools ↔ subscription race tests ────────────────────────────────
-//
-// These drive `refresh_tools` itself against in-process duplex-connected
-// upstreams whose `unsubscribe` handlers can be parked on per-URI gates,
-// letting a test deterministically place a racing downstream subscribe or
-// unsubscribe inside a refresh pass's prune/rebind window.
-
 use rmcp::ServiceExt as _;
 
 use crate::server::{UpstreamClientHandler, UpstreamServer};
@@ -2349,9 +2323,8 @@ impl TestGate {
     }
 }
 
-/// Shared state backing a `SubscribableUpstreamHandler`: the resource list
-/// it serves (mutable between refreshes to flip routes) and per-URI
-/// subscribe/unsubscribe call logs plus gates.
+/// What a `SubscribableUpstreamHandler` serves and was asked, with gates that
+/// park its subscribe and unsubscribe handlers by URI.
 pub(crate) struct SubscribableUpstreamState {
     resources: std::sync::Mutex<Vec<String>>,
     templates: std::sync::Mutex<Vec<String>>,
@@ -2417,8 +2390,6 @@ impl SubscribableUpstreamState {
         self.list_calls.load(Ordering::SeqCst)
     }
 
-    /// All subsequent `resources/subscribe` calls for `uri` park until the
-    /// returned gate is opened.
     fn close_subscribe_gate(&self, uri: &str) -> Arc<TestGate> {
         let gate = Arc::new(TestGate::new(false));
         self.subscribe_gates
@@ -2428,8 +2399,6 @@ impl SubscribableUpstreamState {
         gate
     }
 
-    /// All subsequent `resources/unsubscribe` calls for `uri` park until the
-    /// returned gate is opened.
     fn close_unsubscribe_gate(&self, uri: &str) -> Arc<TestGate> {
         let gate = Arc::new(TestGate::new(false));
         self.unsubscribe_gates
@@ -2439,8 +2408,7 @@ impl SubscribableUpstreamState {
         gate
     }
 
-    /// All subsequent `resources/subscribe` calls for `uri` fail (after
-    /// still being logged/counted) until `clear_subscribe_failure`.
+    /// Until `clear_subscribe_failure`.
     fn fail_subscribe(&self, uri: &str) {
         self.subscribe_errors
             .lock()
@@ -2658,8 +2626,6 @@ impl ServerHandler for SubscribableUpstreamHandler {
     }
 }
 
-/// Build a real, duplex-connected `UpstreamServer` backed by the given
-/// state, mirroring the pattern in `server::tests`.
 async fn connect_subscribable_upstream(
     name: &str,
     state: Arc<SubscribableUpstreamState>,
@@ -2856,9 +2822,8 @@ async fn cancelled_refresh_leader_does_not_wedge_waiting_refresh() {
     );
 }
 
-/// Publish a snapshot whose `resource_routes` maps exactly `uri -> server`,
-/// simulating a `refresh_tools` publish landing without running a pass (so
-/// none of the pass's own reconciliation — classify, rebind, sweep — runs).
+/// Publish a snapshot whose only resource route is `uri -> server`, without the
+/// reconcile a refresh runs.
 fn publish_route_snapshot(router: &ToolRouter, uri: &str, server_id: &str) {
     router.replace_snapshot(RouterSnapshot {
         resource_routes: HashMap::from([(uri.to_string(), server_id.to_string())]),
@@ -3037,7 +3002,6 @@ async fn native_continuation_rejects_same_upstream_arc_tool_remap_before_invocat
         serde_json::json!({"action": "accept"}),
     )]));
 
-    // The server Arc is unchanged; only the exposed-name mapping moved.
     publish_tool_route_snapshot_with_original(&router, "Modern__tool", "modern", "new_tool");
     let context = DownstreamCallContext::ipc(
         "modern-client",
@@ -3251,8 +3215,7 @@ async fn native_modern_upstream_completes_a_real_two_round_tool_call() {
     let plug_state = first.request_state.expect("Plug continuation state");
     assert_ne!(plug_state, "raw-upstream-state");
 
-    // A catalog refresh that allocates a new snapshot but preserves the exact
-    // tool route and upstream instance must not strand the parked round.
+    // Same tool route and connection, new snapshot.
     publish_tool_route_snapshot_with_metadata(
         &router,
         "Modern__tool",
@@ -3759,12 +3722,9 @@ async fn templated_and_skill_uris_subscribe_and_complete_where_they_read() {
     );
 }
 
-/// Race manifestation 1 (rebind side): a last-member unsubscribe lands
-/// while a `refresh_tools` pass that will rebind the URI is still inside
-/// its (pre-publish) prune phase, so the rebind reaches a zero-member
-/// entry whose drain is still in flight. Without the empty-entry guard,
-/// rebind revived the entry onto the new owner: a zero-member Active entry
-/// holding a live new-owner subscription nothing would ever drain.
+/// The last member leaves `x` while a refresh that moves it is parked before
+/// publishing. The move must not bring the empty entry back on the new owner,
+/// where nothing would ever release it.
 #[tokio::test]
 async fn refresh_rebind_with_racing_last_unsubscribe_leaves_no_orphan() {
     let sm = Arc::new(ServerManager::new());
@@ -3799,35 +3759,27 @@ async fn refresh_rebind_with_racing_last_unsubscribe_leaves_no_orphan() {
         .unwrap();
     assert_eq!(old_state.subscribe_count("memory://x"), 1);
 
-    // Flip the routes: x migrates old -> new (Rebind), y vanishes (Prune).
     old_state.set_resources(&[]);
     new_state.set_resources(&["memory://x"]);
     let gate_y = old_state.close_unsubscribe_gate("memory://y");
     let gate_x = old_state.close_unsubscribe_gate("memory://x");
 
-    // Start the refresh; its prune(y) drain parks inside the old server's
-    // unsubscribe handler, holding the pass in its pre-publish window.
+    // Dropping y parks inside the old server, before the refresh publishes.
     let entered_y = old_state.unsubscribe_entered.notified();
     let refresh_router = Arc::clone(&router);
     let refresh = tokio::spawn(async move { refresh_router.refresh_tools().await });
     entered_y.await;
 
-    // The last member of x unsubscribes inside the window. The entry
-    // empties and its drain is gated; when the refresh proceeds to
-    // rebind(x), the entry is still present with zero members.
     let entered_x = old_state.unsubscribe_entered.notified();
     router
         .unsubscribe_resource("memory://x", &sub_target("a"))
         .unwrap();
 
     gate_y.open();
-    // Whichever drain generation performs the upstream call (the member's
-    // gated drain, or the guard's drain queued behind it) enters here.
     entered_x.await;
     gate_x.open();
     refresh.await.unwrap();
 
-    // Let any superseded drain finish its no-op before asserting.
     for _ in 0..50 {
         if router.resource_subscriptions.is_empty() {
             break;
@@ -3857,11 +3809,8 @@ async fn refresh_rebind_with_racing_last_unsubscribe_leaves_no_orphan() {
     assert_eq!(old_state.unsubscribe_count("memory://y"), 1);
 }
 
-/// Shared setup for the prune-side race (manifestation 3): a downstream
-/// subscribe lands while a `refresh_tools` pass is draining the URI's
-/// prune (pre-publish), resolves the OLD route, and supersedes the drain;
-/// the published snapshot then has no route for the URI. Returns with the
-/// racing subscriber tracked on the old owner and the route gone.
+/// A subscriber lands on the old server while a refresh is dropping the URI.
+/// Returns with it tracked there and no route left.
 async fn setup_subscribe_racing_prune() -> (
     Arc<ServerManager>,
     Arc<ToolRouter>,
@@ -3883,8 +3832,6 @@ async fn setup_subscribe_racing_prune() -> (
         .await
         .unwrap();
 
-    // The route vanishes; the refresh's prune drain parks inside the old
-    // server's unsubscribe handler, pre-publish.
     old_state.set_resources(&[]);
     let gate_x = old_state.close_unsubscribe_gate("memory://x");
     let entered_x = old_state.unsubscribe_entered.notified();
@@ -3892,9 +3839,6 @@ async fn setup_subscribe_racing_prune() -> (
     let refresh = tokio::spawn(async move { refresh_router.refresh_tools().await });
     entered_x.await;
 
-    // B subscribes in the window: the wrapper resolves the still-published
-    // OLD snapshot, and the registry replaces the Draining entry with a
-    // fresh generation queued behind the parked drain.
     let subscribe_router = Arc::clone(&router);
     let b = tokio::spawn(async move {
         subscribe_router
@@ -3910,8 +3854,6 @@ async fn setup_subscribe_racing_prune() -> (
     refresh.await.unwrap();
     assert!(b.await.unwrap().is_ok(), "racing subscriber must get Ok");
 
-    // The racing subscriber is correctly tracked on the old owner while the
-    // published snapshot has no route for the URI.
     assert!(
         !router
             .cache
@@ -3932,8 +3874,7 @@ async fn setup_subscribe_racing_prune() -> (
     (sm, router, old_state)
 }
 
-/// Prune-side race, downstream-unsubscribe ending: B's later unsubscribe,
-/// with the route gone, drains via the recorded owner.
+/// The later unsubscribe has no route to go by, only the recorded owner.
 #[tokio::test]
 async fn racing_subscriber_unsubscribes_cleanly_after_route_vanishes() {
     let (_sm, router, old_state) = setup_subscribe_racing_prune().await;
@@ -3962,10 +3903,8 @@ async fn racing_subscriber_unsubscribes_cleanly_after_route_vanishes() {
     assert!(err.message.contains("resource not found"));
 }
 
-/// Prune-side race, next-refresh ending: the following refresh pass
-/// classifies the surviving routeless entry as a prune with no old server
-/// id (upstream fallback `None`). The recorded owner must drain it, so an
-/// upstream unsubscribe is sent.
+/// The next refresh finds an entry with no route and must release its recorded
+/// owner.
 #[tokio::test]
 async fn next_refresh_prunes_routeless_entry_via_recorded_owner() {
     let (_sm, router, old_state) = setup_subscribe_racing_prune().await;
@@ -3980,11 +3919,8 @@ async fn next_refresh_prunes_routeless_entry_via_recorded_owner() {
     );
 }
 
-/// Shared setup for the first-subscribe-during-refresh skew: routes are
-/// flipping x old -> new in a refresh whose prune of y is parked on a gate
-/// (holding the pass pre-publish). Returns with the refresh spawned and
-/// parked inside the old server's `unsubscribe(y)` handler, after classify
-/// ran — so an entry created for x from here on is invisible to the pass.
+/// Returns with a refresh parked before it publishes x's move from old to new.
+/// A subscription to x made from here on lands on the old server.
 async fn setup_refresh_parked_pre_publish() -> (
     Arc<ServerManager>,
     Arc<ToolRouter>,
@@ -4015,20 +3951,16 @@ async fn setup_refresh_parked_pre_publish() -> (
         Some(&"old".to_string())
     );
 
-    // Give the refresh a second URI to prune so the pass can be parked
-    // pre-publish. No subscription for x exists yet.
+    // Something to drop, so the refresh has a call to park on.
     router
         .subscribe_resource("memory://y", sub_target("c"), None)
         .await
         .unwrap();
 
-    // Flip the routes: x migrates old -> new, y vanishes (Prune).
     old_state.set_resources(&[]);
     new_state.set_resources(&["memory://x"]);
     let gate_y = old_state.close_unsubscribe_gate("memory://y");
 
-    // Start the refresh; classify runs (seeing only y), then the prune(y)
-    // drain parks inside the old server's unsubscribe handler.
     let entered_y = old_state.unsubscribe_entered.notified();
     let refresh_router = Arc::clone(&router);
     let refresh = tokio::spawn(async move { refresh_router.refresh_tools().await });
@@ -4037,23 +3969,14 @@ async fn setup_refresh_parked_pre_publish() -> (
     (sm, router, old_state, new_state, gate_y, refresh)
 }
 
-/// Owner/route drift: a FIRST subscriber for x
-/// lands entirely inside the parked pass's pre-publish window, resolves
-/// the OLD snapshot, and binds to the old owner. The pass classified
-/// before the entry existed, so pure old-vs-new route diffing would
-/// compare new==new forever after — and with refreshes being purely
-/// event-driven, "the next refresh heals it" is a guarantee that may
-/// never fire. The TRIGGERING pass's own post-publish sweep must heal the
-/// skew before `refresh_tools` returns: rebound onto "new", old owner
-/// unsubscribed, members (and their notification fan-out) intact, no
-/// zero-member entry left anywhere. No second refresh is invoked.
+/// A first subscriber lands on the old server while a refresh is parked before
+/// publishing. Refreshes are event-driven, so another may never come: this one
+/// must move the subscription before it returns.
 #[tokio::test]
 async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
     let (_sm, router, old_state, new_state, gate_y, refresh) =
         setup_refresh_parked_pre_publish().await;
 
-    // First subscriber for x arrives inside the window and completes fully
-    // pre-publish: it binds to the old owner (the still-published route).
     router
         .subscribe_resource("memory://x", sub_target("a"), None)
         .await
@@ -4061,9 +3984,8 @@ async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
     assert_eq!(old_state.subscribe_count("memory://x"), 1);
     assert_eq!(new_state.subscribe_count("memory://x"), 0);
 
-    // Drain the entry's post-confirm hook task against the still-published
-    // OLD snapshot (owner == route, so it no-ops) before releasing the
-    // pass, so the heal below is attributable to the pass's own sweep.
+    // Let the subscribe's own reconcile finish against the old routes, so the
+    // move below is the refresh's.
     for _ in 0..5 {
         tokio::task::yield_now().await;
     }
@@ -4071,9 +3993,6 @@ async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
     gate_y.open();
     refresh.await.unwrap();
 
-    // The pass classified before the entry existed, but its post-publish
-    // sweep re-classified the recorded owner ("old") against the published
-    // snapshot ("new") and healed the skew before refresh_tools returned.
     assert_eq!(
         router.cache.load().resource_routes.get("memory://x"),
         Some(&"new".to_string())
@@ -4103,8 +4022,6 @@ async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
         "no zero-member entry may survive (y pruned, x healed)"
     );
 
-    // Notification-relevant invariant: an upstream resources/updated for x
-    // still fans out to the surviving member.
     let mut rx = router.subscribe_notifications();
     router.route_upstream_resource_updated(
         "new",
@@ -4119,20 +4036,13 @@ async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
     }
 }
 
-/// Post-subscribe self-check: the first subscriber for x
-/// resolves the OLD snapshot pre-publish, but its upstream subscribe call
-/// is still parked on the old server when the refresh publishes the new
-/// snapshot (x -> "new"). When the call lands, the entry's owner is
-/// confirmed as "old" while the current route says "new" — the running
-/// pass never saw the entry, so nothing else reconciles it in this test.
-/// `subscribe_resource`'s one-shot self-check must re-load the snapshot
-/// and migrate the subscription to "new" before returning.
+/// The subscribe is still parked on the old server when the new routes are
+/// published. It must move the subscription before it reports success.
 #[tokio::test]
 async fn first_subscribe_straddling_publish_rebinds_via_self_check() {
     let (_sm, router, old_state, new_state, gate_y, refresh) =
         setup_refresh_parked_pre_publish().await;
 
-    // The first subscriber's upstream subscribe(x) parks on the old server.
     let gate_sub_x = old_state.close_subscribe_gate("memory://x");
     let entered_sub_x = old_state.subscribe_entered.notified();
     let subscribe_router = Arc::clone(&router);
@@ -4144,7 +4054,6 @@ async fn first_subscribe_straddling_publish_rebinds_via_self_check() {
     entered_sub_x.await;
     assert_eq!(old_state.subscribe_count("memory://x"), 1);
 
-    // Publish happens while the subscribe is still in flight.
     gate_y.open();
     refresh.await.unwrap();
     assert_eq!(
@@ -4153,8 +4062,6 @@ async fn first_subscribe_straddling_publish_rebinds_via_self_check() {
     );
     assert!(!a.is_finished(), "subscribe must still be parked upstream");
 
-    // The subscribe lands on "old" post-publish; the self-check must see
-    // the moved route and rebind to "new" before returning Ok.
     gate_sub_x.open();
     a.await.unwrap().unwrap();
 
@@ -4181,10 +4088,8 @@ async fn first_subscribe_straddling_publish_rebinds_via_self_check() {
     assert_eq!(new_state.unsubscribe_count("memory://x"), 0);
 }
 
-/// Routeless-entry-gains-route-elsewhere variant: the racing-subscriber
-/// setup leaves an entry recorded on "old" with no route at all. When a
-/// later refresh routes the URI to a DIFFERENT server ("c"), the recorded
-/// owner must drive a rebind onto "c".
+/// The entry is on the old server with no route, and a later refresh routes the
+/// URI to a third server.
 #[tokio::test]
 async fn routeless_entry_gaining_route_elsewhere_is_rebound() {
     let (sm, router, old_state) = setup_subscribe_racing_prune().await;
@@ -4223,8 +4128,7 @@ async fn routeless_entry_gaining_route_elsewhere_is_rebound() {
     assert_eq!(router.resource_subscriptions.len(), 1);
 }
 
-/// Shared setup for the post-confirm-hook and self-check heal tests: two
-/// subscribable upstreams, routes published with x -> "old".
+/// Two servers, with x routed to the old one.
 async fn setup_two_owner_router() -> (
     Arc<ServerManager>,
     Arc<ToolRouter>,
@@ -4256,18 +4160,12 @@ async fn setup_two_owner_router() -> (
     (sm, router, old_state, new_state)
 }
 
-/// Caller cancellation: the heal must not ride the caller's
-/// cancellable request future. A subscribe whose upstream confirmation is
-/// still parked when a refresh publish moves the URI — and whose
-/// downstream caller is then aborted — has no self-check left to run. The
-/// registry's post-confirm hook fires from the detached transition task
-/// and must heal the skew anyway: new owner subscribed, old owner
-/// unsubscribed, recorded owner updated to the published route.
+/// The caller is gone when its subscribe lands on a server the resource has
+/// left. The move must happen all the same.
 #[tokio::test]
 async fn caller_cancelled_subscribe_still_heals_via_post_confirm_hook() {
     let (_sm, router, old_state, new_state) = setup_two_owner_router().await;
 
-    // The subscriber's upstream subscribe(x) parks on the old server.
     let gate_sub_x = old_state.close_subscribe_gate("memory://x");
     let entered_sub_x = old_state.subscribe_entered.notified();
     let subscribe_router = Arc::clone(&router);
@@ -4279,17 +4177,11 @@ async fn caller_cancelled_subscribe_still_heals_via_post_confirm_hook() {
     entered_sub_x.await;
     assert_eq!(old_state.subscribe_count("memory://x"), 1);
 
-    // A refresh publish lands mid-subscribe: x now routes to "new".
     publish_route_snapshot(&router, "memory://x", "new");
 
-    // The downstream caller disconnects; its request future is dropped
-    // before the transition confirms, so no post-subscribe self-check will
-    // ever run for this call.
     a.abort();
     let _ = a.await;
 
-    // The detached transition confirms against the stale owner. The
-    // post-confirm hook must spawn the heal with no caller left alive.
     gate_sub_x.open();
 
     for _ in 0..500 {
@@ -4327,11 +4219,8 @@ async fn caller_cancelled_subscribe_still_heals_via_post_confirm_hook() {
     );
 }
 
-/// A retry or second subscriber against an
-/// already-skewed entry resolves the NEW route, so a self-check comparing
-/// the caller-resolved server against the published route sees nothing
-/// wrong. The self-check must compare the entry's RECORDED owner instead
-/// and heal the skew before returning Ok.
+/// The second subscriber resolves the new route and makes no upstream call, so
+/// only the recorded owner shows that the subscription is on the wrong server.
 #[tokio::test]
 async fn retry_subscribe_heals_stale_recorded_owner() {
     let (_sm, router, old_state, new_state) = setup_two_owner_router().await;
@@ -4346,13 +4235,8 @@ async fn retry_subscribe_heals_stale_recorded_owner() {
         Some(Some("old".to_string()))
     );
 
-    // A refresh publish moved x to "new" while nothing reconciled the
-    // entry (simulated skew: recorded owner "old", published route "new").
     publish_route_snapshot(&router, "memory://x", "new");
 
-    // A second subscriber piggybacks on the Active entry (no upstream
-    // transition, so no post-confirm hook fires). Its self-check must
-    // detect owner != route via the RECORDED owner and heal before Ok.
     router
         .subscribe_resource("memory://x", sub_target("b"), None)
         .await
@@ -4383,11 +4267,8 @@ async fn retry_subscribe_heals_stale_recorded_owner() {
     );
 }
 
-/// A failed migration is not a silent success: the self-check heal
-/// unsubscribes the stale owner and, when the new owner's subscribe fails,
-/// the transition prunes the entry, leaving no live subscription anywhere.
-/// The caller must get an error, and a fresh subscribe afterwards must
-/// succeed cleanly against the new owner.
+/// A failed move leaves no subscription, so the caller must get an error, and a
+/// fresh subscribe must work.
 #[tokio::test]
 async fn failed_heal_migration_propagates_error_to_subscriber() {
     let (_sm, router, old_state, new_state) = setup_two_owner_router().await;
@@ -4397,8 +4278,6 @@ async fn failed_heal_migration_propagates_error_to_subscriber() {
         .await
         .unwrap();
 
-    // Skew the entry (recorded owner "old", published route "new") and
-    // make the new owner reject the migration's subscribe.
     publish_route_snapshot(&router, "memory://x", "new");
     new_state.fail_subscribe("memory://x");
 
@@ -4422,7 +4301,6 @@ async fn failed_heal_migration_propagates_error_to_subscriber() {
         "the failed migration must prune the entry"
     );
 
-    // A retry after the failure heals cleanly against the current owner.
     new_state.clear_subscribe_failure("memory://x");
     router
         .subscribe_resource("memory://x", sub_target("b"), None)
@@ -4455,8 +4333,6 @@ fn dropping_router_releases_subscription_registry() {
         "the registry-owned post-confirm hook must not retain the registry itself"
     );
 }
-
-// ── Per-client blocks ───────────────────────────────────────────────────────
 
 fn plain_tool(name: &'static str) -> Tool {
     Tool::new(

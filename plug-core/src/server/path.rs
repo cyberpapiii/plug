@@ -32,10 +32,8 @@ pub(crate) fn resolve_stdio_command(command: &str, login_path: Option<&OsStr>) -
         return path;
     }
 
-    // SMAppService launch agents intentionally receive launchd's minimal
-    // PATH. Resolve through the user's login PATH, which is also inherited
-    // by the child below so script launchers such as `#!/usr/bin/env node`
-    // can find their own interpreter.
+    // A launch agent gets launchd's minimal PATH. The child gets the login PATH
+    // too, so a `#!/usr/bin/env node` launcher finds its interpreter.
     if let Some(path) = login_path.and_then(|paths| {
         std::env::split_paths(paths)
             .map(|dir| dir.join(command))
@@ -74,12 +72,9 @@ impl StdioPathSource {
 /// PATH on macOS, `None` elsewhere.
 ///
 /// A successful probe is cached for the life of the process and saved next to
-/// the config. A failed one is not cached: after a reboot the login shell can
-/// take longer than the probe allows, and caching that failure left every Node
-/// server unable to find `node` until the daemon restarted. Until a probe
-/// succeeds, callers get the PATH an earlier probe saved, so a boot does not
-/// wait on the shell, or else the inherited PATH plus the standard Homebrew
-/// directories.
+/// the config. A failed one is not: after a reboot the login shell can take
+/// longer than the probe allows. Until a probe succeeds, callers get the saved
+/// PATH, or else the inherited PATH plus the standard Homebrew directories.
 pub(crate) async fn stdio_path() -> (Option<&'static OsStr>, StdioPathSource) {
     #[cfg(target_os = "macos")]
     {

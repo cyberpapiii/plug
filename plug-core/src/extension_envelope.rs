@@ -1,15 +1,13 @@
-//! One-way MCP `_meta` extension envelope and security validator.
+//! The `_meta` extension fields Plug accepts from a peer.
 
 use std::fmt;
 
 use rmcp::model::MetaObject;
 
-/// The only peer-controlled MCP `_meta` data Plug will retain or forward.
+/// The only peer-controlled `_meta` data Plug keeps or forwards.
 ///
-/// This is deliberately a one-way wire envelope, not a general map exposed to
-/// policy code.  Authentication, ownership, routing, credentials, and
-/// continuation state therefore cannot accidentally start consulting an
-/// extension field in a later refactor.
+/// It can be built and written out but not read, so authentication, ownership,
+/// routing and credentials cannot come to depend on an extension field.
 #[derive(Clone, PartialEq)]
 pub struct ExtensionEnvelope {
     meta: MetaObject,
@@ -61,18 +59,14 @@ impl ExtensionEnvelope {
     pub const MAX_DEPTH: usize = 8;
     pub const MAX_VALUES: usize = 128;
 
-    /// Admit extension fields from a peer-owned `_meta` map.
-    ///
-    /// MCP core fields are intentionally omitted: RMCP and Plug's typed
-    /// protocol adapters own them. Valid unprefixed fields are accepted but
-    /// ignored; only safe vendor-prefixed extensions cross the proxy boundary.
+    /// Admit a request's extension fields. MCP's own fields are left to the
+    /// typed code, and unprefixed ones are ignored.
     pub fn from_peer_meta(meta: Option<&MetaObject>) -> Result<Self, ExtensionEnvelopeError> {
         Self::from_peer_meta_with_reserved_policy(meta, false)
     }
 
-    /// Catalog/result ingress strips peer attempts to claim Plug's namespace,
-    /// while retaining other independently valid fields. Request ingress uses
-    /// [`Self::from_peer_meta`] and rejects the same collision before effects.
+    /// As [`Self::from_peer_meta`], for a server's catalog and results: a field
+    /// in Plug's own namespace is dropped, where a request with one is refused.
     pub fn from_peer_catalog_meta(
         meta: Option<&MetaObject>,
     ) -> Result<Self, ExtensionEnvelopeError> {
@@ -138,15 +132,12 @@ impl ExtensionEnvelope {
         (!self.meta.is_empty()).then(|| self.meta.clone())
     }
 
-    /// Exact serialized size used by aggregate retention budgets after the
-    /// envelope has applied key, value, depth, and secret-shape policy.
     pub(crate) fn encoded_bytes(&self) -> usize {
         self.encoded_bytes
     }
 }
 
-/// Core fields that Plug must consume or ignore rather than forwarding as peer
-/// extensions.
+/// MCP's own fields, which are not extensions.
 fn is_non_forwarded_meta_key(key: &str) -> bool {
     matches!(
         key,
@@ -168,10 +159,8 @@ enum ExtensionKeyDisposition {
     Ignore,
 }
 
-/// Validate the MCP `_meta` key grammar and decide whether the value may cross
-/// Plug's proxy boundary. MCP allows an optional prefix, so valid unprefixed
-/// metadata is ignored rather than rejected. Third-party extensions need a
-/// prefix to be forwarded.
+/// Check a `_meta` key and decide whether its value is forwarded. MCP allows
+/// keys without a prefix, so those are ignored rather than refused.
 fn validate_extension_key(key: &str) -> Result<ExtensionKeyDisposition, ExtensionEnvelopeError> {
     if is_reserved_extension_key(key) {
         return Err(ExtensionEnvelopeError::ReservedNamespace);
@@ -198,19 +187,16 @@ fn validate_extension_key(key: &str) -> Result<ExtensionKeyDisposition, Extensio
 }
 
 /// MCP 2026 reserves any prefix whose second DNS label is `mcp` or
-/// `modelcontextprotocol`. Unknown protocol-owned metadata must not be
-/// interpreted as a vendor extension and forwarded across Plug's trust
-/// boundary.
+/// `modelcontextprotocol`. Such a field is not a vendor's, so an unknown one
+/// must not be forwarded as if it were.
 fn is_mcp_reserved_prefix(prefix: &str) -> bool {
     prefix.split('.').nth(1).is_some_and(|label| {
         label.eq_ignore_ascii_case("mcp") || label.eq_ignore_ascii_case("modelcontextprotocol")
     })
 }
 
-/// Official MCP extensions that Plug deliberately transports as opaque wire
-/// metadata. Their object shape is checked at the ingress loop before they are
-/// retained. MCP Apps puts its fields under the bare key `ui`, the one
-/// unprefixed key that crosses.
+/// Official MCP extensions Plug passes on as they are. MCP Apps puts its fields
+/// under the bare key `ui`, the one unprefixed key that crosses.
 fn is_forwarded_mcp_extension_key(key: &str) -> bool {
     matches!(
         key,
@@ -332,8 +318,7 @@ pub(crate) fn validate_trace_value(
     Ok(())
 }
 
-/// Validate the W3C trace-parent shape Plug admits from either MCP `_meta` or
-/// mirrored HTTP headers.
+/// A W3C `traceparent`, version 00.
 pub(crate) fn valid_traceparent(value: &str) -> bool {
     let parts = value.split('-').collect::<Vec<_>>();
     parts.len() == 4

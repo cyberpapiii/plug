@@ -129,10 +129,8 @@ async fn each_era_answers_only_its_own_methods() {
     );
 }
 
-// A result proxied from a `2025-11-25` upstream carries no `resultType`;
-// `2026-07-28` makes it mandatory and a strict modern client rejects the
-// response without it. A legacy peer must never see it, nor the modern
-// catalog cache directives.
+// `2026-07-28` makes `resultType` mandatory, and a legacy upstream sends none.
+// A legacy client must see neither it nor the cache directives.
 #[tokio::test]
 async fn results_speak_the_callers_era() {
     let router = router();
@@ -276,8 +274,6 @@ async fn initialize_answers_with_plugs_identity() {
     assert!(info.capabilities.resources.is_none());
 }
 
-// ── dispatch: tools/call ─────────────────────────────────────────────────
-
 fn local_caller() -> IpcContext {
     let mut ctx = IpcContext::new("test-client", RequestId::from(NumberOrString::Number(1)));
     ctx.registry_client_id = Some(Arc::from("test-owner"));
@@ -298,8 +294,7 @@ async fn dispatch_call(
     .await
 }
 
-/// OAuth-backed transport context whose tool scope is intentionally narrower
-/// than its task scope. Task-wrapped tools/call must pass both checks.
+/// An OAuth caller with the task scope and not the tool scope.
 struct ScopedTaskDownstream {
     scopes: std::collections::BTreeSet<String>,
 }
@@ -338,10 +333,8 @@ impl DownstreamContext for ScopedTaskDownstream {
     }
 }
 
-/// Build a router with a single route to a server that has no registered
-/// upstream. The sync path then fails with `ServerUnavailable`, while the task
-/// path falls through to a local passthrough task and succeeds — making the two
-/// branches observably distinct.
+/// A router whose one tool belongs to a server that is not connected: a plain
+/// call fails with `ServerUnavailable`, and a task is created.
 fn router_with_unrouted_single_route() -> Arc<ToolRouter> {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(sm, RouterConfig::default()));
@@ -364,7 +357,6 @@ async fn dispatch_tools_call_empty_name_returns_tool_not_found() {
         .await
         .expect_err("empty tool name must error");
 
-    // An unknown/empty tool name routes to ToolNotFound, METHOD_NOT_FOUND.
     assert_eq!(err.code, ErrorCode::METHOD_NOT_FOUND);
 }
 

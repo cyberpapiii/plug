@@ -27,7 +27,7 @@ pub struct ActivityEvent {
     pub client: Option<String>,
     pub server: Option<String>,
     pub method: String,
-    /// Merged tool name for `tools/call`, absent for every other method.
+    /// The tool a `tools/call` named, absent for other methods.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     /// Detected client family (`claude-code`, `cursor`, ...) recorded at call

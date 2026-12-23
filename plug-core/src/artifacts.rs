@@ -106,9 +106,7 @@ impl ArtifactStore {
         max_store_bytes: u64,
     ) -> Result<CallToolResult, McpError> {
         let source_tool = source.listed.as_str();
-        // Most results stay inline, so measure the serialized size without
-        // buffering it. Only a result that is spilled to disk gets
-        // serialized into memory, just before the write.
+        // Most results stay inline, so measure without buffering.
         let size =
             serialized_len(&result).map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
@@ -130,12 +128,8 @@ impl ArtifactStore {
         let artifact_dir = self.base_dir.join(&id);
         let payload_path = artifact_dir.join(PAYLOAD_FILE);
 
-        // Dir creation, the multi-MB payload write, and attachment
-        // materialization are blocking filesystem work — run them in a single
-        // `spawn_blocking` hop so they do not stall the tokio worker thread.
-        // The closure takes owned paths plus only the piece of `result` the
-        // attachment helper needs; `result` itself stays available for the
-        // preview and error-flag reads below.
+        // One blocking hop for all the file work, so it does not stall a tokio
+        // worker.
         let attachment_source = result
             .content
             .iter()
@@ -173,9 +167,6 @@ impl ArtifactStore {
         write_metadata(&artifact_dir, &record)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         self.records.insert(id.clone(), record.clone());
-        // Pruning runs on a periodic background loop (`spawn_artifact_prune_loop`)
-        // plus at startup — do not scan the whole artifact directory inline on
-        // every spill, which blocks the async worker on each large result.
 
         Ok(build_artifact_result(
             result.is_error == Some(true),
@@ -244,9 +235,8 @@ impl ArtifactStore {
             })?;
 
         if SystemTime::now() > record.expires_at {
-            // Release the DashMap read guard before `remove()` takes the
-            // same shard's write lock — holding the `Ref` across `remove`
-            // deadlocks the calling thread.
+            // `remove` locks the same DashMap shard, so holding the record
+            // across it deadlocks.
             drop(record);
             self.records.remove(&request.id);
             let _ = std::fs::remove_dir_all(self.base_dir.join(&request.id));
@@ -334,8 +324,6 @@ impl Default for ArtifactStore {
     }
 }
 
-/// Byte length of `value` serialized with `serde_json::to_vec`, measured
-/// without allocating the output.
 fn serialized_len<T: Serialize>(value: &T) -> serde_json::Result<usize> {
     struct CountingWriter(usize);
 
@@ -590,9 +578,7 @@ fn path_display(path: &Path) -> String {
 fn read_chunk_text(record: &ArtifactRecord, index: usize) -> anyhow::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    // Read only the requested chunk window instead of loading the entire
-    // (>=16MB) payload to return a single 128KB chunk — paging a large
-    // artifact otherwise costs O(chunks * file_size) cumulative reads.
+    // Read only this chunk, not a payload of many megabytes for each.
     let start = index
         .checked_mul(ARTIFACT_CHUNK_BYTES)
         .ok_or_else(|| anyhow::anyhow!("artifact chunk index overflow"))? as u64;
@@ -608,14 +594,9 @@ fn read_chunk_text(record: &ArtifactRecord, index: usize) -> anyhow::Result<Stri
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Materialize an attachment-shaped payload as a file next to the artifact.
-///
-/// `attachment_source` is the first text content of the tool result,
-/// extracted by the caller so the blocking write task does not need to own
-/// the whole `CallToolResult`.
-/// Write the file a result carries, when it carries one, next to the
-/// payload. The file is extra: a result whose file cannot be written is kept
-/// without it.
+/// Write the file a result carries in its first text, when it carries one, next
+/// to the payload. The file is extra: a result whose file cannot be written is
+/// kept without it.
 fn maybe_materialize_attachment(
     artifact_dir: &Path,
     attachment_source: Option<&str>,
@@ -858,9 +839,8 @@ mod tests {
             },
         );
 
-        // Run read() on a watchdog thread: a regression that holds the
-        // DashMap read guard across remove() deadlocks, so a missing
-        // result within the timeout fails the test instead of hanging CI.
+        // On a thread of its own, so a deadlock fails the test instead of
+        // hanging it.
         let (tx, rx) = mpsc::channel();
         let reader = Arc::clone(&store);
         std::thread::spawn(move || {
@@ -883,8 +863,7 @@ mod tests {
     fn read_chunk_text_reconstructs_payload_across_chunks() {
         let base_dir = temp_dir("chunk-read");
         let payload_path = base_dir.join("payload.bin");
-        // Content spanning two full chunks plus a partial third, so the seek
-        // + read_exact path is exercised on full and tail windows.
+        // Two full chunks and part of a third.
         let content: String = ('a'..='z')
             .cycle()
             .take(ARTIFACT_CHUNK_BYTES * 2 + 1234)

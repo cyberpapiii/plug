@@ -34,10 +34,9 @@ use crate::types::{
 use continuations::{MRTR_CHAIN_TTL, MRTR_MAX_BYTES, MRTR_MAX_ROUNDS};
 
 const LIST_CHANGED_REFRESH_DEBOUNCE: Duration = Duration::from_millis(750);
-/// Backstop for the refresh a list notice starts. Per-server listing calls are
-/// already bounded by `call_timeout_secs` (see `ServerManager::get_resources`);
-/// this is a last resort so an unforeseen hang cannot hold up every refresh
-/// after it.
+/// Backstop for the refresh a list notice starts. Each server's listing calls
+/// are bounded by `call_timeout_secs`; this keeps an unforeseen hang from
+/// holding up every refresh after it.
 const LIST_CHANGED_REFRESH_MAX: Duration = Duration::from_secs(600);
 const BRIDGE_WORKING_SET_MAX_TOOLS: usize = 20;
 const BRIDGE_SEARCH_RESULT_MAX: usize = 10;
@@ -49,7 +48,6 @@ fn outward_tool_result(server_id: &str, result: &mut CallToolResult) {
     skills::outward_tool_result(server_id, result);
 }
 
-/// Configuration for token efficiency and tool filtering.
 #[derive(Clone, Debug)]
 pub struct RouterConfig {
     pub enable_prefix: bool,
@@ -140,23 +138,23 @@ pub struct ToolRouter {
     server_manager: Arc<ServerManager>,
     activity_store: crate::activity::ActivityStore,
     cache: Arc<ArcSwap<RouterSnapshot>>,
-    /// Last published call-routing identity. Catalog metadata may change
-    /// without invalidating parked rounds; route targets and upstream
-    /// instances may not.
+    /// Last published call routing. Catalog metadata may change without
+    /// invalidating parked rounds; route targets and upstream instances may
+    /// not.
     published_tool_routes: std::sync::Mutex<HashMap<String, MaterialToolRoute>>,
     /// Backs [`ToolRouter::catalog_revision`].
     catalog_revision: AtomicU64,
-    /// Search index for the current snapshot, rebuilt lazily when the
-    /// snapshot changes. See [`ToolRouter::search_index_for`].
+    /// Search index for the current snapshot. See
+    /// [`ToolRouter::search_index_for`].
     search_index: std::sync::Mutex<Option<Arc<ToolSearchIndex>>>,
     config: RouterConfig,
     protocol_notification_tx: broadcast::Sender<ProtocolNotification>,
-    /// Separate channel for logging notifications to prevent log volume
-    /// from causing Lagged errors that drop Progress/Cancelled delivery.
+    /// Log messages have their own channel, so their volume cannot make a
+    /// receiver lag and lose a progress or cancel notice.
     logging_tx: broadcast::Sender<ProtocolNotification>,
-    /// Per-client requested log levels. Effective level = most permissive (lowest severity).
+    /// The log level each client asked for.
     client_log_levels: DashMap<Arc<str>, LoggingLevel>,
-    /// The effective (most permissive) log level across all connected clients.
+    /// The most permissive of them.
     effective_log_level: ArcSwap<LoggingLevel>,
     active_calls: calls::ActiveCalls,
     /// Tool calls running right now, from any transport. Shutdown waits on
@@ -169,18 +167,15 @@ pub struct ToolRouter {
     /// runtime behind it owns this router.
     recovery: Weak<dyn Recovery>,
     artifact_store: ArtifactStore,
-    /// Resource subscription registry: upstream URI → set of downstream subscribers.
-    /// Owns the atomic subscribe/unsubscribe state machine — see
-    /// `subscriptions::SubscriptionRegistry` for the invariants.
+    /// Which downstream clients watch which upstream resource.
     resource_subscriptions: Arc<subscriptions::SubscriptionRegistry>,
     /// The client key each subscribed target subscribed under, so an update
     /// from a server that client has since been kept from is not sent to it.
     subscriber_client_keys: DashMap<NotificationTarget, String>,
-    /// Cached downstream roots per client. Upstream servers see the union via `list_roots_union()`.
+    /// Each downstream client's roots. Upstream servers see their union.
     client_roots: DashMap<NotificationTarget, Vec<Root>>,
-    /// Per-client bridge for forwarding reverse requests (elicitation, sampling).
     downstream_bridges: DashMap<NotificationTarget, Arc<dyn DownstreamBridge>>,
-    /// Session-scoped lazy loaded routed tool names, oldest first.
+    /// The tools each lazy session has loaded, oldest first.
     lazy_working_sets: DashMap<String, VecDeque<String>>,
     /// What each client is kept from, by client key. Reloadable: the owner
     /// changes it while clients are connected. A client with no entry gets
@@ -189,28 +184,23 @@ pub struct ToolRouter {
     /// The `disabled_tools` patterns, lowercased. Reloadable like
     /// `client_access`.
     disabled_tools: ArcSwap<Vec<String>>,
-    /// Runtime-owned mutable task state, not part of the router snapshot.
     /// Reached through `with_task_store`, which finishes the cleanup of the
     /// records each operation finds expired.
     task_store: Mutex<TaskStore>,
-    /// One process-wide admission ledger shared by every downstream transport.
+    /// One admission ledger shared by every downstream transport.
     admission_quotas: crate::admission::AdmissionQuotas,
-    /// Process-wide, reloadable gate for the modern downstream lifecycle.
-    /// It defaults off and is captured into each downstream call context.
     /// Whether modern clients are served. Watched, so long-lived IPC
-    /// connections can push gate changes without polling.
+    /// connections hear of a change without polling.
     modern_downstream_watch: tokio::sync::watch::Sender<bool>,
-    /// Coalesces overlapping full-catalog refresh requests. One pass runs at
-    /// a time and requests arriving during that pass share one trailing pass,
-    /// preserving their expectation of observing work started after they
-    /// requested a refresh without multiplying upstream listings.
+    /// One refresh runs at a time. Requests arriving during it share one
+    /// trailing refresh, so each still sees work started after it asked.
     refresh_coordinator: RefreshCoordinator,
     #[cfg(test)]
     refresh_request_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     refresh_pass_count: std::sync::atomic::AtomicUsize,
-    /// One-time indirection for upstream-owned modern requestState. The raw
-    /// upstream token remains server-side and is bound to the route instance.
+    /// The state modern servers ask a client to send back. The server's own
+    /// token stays here; the client gets a one-time token bound to the route.
     continuation_registry: continuations::ContinuationRegistry<NativeContinuation>,
     #[cfg(test)]
     continuation_insert_gate: std::sync::Mutex<Option<Arc<ContinuationInsertGate>>>,
@@ -272,10 +262,9 @@ pub struct DownstreamCallContext {
     local_trust: bool,
     pub client_metadata: Option<crate::protocol::ClientMetadata>,
     pub(crate) round_capabilities: Option<Arc<ClientCapabilities>>,
-    /// OAuth client generation captured during bearer validation. Durable
-    /// admission rechecks it after registering the TaskStore create guard.
+    /// The OAuth client's generation when its bearer was validated. A task
+    /// create checks it again, since the client may be revoked in between.
     principal_lifecycle: Option<crate::downstream_oauth::PrincipalLifecycleLease>,
-    /// Admitted peer metadata stays opaque to authorization and routing code.
     pub(crate) extension_envelope: Option<ExtensionEnvelope>,
     /// Cancelled when the client cancels this request, so a call that then
     /// fails is recorded as cancelled rather than as an error.
@@ -347,11 +336,11 @@ impl DownstreamCallContext {
         )
     }
 
-    /// HTTP is the only internet-reachable transport, so its contexts start
-    /// untrusted and an adapter opts in — `with_authorization` for a bearer
+    /// HTTP is the only transport the internet can reach, so its contexts start
+    /// untrusted and an adapter opts in: `with_authorization` for a bearer
     /// principal, `with_local_principal` for a loopback listener that requires
-    /// no auth. An adapter that forgets to say which it is gets a context
-    /// that can do nothing, rather than one that can do everything.
+    /// no auth. An adapter that forgets to say which it is gets a context that
+    /// can do nothing.
     pub fn http(
         client_id: impl Into<Arc<str>>,
         request_id: RequestId,
@@ -532,7 +521,7 @@ fn next_call_id() -> u64 {
 
 static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Generate an OpenTelemetry/W3C-compatible 16-byte trace id as 32 lowercase hex chars.
+/// A W3C trace id: 16 random bytes as 32 lowercase hex digits.
 pub fn new_trace_id() -> String {
     let id = NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed);
     format!("0000000000000000{id:016x}")
@@ -661,11 +650,9 @@ impl ReverseRequest {
     }
 }
 
-/// Abstraction for forwarding reverse requests (elicitation, sampling) to a downstream client.
-///
-/// Each transport implements this trait differently:
-/// - HTTP: sends JSON-RPC request via SSE, awaits POST response via oneshot channel
-/// - daemon IPC: sends `IpcClientRequest` to the proxy over Unix socket
+/// Carries an upstream server's reverse requests (elicitation, sampling) to a
+/// downstream client. HTTP sends them over SSE and awaits a POST; the daemon
+/// sends them to `plug connect` over the Unix socket.
 pub trait DownstreamBridge: Send + Sync {
     fn create_elicitation(
         &self,
@@ -872,7 +859,6 @@ impl ToolRouter {
         *self.modern_downstream_watch.borrow()
     }
 
-    /// Subscribe to changes of the modern downstream gate.
     pub fn watch_modern_downstream(&self) -> tokio::sync::watch::Receiver<bool> {
         self.modern_downstream_watch.subscribe()
     }
@@ -915,10 +901,8 @@ impl ToolRouter {
         task_can_carry(self.tool_upstream_era(tool_name).and_then(|(_, era)| era))
     }
 
-    /// Fail-closed MRTR admission before a tools/call can reach an upstream.
-    /// Mixed-era ownership transfer and task input are intentionally dormant
-    /// until their parked-call coordinators exist; native modern rounds may
-    /// pass through without Plug retaining continuation state.
+    /// Refuse a tools/call the pair of eras cannot carry, before it can reach
+    /// an upstream.
     pub fn ensure_tool_round_supported(
         &self,
         tool_name: &str,
@@ -943,8 +927,7 @@ impl ToolRouter {
             return Err(tool_not_found(tool_name));
         };
         let Some(upstream_era) = upstream_era else {
-            // The task owns its later upstream-unavailable result. Synchronous
-            // calls still fail in the router before any upstream effect.
+            // The task owns its later upstream-unavailable result.
             if task_requested && task_can_carry(None) {
                 return Ok(());
             }
@@ -1034,10 +1017,9 @@ impl ToolRouter {
         }
     }
 
-    /// Reserve one process-wide modern request slot before adapter code can
-    /// trigger routing, durable state, or upstream effects. Anonymous local
-    /// transports receive a stable process-scoped quota identity; durable
-    /// method policy still independently requires an authenticated principal.
+    /// Reserve one modern request slot before adapter code can cause any
+    /// effect. Anonymous local transports share one quota identity; the methods
+    /// that keep state still require an authenticated principal.
     pub fn admit_modern_request(
         &self,
         context: &DownstreamCallContext,
@@ -1054,8 +1036,6 @@ impl ToolRouter {
             .map_err(Into::into)
     }
 
-    // ── Logging channel ──────────────────────────────────────────────────
-
     pub fn subscribe_logging(&self) -> broadcast::Receiver<ProtocolNotification> {
         self.logging_tx.subscribe()
     }
@@ -1064,7 +1044,6 @@ impl ToolRouter {
         self.artifact_store.prune();
     }
 
-    /// Map LoggingLevel to numeric severity (Debug=0 .. Emergency=7).
     pub(crate) fn level_severity(level: LoggingLevel) -> u8 {
         match level {
             LoggingLevel::Debug => 0,
@@ -1078,8 +1057,8 @@ impl ToolRouter {
         }
     }
 
-    /// Route a logging message from an upstream server to all downstream clients.
-    /// Filters by current effective log level and prefixes logger with server_id.
+    /// Send a log message from an upstream server to every downstream client,
+    /// if it is at or above the effective level.
     pub fn route_upstream_logging_message(
         &self,
         server_id: &str,
@@ -1102,13 +1081,11 @@ impl ToolRouter {
         **self.effective_log_level.load()
     }
 
-    /// Set a client's requested log level and recalculate the effective level.
     pub fn set_client_log_level(&self, client_id: &str, level: LoggingLevel) {
         self.client_log_levels.insert(Arc::from(client_id), level);
         self.recalculate_effective_level();
     }
 
-    /// Remove a client's log level (on disconnect) and recalculate.
     pub(crate) fn remove_client_log_level(&self, client_id: &str) {
         self.client_log_levels.remove(client_id);
         self.recalculate_effective_level();
@@ -1118,8 +1095,7 @@ impl ToolRouter {
         self.lazy_working_sets.remove(session_key);
     }
 
-    /// Recalculate effective level as the most permissive (lowest severity) across all clients.
-    /// Defaults to Warning when no clients have set a level.
+    /// Warning when no client has set a level.
     fn recalculate_effective_level(&self) {
         let effective = self
             .client_log_levels
@@ -1130,7 +1106,6 @@ impl ToolRouter {
         self.effective_log_level.store(Arc::new(effective));
     }
 
-    /// Forward the current effective log level to all healthy upstream servers concurrently.
     pub async fn forward_set_level_to_upstreams(&self) {
         let level = self.log_level();
         let params = SetLevelRequestParams::new(level);
@@ -1157,10 +1132,7 @@ impl ToolRouter {
         futures::future::join_all(futures).await;
     }
 
-    // ── Roots cache ──────────────────────────────────────────────────────
-
-    /// Update cached roots for a downstream client. Returns true if the roots changed.
-    /// Uses `DashMap::entry()` for atomic check-and-set within a single shard lock.
+    /// Returns whether the roots changed.
     pub fn set_roots_for_target(&self, target: NotificationTarget, roots: Vec<Root>) -> bool {
         use dashmap::mapref::entry::Entry;
         match self.client_roots.entry(target) {
@@ -1178,14 +1150,12 @@ impl ToolRouter {
         }
     }
 
-    /// Remove cached roots for a disconnected client. Returns true if entry existed.
+    /// Returns whether the client had any.
     pub(crate) fn clear_roots_for_target(&self, target: &NotificationTarget) -> bool {
         self.client_roots.remove(target).is_some()
     }
 
-    /// Return the union of all connected clients' roots, deduplicated by URI.
-    /// Note: DashMap iteration is not a point-in-time snapshot; the result is
-    /// eventually consistent, which is acceptable for a roots list.
+    /// The union of every connected client's roots, without repeated URIs.
     pub(crate) fn list_roots_union(&self) -> ListRootsResult {
         let mut by_uri: HashMap<String, Root> = HashMap::new();
         for entry in self.client_roots.iter() {
@@ -1202,7 +1172,6 @@ impl ToolRouter {
         result
     }
 
-    /// Notify all healthy upstream servers that roots have changed.
     pub async fn forward_roots_list_changed_to_upstreams(&self) {
         let upstreams = self.server_manager.healthy_upstreams();
         let futures: Vec<_> = upstreams
@@ -1220,9 +1189,6 @@ impl ToolRouter {
         futures::future::join_all(futures).await;
     }
 
-    // ── Downstream bridge management ────────────────────────────────────
-
-    /// Register a downstream bridge for reverse-request forwarding.
     pub fn register_downstream_bridge(
         &self,
         target: NotificationTarget,
@@ -1231,7 +1197,6 @@ impl ToolRouter {
         self.downstream_bridges.insert(target, bridge);
     }
 
-    /// Unregister a downstream bridge on client disconnect.
     pub(crate) fn unregister_downstream_bridge(&self, target: &NotificationTarget) {
         self.downstream_bridges.remove(target);
     }
@@ -1288,8 +1253,8 @@ impl ToolRouter {
         let router = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep(LIST_CHANGED_REFRESH_DEBOUNCE).await;
-            // Before the refresh reads any list, so a notice from here on
-            // arms another; `refresh_tools` runs the two one after the other.
+            // Before the refresh reads any list, so a notice from here on arms
+            // another.
             router.catalog_refresh_armed.store(false, Ordering::SeqCst);
             if tokio::time::timeout(LIST_CHANGED_REFRESH_MAX, router.refresh_tools())
                 .await
@@ -1477,14 +1442,7 @@ impl ToolRouter {
         answer_within(upstream_call_timeout(upstream), request).await
     }
 
-    /// Refresh the merged tool list and routing table from all upstream servers.
-    ///
-    /// The whole catalog is swapped atomically to prevent torn reads. The
-    /// three live catalog
-    /// families (resources, resource templates, prompts) are fetched
-    /// concurrently; each is already server-concurrent internally, so a
-    /// refresh's upstream latency is the max of the three instead of their
-    /// sum.
+    /// Rebuild the catalog from every upstream server and publish it whole.
     pub async fn refresh_tools(&self) {
         let (target_generation, mut leader_generation) = {
             let mut state = self
@@ -1587,10 +1545,8 @@ impl ToolRouter {
             self.server_manager.get_prompts(),
         );
 
-        // Recompute per-server availability from this cycle's listing outcomes.
-        // A server served from last-known-good cache (its live listing was
-        // unavailable) is degraded; its carried-forward entries below keep its
-        // URI set unchanged, so the subscription prune logic leaves it untouched.
+        // A server whose live listing failed is served from its last good one.
+        // Its URIs do not change, so its subscriptions are kept.
         let mut degraded_servers = std::collections::BTreeSet::new();
         degraded_servers.extend(resources_result.degraded.iter().cloned());
         degraded_servers.extend(resource_templates_result.degraded.iter().cloned());
@@ -1662,12 +1618,11 @@ impl ToolRouter {
         Some((routed.listed().to_string(), routed.safe_to_repeat()))
     }
 
-    /// Call a tool by its prefixed name, routing to the correct upstream server.
+    /// Call a tool by the name Plug lists it under.
     ///
-    /// Applies: health gate → circuit breaker → semaphore → timeout.
-    /// On a session or transport error the server is reconnected. The call
-    /// is sent again only when it cannot have reached the server, or when
-    /// the server declares the tool read-only or idempotent.
+    /// On a session or transport error the server is reconnected. The call is
+    /// sent again only when it cannot have reached the server, or when the
+    /// server declares the tool read-only or idempotent.
     pub async fn call_tool(
         &self,
         tool_name: &str,
@@ -1697,9 +1652,8 @@ impl ToolRouter {
         completed(answer)
     }
 
-    /// Execute one MCP 2026 tools/call round without automatically fulfilling
-    /// input requests. Continuation fields are forwarded byte-for-byte to the
-    /// same routed upstream; callers must enforce era and ownership policy.
+    /// Run one modern tools/call round. Continuation fields go byte for byte to
+    /// the same upstream; callers must enforce era and ownership policy.
     pub async fn call_tool_round_with_context(
         &self,
         mut params: CallToolRequestParams,
@@ -1939,11 +1893,10 @@ impl ToolRouter {
         Ok(())
     }
 
-    /// Route one tool call to its server and wait for the answer. Every
-    /// tool call, a task's and a task create's included, runs through here,
-    /// so the health gate, circuit breaker, call slots, timeout, metrics,
-    /// result sanitizing and the resend rule apply to each the same way.
-    /// A safe resend after reconnect inherits the original deadline.
+    /// Route one tool call to its server and wait for the answer. Every tool
+    /// call, a task's and a task create's included, runs through here, so the
+    /// health gate, circuit breaker, call slots, timeout, metrics, result
+    /// sanitizing and the resend rule apply to each the same way.
     fn call_tool_inner<'a>(
         &'a self,
         tool_name: &'a str,
@@ -2011,10 +1964,9 @@ impl ToolRouter {
                 self.ensure_lazy_tool_loaded_for_direct_call(downstream.as_ref(), tool_name)?;
             }
 
-            // Health gate — auth failure is actionable and must not be
-            // flattened into a generic availability failure. The existing
-            // outcome encoding tells clients not to retry until they have
-            // re-authorized, without returning any credential material.
+            // A server that needs signing in gets its own error, which tells
+            // clients not to retry until they have, and carries no credential
+            // material.
             let health = self.server_manager.health(&server_id);
             if let Some(outcome) = health.and_then(health_gate_outcome) {
                 return Err(outcome.into());
@@ -2099,10 +2051,9 @@ impl ToolRouter {
                 })
                 .transpose()?;
 
-            // A server whose connection already ended (its process exited
-            // between calls) is reconnected before the call is sent. Nothing
-            // has left Plug yet, so this can never run a tool twice. A failed
-            // reconnect falls through to the ordinary unavailable error.
+            // A server whose process exited between calls is reconnected first.
+            // Nothing has left Plug yet, so this cannot run a tool twice. A
+            // failed reconnect ends in the ordinary unavailable error.
             if !is_retry
                 && self
                     .server_manager
@@ -2124,11 +2075,9 @@ impl ToolRouter {
                 }
             }
 
-            // Reserve the downstream key before waiting for upstream
-            // concurrency. A duplicate modern request must be rejected while
-            // the first is queued or executing, rather than waiting for the
-            // semaphore and becoming a second side effect after the first
-            // call unregisters.
+            // Register the request before waiting for a call slot. A duplicate
+            // must be refused while the first is queued, or it runs as a second
+            // side effect once the first unregisters.
             let queued = tokio::time::Instant::now();
             let permit = if let Some(sem) = self.server_manager.call_slots(&server_id) {
                 let busy = || {
@@ -2158,7 +2107,7 @@ impl ToolRouter {
                                 1,
                             )
                             .map_err(|_| busy())?;
-                        // Tokio grants these permits FIFO. Cancellation drops both reservations.
+                        // Tokio grants these permits first come, first served.
                         tokio::select! {
                             biased;
                             _ = cancelled.cancelled() => return Err(ProtocolOutcome::Cancelled.into()),
@@ -2180,14 +2129,11 @@ impl ToolRouter {
             }
             self.ensure_client_may_use_tool(downstream.as_ref(), tool_name)?;
 
-            // Resolve the live peer only after the queue wait. A reconnect may
-            // replace the upstream while this call is waiting for a permit;
-            // retaining the pre-wait peer would dispatch onto the retired
-            // session. Continuations also need their route checked against the
-            // connection that will actually receive the resumed call.
+            // Look the server up only after the queue wait: a reconnect may
+            // have replaced its connection.
             //
-            // Watched from before the lookup, so a server being handed to a new process
-            // knows of this call; see `ServerManager::begin_call`.
+            // Watched from before the lookup, so a server being handed to a new
+            // process knows of this call; see `ServerManager::begin_call`.
             let mut watch = self.server_manager.begin_call(&server_id);
             // `upstream` stays held until the call is answered: a server replaced
             // meanwhile, as a token refresh does, closes its old connection at
@@ -2213,10 +2159,8 @@ impl ToolRouter {
 
             // No `options.timeout`: rmcp's timeout path cancels through an
             // unbounded `send_notification`, so a wedged sink would hang the
-            // call forever. The bounds are the `tokio::time::timeout`s below,
-            // the answer's paired with a cancel bounded on its own. rmcp's
-            // peer channel is bounded too, so sending can wait before a
-            // request id exists to cancel.
+            // call forever. rmcp's peer channel is bounded, so sending can wait
+            // too, before a request id exists to cancel.
             let mut options = PeerRequestOptions::default();
             options.meta = extension_meta.clone().map(RequestMetaObject);
             let single_round = downstream
@@ -2239,7 +2183,7 @@ impl ToolRouter {
                         .set_client_capabilities(caps);
                 }
             }
-            // rmcp puts its own progress token on every request it sends;
+            // rmcp puts its own progress token on every request;
             // `request_progress_token` below is the one to map back.
             let sending = tokio::time::Instant::now();
             if sending >= deadline {
@@ -2274,8 +2218,6 @@ impl ToolRouter {
                 }
                 CallKind::CreateTask => {}
                 CallKind::Direct | CallKind::Invoked => {
-                    // rmcp put its own token on the request; that is the one
-                    // to map back, when the client asked for progress.
                     let asked = progress_token.as_ref().map(|_| request_progress_token);
                     if let Some(reason) = active_call
                         .as_ref()
@@ -2388,8 +2330,7 @@ impl ToolRouter {
                     }
                 }
                 Ok(ServerResult::CallToolResult(mut response)) => {
-                    // Sanitize before artifact serialization, cache/buffer
-                    // decisions, IPC conversion, or downstream encoding.
+                    // Before anything keeps or encodes the result.
                     outward_tool_result(&server_id, &mut response);
                     finish(Some(true), true);
                     tracing::info!(
@@ -2414,14 +2355,11 @@ impl ToolRouter {
                 }
                 Ok(ServerResult::InputRequiredResult(response)) => {
                     if single_round {
-                        // Never replay a possibly effectful call or expose an
-                        // upstream continuation to a client that cannot resume it.
+                        // Sending the call again could repeat its effect, and
+                        // this client cannot resume it.
                         finish(Some(true), false);
                         return Err(ProtocolOutcome::UnsupportedBridge.into());
                     }
-                    // A modern upstream completed this round and supplied its
-                    // own continuation contract. Do not retain or replay the
-                    // old request handle; the downstream retry is a new round.
                     finish(Some(true), true);
                     tracing::info!(
                         call_id,
@@ -2434,10 +2372,9 @@ impl ToolRouter {
                     Ok(CallToolResponse::InputRequired(response))
                 }
                 Err(_) if lost == Some(LostSession::MayHaveArrived) && !safe_to_repeat => {
-                    // The connection dropped after the call was sent. The
-                    // tool may have run, so Plug does not send it again: a
-                    // second message or a second record is worse than an
-                    // error. The server is reconnected for the next call.
+                    // The tool may have run, so Plug does not send the call
+                    // again: a second message or a second record is worse than
+                    // an error. The server is reconnected for the next call.
                     tracing::warn!(
                         server = %server_id,
                         tool = %original_name,
@@ -2539,8 +2476,6 @@ impl ToolRouter {
                     Err(error)
                 }
                 Ok(_) => {
-                    // An unexpected upstream response is a terminal failure —
-                    // record it like the other terminal branches.
                     finish(None, false);
                     Err(McpError::internal_error(
                         "unexpected response type from upstream tool call",
@@ -2685,9 +2620,8 @@ impl ToolRouter {
         )]))
     }
 
-    /// Return the search index for `snapshot`, building it on first use.
-    /// A racing search against an older snapshot builds its own index
-    /// without replacing the cached one for the newer snapshot.
+    /// The search index for `snapshot`, built on first use. A search still on
+    /// an older snapshot does not replace the newer one's index.
     fn search_index_for(&self, snapshot: &Arc<RouterSnapshot>) -> Arc<ToolSearchIndex> {
         let mut cached = self
             .search_index
@@ -2705,7 +2639,6 @@ impl ToolRouter {
         index
     }
 
-    /// Handle the `plug__search_tools` meta-tool call.
     fn handle_search_tools(
         &self,
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
@@ -2954,9 +2887,9 @@ impl ToolRouter {
                             upstream.protocol_era == crate::protocol::ProtocolEra::Modern
                         })
                     {
-                        // `plug__invoke_tool` returns a legacy-shaped complete
-                        // result and has nowhere to carry requestState/inputRequests.
-                        // Modern callers must use the direct route for native rounds.
+                        // `plug__invoke_tool` returns a complete result and has
+                        // nowhere to carry a question. Modern callers must call
+                        // the tool directly for that.
                         return Err(ProtocolOutcome::UnsupportedBridge.into());
                     }
                 }

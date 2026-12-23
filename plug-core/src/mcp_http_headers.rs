@@ -97,16 +97,14 @@ pub(crate) fn validate_required_mirrored_headers(
     Ok(())
 }
 
-/// Materialize validated W3C trace context into MCP `_meta` so the shared
-/// dispatcher can forward it across either protocol era. These values remain
-/// observability-only and are never exposed to principal or routing code.
+/// Copy the W3C trace headers into `_meta`, which is what the dispatcher
+/// forwards.
 pub(crate) fn inject_trace_context(
     headers: &HeaderMap,
     message: &mut Value,
 ) -> Result<(), HeaderMismatch> {
-    // Responses and parameterless requests have no safe MCP `_meta` home.
-    // Trace propagation is optional there, so leave the valid JSON-RPC shape
-    // untouched rather than converting observability into a protocol error.
+    // Responses and requests without params have nowhere to carry it, and
+    // tracing is not worth an error.
     if message.get("method").and_then(Value::as_str).is_none() {
         return Ok(());
     }
