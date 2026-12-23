@@ -818,7 +818,7 @@ impl IpcProxyHandler {
             // There is no host yet, so each one is applied or left waiting.
             let _ = shared.accept_push(push);
         }
-        let heartbeat = tokio::spawn(Self::heartbeat_loop(shared.clone()));
+        let heartbeat = tokio::spawn(shared.clone().heartbeat_loop());
         Self { shared, heartbeat }
     }
 
@@ -858,13 +858,14 @@ impl IpcProxyHandler {
     ) -> Result<IpcResponse, McpError> {
         let method = self.scoped_method(method);
         let request_context = Self::request_context(context);
-        self.session_round_trip(retry_policy, |session_id| IpcRequest::McpRequest {
-            session_id: session_id.to_string(),
-            method: method.clone(),
-            params: params.clone(),
-            context: Some(request_context.clone()),
-        })
-        .await
+        self.shared
+            .round_trip(retry_policy, |session_id| IpcRequest::McpRequest {
+                session_id: session_id.to_string(),
+                method: method.clone(),
+                params: params.clone(),
+                context: Some(request_context.clone()),
+            })
+            .await
     }
 
     /// Forward an MCP request that is safe to send twice and decode its
@@ -894,7 +895,8 @@ impl IpcProxyHandler {
 
     async fn refresh_modern_gate(&self) -> Result<bool, McpError> {
         let response = self
-            .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
+            .shared
+            .round_trip(RetryPolicy::SafeToRetry, |session_id| {
                 IpcRequest::ModernDownstreamGate {
                     session_id: session_id.to_string(),
                 }
@@ -910,17 +912,34 @@ impl IpcProxyHandler {
         Ok(enabled)
     }
 
+    /// Fetch the host's roots for the daemon, when the host has any, on a
+    /// task of its own: the host answers `roots/list` only after the
+    /// notification that prompted this has returned.
+    fn refresh_roots_in_background(&self) {
+        let shared = Arc::clone(&self.shared);
+        if !shared.host().has_roots() {
+            return;
+        }
+        if let Some(peer) = shared.peer() {
+            tokio::spawn(async move {
+                refresh_roots_via_daemon(&shared, &peer).await;
+            });
+        }
+    }
+}
+
+impl SharedConnection {
     /// Send a cancellation on a connection of its own, so it reaches the
     /// daemon even while every slot of the session's connection is taken.
     async fn send_cancellation_out_of_band(
-        shared: &SharedConnection,
+        &self,
         request_id: RequestId,
         reason: Option<String>,
     ) -> Result<(), McpError> {
-        let identity = shared.identity();
+        let identity = self.identity();
         let request = IpcRequest::CancelMcpRequest {
             session_id: identity.session_id,
-            client_id: shared.client_id.clone(),
+            client_id: self.client_id.clone(),
             cancellation_capability: identity.cancellation_capability,
             request_id,
             reason,
@@ -937,11 +956,31 @@ impl IpcProxyHandler {
         }
     }
 
+    /// The current session id and connection. Waits out a reconnect in
+    /// progress, so a request never reaches a session before its replay.
+    async fn current_connection(&self) -> (String, Arc<DaemonMux>) {
+        let conn = self.conn.lock().await;
+        (self.session_id(), Arc::clone(&conn))
+    }
+
+    /// Reconnect after `failed` broke, unless a concurrent request already
+    /// did. Returns the connection to retry on.
+    async fn reconnect_after(
+        &self,
+        failed: &Arc<DaemonMux>,
+    ) -> Result<(String, Arc<DaemonMux>), McpError> {
+        let mut conn = self.conn.lock().await;
+        if Arc::ptr_eq(&conn, failed) {
+            self.refresh_session(&mut conn).await?;
+        }
+        Ok((self.session_id(), Arc::clone(&conn)))
+    }
+
     /// Send an IPC request and read the response.
     ///
     /// Requests run concurrently over the shared connection; replies are
     /// paired by `ipc_id` (see `DaemonMux`).
-    async fn session_round_trip<F>(
+    async fn round_trip<F>(
         &self,
         retry_policy: RetryPolicy,
         build_request: F,
@@ -949,46 +988,13 @@ impl IpcProxyHandler {
     where
         F: Fn(&str) -> IpcRequest,
     {
-        Self::shared_round_trip(&self.shared, retry_policy, build_request).await
-    }
-
-    /// The current session id and connection. Waits out a reconnect in
-    /// progress, so a request never reaches a session before its replay.
-    async fn current_connection(shared: &SharedConnection) -> (String, Arc<DaemonMux>) {
-        let conn = shared.conn.lock().await;
-        (shared.session_id(), Arc::clone(&conn))
-    }
-
-    /// Reconnect after `failed` broke, unless a concurrent request already
-    /// did. Returns the connection to retry on.
-    async fn reconnect_after(
-        shared: &SharedConnection,
-        failed: &Arc<DaemonMux>,
-    ) -> Result<(String, Arc<DaemonMux>), McpError> {
-        let mut conn = shared.conn.lock().await;
-        if Arc::ptr_eq(&conn, failed) {
-            Self::refresh_session(shared, &mut conn).await?;
-        }
-        Ok((shared.session_id(), Arc::clone(&conn)))
-    }
-
-    /// `session_round_trip` for callers that hold only the shared connection,
-    /// such as the spawned roots refresh.
-    async fn shared_round_trip<F>(
-        shared: &SharedConnection,
-        retry_policy: RetryPolicy,
-        build_request: F,
-    ) -> Result<IpcResponse, McpError>
-    where
-        F: Fn(&str) -> IpcRequest,
-    {
-        let (session_id, mux) = Self::current_connection(shared).await;
+        let (session_id, mux) = self.current_connection().await;
         match mux.round_trip(&build_request(&session_id)).await {
             Ok(response) => Ok(response),
             Err(TransportFailure::Request(message)) => Err(McpError::internal_error(message, None)),
             Err(failure) => {
                 tracing::warn!(error = %failure, "daemon IPC connection lost; reconnecting");
-                let (session_id, mux) = Self::reconnect_after(shared, &mux).await?;
+                let (session_id, mux) = self.reconnect_after(&mux).await?;
                 // A request that found the connection already closed was
                 // never written, so it is sent now whatever its policy.
                 let retry_policy = if matches!(failure, TransportFailure::NeverSent(_)) {
@@ -1018,36 +1024,34 @@ impl IpcProxyHandler {
         }
     }
 
-    async fn heartbeat_loop(shared: Arc<SharedConnection>) {
+    async fn heartbeat_loop(self: Arc<Self>) {
         let mut tick = tokio::time::interval(DAEMON_PING_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         tick.tick().await;
 
         loop {
             tick.tick().await;
-            if let Err(error) = Self::ping_once(&shared).await {
+            if let Err(error) = self.ping_once().await {
                 tracing::debug!(error = %error, "daemon heartbeat ping failed");
             }
         }
     }
 
-    async fn ping_once(shared: &Arc<SharedConnection>) -> Result<(), McpError> {
-        let (session_id, mux) = Self::current_connection(shared).await;
+    async fn ping_once(&self) -> Result<(), McpError> {
+        let (session_id, mux) = self.current_connection().await;
         match mux.round_trip(&IpcRequest::Ping { session_id }).await {
             Ok(IpcResponse::Pong) => Ok(()),
-            Ok(response @ IpcResponse::Error { .. }) => {
-                let stale = matches!(
-                    response.error_code(),
+            Ok(stale)
+                if matches!(
+                    stale.error_code(),
                     Some(IpcErrorCode::SessionReplaced | IpcErrorCode::SessionMismatch)
-                );
-                let IpcResponse::Error { code, message } = response else {
-                    unreachable!("matched as an error above");
-                };
-                if stale {
-                    tracing::warn!(code = %code, message = %message, "daemon heartbeat detected stale session; reconnecting");
-                    Self::reconnect_after(shared, &mux).await?;
-                    return Ok(());
-                }
+                ) =>
+            {
+                tracing::warn!(response = ?stale, "daemon heartbeat detected stale session; reconnecting");
+                self.reconnect_after(&mux).await?;
+                Ok(())
+            }
+            Ok(IpcResponse::Error { code, message }) => {
                 Err(McpError::internal_error(format!("{code}: {message}"), None))
             }
             Ok(other) => Err(McpError::internal_error(
@@ -1057,59 +1061,54 @@ impl IpcProxyHandler {
             Err(TransportFailure::Request(message)) => Err(McpError::internal_error(message, None)),
             Err(failure) => {
                 tracing::warn!(error = %failure, "daemon heartbeat lost connection; reconnecting");
-                Self::reconnect_after(shared, &mux).await?;
+                self.reconnect_after(&mux).await?;
                 Ok(())
             }
         }
     }
 
-    async fn refresh_session(
-        shared: &SharedConnection,
-        conn: &mut Arc<DaemonMux>,
-    ) -> Result<(), McpError> {
-        let client_name = shared.host().client_name.clone();
+    async fn refresh_session(&self, conn: &mut Arc<DaemonMux>) -> Result<(), McpError> {
+        let client_name = self.host().client_name.clone();
         let session = DaemonProxySession::establish(
-            shared.config_path.as_ref(),
-            shared.client_id.clone(),
+            self.config_path.as_ref(),
+            self.client_id.clone(),
             client_name,
-            shared.link_target.clone(),
+            self.link_target.clone(),
         )
         .await
         .map_err(reconnect_error)?;
-        *shared
+        *self
             .capabilities
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = session.capabilities;
-        shared.set_modern_gate(session.modern_downstream_enabled);
-        *shared
+        self.set_modern_gate(session.modern_downstream_enabled);
+        *self
             .identity
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = session.identity;
         // Before the new connection is read, so its later pushes come after.
         for push in session.pushes {
-            shared.apply_push(push).await;
+            self.apply_push(push).await;
         }
-        let replaced = std::mem::replace(
-            conn,
-            DaemonMux::start(session.link, shared.self_ref.clone()),
-        );
+        let replaced =
+            std::mem::replace(conn, DaemonMux::start(session.link, self.self_ref.clone()));
         // Requests still waiting on the old connection fail over to the new
         // one through their own retry policy.
         replaced.close(TransportFailure::Lost(
             "daemon session replaced by reconnect".to_string(),
         ));
-        Self::replay_host_state(shared, conn).await;
-        Self::catch_the_host_up(shared);
+        self.replay_host_state(conn).await;
+        self.catch_the_host_up();
         Ok(())
     }
 
     /// The daemon behind a fresh session may serve different servers than the
     /// one the host last read from, and knows none of the host's roots. The
     /// host is told to read its lists again and its roots are sent over. Runs
-    /// on its own task: the caller holds `shared.conn`, which the roots round
+    /// on its own task: the caller holds `conn`, which the roots round
     /// trip needs.
-    fn catch_the_host_up(shared: &SharedConnection) {
-        let (Some(shared), Some(peer)) = (shared.self_ref.upgrade(), shared.peer()) else {
+    fn catch_the_host_up(&self) {
+        let (Some(shared), Some(peer)) = (self.self_ref.upgrade(), self.peer()) else {
             return;
         };
         tokio::spawn(async move {
@@ -1123,10 +1122,10 @@ impl IpcProxyHandler {
     }
 
     /// Tell a fresh session what the host has negotiated. The caller holds
-    /// `shared.conn`, so no other request reaches the session first. A failure
+    /// `conn`, so no other request reaches the session first. A failure
     /// is logged and does not fail the reconnect.
-    async fn replay_host_state(shared: &SharedConnection, mux: &DaemonMux) {
-        let requests = shared.host().replay(&shared.session_id());
+    async fn replay_host_state(&self, mux: &DaemonMux) {
+        let requests = self.host().replay(&self.session_id());
         for (what, request) in requests {
             if let Err(error) = Self::send_replay_request(mux, &request).await {
                 tracing::warn!(%error, "reconnect: failed to replay {what}");
@@ -1136,7 +1135,7 @@ impl IpcProxyHandler {
 
     /// Send a single replay request on the fresh connection and classify the
     /// result as success/failure, without ever calling
-    /// `refresh_session`/`session_round_trip` (see
+    /// `refresh_session`/`round_trip` (see
     /// `replay_host_state`).
     async fn send_replay_request(mux: &DaemonMux, request: &IpcRequest) -> Result<(), String> {
         match mux.round_trip(request).await {
@@ -1147,21 +1146,6 @@ impl IpcProxyHandler {
             Ok(IpcResponse::Error { code, message }) => Err(format!("{code}: {message}")),
             Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
             Err(failure) => Err(failure.to_string()),
-        }
-    }
-
-    /// Fetch the host's roots for the daemon, when the host has any, on a
-    /// task of its own: the host answers `roots/list` only after the
-    /// notification that prompted this has returned.
-    fn refresh_roots_in_background(&self) {
-        let shared = Arc::clone(&self.shared);
-        if !shared.host().has_roots() {
-            return;
-        }
-        if let Some(peer) = shared.peer() {
-            tokio::spawn(async move {
-                refresh_roots_via_daemon(&shared, &peer).await;
-            });
         }
     }
 }
@@ -1269,7 +1253,8 @@ impl ServerHandler for IpcProxyHandler {
 
             // Forward client info to daemon for client-type-aware tool filtering
             if let Err(e) = self
-                .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
+                .shared
+                .round_trip(RetryPolicy::SafeToRetry, |session_id| {
                     IpcRequest::UpdateSession {
                         session_id: session_id.to_string(),
                         client_info: client_name.clone(),
@@ -1282,7 +1267,8 @@ impl ServerHandler for IpcProxyHandler {
 
             // Forward client capabilities to daemon for reverse-request gating
             match self
-                .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
+                .shared
+                .round_trip(RetryPolicy::SafeToRetry, |session_id| {
                     IpcRequest::UpdateCapabilities {
                         session_id: session_id.to_string(),
                         capabilities: Box::new(capabilities.clone()),
@@ -1301,7 +1287,8 @@ impl ServerHandler for IpcProxyHandler {
 
             if self.shared.server.is_some() {
                 let reply = self
-                    .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
+                    .shared
+                    .round_trip(RetryPolicy::SafeToRetry, |session_id| {
                         IpcRequest::McpRequest {
                             session_id: session_id.to_owned(),
                             method: self.scoped_method("initialize"),
@@ -1320,7 +1307,8 @@ impl ServerHandler for IpcProxyHandler {
             // downstream initialize sees the current routed surface, including
             // late-bound capabilities like tasks once tools are available.
             match self
-                .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
+                .shared
+                .round_trip(RetryPolicy::SafeToRetry, |session_id| {
                     IpcRequest::Capabilities {
                         session_id: session_id.to_string(),
                     }
@@ -1368,7 +1356,8 @@ impl ServerHandler for IpcProxyHandler {
                 .with_protocol_version(plug_core::protocol::ProtocolEra::Modern.version());
             self.initialize(initialize, context).await?;
             let response = self
-                .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
+                .shared
+                .round_trip(RetryPolicy::SafeToRetry, |session_id| {
                     IpcRequest::McpRequest {
                         session_id: session_id.to_string(),
                         method: self.scoped_method("server/discover"),
@@ -1390,9 +1379,10 @@ impl ServerHandler for IpcProxyHandler {
             let Some(request_id) = notification.request_id else {
                 return;
             };
-            let result =
-                Self::send_cancellation_out_of_band(&self.shared, request_id, notification.reason)
-                    .await;
+            let result = self
+                .shared
+                .send_cancellation_out_of_band(request_id, notification.reason)
+                .await;
             if let Err(error) = result {
                 tracing::warn!(%error, "failed to forward downstream cancellation to daemon");
             }
@@ -1671,8 +1661,8 @@ async fn refresh_roots_via_daemon(shared: &SharedConnection, peer: &Peer<RoleSer
 /// Send `IpcRequest::UpdateRoots` through the shared round trip, so the reply
 /// is read under the watchdog with push frames handled like any other call.
 async fn push_roots_to_daemon(shared: &SharedConnection, roots_json: serde_json::Value) {
-    let result =
-        IpcProxyHandler::shared_round_trip(shared, RetryPolicy::SafeToRetry, |session_id| {
+    let result = shared
+        .round_trip(RetryPolicy::SafeToRetry, |session_id| {
             IpcRequest::UpdateRoots {
                 session_id: session_id.to_string(),
                 roots: roots_json.clone(),
@@ -3476,11 +3466,9 @@ mod tests {
         let _primary_lock = proxy.shared.conn.lock().await;
         tokio::time::timeout(
             Duration::from_secs(5),
-            IpcProxyHandler::send_cancellation_out_of_band(
-                &proxy.shared,
-                request_id,
-                Some("user cancelled".to_string()),
-            ),
+            proxy
+                .shared
+                .send_cancellation_out_of_band(request_id, Some("user cancelled".to_string())),
         )
         .await
         .expect("cancellation must not wait for primary connection lock")
@@ -3524,7 +3512,8 @@ mod tests {
                 .contains(&ProtocolVersion::V_2026_07_28)
         );
         let response = proxy
-            .session_round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
+            .shared
+            .round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
                 session_id: session_id.to_string(),
             })
             .await
@@ -3566,7 +3555,9 @@ mod tests {
 
         {
             let mut connection = proxy.shared.conn.lock().await;
-            IpcProxyHandler::refresh_session(&proxy.shared, &mut connection)
+            proxy
+                .shared
+                .refresh_session(&mut connection)
                 .await
                 .expect("reconnect with disabled gate");
         }
@@ -3683,7 +3674,8 @@ mod tests {
         proxy.shared.host().capabilities = Some(negotiated_capabilities);
 
         let response = proxy
-            .session_round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
+            .shared
+            .round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
                 session_id: session_id.to_string(),
             })
             .await
@@ -3755,7 +3747,8 @@ mod tests {
             .insert("test://resource".to_string());
 
         let response = proxy
-            .session_round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
+            .shared
+            .round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
                 session_id: session_id.to_string(),
             })
             .await
@@ -3811,7 +3804,8 @@ mod tests {
         proxy.shared.host().subscriptions = uris.clone();
 
         proxy
-            .session_round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
+            .shared
+            .round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
                 session_id: session_id.to_string(),
             })
             .await
@@ -3896,7 +3890,8 @@ mod tests {
             .insert("test://rejected".to_string());
 
         let response = proxy
-            .session_round_trip(RetryPolicy::SafeToRetry, |session_id| {
+            .shared
+            .round_trip(RetryPolicy::SafeToRetry, |session_id| {
                 IpcRequest::McpRequest {
                     session_id: session_id.to_string(),
                     method: "tools/list".to_string(),
@@ -4100,7 +4095,8 @@ mod tests {
         proxy.heartbeat.abort();
 
         let response = proxy
-            .session_round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
+            .shared
+            .round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
                 session_id: session_id.to_string(),
             })
             .await
@@ -4145,7 +4141,8 @@ mod tests {
         ));
 
         let response = proxy
-            .session_round_trip(RetryPolicy::UnsafeToRetry, |session_id| IpcRequest::Ping {
+            .shared
+            .round_trip(RetryPolicy::UnsafeToRetry, |session_id| IpcRequest::Ping {
                 session_id: session_id.to_string(),
             })
             .await
@@ -4186,7 +4183,8 @@ mod tests {
         let initial_session_id = { proxy.shared.session_id() };
 
         let error = proxy
-            .session_round_trip(RetryPolicy::UnsafeToRetry, |session_id| IpcRequest::Ping {
+            .shared
+            .round_trip(RetryPolicy::UnsafeToRetry, |session_id| IpcRequest::Ping {
                 session_id: session_id.to_string(),
             })
             .await
@@ -4989,7 +4987,8 @@ mod tests {
             "the gate push must be applied, not treated as the UpdateRoots reply"
         );
         let response = proxy
-            .session_round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
+            .shared
+            .round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
                 session_id: session_id.to_string(),
             })
             .await
@@ -5090,7 +5089,8 @@ mod tests {
         let proxy = Arc::clone(proxy);
         tokio::spawn(async move {
             proxy
-                .session_round_trip(RetryPolicy::UnsafeToRetry, |session_id| {
+                .shared
+                .round_trip(RetryPolicy::UnsafeToRetry, |session_id| {
                     IpcRequest::McpRequest {
                         session_id: session_id.to_string(),
                         method: "tools/call".to_string(),
@@ -5375,7 +5375,8 @@ mod tests {
 
         // Only that request failed; the connection still works.
         let pong = proxy
-            .session_round_trip(RetryPolicy::UnsafeToRetry, |session_id| IpcRequest::Ping {
+            .shared
+            .round_trip(RetryPolicy::UnsafeToRetry, |session_id| IpcRequest::Ping {
                 session_id: session_id.to_string(),
             })
             .await
