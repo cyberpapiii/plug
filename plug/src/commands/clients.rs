@@ -880,14 +880,15 @@ async fn prompt_client_actions(config_path: Option<&PathBuf>) -> anyhow::Result<
     }
 }
 
-/// Why the daemon gave no client list. Only one that does not answer at all
-/// can be starting: a running daemon holds the lock too.
-fn daemon_trouble(error: crate::ipc_client::IpcClientError) -> String {
+/// Why the daemon gave no client list.
+async fn daemon_trouble(error: crate::ipc_client::IpcClientError) -> String {
+    use crate::ipc_client::{DaemonState, IpcClientError, daemon_state};
     match error {
-        crate::ipc_client::IpcClientError::NotRunning if crate::ipc_client::daemon_starting() => {
-            "daemon is starting".to_string()
-        }
-        crate::ipc_client::IpcClientError::NotRunning => "daemon not running".to_string(),
+        IpcClientError::NotRunning => match daemon_state().await {
+            DaemonState::Running => "daemon did not answer".to_string(),
+            DaemonState::Starting => "daemon is starting".to_string(),
+            DaemonState::Stopped => "daemon not running".to_string(),
+        },
         error => error.without_code().to_string(),
     }
 }
@@ -910,7 +911,7 @@ async fn cmd_client_list(
                 Vec::new(),
                 Vec::new(),
             ),
-            Err(error) => (Some(daemon_trouble(error)), Vec::new(), Vec::new()),
+            Err(error) => (Some(daemon_trouble(error).await), Vec::new(), Vec::new()),
         };
         let inventory = crate::views::live::inventory(&live);
         let config_result = plug_core::config::load_config(config_path);
@@ -972,23 +973,24 @@ mod tests {
 
     /// A running daemon holds the lock a starting one takes first, so the
     /// lock alone does not mean it is starting.
-    #[test]
-    fn a_running_daemon_that_fails_to_answer_is_not_called_starting() {
+    #[tokio::test]
+    async fn a_running_daemon_that_fails_to_answer_is_not_called_starting() {
         use crate::ipc_client::IpcClientError;
 
         let lock = plug_core::paths::pid_path();
         std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
         let lock = std::fs::File::create(lock).unwrap();
         assert_eq!(
-            daemon_trouble(IpcClientError::NotRunning),
+            daemon_trouble(IpcClientError::NotRunning).await,
             "daemon not running"
         );
         fs4::FileExt::lock(&lock).unwrap();
         assert_eq!(
-            daemon_trouble(IpcClientError::NotRunning),
+            daemon_trouble(IpcClientError::NotRunning).await,
             "daemon is starting"
         );
-        let trouble = daemon_trouble(IpcClientError::Timeout(std::time::Duration::from_secs(5)));
+        let trouble =
+            daemon_trouble(IpcClientError::Timeout(std::time::Duration::from_secs(5))).await;
         assert!(trouble.contains("did not answer within 5s"), "{trouble}");
     }
 

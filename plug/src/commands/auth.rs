@@ -1794,13 +1794,23 @@ mod tests {
             engine.cancel_token().clone(),
         )
         .with_auth(plug_core::http::server::HttpAuth::Oauth(manager));
-        let mut daemon = tokio::spawn(crate::daemon::run_daemon_with_lock(
+        let lock = crate::daemon::RuntimeLock::acquire().expect("runtime lock");
+        let endpoint = crate::daemon::Endpoint::bind(&lock)
+            .await
+            .expect("daemon socket");
+        let serving = crate::daemon::serve(
+            endpoint,
             Arc::clone(&engine),
             plug_core::paths::default_config_path(),
             Arc::new(http),
-            crate::daemon::acquire_runtime_lock().expect("runtime lock"),
             plug_core::ipc::DaemonOwnershipMode::Unknown,
-        ));
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let mut daemon = tokio::spawn(async move {
+            let _lock = lock;
+            serving.await;
+            anyhow::Ok(())
+        });
         crate::ipc_client::wait_for_daemon(&mut daemon).await;
         engine
     }

@@ -90,12 +90,30 @@ pub(crate) async fn daemon_running() -> bool {
     connect().await.is_some()
 }
 
-/// Whether a daemon start is in flight: another process holds the runtime
-/// lock the daemon takes before anything else. The daemon binds its socket
-/// only after that, so for a moment a starting daemon is neither reachable
-/// nor stopped, and reporting that gap as stopped invites a repair that
-/// fights the start it is describing. Never creates or rewrites the lock file.
-pub(crate) fn daemon_starting() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaemonState {
+    /// It accepts connections.
+    Running,
+    /// A daemon exists but has no socket: it is on its way up, or a stopped
+    /// one is retiring its last servers. Calling either of them stopped
+    /// invites a repair that fights it.
+    Starting,
+    Stopped,
+}
+
+pub(crate) async fn daemon_state() -> DaemonState {
+    if daemon_running().await {
+        DaemonState::Running
+    } else if runtime_lock_held() {
+        DaemonState::Starting
+    } else {
+        DaemonState::Stopped
+    }
+}
+
+/// Whether another process holds the runtime lock, which a daemon takes before
+/// anything else and gives up last. Never creates or rewrites the lock file.
+fn runtime_lock_held() -> bool {
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -399,6 +417,20 @@ mod tests {
         let error = request(IpcRequest::Status).await.unwrap_err();
         assert_eq!(error.to_string(), "NOPE: not today");
         assert_eq!(error.without_code().to_string(), "not today");
+    }
+
+    /// A running daemon holds the lock too, and is not a starting one.
+    #[tokio::test]
+    async fn the_daemon_state_tells_a_running_daemon_from_a_starting_one() {
+        assert_eq!(daemon_state().await, DaemonState::Stopped);
+        let lock = crate::daemon::RuntimeLock::acquire().unwrap();
+        assert_eq!(daemon_state().await, DaemonState::Starting);
+        let endpoint = crate::daemon::Endpoint::bind(&lock).await.unwrap();
+        assert_eq!(daemon_state().await, DaemonState::Running);
+        drop(endpoint);
+        assert_eq!(daemon_state().await, DaemonState::Starting);
+        drop(lock);
+        assert_eq!(daemon_state().await, DaemonState::Stopped);
     }
 
     #[tokio::test]

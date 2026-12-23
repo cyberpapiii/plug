@@ -248,7 +248,7 @@ enum Commands {
 }
 
 fn main() -> anyhow::Result<()> {
-    install::maybe_delegate_to_app()?;
+    install::Install::settle()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

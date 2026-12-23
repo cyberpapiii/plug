@@ -165,8 +165,9 @@ pub(crate) async fn cmd_daemon(config_path: Option<&std::path::PathBuf>) -> anyh
 }
 
 /// Run the daemon until `stop` resolves or an operator asks it to shut down.
-/// Either way it lets running calls drain, then the socket, the PID file and
-/// the token are removed and HTTP shuts down gracefully before this returns.
+/// Either way it lets running calls drain, then the socket and the token are
+/// removed, HTTP shuts down gracefully, upstreams are retired and the PID file
+/// goes last, before this returns.
 pub(crate) async fn serve_until(
     config_path: Option<&std::path::PathBuf>,
     stop: impl std::future::Future<Output = ()>,
@@ -174,7 +175,7 @@ pub(crate) async fn serve_until(
 ) -> anyhow::Result<()> {
     // Claim daemon ownership before Engine::start() can read Keychain entries
     // or spawn upstream processes.
-    let runtime_lock = daemon::acquire_runtime_lock()?;
+    let lock = daemon::RuntimeLock::acquire()?;
     let config_path = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(Some(&config_path))?;
     preflight_http_bind(&config.http)?;
@@ -206,23 +207,32 @@ pub(crate) async fn serve_until(
     let http = async {
         let started = tokio::select! {
             started = started_rx => started,
-            () = cancel.cancelled() => return Ok(()),
+            () = cancel.cancelled() => return Ok(None),
         };
         if started.is_err() {
             anyhow::bail!("daemon startup ended without reporting a result");
         }
-        serve_router(http_router, &http_config, cancel.clone()).await
+        serve_router(http_router, &http_config, cancel.clone())
+            .await
+            .map(Some)
     };
-    let ipc = daemon::run_daemon_with_lock(
-        engine.clone(),
-        config_path,
-        http_runtime.state,
-        runtime_lock,
-        ownership,
-    );
+    let requested = CancellationToken::new();
+    let ipc = async {
+        let endpoint = daemon::Endpoint::bind(&lock).await?;
+        daemon::serve(
+            endpoint,
+            engine.clone(),
+            config_path,
+            http_runtime.state,
+            ownership,
+            requested.clone(),
+        )
+        .await;
+        anyhow::Ok(())
+    };
     // Whichever side ends first ends the other through the cancel token, and
     // both are awaited, so each runs its own teardown.
-    let (http_result, ipc_result, ()) = tokio::join!(
+    let (http_result, ipc_result, _, deadline) = tokio::join!(
         async {
             let result = http.await;
             cancel.cancel();
@@ -233,13 +243,36 @@ pub(crate) async fn serve_until(
             cancel.cancel();
             result
         },
-        daemon::shutdown_on(stop, cancel.clone(), engine.tool_router().clone()),
+        // A cold start still in flight owns upstreams that shutdown has to
+        // retire, so it gets a bounded chance to finish before they are.
+        async {
+            cancel.cancelled().await;
+            tokio::time::timeout(daemon::CLOSE_GRACE, startup).await
+        },
+        daemon::shutdown_on(
+            stop,
+            requested.clone(),
+            cancel.clone(),
+            engine.tool_router(),
+        ),
     );
-    // A cold start still in flight owns upstreams that shutdown has to retire,
-    // so give it a bounded chance to finish before anything is torn down.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), startup).await;
-    engine.shutdown().await;
-    ipc_result.and(http_result)
+    let retired = tokio::time::timeout_at(deadline, async {
+        let released = async {
+            match &http_result {
+                Ok(Some(addr)) => wait_for_http_release(*addr).await,
+                _ => Ok(()),
+            }
+        };
+        tokio::join!(engine.shutdown(), released).1
+    })
+    .await;
+    let released = retired.unwrap_or_else(|_| {
+        tracing::warn!("shutdown ran out of time; servers still stopping are dropped");
+        Ok(())
+    });
+    // Only now may another daemon start: no upstream of this one is left.
+    drop(lock);
+    ipc_result.and(http_result.map(drop)).and(released)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -255,15 +288,12 @@ fn daemon_invocation_is_canonical(
 #[cfg(target_os = "macos")]
 /// Refuse to run unless Plug.app started this daemon, and say who did.
 fn require_canonical_daemon_owner() -> anyhow::Result<plug_core::ipc::DaemonOwnershipMode> {
-    let development = plug_core::paths::is_development();
-    let app_installed = crate::install::resolve_verified_app()?.is_some();
+    // A daemon run from source starts whatever state the installed app is in.
+    let development = *crate::install::Install::current() == crate::install::Install::Development;
+    let app_installed = !development && crate::install::resolve_verified_app()?.is_some();
     let ownership = crate::service::inspect()?.ownership;
     let app_managed = ownership == crate::service::ServiceOwnership::AppManaged;
-    let parent = std::process::Command::new("/bin/ps")
-        .args(["-o", "ppid=", "-p", &std::process::id().to_string()])
-        .output()?;
-    let parent_is_launchd =
-        parent.status.success() && String::from_utf8_lossy(&parent.stdout).trim() == "1";
+    let parent_is_launchd = std::os::unix::process::parent_id() == 1;
     anyhow::ensure!(
         daemon_invocation_is_canonical(app_installed, app_managed, parent_is_launchd, development,),
         "Plug.app owns daemon startup; open Plug.app to start or repair the service"
@@ -277,8 +307,19 @@ fn require_canonical_daemon_owner() -> anyhow::Result<plug_core::ipc::DaemonOwne
 }
 
 pub(crate) async fn cmd_daemon_stop() -> anyhow::Result<()> {
+    // The daemon removes its PID file last, or the next one rewrites it.
+    let daemon_file = || std::fs::read(plug_core::paths::pid_path()).ok();
+    let stopping = daemon_file();
     match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Shutdown).await? {
         plug_core::ipc::IpcResponse::Ok => {
+            // Until it is gone, `plug start` would find it still running.
+            tokio::time::timeout(daemon::SHUTDOWN_LIMIT, async {
+                while stopping.is_some() && daemon_file() == stopping {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .context("the background service is still stopping")?;
             print_success_line("Stopped the shared background service.")
         }
         other => return Err(crate::ipc_client::unexpected(other)),
@@ -343,7 +384,7 @@ fn close_on_fork(socket: &std::net::TcpListener) -> std::io::Result<()> {
 // A fork before the flag was set, or on a kernel without it, can retain a
 // copy past Axum's shutdown. Check replacement readiness without listening.
 async fn wait_for_http_release(addr: SocketAddr) -> anyhow::Result<()> {
-    tokio::time::timeout(HTTP_SHUTDOWN_GRACE, async {
+    tokio::time::timeout(daemon::CLOSE_GRACE, async {
         loop {
             match check_http_bind(addr) {
                 Ok(()) => return Ok(()),
@@ -364,11 +405,12 @@ fn preflight_http_bind(http: &plug_core::config::HttpConfig) -> anyhow::Result<(
         .map_err(|error| anyhow::anyhow!("failed to bind downstream HTTP address {addr}: {error}"))
 }
 
+/// Serve HTTP until `cancel` fires, and return the address it was bound to.
 async fn serve_router(
     router: Router,
     http: &plug_core::config::HttpConfig,
     cancel: CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SocketAddr> {
     let addr: SocketAddr = format!("{}:{}", http.bind_address, http.port).parse()?;
     let listener = std::net::TcpListener::bind(addr)
         .with_context(|| format!("failed to bind HTTP on {addr}"))?;
@@ -377,11 +419,8 @@ async fn serve_router(
     let addr = listener.local_addr()?;
     tracing::info!(%addr, tls = http.tls_enabled(), "serving HTTP");
     serve_listener(listener, router, http, cancel).await?;
-    wait_for_http_release(addr).await
+    Ok(addr)
 }
-
-/// How long open HTTP connections get to finish once the daemon cancels.
-pub(crate) const HTTP_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Serve `router` on a bound listener, over TLS when `http` configures it,
 /// until `cancel` fires; then shut down gracefully.
@@ -396,7 +435,7 @@ async fn serve_listener(
     let shutdown_handle = handle.clone();
     tokio::spawn(async move {
         cancel.cancelled().await;
-        shutdown_handle.graceful_shutdown(Some(HTTP_SHUTDOWN_GRACE));
+        shutdown_handle.graceful_shutdown(Some(daemon::CLOSE_GRACE));
     });
     let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
 
