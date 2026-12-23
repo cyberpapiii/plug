@@ -1126,10 +1126,11 @@ impl IpcProxyHandler {
             }
         }
 
-        if !replay.subscriptions.is_empty() {
+        let subscriptions: Vec<_> = replay.subscriptions.iter().cloned().collect();
+        for uris in subscriptions.chunks(ipc::MAX_RESTORED_SUBSCRIPTIONS) {
             let request = IpcRequest::RestoreResourceSubscriptions {
                 session_id: session_id.clone(),
-                uris: replay.subscriptions.iter().cloned().collect(),
+                uris: uris.to_vec(),
             };
             if let Err(e) = Self::send_replay_request(&conn.mux, &request).await {
                 tracing::warn!(error = %e, "reconnect: failed to replay subscriptions");
@@ -3708,6 +3709,60 @@ mod tests {
         assert!(matches!(response, IpcResponse::Pong));
 
         daemon_task.await.expect("daemon task join");
+    }
+
+    /// The daemon refuses a restore over its limit outright, so a host with
+    /// more subscriptions than that used to lose every one on a reconnect.
+    #[tokio::test]
+    async fn reconnect_replays_more_subscriptions_than_one_request_carries() {
+        let uris: HashSet<String> = (0..ipc::MAX_RESTORED_SUBSCRIPTIONS + 1)
+            .map(|n| format!("test://resource/{n}"))
+            .collect();
+        let listener = bind_fake_daemon_socket();
+        let daemon_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept 1");
+            drop(fake_daemon_handshake(stream, "fake-session-1").await);
+
+            let (stream, _) = listener.accept().await.expect("accept 2");
+            let (mut reader, mut writer, _seen) =
+                fake_daemon_handshake(stream, "fake-session-2").await;
+            let mut restored = HashSet::new();
+            loop {
+                let frame = fake_read_frame(&mut reader)
+                    .await
+                    .expect("read frame")
+                    .expect("connection open");
+                match serde_json::from_slice(&frame).expect("parse request") {
+                    IpcRequest::RestoreResourceSubscriptions { uris, .. } => {
+                        assert!(uris.len() <= ipc::MAX_RESTORED_SUBSCRIPTIONS);
+                        restored.extend(uris);
+                        fake_send(&mut writer, &IpcResponse::Ok).await.expect("ack");
+                    }
+                    IpcRequest::Ping { .. } => {
+                        fake_send(&mut writer, &IpcResponse::Pong)
+                            .await
+                            .expect("pong");
+                        return restored;
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                }
+            }
+        });
+
+        let session = DaemonProxySession::establish(None, "client-many".to_string(), None, None)
+            .await
+            .expect("establish daemon proxy session");
+        let proxy = IpcProxyHandler::new(session, None);
+        proxy.heartbeat.abort();
+        proxy.shared.replay.lock().await.subscriptions = uris.clone();
+
+        proxy
+            .session_round_trip(RetryPolicy::SafeToRetry, |session_id| IpcRequest::Ping {
+                session_id: session_id.to_string(),
+            })
+            .await
+            .expect("round trip should succeed after reconnect");
+        assert_eq!(daemon_task.await.expect("daemon task join"), uris);
     }
 
     #[tokio::test]

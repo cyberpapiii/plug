@@ -1366,6 +1366,38 @@ impl SubscriptionRegistry {
 }
 
 impl super::ToolRouter {
+    /// Subscribe `target` to every one of `uris`, a few at a time, and return
+    /// what went wrong with each that failed.
+    pub async fn restore_subscriptions(
+        &self,
+        uris: &[String],
+        target: &NotificationTarget,
+        client_key: Option<&str>,
+    ) -> Vec<String> {
+        use futures::StreamExt as _;
+        const IN_FLIGHT: usize = 8;
+
+        let restore = async |uri: &String| {
+            self.subscribe_resource(uri, target.clone(), client_key)
+                .await
+                .map_err(|error| format!("{uri}: {error}"))
+        };
+        let mut waiting = uris.iter();
+        let mut running = futures::stream::FuturesUnordered::new();
+        let mut failures = Vec::new();
+        loop {
+            while running.len() < IN_FLIGHT
+                && let Some(uri) = waiting.next()
+            {
+                running.push(restore(uri));
+            }
+            match running.next().await {
+                Some(result) => failures.extend(result.err()),
+                None => return failures,
+            }
+        }
+    }
+
     /// Subscribe a downstream client to resource updates for a given URI.
     ///
     /// On the first subscriber for a URI, forwards the subscribe request to the

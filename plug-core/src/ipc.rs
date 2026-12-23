@@ -62,6 +62,10 @@ pub const IPC_PROTOCOL_VERSION: u16 = 4;
 /// for which [`IpcRequest::runs_inline`] holds do not count.
 pub const MAX_CONCURRENT_REQUESTS_PER_CONNECTION: usize = 32;
 
+/// Most URIs one [`IpcRequest::RestoreResourceSubscriptions`] may carry. The
+/// daemon refuses more, so a proxy with more sends several.
+pub const MAX_RESTORED_SUBSCRIPTIONS: usize = 256;
+
 /// Longest a proxy waits for one reply before it gives up on the request.
 ///
 /// The daemon bounds every upstream call by that server's
@@ -398,7 +402,8 @@ pub enum IpcRequest {
         capabilities: Box<ClientCapabilities>,
     },
 
-    /// Restore many resource subscriptions in one IPC round-trip (reconnect replay).
+    /// Restore up to [`MAX_RESTORED_SUBSCRIPTIONS`] resource subscriptions in
+    /// one IPC round-trip (reconnect replay).
     RestoreResourceSubscriptions {
         session_id: String,
         uris: Vec<String>,

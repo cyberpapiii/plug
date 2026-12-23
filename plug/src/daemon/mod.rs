@@ -1177,54 +1177,27 @@ async fn dispatch(daemon: &Daemon, session: Option<&str>, request: &IpcRequest) 
         }
 
         IpcRequest::RestoreResourceSubscriptions { session_id, uris } => {
-            let target = plug_core::notifications::NotificationTarget::Ipc {
-                client_id: Arc::from(session_id.as_str()),
-            };
-            let tool_router = Arc::clone(daemon.engine.tool_router());
-            let client_key = daemon.client_registry.client_key(session_id);
-            let uris = uris.clone();
-            const MAX_RESTORE_URIS: usize = 256;
-            const MAX_RESTORE_IN_FLIGHT: usize = 8;
-            if uris.len() > MAX_RESTORE_URIS {
+            if uris.len() > ipc::MAX_RESTORED_SUBSCRIPTIONS {
                 return IpcResponse::Error {
                     code: "RESTORE_SUBSCRIPTIONS_TOO_LARGE".to_string(),
                     message: format!(
-                        "refusing to restore {} subscriptions (max {MAX_RESTORE_URIS})",
-                        uris.len()
+                        "refusing to restore {} subscriptions (max {})",
+                        uris.len(),
+                        ipc::MAX_RESTORED_SUBSCRIPTIONS
                     ),
                 };
             }
-            let mut join_set = tokio::task::JoinSet::new();
-            let mut failures = Vec::new();
-            for uri in uris {
-                while join_set.len() >= MAX_RESTORE_IN_FLIGHT {
-                    match join_set.join_next().await {
-                        Some(Ok(Err(failure))) => failures.push(failure),
-                        Some(Err(join_error)) => {
-                            failures.push(format!("subscribe task failed: {join_error}"))
-                        }
-                        Some(Ok(Ok(()))) | None => {}
-                    }
-                }
-                let tool_router = Arc::clone(&tool_router);
-                let target = target.clone();
-                let client_key = client_key.clone();
-                join_set.spawn(async move {
-                    tool_router
-                        .subscribe_resource(&uri, target, client_key.as_deref())
-                        .await
-                        .map_err(|error| format!("{uri}: {error}"))
-                });
-            }
-            while let Some(joined) = join_set.join_next().await {
-                match joined {
-                    Ok(Err(failure)) => failures.push(failure),
-                    Err(join_error) => {
-                        failures.push(format!("subscribe task failed: {join_error}"))
-                    }
-                    Ok(Ok(())) => {}
-                }
-            }
+            let failures = daemon
+                .engine
+                .tool_router()
+                .restore_subscriptions(
+                    uris,
+                    &plug_core::notifications::NotificationTarget::Ipc {
+                        client_id: Arc::from(session_id.as_str()),
+                    },
+                    daemon.client_registry.client_key(session_id).as_deref(),
+                )
+                .await;
             if failures.is_empty() {
                 IpcResponse::Ok
             } else {
