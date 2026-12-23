@@ -339,6 +339,15 @@ async fn a_state_file_that_cannot_be_written_stops_events_until_restart() {
     assert_eq!(status.subscribers, 1);
 }
 
+#[tokio::test]
+async fn closed_state_reopens_while_a_starting_child_still_holds_its_file() {
+    let (dir, events, access, sender) = fixture();
+    let copy_in_child = events.lock.try_clone().unwrap();
+    drop(events);
+    WatchEvents::open(&dir.path().join("watch"), access, sender).unwrap();
+    drop(copy_in_child);
+}
+
 #[test]
 fn config_rejects_bad_names_short_intervals_and_duplicates() {
     let bad = EventsConfig {

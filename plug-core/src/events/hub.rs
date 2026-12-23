@@ -288,7 +288,7 @@ pub(crate) fn subscription_id(identity: &Value) -> Result<String, EventError> {
 pub struct Hub<S: Source> {
     pub(super) source: S,
     pub(super) path: PathBuf,
-    _lock: File,
+    pub(super) lock: File,
     pub(super) state: Mutex<State<S::State>>,
     /// Lets unsubscribe and refresh wait out an in-flight send, without
     /// making ingest wait for network calls.
@@ -298,6 +298,14 @@ pub struct Hub<S: Source> {
     /// accepted or sent until restart.
     pub(super) degraded: AtomicBool,
     wake: Notify,
+}
+
+impl<S: Source> Drop for Hub<S> {
+    /// Closing the file is not enough: a child process being started holds a
+    /// copy of the descriptor until it execs, and the lock lives as long.
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.lock);
+    }
 }
 
 struct Target {
@@ -366,7 +374,7 @@ impl<S: Source> Hub<S> {
         Ok(Arc::new(Self {
             source,
             path,
-            _lock: lock,
+            lock,
             state: Mutex::new(state),
             delivery_gate: RwLock::new(()),
             sender,
