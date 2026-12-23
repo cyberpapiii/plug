@@ -591,6 +591,17 @@ impl Default for DownstreamOauthState {
 }
 
 impl DownstreamOauthState {
+    /// The resource `token` renews, whether it is live or was just spent.
+    fn refresh_resource(&self, token: &str) -> Option<&str> {
+        let grant = self.refresh_tokens.get(token).or_else(|| {
+            let spent = self.consumed_refresh_tokens.get(token)?;
+            self.refresh_tokens
+                .values()
+                .find(|live| live.family_id == spent.family_id)
+        })?;
+        Some(&grant.resource)
+    }
+
     fn evict_expired_owner_records(&mut self, now: u64) {
         self.owner_bootstraps
             .retain(|_, item| item.expires_at > now);
@@ -846,18 +857,6 @@ impl DownstreamOauthManager {
     /// This issuer's address for `path`, one of [`paths`].
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url())
-    }
-
-    pub(crate) async fn refresh_resource(&self, client: &str, token: &str) -> Option<String> {
-        let state = self.state.lock().await;
-        let grant = state.refresh_tokens.get(token).or_else(|| {
-            let spent = state.consumed_refresh_tokens.get(token)?;
-            state
-                .refresh_tokens
-                .values()
-                .find(|live| live.family_id == spent.family_id)
-        })?;
-        (grant.client_id == client).then(|| grant.resource.clone())
     }
 
     /// The scopes a client may be granted.
@@ -1187,18 +1186,24 @@ impl DownstreamOauthManager {
         Ok(token)
     }
 
+    /// Trade a refresh token for a new pair. The token is already bound to its
+    /// resource, so a client may leave `resource` out; one it names must match.
     pub async fn exchange_refresh_token(
         &self,
         client_id: &str,
         refresh_token: &str,
-        resource: &str,
+        resource: Option<&str>,
     ) -> Result<TokenResponsePayload, DownstreamOauthError> {
         self.ensure_durable()?;
         self.validate_public_client(client_id).await?;
+        let mut guard = self.state.lock().await;
+        let resource = resource
+            .or_else(|| guard.refresh_resource(refresh_token))
+            .map_or_else(|| self.resource(), str::to_owned);
+        let resource = resource.as_str();
         if self.parse_resource(resource).is_none() {
             return Err(DownstreamOauthError::InvalidResource);
         }
-        let mut guard = self.state.lock().await;
         let Some(refresh) = guard.refresh_tokens.get(refresh_token).cloned() else {
             // Not live. If it was spent earlier, this is a replay: the chain is
             // in someone else's hands, and whichever side is legitimate, the
@@ -3671,7 +3676,7 @@ mod tests {
         for refresh in ["first", "second process"] {
             sign_in.until.store(epoch_secs() + 5, Ordering::SeqCst);
             manager
-                .exchange_refresh_token(&client.client_id, &refresh_token, resource)
+                .exchange_refresh_token(&client.client_id, &refresh_token, Some(resource))
                 .await
                 .expect(refresh);
             assert!(
@@ -3701,7 +3706,11 @@ mod tests {
             .expires_at = nearly_out;
 
         manager
-            .exchange_refresh_token(&client.client_id, &refresh, "https://plug.example.com/mcp")
+            .exchange_refresh_token(
+                &client.client_id,
+                &refresh,
+                Some("https://plug.example.com/mcp"),
+            )
             .await
             .expect("renews");
 
@@ -3719,11 +3728,11 @@ mod tests {
         let resource = "https://plug.example.com/mcp";
 
         let first = manager
-            .exchange_refresh_token(&client.client_id, &original_refresh, resource)
+            .exchange_refresh_token(&client.client_id, &original_refresh, Some(resource))
             .await
             .expect("the first process renews");
         let second = manager
-            .exchange_refresh_token(&client.client_id, &original_refresh, resource)
+            .exchange_refresh_token(&client.client_id, &original_refresh, Some(resource))
             .await
             .expect("the second process, a moment later, renews too");
         assert_ne!(first.refresh_token, second.refresh_token);
@@ -3752,7 +3761,7 @@ mod tests {
             }
         }
         manager
-            .exchange_refresh_token(&client.client_id, &original_refresh, resource)
+            .exchange_refresh_token(&client.client_id, &original_refresh, Some(resource))
             .await
             .expect("the idle process, an hour later, renews too");
         assert!(
@@ -3766,7 +3775,7 @@ mod tests {
         let other = register(&manager, "Other", "http://localhost:8788/callback").await;
         assert!(matches!(
             manager
-                .exchange_refresh_token(&other.client_id, &original_refresh, resource)
+                .exchange_refresh_token(&other.client_id, &original_refresh, Some(resource))
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
         ));
@@ -3776,7 +3785,7 @@ mod tests {
         age_spent_refresh_tokens(&manager).await;
         assert!(matches!(
             manager
-                .exchange_refresh_token(&client.client_id, &original_refresh, resource)
+                .exchange_refresh_token(&client.client_id, &original_refresh, Some(resource))
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
         ));
@@ -3807,7 +3816,7 @@ mod tests {
             .exchange_refresh_token(
                 &client.client_id,
                 &original_refresh,
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await
             .expect("first rotation succeeds");
@@ -3829,7 +3838,7 @@ mod tests {
                 .exchange_refresh_token(
                     &client.client_id,
                     &original_refresh,
-                    "https://plug.example.com/mcp",
+                    Some("https://plug.example.com/mcp"),
                 )
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
@@ -3855,7 +3864,7 @@ mod tests {
                     .exchange_refresh_token(
                         &client.client_id,
                         &rotated_refresh,
-                        "https://plug.example.com/mcp",
+                        Some("https://plug.example.com/mcp"),
                     )
                     .await,
                 Err(DownstreamOauthError::InvalidGrant)
@@ -3885,7 +3894,7 @@ mod tests {
             .exchange_refresh_token(
                 &client.client_id,
                 &compromised_refresh,
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await
             .expect("rotation succeeds");
@@ -3895,7 +3904,7 @@ mod tests {
                 .exchange_refresh_token(
                     &client.client_id,
                     &compromised_refresh,
-                    "https://plug.example.com/mcp",
+                    Some("https://plug.example.com/mcp"),
                 )
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
@@ -3944,7 +3953,7 @@ mod tests {
             .exchange_refresh_token(
                 &client.client_id,
                 &original_refresh,
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await;
         assert!(matches!(result, Err(DownstreamOauthError::Persistence(_))));
@@ -3976,7 +3985,7 @@ mod tests {
                 .exchange_refresh_token(
                     &client.client_id,
                     &rotated_refresh,
-                    "https://plug.example.com/mcp",
+                    Some("https://plug.example.com/mcp"),
                 )
                 .await,
             Err(DownstreamOauthError::Persistence(_))
@@ -4004,7 +4013,7 @@ mod tests {
             .exchange_refresh_token(
                 &client.client_id,
                 &rotated_refresh,
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await
             .expect("restart can rotate the committed replacement token");
@@ -4980,7 +4989,7 @@ mod tests {
                 .exchange_refresh_token(
                     &claude.client_id,
                     cursor_tokens.refresh_token.as_deref().expect("refresh"),
-                    "https://plug.example.com/mcp"
+                    Some("https://plug.example.com/mcp")
                 )
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
@@ -4990,7 +4999,7 @@ mod tests {
             .exchange_refresh_token(
                 &cursor.client_id,
                 cursor_tokens.refresh_token.as_deref().expect("refresh"),
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await
             .expect("rotate refresh token");
@@ -5008,7 +5017,7 @@ mod tests {
                 .exchange_refresh_token(
                     &cursor.client_id,
                     cursor_tokens.refresh_token.as_deref().expect("refresh"),
-                    "https://plug.example.com/mcp"
+                    Some("https://plug.example.com/mcp")
                 )
                 .await,
             Err(DownstreamOauthError::InvalidGrant)

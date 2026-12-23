@@ -293,32 +293,18 @@ async fn oauth_token(
     let Some(client_id) = params.get("client_id") else {
         return oauth_error_response(&DownstreamOauthError::InvalidClient);
     };
-    // A refresh token is already bound to this resource, and a client that
-    // renews before it has read the metadata again leaves the field out.
-    let renewing = params.get("grant_type").map(String::as_str) == Some("refresh_token");
-    let own_resource = if renewing && !params.contains_key("resource") {
-        manager
-            .refresh_resource(
-                client_id,
-                params
-                    .get("refresh_token")
-                    .map(String::as_str)
-                    .unwrap_or_default(),
-            )
-            .await
-            .unwrap_or_else(|| manager.resource())
-    } else {
-        manager.resource()
-    };
-    let Some(resource) = params.get("resource").or(renewing.then_some(&own_resource)) else {
+    let grant_type = params.get("grant_type").map(String::as_str);
+    let resource = params.get("resource").map(String::as_str);
+    if resource.is_none() && grant_type != Some("refresh_token") {
         return oauth_error_response(&DownstreamOauthError::InvalidResource);
-    };
-    let result = match params.get("grant_type").map(String::as_str) {
+    }
+    let result = match grant_type {
         Some("authorization_code") => {
-            let (Some(code), Some(redirect_uri), Some(code_verifier)) = (
+            let (Some(code), Some(redirect_uri), Some(code_verifier), Some(resource)) = (
                 params.get("code"),
                 params.get("redirect_uri"),
                 params.get("code_verifier"),
+                resource,
             ) else {
                 return oauth_error_response(&DownstreamOauthError::InvalidGrant);
             };

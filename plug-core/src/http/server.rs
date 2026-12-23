@@ -958,17 +958,22 @@ mod tests {
         let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
         let audience = format!("{}/mail", manager.resource());
         let (client, pair) = issue_grant_for(&manager, "tools:read", &audience).await;
-        assert_eq!(
-            manager
-                .refresh_resource(&client, pair.refresh_token.as_deref().unwrap())
-                .await
-                .as_deref(),
-            Some(audience.as_str())
-        );
         let rotated = manager
-            .exchange_refresh_token(&client, pair.refresh_token.as_deref().unwrap(), &audience)
+            .exchange_refresh_token(&client, pair.refresh_token.as_deref().unwrap(), None)
             .await
             .unwrap();
+        for wrong in [
+            "https://plug.example.com/mcp/docs",
+            manager.resource().as_str(),
+        ] {
+            let token = rotated.refresh_token.as_deref().unwrap();
+            assert!(matches!(
+                manager
+                    .exchange_refresh_token(&client, token, Some(wrong))
+                    .await,
+                Err(crate::downstream_oauth::DownstreamOauthError::InvalidGrant)
+            ));
+        }
         assert!(
             manager
                 .list_clients()
