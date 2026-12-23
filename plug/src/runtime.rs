@@ -176,8 +176,9 @@ pub(crate) async fn cmd_daemon(config_path: Option<&std::path::PathBuf>) -> anyh
 }
 
 /// Run the daemon until `stop` resolves or an operator asks it to shut down.
-/// Either way it lets running calls drain, then the socket, the PID file and
-/// the token are removed and HTTP shuts down gracefully before this returns.
+/// Either way it lets running calls drain, then the socket and the token are
+/// removed, HTTP shuts down gracefully, upstreams are retired and the PID file
+/// goes last, before this returns.
 pub(crate) async fn serve_until(
     config_path: Option<&std::path::PathBuf>,
     stop: impl std::future::Future<Output = ()>,
@@ -185,7 +186,7 @@ pub(crate) async fn serve_until(
 ) -> anyhow::Result<()> {
     // Claim daemon ownership before Engine::start() can read Keychain entries
     // or spawn upstream processes.
-    let runtime_lock = daemon::acquire_runtime_lock()?;
+    let lock = daemon::RuntimeLock::acquire()?;
     let config_path = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(Some(&config_path))?;
     preflight_http_bind(&config.http)?;
@@ -224,13 +225,18 @@ pub(crate) async fn serve_until(
         }
         serve_router(http_router, &http_config, cancel.clone()).await
     };
-    let ipc = daemon::run_daemon_with_lock(
-        engine.clone(),
-        config_path,
-        http_runtime.state,
-        runtime_lock,
-        ownership,
-    );
+    let ipc = async {
+        let endpoint = daemon::Endpoint::bind(&lock).await?;
+        daemon::serve(
+            endpoint,
+            engine.clone(),
+            config_path,
+            http_runtime.state,
+            ownership,
+        )
+        .await;
+        anyhow::Ok(())
+    };
     // Whichever side ends first ends the other through the cancel token, and
     // both are awaited, so each runs its own teardown.
     let (http_result, ipc_result, ()) = tokio::join!(
@@ -250,6 +256,8 @@ pub(crate) async fn serve_until(
     // so give it a bounded chance to finish before anything is torn down.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), startup).await;
     engine.shutdown().await;
+    // Only now may another daemon start: no upstream of this one is left.
+    drop(lock);
     ipc_result.and(http_result)
 }
 
