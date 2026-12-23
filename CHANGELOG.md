@@ -62,6 +62,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - **Security.** `plug servers` and `plug server edit` no longer print tokens or environment values in JSON. Plug refuses more reserved address ranges when it fetches a client's metadata document, and never fetches one through a system proxy.
 
+- **Slow changes.** Plug.app and the CLI wait up to 60 seconds for a change that starts servers. Plug.app no longer reports a failure after 3 seconds for a change that then went through, and `plug stop` no longer says Plug is still stopping when it is within its limit.
+
+- **Moving a server.** A sandboxed local server can be moved to a network address in Plug.app. Its sandbox and variables are dropped, as in the CLI, and Variables shows only for local servers.
+
 - **Commands.** Commands that need the daemon say when it isn't running, `plug clients` says why a running one didn't answer, and signing in says why the daemon couldn't be refreshed. `plug repair` and `plug doctor` check every per-server link, and doctor no longer calls links to different servers duplicates. Repair no longer damages YAML files whose `args:` list isn't indented.
 
 - **Plug.app.** The connected client count always matches the rows in Clients, and an app with several sign-ins keeps its own row for connections from this Mac. A server whose name has brackets or a bar shows an address Plug accepts. A watch name made from a very long tool name is cut to 64 characters. With every server off, Plug says so, and with one in trouble it says what the others are doing. Only the Slack event is described as Slack's.
