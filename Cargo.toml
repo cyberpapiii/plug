@@ -16,7 +16,6 @@ repository = "https://github.com/cyberpapiii/plug"
 rmcp = { version = "=3.16.0", features = [
     "client",
     "server",
-    "macros",
     "schemars",
     "transport-io",
     "transport-child-process",
@@ -74,7 +73,6 @@ url = "2"
 passkey-auth = "=0.3.2"
 ciborium = "0.2"
 ed25519-dalek = "3"
-filetime = "0.2"
 
 # Paths
 dirs = "6"
@@ -100,8 +98,8 @@ fs4 = { version = "1.1", features = ["sync"] }
 subtle = "2.6"
 hex = "0.4"
 
-# Legacy SSE upstream transport
-reqwest = { version = "0.13", default-features = false }
+# HTTP client, and the legacy SSE upstream transport
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
 sse-stream = "=0.2.4"
 
 # OAuth token storage
