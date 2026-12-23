@@ -100,10 +100,6 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    // ── IPC control notification forwarding tests ────────────────────────
-
-    /// Helper: send a control notification through the daemon helper and read
-    /// the IpcResponse that was written to the socket.
     async fn send_and_read_control_notification(
         notification: plug_core::notifications::ProtocolNotification,
         session_id: Option<&str>,
@@ -119,7 +115,6 @@ mod tests {
         // Drop the writer so the reader gets EOF instead of blocking
         drop(w_server);
 
-        // Try to read a frame — None means nothing was written (filtered out)
         match ipc::read_frame(&mut r_client).await {
             Ok(Some(frame)) => Some(serde_json::from_slice(&frame).unwrap()),
             Ok(None) => None,
@@ -297,7 +292,6 @@ mod tests {
 
         match resp {
             Some(IpcResponse::ProgressNotification { params }) => {
-                // Verify the serialized params contain the progress data
                 assert_eq!(params["progress"], 50.0);
                 assert_eq!(params["total"], 100.0);
                 assert_eq!(params["message"], "halfway");

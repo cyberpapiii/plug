@@ -71,17 +71,8 @@ pub(super) fn test_connection(engine: &Arc<Engine>) -> Connection {
     Connection::new(Arc::new(test_daemon(engine)))
 }
 
-// ── IPC end-to-end test harness ─────────────────────────────────────
-//
-// Boots a daemon-backed engine with a stdio mock upstream over a TEMPORARY
-// Unix socket and drives real `tools/call` round-trips through the actual
-// `handle_ipc_connection` server loop. This is the only end-to-end IPC test
-// path in the workspace — daemon internals are private to this binary crate,
-// so it (and the cross-transport parity matrix that builds on it) must live
-// here rather than in plug-core's integration tests.
-//
-// Each harness binds a unique temp socket. The engine keeps its other files
-// under the test thread's own Plug folder (`plug_core::paths::test`).
+// The IPC tests live here and not in plug-core's integration tests because the
+// daemon is private to this binary crate.
 
 /// `mock_server` with extra mock-server flags appended (e.g. to enable
 /// the resources / prompts / completions capability fixtures).
@@ -128,7 +119,6 @@ impl IpcTestHarness {
         let listener = UnixListener::bind(&socket_path).expect("bind temp socket");
         let cancel = engine.cancel_token().clone();
 
-        // Server side: accept exactly one connection and run the real handler.
         let connection = test_connection(&engine);
         let server_task = tokio::spawn(async move {
             if let Ok((stream, _addr)) = listener.accept().await {
@@ -147,8 +137,6 @@ impl IpcTestHarness {
         }
     }
 
-    /// Issue an arbitrary MCP request over IPC and return the raw decoded
-    /// `IpcResponse`. The method-generic entry point used by the parity matrix.
     pub(super) async fn call(&mut self, method: &str, params: serde_json::Value) -> IpcResponse {
         write_ipc(
             &mut self.stream,
@@ -163,7 +151,6 @@ impl IpcTestHarness {
         read_ipc_response(&mut self.stream).await
     }
 
-    /// Issue a `tools/call` and return the raw decoded `IpcResponse`.
     pub(super) async fn call_tool(
         &mut self,
         name: &str,
@@ -173,8 +160,8 @@ impl IpcTestHarness {
             .await
     }
 
-    /// Issue a `tools/call` with caller-provided params (so a `task` field can
-    /// be included) and return the raw decoded `IpcResponse`.
+    /// Issue a `tools/call` with whole params, so a `task` field can be
+    /// included.
     pub(super) async fn call_tool_params(&mut self, params: serde_json::Value) -> IpcResponse {
         write_ipc(
             &mut self.stream,
@@ -189,11 +176,7 @@ impl IpcTestHarness {
         read_ipc_response(&mut self.stream).await
     }
 
-    /// Graceful async teardown: cancel the connection loop, join the server
-    /// task, and shut the engine down (killing the mock subprocess).
-    /// Idempotent with `Drop` so a test that asserts before calling this
-    /// still cleans up on panic (via `Drop`), just without the async engine
-    /// shutdown.
+    /// Stop the connection loop and the engine, which ends the mock server.
     pub(super) async fn shutdown(&mut self) {
         self.cancel.cancel();
         if let Some(task) = self.server_task.take() {
@@ -205,11 +188,8 @@ impl IpcTestHarness {
 
 impl Drop for IpcTestHarness {
     fn drop(&mut self) {
-        // Best-effort synchronous cleanup so a panicking test (e.g. a parity
-        // assertion that fires before `shutdown().await`) does not orphan the
-        // server task. The engine's async shutdown can only run in
-        // `shutdown()`; here we cancel + abort to release the task's engine
-        // handle.
+        // `shutdown` cannot be awaited here. This still releases the task's
+        // engine when a test panics.
         self.cancel.cancel();
         if let Some(task) = self.server_task.take() {
             task.abort();
@@ -254,10 +234,7 @@ pub(super) async fn write_ipc(stream: &mut tokio::net::UnixStream, req: &IpcRequ
         .expect("write frame");
 }
 
-/// Read the next non-push `IpcResponse`, skipping any interleaved
-/// notification frames the daemon may push after registration. Bounded by a
-/// timeout so a stalled or push-only stream fails the test fast instead of
-/// hanging indefinitely.
+/// The next reply, skipping pushes. Times out instead of hanging.
 pub(super) async fn read_ipc_response(stream: &mut tokio::net::UnixStream) -> IpcResponse {
     let deadline = std::time::Duration::from_secs(10);
     loop {

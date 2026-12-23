@@ -144,17 +144,10 @@ fn parse_launchd_labels(output: &str) -> Vec<String> {
 
 /// Whether `launchctl print` output describes the daemon job Plug.app owns.
 ///
-/// All four conditions must hold together. `managed_by` and the parent bundle
-/// identifier prove SMAppService registered the job on behalf of the app, and
-/// the program identifier and argument vector prove the job is the daemon
-/// rather than some other executable inside the bundle. A leftover Homebrew or
-/// cargo job satisfies none of them, which is the distinction the adopt path
-/// depends on.
-///
-/// This is the single definition on purpose. It used to be copied into
-/// `parse_launchd_job` and `classify_launchctl_output`, and two copies of the
-/// ownership test that can drift is exactly how the daemon and the app end up
-/// disagreeing about who owns `com.plug.daemon`.
+/// `managed_by` and the parent bundle identifier prove SMAppService registered
+/// it for the app. The program identifier and arguments prove it is the daemon
+/// and not another executable in the bundle. A leftover Homebrew or cargo job
+/// satisfies none of them.
 fn app_managed_launchd_evidence(output: &str) -> bool {
     let managed_by_service_management = output
         .lines()
@@ -300,14 +293,9 @@ pub fn discover_launchd_jobs(
     Ok(jobs.into_iter().map(|(_, job)| job).collect())
 }
 
-/// Whether a launchd job is one plug could own.
-///
-/// Matching a label that merely *ends* in `.plug` sweeps in jobs that only
-/// mention plug: `local.claude-rc.plug` runs `claude remote-control` with this
-/// repo as its working directory, and `plug doctor` reported it as an unknown
-/// job on every run. A job plug owns either sits in plug's own label namespace
-/// or runs a binary called `plug`; the historical labels (`com.plug.daemon`,
-/// `com.plug.serve`) are both inside that namespace.
+/// Whether a launchd job is one Plug could own: its label is in Plug's own
+/// namespace, or it runs a binary called `plug`. A label that only ends in
+/// `.plug` may be another program working in this repo.
 pub fn is_plug_launchd_candidate(job: &LaunchdJobRecord) -> bool {
     job.label.to_ascii_lowercase().starts_with("com.plug.")
         || job.program.file_name().and_then(|name| name.to_str()) == Some("plug")
@@ -412,12 +400,8 @@ fn install_cli_plist(path: &Path, config_path: Option<&Path>) -> anyhow::Result<
 }
 
 /// Wait out a daemon that is neither up nor gone, and say which it became.
-///
-/// Kickstarting a daemon that is still binding would SIGKILL a healthy cold
-/// start and begin it again, and a second client arriving would do it once
-/// more. Plug.app stopped force-kickstarting inside its verification loop for
-/// this reason; the CLI drives the same daemon and needs the same restraint.
-/// One that is stopping has to be gone before launchd will start the next.
+/// Kickstarting one that is still binding would SIGKILL a healthy cold start,
+/// and one that is stopping has to be gone before launchd will start the next.
 async fn settled_daemon_state() -> DaemonState {
     let deadline = std::time::Instant::now() + STARTUP_BUDGET;
     loop {
@@ -743,8 +727,7 @@ mod tests {
             label: "com.apple.XprotectFramework.PluginService".to_string(),
             program: PathBuf::from("/System/Library/XProtectPluginService"),
         };
-        // Named after the working directory it runs in, not after plug: the
-        // program is `claude`, so this job is nothing plug should report on.
+        // Named after the directory it works in; the program is `claude`.
         let claude_remote_control = LaunchdJobRecord {
             label: "local.claude-rc.plug".to_string(),
             program: PathBuf::from("/Users/example/.local/bin/claude"),
@@ -917,12 +900,9 @@ arguments = {
         );
     }
 
-    /// The CLI plist and the app plist describe the same launchd job. They are
-    /// written in two languages, in two directories, by two different
-    /// installers, which is exactly the shape of thing that drifts. Restart
-    /// policy is the field that matters most: one half restarting a crashed
-    /// daemon while the other leaves it dead is a difference an operator would
-    /// experience as "sometimes it comes back".
+    /// Two installers write these plists in two languages. Restart policy
+    /// matters most: a crashed daemon must come back whichever one installed
+    /// it.
     #[test]
     fn cli_and_app_plists_agree_on_crash_only_restart() {
         const CRASH_ONLY: &str =

@@ -1,30 +1,13 @@
-//! Wire framing for the daemon IPC connection.
-//!
-//! Owns the `FrameReader` type that multiplexes frame reads against
-//! notification delivery on the IPC socket.
+//! Reads frames from an IPC connection, also while notifications go out on it.
 
 use plug_core::ipc;
 
-/// Owns the IPC connection's read half and mediates access to it in two modes.
+/// Reads frames straight off the socket at first, and through a task once the
+/// connection races reads against notifications in a `select!`.
 ///
-/// - **Direct mode** (unregistered / pre-notification connections): frames are
-///   read straight off the `OwnedReadHalf` via `ipc::read_frame`, exactly as
-///   before this type existed.
-/// - **Multiplexed mode** (once a client has registered and the connection
-///   starts racing frame reads against logging/control notification delivery
-///   in a `select!`): frame reading is moved onto a dedicated task that feeds
-///   an `mpsc` channel. `mpsc::Receiver::recv` is cancellation-safe by
-///   construction, so parking a `select!` arm on it — and dropping that arm
-///   when a notification wins the race — never loses partially-read frame
-///   bytes the way parking directly on `ipc::read_frame` did (`read_frame`
-///   performs two awaits and buffers partial reads inside its own future, so
-///   dropping it mid-frame silently discards those bytes and desyncs the
-///   length-prefixed wire protocol on the next read).
-///
-/// The proxy's replies to reverse requests (elicitation/sampling) arrive on
-/// this same connection, tagged with `reverse_id`. The connection loop reads
-/// them through `next()` like any other frame and routes them by id, so
-/// there is one consumer of the read half and frame order is preserved.
+/// `ipc::read_frame` keeps a partial frame inside its own future, so dropping
+/// it mid-frame loses those bytes and desyncs the protocol. Receiving from the
+/// task's channel is cancellation-safe.
 pub(super) struct FrameReader {
     reader: Option<tokio::net::unix::OwnedReadHalf>,
     frame_rx: Option<tokio::sync::mpsc::Receiver<anyhow::Result<Option<Vec<u8>>>>>,
@@ -40,9 +23,8 @@ impl FrameReader {
         }
     }
 
-    /// Move the read half onto a dedicated reader task the first time this is
-    /// called; subsequent calls are no-ops. Must be called before racing frame
-    /// reads against notification delivery in a `select!`.
+    /// Move the read half onto a task. Required before `next` goes in a
+    /// `select!`.
     pub(super) fn ensure_multiplexed(&mut self) {
         if self.frame_rx.is_some() {
             return;
@@ -50,9 +32,8 @@ impl FrameReader {
         let Some(mut reader) = self.reader.take() else {
             return;
         };
-        // Bounded to 1: preserves the one-outstanding-frame backpressure the
-        // direct-read path had, so a slow/stalled request handler still stops
-        // the peer's socket buffer from growing unbounded.
+        // One frame at most, so a stalled request handler still stops the peer
+        // from filling memory.
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let handle = tokio::spawn(async move {
             loop {
@@ -67,16 +48,12 @@ impl FrameReader {
         self.task = Some(handle);
     }
 
-    /// Read the next frame. Cancellation-safe once `ensure_multiplexed` has
-    /// been called (backed by `mpsc::Receiver::recv`); before that it is a
-    /// direct, non-cancellation-safe `ipc::read_frame` call, matching prior
-    /// behavior for connections that never reach multiplexed mode.
+    /// The next frame. Cancellation-safe only after `ensure_multiplexed`.
     pub(super) async fn next(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
         if let Some(rx) = self.frame_rx.as_mut() {
             return match rx.recv().await {
                 Some(result) => result,
-                // Reader task is gone (EOF/error already reported, or it was
-                // dropped) — treat like a clean EOF.
+                // The task already reported why it ended.
                 None => Ok(None),
             };
         }
@@ -90,10 +67,6 @@ impl FrameReader {
 
 impl Drop for FrameReader {
     fn drop(&mut self) {
-        // Every exit path out of `handle_ipc_loop` drops the `FrameReader`
-        // owned by `handle_ipc_connection`, so the reader task is aborted
-        // here unconditionally — no per-exit-path bookkeeping needed, and no
-        // task leaks per disconnect.
         if let Some(task) = self.task.take() {
             task.abort();
         }

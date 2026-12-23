@@ -62,8 +62,6 @@ use mcp_dispatch::dispatch_mcp_request;
 /// Proxy connections (those that have called Register) are exempt from this timeout.
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-// ─────────────────────────── Daemon entry point ──────────────────────────────
-
 /// Claim the daemon's files and `serve`, with HTTP sessions but no
 /// downstream OAuth.
 #[cfg(test)]
@@ -140,8 +138,6 @@ pub(crate) async fn serve(
 
     tracing::info!("daemon shutting down, closing its socket");
 }
-
-// ──────────────────────── Daemon Bridge ────────────────────────────────────────
 
 /// Forwards reverse requests (elicitation, sampling) from upstream MCP servers
 /// to the IPC proxy client that initiated the tool call. The proxy side listens
@@ -234,8 +230,6 @@ impl DownstreamBridge for DaemonBridge {
     }
 }
 
-// ──────────────────────── Daemon and connections ─────────────────────────────
-
 /// What every request is answered from, whichever connection it came on.
 struct Daemon {
     auth_token: Arc<str>,
@@ -255,9 +249,7 @@ struct Connection {
     daemon: Arc<Daemon>,
     /// Session ID assigned during Register (for auto-deregister on disconnect).
     session_id: Option<String>,
-    /// Receiver for reverse requests from the daemon bridge. Created during
-    /// Register, consumed by the IPC loop to forward reverse requests to the
-    /// proxy client. See `DaemonBridge` for the sender side.
+    /// The receiving end of this session's `DaemonBridge`, once registered.
     reverse_request_rx: Option<ReverseRequestRx>,
 }
 
@@ -326,9 +318,6 @@ impl Connection {
         let session_id = registration.session_id;
         self.session_id = Some(session_id.clone());
 
-        // Create reverse-request channel and register the daemon bridge
-        // so upstream servers can forward elicitation/sampling requests
-        // to this IPC proxy client.
         let (reverse_tx, reverse_rx) = tokio::sync::mpsc::channel(8);
         let bridge = Arc::new(DaemonBridge {
             session_id: Arc::from(session_id.as_str()),
@@ -372,10 +361,7 @@ struct InFlight {
 type PendingReverse =
     std::collections::HashMap<u64, tokio::sync::oneshot::Sender<IpcClientResponse>>;
 
-/// Handle a single IPC connection: read requests, dispatch, send responses.
-///
-/// Auto-deregisters any session created via `Register` when the connection closes
-/// (clean EOF, error, or idle timeout).
+/// Serve one connection until it closes, then end the session it registered.
 async fn handle_ipc_connection(
     stream: tokio::net::UnixStream,
     mut connection: Connection,
@@ -602,16 +588,14 @@ async fn handle_ipc_loop(
     ));
 
     loop {
-        // After registration, subscribe to notification channels for push
-        // delivery and move frame reads onto the cancellation-safe reader.
+        // Racing frame reads against notifications needs the cancellation-safe
+        // reader.
         if connection.session_id.is_some() && !pushes.subscribed() {
             pushes.subscribe(daemon.engine.tool_router());
             reader.ensure_multiplexed();
         }
 
-        // Proxy connections (those that have Registered) are long-lived and should
-        // not be subject to the idle timeout. Short-lived admin/query connections use
-        // the timeout to reclaim resources.
+        // Only short-lived admin connections time out; a proxy's stays open.
         let frame = if let Some(deferred_frame) = deferred.pop_front() {
             deferred_frame
         } else if pushes.subscribed() {
@@ -1514,8 +1498,8 @@ mod tests {
         let resp = harness
             .call_tool("Mock__echo", serde_json::json!({ "input": "ipc-hello" }))
             .await;
-        // Tear down before asserting so a failed assertion can't orphan the engine
-        // or mock subprocess (Drop is the backstop; this is the clean path).
+        // Before asserting, so a failed assertion cannot orphan the mock
+        // server.
         harness.shutdown().await;
         let IpcResponse::McpResponse { payload } = resp else {
             panic!("expected McpResponse, got {resp:?}");
@@ -1543,9 +1527,7 @@ mod tests {
 
         let session_id = "idle-reverse-session".to_string();
 
-        // Pre-seed `session_id` and a hand-built reverse-request channel
-        // directly on the initial context, bypassing a real `Register` call
-        // (whose handler would create its own channel and discard ours).
+        // Set by hand: `Register` would make a channel of its own.
         let (reverse_tx, reverse_rx) = tokio::sync::mpsc::channel(8);
         let mut connection = test_connection(&engine);
         connection.session_id = Some(session_id.clone());
@@ -1561,10 +1543,7 @@ mod tests {
             .await
             .expect("client connect");
 
-        // One throwaway request: `log_rx`/`ctrl_rx` only get subscribed right
-        // after a request completes while `connection.session_id` is already
-        // `Some`, which is what routes the connection into the labeled
-        // select loop this bug lives in for subsequent idling.
+        // A registered connection subscribes to pushes after its first request.
         write_ipc(&mut stream, &IpcRequest::Status).await;
         let status = read_ipc_response(&mut stream).await;
         assert!(
@@ -1572,9 +1551,7 @@ mod tests {
             "expected Status, got {status:?}"
         );
 
-        // Inject a reverse request directly into the connection's channel.
-        // No further client frame is sent before reading the pushed frame
-        // below — that's the crux of the regression.
+        // The client sends no further frame before it reads the pushed one.
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
         let request = plug_core::ipc::IpcClientRequest::CreateElicitation {
             params: serde_json::from_value(serde_json::json!({
@@ -1716,21 +1693,9 @@ mod tests {
         assert!(matches!(push, Push::ModernGate));
     }
 
-    /// Regression test for the frame-reader cancellation-safety fix.
-    ///
-    /// Writes a request frame in two pieces (with a deliberate gap between
-    /// them) while flooding the daemon's logging broadcast channel, so the
-    /// registered-client `select!` races several ready notification arms
-    /// against a not-yet-complete frame read. Before the fix, `ipc::read_frame`
-    /// was polled directly inside that `select!`; when a notification arm won
-    /// the race while `read_frame` was parked mid-frame (e.g. having consumed
-    /// only part of the 4-byte length prefix), the future was dropped and the
-    /// already-consumed bytes were lost — the next read started mid-frame,
-    /// desyncing the length-prefixed protocol and killing the connection with
-    /// a spurious frame error. After the fix, frame reads go through a
-    /// dedicated reader task feeding an `mpsc` channel, whose `recv()` is
-    /// cancellation-safe, so this should round-trip cleanly. Without it the
-    /// test fails with `frame too large`.
+    /// A notification that wins the `select!` while a request frame is half
+    /// read must not drop the bytes already taken: the next read would start in
+    /// the middle of the frame and fail with `frame too large`.
     #[tokio::test]
     async fn ipc_registered_client_survives_notification_flood_during_fragmented_frame() {
         let mut harness = IpcTestHarness::start("echo").await;
@@ -1755,22 +1720,12 @@ mod tests {
             .expect("write partial length prefix");
         harness.stream.flush().await.expect("flush partial write");
 
-        // Give the daemon's connection task a chance to actually poll
-        // `read_frame` and consume the 2 bytes already on the wire (parking
-        // mid length-prefix, pending the remaining 2). Without this delay,
-        // the notifications below could win the very first `select!` poll
-        // before `read_frame` ever touches the socket, which would not
-        // exercise the bug (nothing consumed yet, so nothing to lose).
+        // Let the daemon take the two bytes on the wire first, or there is
+        // nothing to lose.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        // Flood the logging broadcast channel while the frame is mid-flight.
-        // Each send makes the registered client's notification arm ready,
-        // racing it against the still-incomplete frame read in the daemon's
-        // `select!`. Uses `Error` level: the engine's default effective log
-        // level is `Warning`, so anything below that is filtered out before
-        // ever reaching the broadcast channel (see
-        // `ToolRouter::route_upstream_logging_message`) and would not
-        // actually race the frame read at all.
+        // `Error`, because the default log level drops anything below `Warning`
+        // before it reaches the channel.
         for i in 0..5 {
             harness.engine.tool_router().route_upstream_logging_message(
                 "test-server",
@@ -1817,7 +1772,6 @@ mod tests {
             .call_tool("Mock__does_not_exist", serde_json::json!({}))
             .await;
         harness.shutdown().await;
-        // IPC encodes McpError as McpResponse-with-error payload.
         let IpcResponse::McpResponse { payload } = resp else {
             panic!("expected McpResponse error payload, got {resp:?}");
         };

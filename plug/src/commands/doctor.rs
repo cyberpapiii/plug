@@ -1156,7 +1156,6 @@ mod tests {
         };
         let canonical_command = app.executable_path.to_string_lossy().into_owned();
 
-        // Canonical stdio export points clients at the app-owned executable.
         let exported = ClientTarget::Cursor.plug_entry(
             plug_core::clients::LinkTransport::Stdio,
             &canonical_command,
@@ -1168,7 +1167,6 @@ mod tests {
             serde_json::json!(["connect", "--client", "cursor"])
         );
 
-        // A recognized legacy client entry migrates to the canonical command.
         let legacy = r#"{"mcpServers":{"plug":{"command":"/opt/homebrew/bin/plug","args":["connect"]},"unrelated":{"command":"other","custom":true}},"unknown":{"preserved":true}}"#;
         let migrated = repair_content(
             ClientTarget::Cursor,
@@ -1187,7 +1185,6 @@ mod tests {
         assert_eq!(migrated["mcpServers"]["unrelated"]["custom"], true);
         assert_eq!(migrated["unknown"]["preserved"], true);
 
-        // Unknown commands are represented exactly and never receive a rewrite.
         let unknown_source = r#"{"mcpServers":{"plug":{"command":"/tmp/not-plug","args":["connect"]}},"unknown":{"preserved":true}}"#;
         let (dispositions, updated) = repair_content(
             ClientTarget::Cursor,

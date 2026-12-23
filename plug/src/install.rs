@@ -75,13 +75,9 @@ impl Install {
         let current =
             std::env::current_exe().context("could not resolve the running executable")?;
 
-        // Verification exists to choose which binary should run. When the
-        // running executable is already a bundle executable, there is nothing
-        // left to choose: verifying would re-prove the code executing this
-        // line, and it costs a codesign walk plus two subprocess spawns on
-        // every single invocation. Bundle integrity is owned by `plug doctor`
-        // and by the app's own installation reconciliation, both of which
-        // still run the full check.
+        // The bundle's own executable has no choice left to make, and verifying
+        // it costs a codesign walk and two subprocesses on every command. `plug
+        // doctor` and the app's reconciliation check the bundle.
         if is_app_executable(&current) {
             return Ok(Self::App(current));
         }

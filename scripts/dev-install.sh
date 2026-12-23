@@ -34,9 +34,8 @@ source "$repo_root/scripts/lib/app-build.sh"
 # shellcheck source=scripts/lib/sign-app.sh
 source "$repo_root/scripts/lib/sign-app.sh"
 
-# Cargo never deletes what it built for older versions of the source, so the
-# target directory only grows: it reached 159 GB. When it passes the limit this
-# clears it, and the build that follows takes a few minutes longer once.
+# Cargo never deletes what it built for older sources, so the target directory
+# only grows. Clearing it makes the build that follows a few minutes longer.
 trim_build_cache() {
   local limit_gb=40 used_kb dir="${CARGO_TARGET_DIR:-target}"
   [[ -d "$dir" ]] || return 0

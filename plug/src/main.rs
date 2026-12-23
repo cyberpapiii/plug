@@ -365,7 +365,6 @@ async fn run() -> anyhow::Result<()> {
         Some(Commands::Doctor) => {
             let exit_code = commands::doctor::cmd_doctor(cli.config.as_ref(), &cli.output).await?;
             if exit_code != 0 {
-                // Flush before process::exit, which bypasses destructors.
                 // `exit` skips destructors, so stdout is flushed by hand.
                 use std::io::Write as _;
                 let _ = std::io::stdout().flush();

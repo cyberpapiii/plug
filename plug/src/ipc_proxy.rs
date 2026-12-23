@@ -90,18 +90,14 @@ fn selected_protocol_for_log(
     }
 }
 
-// Test-only override for `READ_WATCHDOG` so the suite can exercise watchdog
-// expiry without a real 120s wait. This must never grow into a runtime/config
-// knob. It is per thread, like `plug_core::paths::test`, so a test's override
-// reaches the proxy it drives and no other test.
+// Per thread, like `plug_core::paths::test`, so a test's override reaches the
+// proxy it drives and no other test. Never a runtime or config knob.
 #[cfg(test)]
 thread_local! {
     static READ_WATCHDOG_TEST_OVERRIDE: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Effective read-watchdog duration: the real constant, unless a test has
-/// installed a shorter override.
 fn read_watchdog() -> Duration {
     #[cfg(test)]
     if let Some(duration) = READ_WATCHDOG_TEST_OVERRIDE.get() {
@@ -164,7 +160,6 @@ impl SharedConnection {
         self.host().peer.clone()
     }
 
-    /// Apply one push from the daemon.
     async fn apply_push(&self, push: IpcResponse) {
         if let Some((peer, push)) = self.accept_push(push) {
             notify_peer(&peer, push).await;
@@ -294,7 +289,6 @@ impl HostState {
     }
 }
 
-/// Forward a push that has an MCP notification to the downstream peer.
 async fn notify_peer(peer: &Peer<RoleServer>, push: IpcResponse) {
     fn params<T: serde::de::DeserializeOwned>(params: serde_json::Value) -> Option<T> {
         let parsed = serde_json::from_value(params);
@@ -336,8 +330,6 @@ async fn notify_peer(peer: &Peer<RoleServer>, push: IpcResponse) {
         tracing::debug!(%error, "could not forward a daemon push to the client");
     }
 }
-
-// ──────────────────────── Multiplexed daemon connection ─────────────────────────
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -686,7 +678,6 @@ impl DaemonMux {
     }
 }
 
-/// What a failed reconnect can actually do about itself.
 #[derive(Debug, PartialEq, Eq)]
 enum ReconnectRecovery {
     /// The daemon was upgraded under a client still running the old image.
@@ -711,25 +702,17 @@ fn reconnect_error(error: anyhow::Error) -> McpError {
             "the daemon was upgraded under this client; exiting so the host respawns `plug connect` from the installed binary"
         );
         // A reconnect only happens after a handshake that matched, so the
-        // versions parted because the file on disk changed, not because this
-        // client was installed against the wrong one: the respawn lands on the
-        // new binary. Without this the process stays up and answers every call
-        // with the same mismatch forever, which no client recovers from.
+        // versions parted because the file on disk changed: the respawn lands
+        // on the new binary.
         //
-        // Exit zero deliberately. A supervisor that reads a non-zero exit as
-        // "stop retrying" would wedge the client permanently, which is the
-        // state this exists to end. Closing stdout is the EOF the host waits
-        // for.
+        // Zero, because a supervisor may read a non-zero exit as "stop
+        // retrying".
         std::process::exit(0);
     }
     McpError::internal_error(format!("daemon reconnect failed: {error}"), None)
 }
 
-/// MCP server handler that proxies all requests through the daemon via IPC.
-///
-/// Holds a persistent IPC connection to the daemon, established by
-/// `cmd_connect` and reused for all MCP traffic. Requests share it
-/// concurrently; see `DaemonMux`.
+/// Serves MCP to the host by sending every request through the daemon.
 pub(crate) struct IpcProxyHandler {
     shared: Arc<SharedConnection>,
     heartbeat: JoinHandle<()>,
@@ -786,7 +769,6 @@ fn internal_error(error: impl std::fmt::Display) -> McpError {
 }
 
 impl IpcProxyHandler {
-    /// Create a new proxy handler from an established IPC connection.
     #[cfg(test)]
     fn new(session: DaemonProxySession, config_path: Option<PathBuf>) -> Self {
         Self::selected(session, config_path, None)
@@ -976,10 +958,8 @@ impl SharedConnection {
         Ok((self.session_id(), Arc::clone(&conn)))
     }
 
-    /// Send an IPC request and read the response.
-    ///
-    /// Requests run concurrently over the shared connection; replies are
-    /// paired by `ipc_id` (see `DaemonMux`).
+    /// Send a request. When the connection broke under it, reconnect, and send
+    /// it again if `retry_policy` allows or it never reached the wire.
     async fn round_trip<F>(
         &self,
         retry_policy: RetryPolicy,
@@ -1133,10 +1113,9 @@ impl SharedConnection {
         }
     }
 
-    /// Send a single replay request on the fresh connection and classify the
-    /// result as success/failure, without ever calling
-    /// `refresh_session`/`round_trip` (see
-    /// `replay_host_state`).
+    /// Send one replay request on the fresh connection itself: going through
+    /// `SharedConnection::round_trip` would wait for the reconnect this is part
+    /// of.
     async fn send_replay_request(mux: &DaemonMux, request: &IpcRequest) -> Result<(), String> {
         match mux.round_trip(request).await {
             Ok(IpcResponse::Ok) => Ok(()),
@@ -1218,12 +1197,10 @@ impl ServerHandler for IpcProxyHandler {
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<InitializeResult, McpError>> + Send + '_ {
         async move {
-            // Deliberately lenient: `plug connect`
-            // speaks RMCP's initialize lifecycle and has no era header to
-            // classify, so a `2026-07-28` initialize is the only way a
-            // modern-aware local client can connect. The HTTP adapter, which
-            // does classify eras, still answers `initialize` with
-            // METHOD_NOT_FOUND in the modern era.
+            // `plug connect` speaks RMCP's initialize lifecycle and has no era
+            // header to classify, so a `2026-07-28` initialize is the only way
+            // a modern-aware local client can connect. The HTTP adapter does
+            // classify eras and refuses it.
             if plug_core::protocol::ProtocolEra::from_version(&request.protocol_version)
                 == plug_core::protocol::ProtocolEra::Modern
                 && !self.refresh_modern_gate().await?
@@ -1251,7 +1228,6 @@ impl ServerHandler for IpcProxyHandler {
                 host.capabilities = Some(capabilities.clone());
             }
 
-            // Forward client info to daemon for client-type-aware tool filtering
             if let Err(e) = self
                 .shared
                 .round_trip(RetryPolicy::SafeToRetry, |session_id| {
@@ -1265,7 +1241,6 @@ impl ServerHandler for IpcProxyHandler {
                 tracing::warn!(error = %e, "failed to update session client info");
             }
 
-            // Forward client capabilities to daemon for reverse-request gating
             match self
                 .shared
                 .round_trip(RetryPolicy::SafeToRetry, |session_id| {
@@ -1303,9 +1278,8 @@ impl ServerHandler for IpcProxyHandler {
                 return Ok(info);
             }
 
-            // Refresh daemon-derived server capabilities at handshake time so
-            // downstream initialize sees the current routed surface, including
-            // late-bound capabilities like tasks once tools are available.
+            // Read again so the host sees capabilities that came late, such as
+            // tasks once tools are available.
             match self
                 .shared
                 .round_trip(RetryPolicy::SafeToRetry, |session_id| {
@@ -1433,10 +1407,8 @@ impl ServerHandler for IpcProxyHandler {
                 .meta
                 .contains_key(plug_core::protocol::LEGACY_TASK_REQUEST_KEY);
 
-            // Serialize the full request so `_meta` (including
-            // `progressToken`) survives to the daemon. A hand-built
-            // `{name, arguments}` object drops the progress token and
-            // silently disables progress on the default `plug connect` path.
+            // The whole request, so `_meta` and its `progressToken` reach the
+            // daemon.
             let mut params = serde_json::to_value(&request).map_err(internal_error)?;
             if !context.meta.is_empty()
                 && let Some(params) = params.as_object_mut()
@@ -1631,8 +1603,6 @@ fn decode_mcp<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Fetch roots from the downstream peer and push them to the daemon
-/// via `IpcRequest::UpdateRoots`.
 async fn refresh_roots_via_daemon(shared: &SharedConnection, peer: &Peer<RoleServer>) {
     let roots_result = match tokio::time::timeout(ROOTS_TIMEOUT, peer.list_roots()).await {
         Ok(result) => result,
@@ -2101,10 +2071,9 @@ mod tests {
             other => panic!("unexpected create task response: {other:?}"),
         };
 
-        // This connection negotiated the legacy protocol. RMCP 3's SEP-2663
-        // typed task method must remain unavailable here; the outer stdio
-        // adapter maps legacy SEP-1686 `tasks/get` onto Plug's private custom
-        // method before this handler sees it.
+        // RMCP 3's typed task method belongs to the modern protocol. The stdio
+        // adapter maps legacy SEP-1686 `tasks/get` onto Plug's private method
+        // before this handler sees it.
         let modern_error = client
             .peer()
             .send_request(ClientRequest::GetTaskRequest(GetTaskRequest::new(
@@ -2799,10 +2768,8 @@ mod tests {
             .expect("daemon shutdown cleanly");
     }
 
-    // Fake-daemon harness: hand-rolled UnixListener speaking plug_core::ipc
-    // so reconnect/frame tests control wire responses without Engine hooks.
-    // Tests abort the handler heartbeat after construction (avoids racing
-    // DAEMON_PING_INTERVAL); each test thread's own root keeps the sockets apart.
+    // Fakes of the daemon, so a test controls the frames it sends. Tests abort
+    // the heartbeat, which would otherwise race `DAEMON_PING_INTERVAL`.
 
     /// Request ids a fake daemon has read on each connection and not yet
     /// answered, oldest first. Fakes answer requests in the order they read
@@ -3018,12 +2985,9 @@ mod tests {
         daemon_task.await.expect("daemon task join");
     }
 
-    /// Perform the OperatorHandshake + Register + Capabilities handshake that
-    /// `DaemonProxySession::establish` sends on the initial connect AND on
-    /// every reconnect, replying with `session_id` and default
-    /// `ServerCapabilities`. Returns the split halves for further scripted
-    /// interaction plus which request types were observed, so callers can
-    /// pin exactly what reconnect does (and does not) replay.
+    /// Answer what `DaemonProxySession::establish` sends on the first connect
+    /// and on every reconnect, with `session_id` and default capabilities.
+    /// Returns the split halves and the kinds of request seen.
     async fn fake_daemon_handshake(
         stream: UnixStream,
         session_id: &str,
@@ -3110,14 +3074,8 @@ mod tests {
         (reader, writer, seen)
     }
 
-    /// Extend `fake_daemon_handshake` with the three extra round trips
-    /// `IpcProxyHandler::initialize` performs the FIRST time a downstream
-    /// MCP client connects (`UpdateSession`, `UpdateCapabilities`, a
-    /// `Capabilities` refresh) — NOT repeated on later reconnects, which
-    /// only redo OperatorHandshake+Register+Capabilities.
-    /// Returns once the daemon side has answered the final `Capabilities`
-    /// refresh, matching the point at which production populates
-    /// `shared.host`.
+    /// `fake_daemon_handshake` and the three round trips of the host's one
+    /// `initialize`, which a reconnect does not repeat.
     async fn drive_fake_daemon_initialize(
         stream: UnixStream,
         session_id: &str,
@@ -3594,8 +3552,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_replays_client_capabilities() {
-        // A non-default capabilities value so the "replayed == negotiated"
-        // assertion below can't trivially pass by matching two empty structs.
+        // Not the default, or two empty structs would match.
         let negotiated_capabilities = ClientCapabilities::builder()
             .enable_roots()
             .enable_roots_list_changed()
@@ -3604,15 +3561,12 @@ mod tests {
         let listener = bind_fake_daemon_socket();
         let expected_capabilities = negotiated_capabilities.clone();
         let daemon_task = tokio::spawn(async move {
-            // Connection 1: handshake only, then drop — simulates the daemon
-            // restarting mid-session so the NEXT round trip must reconnect.
+            // Drop after the handshake, so the next request must reconnect.
             let (stream1, _) = listener.accept().await.expect("accept 1");
             let (reader1, writer1, _seen1) = fake_daemon_handshake(stream1, "fake-session-1").await;
             drop(reader1);
             drop(writer1);
 
-            // Connection 2: the reconnect handshake itself is still exactly
-            // OperatorHandshake+Register+Capabilities...
             let (stream2, _) = listener.accept().await.expect("accept 2");
             let (mut reader2, mut writer2, seen2) =
                 fake_daemon_handshake(stream2, "fake-session-2").await;
@@ -3627,8 +3581,6 @@ mod tests {
                  capability replay happens as a SEPARATE round trip right after it"
             );
 
-            // ...followed by a replay of the client capabilities negotiated
-            // before the restart — assert it matches exactly.
             let frame = fake_read_frame(&mut reader2)
                 .await
                 .expect("read replayed capabilities frame")
@@ -3665,12 +3617,7 @@ mod tests {
         let proxy = IpcProxyHandler::new(session, None);
         proxy.heartbeat.abort();
 
-        // Seed the replay state as if a downstream client had already
-        // negotiated these capabilities via initialize() before the
-        // restart. The full initialize()-driven capture path (production
-        // code recording `HostState::capabilities`) is covered
-        // end-to-end by `malformed_frame_is_reconnectable_failure`; this
-        // test isolates the replay-on-reconnect behavior itself.
+        // As `initialize` would have recorded them.
         proxy.shared.host().capabilities = Some(negotiated_capabilities);
 
         let response = proxy
@@ -3695,15 +3642,12 @@ mod tests {
     async fn reconnect_replays_subscriptions() {
         let listener = bind_fake_daemon_socket();
         let daemon_task = tokio::spawn(async move {
-            // Connection 1: handshake only, then drop — simulates the daemon
-            // restarting mid-session so the NEXT round trip must reconnect.
+            // Drop after the handshake, so the next request must reconnect.
             let (stream1, _) = listener.accept().await.expect("accept 1");
             let (reader1, writer1, _seen1) = fake_daemon_handshake(stream1, "fake-session-1").await;
             drop(reader1);
             drop(writer1);
 
-            // Connection 2: the reconnect handshake, followed by a replay of
-            // the subscription that was active before the restart.
             let (stream2, _) = listener.accept().await.expect("accept 2");
             let (mut reader2, mut writer2, _seen2) =
                 fake_daemon_handshake(stream2, "fake-session-2").await;
@@ -3759,7 +3703,7 @@ mod tests {
     }
 
     /// The daemon refuses a restore over its limit outright, so a host with
-    /// more subscriptions than that used to lose every one on a reconnect.
+    /// more subscriptions than that would lose every one on a reconnect.
     #[tokio::test]
     async fn reconnect_replays_more_subscriptions_than_one_request_carries() {
         let uris: HashSet<String> = (0..ipc::MAX_RESTORED_SUBSCRIPTIONS + 1)
@@ -3817,15 +3761,12 @@ mod tests {
     async fn reconnect_replay_failure_does_not_fail_session() {
         let listener = bind_fake_daemon_socket();
         let daemon_task = tokio::spawn(async move {
-            // Connection 1: handshake only, then drop — simulates the daemon
-            // restarting mid-session so the NEXT round trip must reconnect.
+            // Drop after the handshake, so the next request must reconnect.
             let (stream1, _) = listener.accept().await.expect("accept 1");
             let (reader1, writer1, _seen1) = fake_daemon_handshake(stream1, "fake-session-1").await;
             drop(reader1);
             drop(writer1);
 
-            // Connection 2: the reconnect handshake, then REJECT the
-            // replayed subscribe outright.
             let (stream2, _) = listener.accept().await.expect("accept 2");
             let (mut reader2, mut writer2, _seen2) =
                 fake_daemon_handshake(stream2, "fake-session-2").await;
@@ -3854,9 +3795,8 @@ mod tests {
             .await
             .expect("send replay rejection");
 
-            // The reconnect must still complete and the ORIGINAL request
-            // must still be retried against the new session — a rejected
-            // replay is warn-and-continue, not a reconnect failure.
+            // A rejected replay does not fail the reconnect: the request is
+            // still retried on the new session.
             let frame = fake_read_frame(&mut reader2)
                 .await
                 .expect("read retried tools/list")
@@ -3910,8 +3850,6 @@ mod tests {
     async fn unsubscribe_removes_from_replay_set() {
         let listener = bind_fake_daemon_socket();
         let daemon_task = tokio::spawn(async move {
-            // Connection 1: full initialize handshake — the downstream
-            // client subscribes then unsubscribes on this connection.
             let (stream1, _) = listener.accept().await.expect("accept 1");
             let (mut reader1, mut writer1) =
                 drive_fake_daemon_initialize(stream1, "fake-session-1").await;
@@ -3953,16 +3891,11 @@ mod tests {
             .await
             .expect("send unsubscribe ack");
 
-            // Simulate the daemon restarting mid-session.
             drop(reader1);
             drop(writer1);
 
-            // Connection 2: the reconnect. Client capabilities negotiated
-            // during initialize() are replayed (see
-            // reconnect_replays_client_capabilities) — but the unsubscribed
-            // URI must NOT be re-subscribed. The very next frame after the
-            // capability replay must be the retried tools/list, not a
-            // resources/subscribe.
+            // The capabilities are replayed and the unsubscribed URI is not, so
+            // the next frame is the retried tools/list.
             let (stream2, _) = listener.accept().await.expect("accept 2");
             let (mut reader2, mut writer2, _seen2) =
                 fake_daemon_handshake(stream2, "fake-session-2").await;
@@ -4047,8 +3980,6 @@ mod tests {
         .expect("unsubscribe timeout")
         .expect("unsubscribe");
 
-        // Trigger the reconnect (connection 1 was dropped by the daemon
-        // task above) and drive it to completion.
         let _tools = tokio::time::timeout(Duration::from_secs(5), client.peer().list_all_tools())
             .await
             .expect("list_all_tools timeout")
@@ -4165,8 +4096,7 @@ mod tests {
             drop(reader1);
             drop(writer1);
 
-            // Reconnect handshake happens even though the original request
-            // is never retried under UnsafeToRetry.
+            // The reconnect happens even though the request is not retried.
             let (stream2, _) = listener.accept().await.expect("accept 2");
             let (reader2, writer2, _seen2) = fake_daemon_handshake(stream2, "fake-session-2").await;
             drop(reader2);
@@ -4222,9 +4152,8 @@ mod tests {
                 "expected tools/call, got {req:?}"
             );
 
-            // Interleave a push notification BEFORE the actual response,
-            // exactly as the real daemon does when an upstream server logs
-            // mid-call: a push is a plain IpcResponse frame, never enveloped.
+            // A push before the reply, as the daemon sends when an upstream
+            // server logs in the middle of a call.
             let notif_params = serde_json::to_value(LoggingMessageNotificationParam::new(
                 LoggingLevel::Info,
                 serde_json::json!("hello from daemon"),
@@ -4315,9 +4244,7 @@ mod tests {
                 "expected tools/call, got {req:?}"
             );
 
-            // > MAX_FRAME_SIZE (4 MiB), so the encoder the real daemon uses
-            // splits it into ResponseChunk envelopes for the proxy to
-            // reassemble.
+            // Over MAX_FRAME_SIZE, so it is sent in chunks.
             let big_text = "x".repeat(6 * 1024 * 1024);
             let call_result =
                 serde_json::to_value(CallToolResult::success(vec![ContentBlock::text(big_text)]))
@@ -4387,17 +4314,9 @@ mod tests {
                 "expected tools/call, got {req:?}"
             );
 
-            // Write a frame length prefix promising a body, then close
-            // before sending it — read_frame's read_exact hits
-            // UnexpectedEof mid-body, which TransportFailure::from_io classifies
-            // as `Lost`. NOTE: this is the ONE "malformed frame"
-            // flavor the current code treats as reconnectable. A
-            // syntactically-complete frame containing garbage JSON, or a
-            // length prefix over MAX_FRAME_SIZE, are BOTH classified
-            // as `Request` today (a parse error / anyhow::bail, not
-            // a std::io::Error) and do NOT auto-recover — see
-            // the read loop, which fails a frame it cannot decode with
-            // `Request`.
+            // A length prefix whose body never comes fails with UnexpectedEof,
+            // the one malformed frame that counts as `Lost`. Garbage JSON and
+            // an oversized prefix fail only the request.
             writer1
                 .write_u32(64)
                 .await
@@ -4406,14 +4325,7 @@ mod tests {
             drop(reader1);
             drop(writer1);
 
-            // The reconnect after the transport failure only re-sends
-            // OperatorHandshake + Register + Capabilities (see
-            // reconnect_replays_client_capabilities) — not the full
-            // initialize() sequence, which only runs once per downstream
-            // client lifetime. It IS followed by a replay of the client
-            // capabilities negotiated during connection 1's initialize —
-            // consume and ack that before the retried
-            // tools/call.
+            // The capabilities are replayed; `initialize` is not repeated.
             let (stream2, _) = listener.accept().await.expect("accept 2");
             let (mut reader2, mut writer2, _seen2) =
                 fake_daemon_handshake(stream2, "fake-session-2").await;
@@ -4478,10 +4390,7 @@ mod tests {
             .await
             .expect("connect downstream client");
 
-        // call_tool() uses RetryPolicy::UnsafeToRetry: the malformed-frame
-        // failure triggers a reconnect, but the ORIGINAL request is not
-        // resent — the call surfaces REQUEST_RETRY_UNSAFE instead. Confirms
-        // "not a hang, not a panic": this returns promptly with an error.
+        // The tool may have run, so the call is not sent again.
         let first_attempt = tokio::time::timeout(
             Duration::from_secs(5),
             client.call_tool(CallToolRequestParams::new("whatever")),
@@ -4493,7 +4402,6 @@ mod tests {
             "expected the first call to surface an error after the malformed frame, not silently succeed"
         );
 
-        // The proxy has now reconnected (session 2); the next call succeeds.
         let second_attempt = tokio::time::timeout(
             Duration::from_secs(5),
             client.call_tool(CallToolRequestParams::new("whatever")),
@@ -4585,24 +4493,13 @@ mod tests {
                 "expected tools/call, got {req:?}"
             );
 
-            // Accept the request and never respond — e.g. a wedged upstream
-            // server the daemon is still waiting on. Deliberately do NOT
-            // close this connection (that would just retrigger the
-            // pre-existing "daemon closed connection" EOF path exercised by
-            // other tests, not the read watchdog this test targets): leave
-            // reader1/_writer1 open and silent for the rest of this task, so
-            // the client can only recover via watchdog expiry.
+            // Never answer, and keep the connection open: end of file would
+            // trigger a reconnect without the watchdog.
             let (stream2, _) = listener.accept().await.expect("accept 2");
             let (mut reader2, mut writer2, _seen2) =
                 fake_daemon_handshake(stream2, "fake-session-2").await;
 
-            // The reconnect after watchdog expiry only re-sends Register +
-            // Capabilities (see reconnect_replays_client_capabilities) — not
-            // the full initialize() sequence, which only runs once per
-            // downstream client lifetime. It IS followed by a replay of the
-            // client capabilities negotiated during connection 1's
-            // initialize — consume and ack that before the
-            // retried tools/call.
+            // The capabilities are replayed; `initialize` is not repeated.
             let replay_frame = fake_read_frame(&mut reader2)
                 .await
                 .expect("read replayed capabilities frame")
@@ -4664,12 +4561,7 @@ mod tests {
             .await
             .expect("connect downstream client");
 
-        // call_tool() uses RetryPolicy::UnsafeToRetry: the watchdog-expiry
-        // failure triggers a reconnect, but the ORIGINAL request is not
-        // resent — the call surfaces REQUEST_RETRY_UNSAFE instead. Confirms
-        // "not a hang, not a panic": this returns promptly (well within 5s,
-        // via the 150ms test-shortened watchdog) with an error rather than
-        // hanging until this outer timeout.
+        // The tool may have run, so the call is not sent again.
         let first_attempt = tokio::time::timeout(
             Duration::from_secs(5),
             client.call_tool(CallToolRequestParams::new("whatever")),
@@ -4685,7 +4577,6 @@ mod tests {
              not silently succeed"
         );
 
-        // The proxy has now reconnected (session 2); the next call succeeds.
         let second_attempt = tokio::time::timeout(
             Duration::from_secs(5),
             client.call_tool(CallToolRequestParams::new("whatever")),
@@ -4725,13 +4616,8 @@ mod tests {
                 "expected tools/call, got {req:?}"
             );
 
-            // Send a notification every 40ms — comfortably below the 150ms
-            // test watchdog — for 6 rounds (240ms total), THEN the actual
-            // response. Total elapsed (240ms) exceeds the watchdog, but no
-            // single silent gap does, because each arriving frame resets the
-            // per-read clock. If the watchdog were per-request-total instead
-            // of per-frame-inactivity, this round trip would incorrectly
-            // fail.
+            // A notification every 40ms for 240ms, then the reply: longer in
+            // total than the 150ms watchdog, but never silent for as long.
             for _ in 0..6 {
                 tokio::time::sleep(Duration::from_millis(40)).await;
                 fake_send(&mut writer, &IpcResponse::ToolListChangedNotification)
@@ -4775,10 +4661,6 @@ mod tests {
             .await
             .expect("connect downstream client");
 
-        // If the watchdog fired incorrectly, this would surface
-        // REQUEST_RETRY_UNSAFE (tools/call is UnsafeToRetry) instead of the
-        // real "survived" response — so a successful match here proves the
-        // per-frame reset, not just "did not hang".
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             client.call_tool(CallToolRequestParams::new("whatever")),

@@ -176,11 +176,11 @@ pub(crate) fn remove_link(
     }))
 }
 
-/// Classify a stdio `plug` entry without executing its configured command.
+/// Judge a stdio `plug` entry without running its command.
 ///
-/// Repair is intentionally limited to paths that can only reasonably be a
-/// Plug installation. A bare `plug` command or an arbitrary executable might
-/// be another program, so it remains untouched.
+/// Repair is limited to paths that can only be a Plug installation. A bare
+/// `plug` or any other executable might be another program, so it is left
+/// alone.
 pub fn classify_plug_client_command(
     command: &str,
     args: &[String],

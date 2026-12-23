@@ -729,9 +729,9 @@ async fn cmd_server_edit(
         .ok_or_else(|| anyhow::anyhow!("unknown server `{name}`"))?;
 
     if matches!(output, OutputFormat::Json) && !non_interactive {
-        // JSON mode never drops into interactive prompts; with no field
-        // flags there is nothing to apply. Fail loudly instead of
-        // silently echoing the unedited config as if the edit succeeded.
+        // JSON mode never prompts, so without a field there is nothing to
+        // apply. Fail instead of printing the unedited config as if it had been
+        // saved.
         anyhow::bail!(
             "`server edit --output json` requires at least one field flag \
              (e.g. `--command`, `--url`, `--env`); nothing to update for `{name}`"
@@ -1379,8 +1379,8 @@ mod tests {
             .insert("demo".to_string(), stdio_server("node"));
         plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
 
-        // JSON mode with a field flag must apply the change, not echo the
-        // unedited config and return success (the review #8 regression).
+        // With a field, JSON mode must save the change and not echo the old
+        // config.
         cmd_server_edit(
             Some(&config_path),
             EditServer {
@@ -1442,8 +1442,7 @@ mod tests {
             .insert("demo".to_string(), stdio_server("node"));
         plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
 
-        // JSON mode must not drop into the interactive server picker; absent
-        // --name it must fail with a clear error.
+        // JSON mode must not open the server picker.
         let error = cmd_server_edit(
             Some(&config_path),
             EditServer {

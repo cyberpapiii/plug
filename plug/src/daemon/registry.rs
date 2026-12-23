@@ -1,18 +1,16 @@
-//! Client registry — tracks proxy client sessions connected to the daemon.
+//! Which proxy clients are connected to the daemon.
 
 use std::time::Instant;
 
 use dashmap::DashMap;
 use rmcp::model::ClientCapabilities;
 
-/// Tracks proxy client sessions connected to the daemon.
 pub struct ClientRegistry {
     sessions: DashMap<String, ClientSession>,
     /// The one live session of each client id.
     client_sessions: DashMap<String, String>,
 }
 
-/// Metadata for a connected proxy client.
 struct ClientSession {
     client_id: String,
     client_info: Option<String>,
@@ -55,16 +53,13 @@ impl ClientRegistry {
         }
     }
 
-    /// Register a live local client, returning the assigned session ID.
-    ///
-    /// The Unix socket and connection lifetime are the resource boundary. Each
-    /// connection is automatically deregistered when its socket closes, while a
-    /// reconnect with the same stable client ID replaces the prior session.
+    /// Register a live local client and return its session id. A client id that
+    /// registers again replaces its earlier session.
     ///
     /// `host` is the program that started the connector, when it reported one.
     /// `link_target` is what the connector says it was linked as. One that is
-    /// neither a client `plug link` accepts nor one the owner named is
-    /// dropped, so a key is never invented from free text.
+    /// neither a client `plug link` accepts nor one the owner named is dropped,
+    /// so a key is never invented from free text.
     pub(super) fn register_hosted(
         &self,
         client_id: String,
@@ -138,7 +133,6 @@ impl ClientRegistry {
             .map(|(client_id, _)| client_id)
     }
 
-    /// Whether a session holds `client_id`.
     pub(super) fn has_client(&self, client_id: &str) -> bool {
         self.client_sessions.contains_key(client_id)
     }
@@ -148,7 +142,6 @@ impl ClientRegistry {
         self.sessions.get(session_id)?.client_key()
     }
 
-    /// Update client_info for an existing session.
     pub(super) fn update_client_info(&self, session_id: &str, client_info: String) -> bool {
         if let Some(mut entry) = self.sessions.get_mut(session_id) {
             entry.client_info = Some(client_info);
@@ -166,7 +159,6 @@ impl ClientRegistry {
             .map_or(plug_core::types::ClientType::Unknown, |s| s.client_type())
     }
 
-    /// Get the stable client_id for a session.
     pub(super) fn client_id(&self, session_id: &str) -> Option<String> {
         self.sessions.get(session_id).map(|s| s.client_id.clone())
     }
@@ -181,12 +173,10 @@ impl ClientRegistry {
         })
     }
 
-    /// Number of currently connected clients.
     pub(super) fn count(&self) -> usize {
         self.sessions.len()
     }
 
-    /// Update the MCP client capabilities for a session.
     pub(super) fn update_capabilities(
         &self,
         session_id: &str,
@@ -200,7 +190,6 @@ impl ClientRegistry {
         }
     }
 
-    /// Get the MCP client capabilities for a session.
     pub(super) fn capabilities(&self, session_id: &str) -> Option<ClientCapabilities> {
         self.sessions
             .get(session_id)
@@ -211,7 +200,6 @@ impl ClientRegistry {
         self.sessions.contains_key(session_id)
     }
 
-    /// Every live session, in no particular order.
     pub(super) fn list_live_sessions(&self) -> Vec<plug_core::ipc::IpcLiveSessionInfo> {
         self.sessions
             .iter()

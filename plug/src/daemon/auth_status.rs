@@ -4,7 +4,6 @@ use plug_core::ipc::IpcResponse;
 
 use super::Daemon;
 
-/// Handle `AuthStatus` — return per-server OAuth state from config + credential stores.
 pub(super) async fn dispatch_auth_status(daemon: &Daemon) -> IpcResponse {
     IpcResponse::AuthStatus {
         servers: auth_status_from_statuses(
@@ -15,16 +14,11 @@ pub(super) async fn dispatch_auth_status(daemon: &Daemon) -> IpcResponse {
     }
 }
 
-/// The body of `AuthStatus`, against server statuses the caller already has.
+/// The body of `AuthStatus`, against server statuses the caller already has,
+/// since building them clones every configured server.
 ///
-/// `OperatorSnapshot` embeds this response and also returns the same statuses,
-/// and building them is a clone per configured server. Taking them as an
-/// argument keeps that work to once per request instead of once per use.
-///
-/// It reads the config the daemon is running, not config.toml. The app polls
-/// the snapshot every few seconds, and reloading the file each time cost a
-/// parse and a validation per poll, and failed the whole snapshot while the
-/// file was mid-edit. The config watcher keeps the running config current.
+/// It reads the config the daemon is running, not config.toml, which may be
+/// half saved: the app polls this every few seconds.
 pub(super) async fn auth_status_from_statuses(
     daemon: &Daemon,
     statuses: &[plug_core::types::ServerStatus],
@@ -36,11 +30,8 @@ pub(super) async fn auth_status_from_statuses(
     let status_map: std::collections::HashMap<&str, &plug_core::types::ServerStatus> =
         statuses.iter().map(|s| (s.server_id.as_str(), s)).collect();
 
-    // Disabled servers have no runtime presence, so the health fallback below
-    // would report them as degraded forever. Every other OAuth surface
-    // (`doctor`'s oauth_config/oauth_tokens checks, the engine's auth wiring)
-    // already filters on `enabled`; matching them keeps `auth status`, `doctor`,
-    // and `status` from contradicting each other.
+    // A disabled server has no runtime status, so the health fallback below
+    // would call it degraded forever. `doctor` and the engine skip them too.
     let mut oauth_servers: Vec<_> = config
         .servers
         .iter()
@@ -194,10 +185,8 @@ mod tests {
         clear_store(&server_name).await;
     }
 
-    /// A disabled OAuth server never gets a runtime status entry, so before
-    /// this filter existed the `has_creds` fallback reported it as `Degraded`
-    /// forever — `auth status` and `doctor` flagged a server `plug status` did
-    /// not even list.
+    /// A disabled OAuth server has no runtime status, and must not be reported
+    /// as `Degraded` for that.
     #[tokio::test]
     async fn auth_status_omits_disabled_servers_with_stored_credentials() {
         let config_path = temp_config_path("auth-status-disabled");

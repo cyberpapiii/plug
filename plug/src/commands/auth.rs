@@ -790,10 +790,9 @@ async fn cmd_auth_login(
         has_persisted_credentials,
     } = persisted_oauth_client_state(server_config, server_name);
 
-    // Bind the callback listener early so we know the port for the redirect URI.
-    // For reusable registrations, bind the previously registered loopback port when possible.
-    // If that redirect cannot be rebound, fall back to manual code entry so we can still
-    // preserve registration compatibility without minting a new provider-side integration.
+    // Bind first, so the redirect URI has a port. A kept registration needs its
+    // own port back; when that fails the code is entered by hand, which keeps
+    // the registration.
     let callback_listener = if no_browser {
         None
     } else if let Some(registration) = reusable_registration.as_ref() {
@@ -882,7 +881,6 @@ async fn cmd_auth_login(
         ui::print_info_line("Waiting for OAuth callback on localhost...");
         await_oauth_callback(listener, Duration::from_secs(120)).await?
     } else {
-        // Manual entry fallback for --no-browser / headless environments.
         use std::io::Write;
         println!("After authorizing, paste the authorization code from the callback URL:");
         print!("> ");
@@ -914,10 +912,8 @@ async fn cmd_auth_login(
         .await
 }
 
-/// Non-interactive OAuth code exchange for agents that obtained an authorization
-/// code through an external mechanism (e.g. a separate browser step orchestrated
-/// by an agent). Completes the token exchange without any browser or stdin
-/// interaction.
+/// For agents that got the authorization code through a browser step of their
+/// own.
 async fn cmd_auth_complete(
     config_path: Option<&PathBuf>,
     server_name: &str,
@@ -1300,17 +1296,14 @@ async fn cmd_auth_status(
     Ok(())
 }
 
-/// Accepts a single GET request to `/callback`, extracts `code` and `state`
-/// query parameters, returns a success page to the browser, and shuts down.
-///
-/// Returns `(code, state, issuer)` or an error if the timeout expires or parameters
-/// are missing.
+/// Wait for the provider's redirect to `/callback`, answer the browser, and
+/// return `(code, state, issuer)`.
 async fn await_oauth_callback(
     listener: tokio::net::TcpListener,
     timeout: Duration,
 ) -> anyhow::Result<(String, String, Option<String>)> {
-    // Wrap the entire accept + read + respond cycle in the timeout so a
-    // slow or malicious connection cannot hang the CLI indefinitely.
+    // Around the whole exchange, so a slow or hostile connection cannot hang
+    // the CLI.
     tokio::time::timeout(timeout, await_oauth_callback_inner(listener))
         .await
         .map_err(|_| {
@@ -1331,9 +1324,7 @@ async fn await_oauth_callback_inner(
         .await
         .map_err(|e| anyhow::anyhow!("failed to accept callback connection: {e}"))?;
 
-    // Read the HTTP request in a loop until we see the end-of-headers
-    // marker (\r\n\r\n). A single read() is not guaranteed to return the
-    // full request on a TCP stream.
+    // One read may not return the whole request.
     let mut buf = vec![0u8; 4096];
     let mut total = 0;
     loop {
@@ -1361,8 +1352,7 @@ async fn await_oauth_callback_inner(
         .unwrap_or("")
         .to_string();
 
-    // Extract query parameters using standard URL decoding. OAuth callback
-    // values are opaque and must be forwarded exactly as decoded from the URL.
+    // The values are opaque and go on exactly as decoded from the URL.
     let request_url = format!("http://localhost{path}");
     let params = reqwest::Url::parse(&request_url)
         .map_err(|e| anyhow::anyhow!("invalid callback URL: {e}"))?;
@@ -1429,7 +1419,6 @@ fn callback_page(title: &str, message_html: &str) -> String {
     )
 }
 
-/// Minimal HTML escaping for values interpolated into HTML responses.
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -2113,7 +2102,6 @@ mod tests {
         engine.shutdown().await;
     }
 
-    /// listener. Proves the happy path extracts both parameters correctly.
     #[tokio::test]
     async fn callback_extracts_code_and_state() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2146,7 +2134,6 @@ mod tests {
         assert!(!response.contains("Authentication successful"));
     }
 
-    /// token exchange.
     #[tokio::test]
     async fn callback_decodes_percent_encoded_code_and_state() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2173,7 +2160,6 @@ mod tests {
         assert_eq!(issuer, None);
     }
 
-    /// redirects with an error parameter instead of a code.
     #[tokio::test]
     async fn callback_returns_error_on_oauth_error() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2231,10 +2217,8 @@ mod tests {
         assert!(err.to_string().contains("timed out"), "got: {}", err);
     }
 
-    /// `plug auth inject` on a store with no prior login used to save an
-    /// unbound legacy record. The runtime only admits issuer/resource-bound
-    /// pairs, so the injected token was never used and the server stayed
-    /// AuthRequired.
+    /// With no earlier login, `plug auth inject` still has to bind the record:
+    /// the runtime only admits issuer/resource-bound pairs.
     #[tokio::test]
     async fn inject_on_an_empty_store_is_usable_by_the_runtime() {
         plug_core::tls::ensure_rustls_provider_installed();
