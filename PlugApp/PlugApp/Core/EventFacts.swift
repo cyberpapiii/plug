@@ -40,6 +40,13 @@ struct EventFacts: Identifiable, Equatable, Sendable {
     /// Only a watch can be stopped from here.
     var canRemove: Bool { tool != nil }
 
+    /// What the event holds, for the one Plug makes from Slack
+    /// (`SLACK_EVENT_NAME` in `plug-core/src/config/events.rs`).
+    var note: String? {
+        guard name == "slack.ditto_message" else { return nil }
+        return "Public Slack mentions of your Dot and human replies in tracked threads. Excludes your own messages, bots and DMs."
+    }
+
     /// Where the event comes from, as one line under its name.
     var source: String {
         guard let tool else { return "Sent by \(server)" }

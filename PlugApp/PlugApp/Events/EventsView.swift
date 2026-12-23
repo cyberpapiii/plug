@@ -282,9 +282,7 @@ private struct EventDetail: View {
             } header: {
                 SectionLabel(text: "Details")
             } footer: {
-                if event.tool == nil {
-                    Text("Public Slack mentions of your Dot and human replies in tracked threads. Excludes your own messages, bots and DMs.")
-                }
+                if let note = event.note { Text(note) }
             }
         }
     }

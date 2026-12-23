@@ -39,6 +39,12 @@ final class EventSurfaceTests: XCTestCase {
         XCTAssertEqual(revoked.expiration, "never")
     }
 
+    /// Other events Plug does not watch for are not Slack's.
+    func testOnlyTheSlackEventIsDescribedAsSlack() {
+        XCTAssertNotNil(EventFacts(EventStatus(name: "slack.ditto_message", server: "slack")).note)
+        XCTAssertNil(EventFacts(EventStatus(name: "github.push", server: "github")).note)
+    }
+
     func testIntervalsAndAgesReadAsWords() {
         XCTAssertEqual(EventFacts.interval(60), "every minute")
         XCTAssertEqual(EventFacts.interval(900), "every 15 minutes")
