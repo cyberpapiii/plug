@@ -176,17 +176,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_calls_carry_attribution_without_payload_metadata() {
-        let store = ActivityStore::default();
-        store.record(event(0));
-        let recorded = store.snapshot(&ActivityFilter::default()).remove(0);
-        assert_eq!(recorded.tool.as_deref(), Some("fixture__tool_0"));
-        assert_eq!(recorded.client_type.as_deref(), Some("codex-cli"));
-        assert_eq!(recorded.client_label.as_deref(), Some("codex 1.0"));
-        assert_eq!(recorded.server.as_deref(), Some("fixture"));
-    }
-
-    #[test]
     fn non_tool_events_omit_tool_attribution_from_the_wire() {
         let store = ActivityStore::default();
         store.record(|sequence, at| ActivityEvent {

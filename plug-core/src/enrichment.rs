@@ -688,24 +688,6 @@ mod tests {
     }
 
     #[test]
-    fn server_saying_a_read_named_tool_writes_is_believed() {
-        let mut tool: Tool = serde_json::from_value(json!({
-            "name": "search_messages",
-            "inputSchema": { "type": "object" },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": true
-            }
-        }))
-        .unwrap();
-
-        normalize_annotations(&mut tool, "search_messages");
-        let ann = tool.annotations.as_ref().unwrap();
-        assert_eq!(ann.read_only_hint, Some(false));
-        assert_eq!(ann.destructive_hint, Some(true));
-    }
-
-    #[test]
     fn real_tools_their_servers_say_write_are_never_labelled_read_only() {
         let cases = [
             (

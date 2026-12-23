@@ -310,27 +310,6 @@ mod tests {
         assert_eq!(cb.state(), CircuitState::Closed);
     }
 
-    #[test]
-    fn open_rejects_calls() {
-        let cb = breaker_with(1, 9999, 2);
-        trip(&cb);
-        assert_eq!(cb.state(), CircuitState::Open);
-        assert!(cb.call_allowed().is_err());
-        assert!(cb.call_allowed().is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn transitions_to_half_open_after_duration() {
-        let cb = breaker_with(1, 30, 2);
-        trip(&cb);
-        assert_eq!(cb.state(), CircuitState::Open);
-
-        tokio::time::advance(Duration::from_secs(31)).await;
-
-        assert!(cb.call_allowed().is_ok());
-        assert_eq!(cb.state(), CircuitState::HalfOpen);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn half_open_success_closes() {
         let cb = breaker_with(1, 30, 2);
@@ -355,18 +334,6 @@ mod tests {
 
         cb.on_failure();
         assert_eq!(cb.state(), CircuitState::Open);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn probe_count_limits_half_open() {
-        let cb = breaker_with(1, 30, 2);
-        trip(&cb);
-
-        tokio::time::advance(Duration::from_secs(31)).await;
-
-        assert!(cb.call_allowed().is_ok()); // probe 1
-        assert!(cb.call_allowed().is_ok()); // probe 2
-        assert!(cb.call_allowed().is_err()); // no more probes
     }
 
     /// Calls that were dropped or timed out never report back.

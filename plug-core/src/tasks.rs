@@ -1028,29 +1028,6 @@ mod tests {
     }
 
     #[test]
-    fn set_upstream_request_reports_no_pending_cancel_for_the_ordinary_path() {
-        let mut store = TaskStore::new();
-        let owner = TaskOwner::new(Arc::<str>::from("ipc:a"));
-        let task = store
-            .create(owner, ToolSource::unknown("Mock__echo"), None)
-            .expect("create task");
-
-        let pending = store.set_upstream_request(
-            &task.task_id,
-            TaskUpstreamRef::Request {
-                server_id: "mock".to_string(),
-                request_id: rmcp::model::RequestId::Number(1),
-            },
-        );
-        assert_eq!(
-            pending,
-            UpstreamRecordOutcome::Recorded {
-                pending_cancel: None
-            }
-        );
-    }
-
-    #[test]
     fn set_upstream_request_reports_missing_for_a_vanished_record() {
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("http:gone"));

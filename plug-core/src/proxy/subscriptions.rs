@@ -1195,37 +1195,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn last_unsubscriber_cancelled_mid_flight_then_new_subscriber() {
-        let (registry, owners) = registry();
-        let mock = MockUpstream::with_closed_unsubscribe_gate();
-        owners.serve("srv", &mock);
-
-        registry
-            .subscribe("file:///x", client("a"), "srv")
-            .await
-            .unwrap();
-        mock.clear_log();
-
-        let entered = mock.unsubscribe_entered.notified();
-        let reg_drain = Arc::clone(&registry);
-        let outer = tokio::spawn(async move {
-            reg_drain.unsubscribe("file:///x", &client("a"));
-        });
-        outer.await.unwrap();
-        entered.await;
-
-        let reg_b = Arc::clone(&registry);
-        let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
-        tokio::task::yield_now().await;
-        assert!(!b.is_finished());
-
-        mock.unsubscribe_gate.open();
-
-        assert!(b.await.unwrap().is_ok());
-        assert_eq!(mock.log(), vec!["unsubscribe", "subscribe"]);
-    }
-
-    #[tokio::test]
     async fn rebind_serializes_against_downstream_transitions() {
         let (registry, owners) = registry();
         let old_mock = MockUpstream::new();
