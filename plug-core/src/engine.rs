@@ -8,7 +8,6 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use futures::stream::{self, StreamExt};
 use tokio::sync::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -190,36 +189,25 @@ impl Engine {
         // slow upstream used to hold back every other server's first health
         // tick, so an upstream that failed the initial connect but came up
         // moments later stayed down for the whole of the slow server's start.
+        let servers = config
+            .servers
+            .iter()
+            .filter(|(_, server_config)| server_config.enabled)
+            .map(|(name, server_config)| (name.clone(), server_config.clone()))
+            .collect();
         self.server_manager
-            .start_all(&config, |name| {
-                if let Some(server_config) = config.servers.get(name) {
+            .start_many(
+                servers,
+                config.startup_concurrency,
+                |name, server_config, _| {
                     self.health.spawn_check(name, server_config);
-                }
-            })
+                },
+            )
             .await;
-
-        // A start task that panicked never reported, so its server has no
-        // state yet. Give it one, so status is honest and recovery runs.
-        for (name, server_config) in &config.servers {
-            if server_config.enabled
-                && self.server_manager.get_upstream(name).is_none()
-                && self.server_manager.health(name).is_none()
-            {
-                self.server_manager.record_start_failure(
-                    name,
-                    server_config,
-                    &anyhow::anyhow!("server '{name}' start ended without a result"),
-                );
-            }
-        }
 
         self.tool_router.refresh_tools().await;
         self.tool_router.prune_artifacts();
 
-        // The health task of a server whose start never reported. Servers that
-        // already have one keep it; a second would supersede it and reset its
-        // interval.
-        self.health.spawn_missing_checks(&config);
         self.health.spawn_wake_watch();
 
         for (name, server_config) in &config.servers {
@@ -432,12 +420,8 @@ impl Engine {
         {
             Ok(upstream) => upstream,
             Err(error) => {
-                if crate::server::start_needs_sign_in(server_config, &error) {
-                    mark_auth_required(self, server_id).await;
-                } else {
-                    self.server_manager
-                        .record_start_failure(server_id, server_config, &error);
-                }
+                self.server_manager
+                    .start_failed(server_id, server_config, &error);
                 return Err(error);
             }
         };
@@ -475,7 +459,7 @@ impl Engine {
             .ok_or_else(|| anyhow::anyhow!("Slack not running"))?;
         let expected = old.generation();
         manager.check_slack_idle()?;
-        let candidate = manager.stage_server("slack", cfg).await?;
+        let candidate = manager.start_server("slack", cfg).await?;
         let mut checks = old.verify_slack_candidate(&candidate).await;
         drop(old);
         let guard = self.reload_lock.lock().await;
@@ -528,7 +512,7 @@ impl Engine {
                 "server '{server_id}' was removed or reconfigured by a concurrent config reload; restart abandoned"
             )),
             Err(e) => {
-                tracing::warn!(server = %server_id, error = %e, "restart failed");
+                tracing::warn!(server = %server_id, error = %format_args!("{e:#}"), "restart failed");
                 Err(e)
             }
         }
@@ -738,8 +722,8 @@ impl Engine {
                         let taken = config
                             .servers
                             .values()
-                            .flat_map(crate::secrets::reference_values)
-                            .map(str::to_string)
+                            .flat_map(crate::config::ServerConfig::credentials)
+                            .map(|(_, value)| value.to_string())
                             .collect();
                         for id in crate::secrets::WRITABLE {
                             let moved = stores.rename_staged(id, old, name, &mut server, &taken);
@@ -853,8 +837,6 @@ impl Engine {
         for name in &diff.removed {
             tracing::info!(server = %name, "stopping removed server");
             self.server_manager.stop_server(name).await;
-            self.supervision.health_tasks.clear(name);
-            self.supervision.refresh_tasks.clear(name);
             self.supervision.forget(name);
         }
         for (name, _) in &diff.changed {
@@ -874,29 +856,19 @@ impl Engine {
             .filter(|(_, server_config)| server_config.enabled)
             .cloned()
             .collect();
-        let server_manager = &self.server_manager;
-        let started: Vec<_> = stream::iter(starts)
-            .map(|(name, server_config)| async move {
-                tracing::info!(server = %name, "starting server");
-                let result = server_manager
-                    .start_and_register(&name, &server_config)
-                    .await;
-                (name, server_config, result)
-            })
-            .buffer_unordered(new_config.startup_concurrency.max(1))
-            .collect()
+        self.server_manager
+            .start_many(
+                starts.clone(),
+                new_config.startup_concurrency,
+                |name, _, result| {
+                    if let Err(error) = result {
+                        report
+                            .errors
+                            .push(format!("failed to start server {name}: {error:#}"));
+                    }
+                },
+            )
             .await;
-        for (name, server_config, result) in &started {
-            if let Err(error) = result {
-                // Only a real sign-in failure asks the owner to sign in; a
-                // network failure on a server that signs in is retried like
-                // any other.
-                server_manager.record_start_failure(name, server_config, error);
-                let message = format!("failed to start server {name}: {error:#}");
-                tracing::error!("{message}");
-                report.errors.push(message);
-            }
-        }
 
         let servers_changed = !diff.added.is_empty()
             || !diff.changed.is_empty()
@@ -910,7 +882,7 @@ impl Engine {
 
         // A server that could not start gets its health task too, so it is
         // retried.
-        for (name, server_config, _) in &started {
+        for (name, server_config) in &starts {
             self.spawn_background_tasks_for_server(name, server_config);
         }
         for (name, server_config) in &diff.updated {
@@ -1045,12 +1017,12 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
             }
             oauth::RefreshResult::NoRefreshToken => {
                 tracing::warn!(server = %server_name, "no refresh_token available, cannot refresh");
-                mark_auth_required(engine, server_name).await;
+                engine.server_manager().mark_auth_required(server_name);
                 break;
             }
             oauth::RefreshResult::NoCredentials => {
                 tracing::warn!(server = %server_name, "no stored credentials, marking AuthRequired");
-                mark_auth_required(engine, server_name).await;
+                engine.server_manager().mark_auth_required(server_name);
                 break;
             }
             oauth::RefreshResult::AuthError(e) => {
@@ -1059,7 +1031,7 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
                     error = %e,
                     "token refresh rejected by authorization server, marking AuthRequired"
                 );
-                mark_auth_required(engine, server_name).await;
+                engine.server_manager().mark_auth_required(server_name);
                 break;
             }
             oauth::RefreshResult::TransientError(e) => {
@@ -1075,7 +1047,10 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
 
         match engine.reconnect_server(server_name).await {
             Ok(_) => {}
-            Err(e) if crate::server::start_needs_sign_in(&server_config, &e) => {
+            Err(_)
+                if engine.server_manager().health(server_name)
+                    == Some(crate::types::ServerHealth::AuthRequired) =>
+            {
                 tracing::warn!(
                     server = %server_name,
                     "reconnect with fresh token failed (auth error), marked AuthRequired"
@@ -1087,7 +1062,7 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
                 // a connection carries it.
                 tracing::warn!(
                     server = %server_name,
-                    error = %e,
+                    error = %format_args!("{e:#}"),
                     "reconnect after token refresh failed; recovering"
                 );
                 engine.recover_server(server_name);
@@ -1109,12 +1084,6 @@ fn publish_token_refresh_exchanged(engine: &Engine, server_name: &str) {
             server_id: Arc::from(server_name),
         },
     );
-}
-
-/// Mark a server as `AuthRequired`, which tells clients, and drop its tools.
-async fn mark_auth_required(engine: &Engine, server_name: &str) {
-    engine.server_manager().mark_auth_required(server_name);
-    engine.tool_router().refresh_tools().await;
 }
 
 #[cfg(test)]
@@ -1482,6 +1451,43 @@ mod tests {
         let report = engine.reload_config(Config::default()).await;
         assert!(report.settings_changed);
         assert!(!engine.tool_router().modern_downstream_enabled());
+    }
+
+    /// A server marked down is not called, so its tools must leave the list
+    /// with it. Nothing used to say so after a failed reconnect.
+    #[tokio::test]
+    async fn a_failed_reconnect_takes_the_servers_tools_off_the_list() {
+        let engine = Engine::new(mock_stdio_config("foo", "echo"));
+        engine.start().await;
+        let listed = || {
+            engine
+                .tool_router()
+                .list_tools_for_client(crate::types::ClientType::Unknown)
+                .iter()
+                .any(|tool| tool.name.ends_with("echo"))
+        };
+        assert!(listed(), "a running server's tools are listed");
+
+        let mut broken = engine.config().servers["foo"].clone();
+        broken.command = Some("/nonexistent/plug-reconnect-test-binary".to_string());
+        engine
+            .start_and_commit("foo", &broken)
+            .await
+            .expect_err("the replacement cannot start");
+        assert_eq!(
+            engine.server_manager().health("foo"),
+            Some(crate::types::ServerHealth::Failed)
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while listed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a failed server's tools leave the list");
+
+        engine.shutdown().await;
     }
 
     // `Engine::commit_replacement` keeps a reconnect or restart from
@@ -1997,7 +2003,7 @@ mod tests {
             "keychain:keeper.API_TOKEN"
         );
         assert_eq!(saved.servers["keeper"].env["MODE"], "fast");
-        let keychain = crate::secrets::memory::keychain();
+        let keychain = crate::secrets::Keychain;
         assert_eq!(
             keychain.get("keeper.API_TOKEN").unwrap().unwrap().as_str(),
             "typed-engine-value"
@@ -2038,7 +2044,7 @@ SHARED_KEY = "keychain:my-own-name"
             crate::config::load_config(Some(&path)).unwrap(),
             path.clone(),
         );
-        let keychain = crate::secrets::memory::keychain();
+        let keychain = crate::secrets::Keychain;
         let stores = engine.server_manager().secret_stores();
         let env = stores.get(crate::secrets::FILE).unwrap();
         let held = |store: &dyn SecretStore, name: &str| {
@@ -2064,14 +2070,14 @@ SHARED_KEY = "keychain:my-own-name"
             .await
             .unwrap_err();
         assert_eq!(
-            held(&*keychain, "before-move.token").as_deref(),
+            held(&keychain, "before-move.token").as_deref(),
             Some("bearer")
         );
         assert_eq!(
             held(&**env, "before-move.API_KEY").as_deref(),
             Some("filed")
         );
-        assert_eq!(held(&*keychain, "after-move.token"), None);
+        assert_eq!(held(&keychain, "after-move.token"), None);
         assert_eq!(held(&**env, "after-move.API_KEY"), None);
 
         std::fs::write(&path, file).unwrap();
@@ -2088,11 +2094,11 @@ SHARED_KEY = "keychain:my-own-name"
         assert_eq!(server.env["API_KEY"], "file:after-move.API_KEY");
         assert_eq!(server.env["SHARED_KEY"], "keychain:my-own-name");
         assert_eq!(
-            held(&*keychain, "after-move.token").as_deref(),
+            held(&keychain, "after-move.token").as_deref(),
             Some("bearer")
         );
         assert_eq!(held(&**env, "after-move.API_KEY").as_deref(), Some("filed"));
-        assert_eq!(held(&*keychain, "before-move.token"), None);
+        assert_eq!(held(&keychain, "before-move.token"), None);
         assert_eq!(held(&**env, "before-move.API_KEY"), None);
 
         engine
@@ -2104,9 +2110,9 @@ SHARED_KEY = "keychain:my-own-name"
             )
             .await
             .unwrap();
-        assert_eq!(held(&*keychain, "after-move.token"), None);
+        assert_eq!(held(&keychain, "after-move.token"), None);
         assert_eq!(held(&**env, "after-move.API_KEY"), None);
-        assert_eq!(held(&*keychain, "my-own-name").as_deref(), Some("mine"));
+        assert_eq!(held(&keychain, "my-own-name").as_deref(), Some("mine"));
     }
 
     #[tokio::test]
@@ -2154,7 +2160,7 @@ FROM_ENV = "$HOME"
         assert_eq!(saved.servers["older"].env["FROM_ENV"], "$HOME");
         assert_eq!(saved.servers["older"].args, ["hello"]);
         assert_eq!(
-            crate::secrets::memory::keychain()
+            crate::secrets::Keychain
                 .get("older.API_TOKEN")
                 .unwrap()
                 .unwrap()
@@ -2208,7 +2214,7 @@ FROM_ENV = "$HOME"
             "keychain:github-cursor.GITHUB_TOKEN"
         );
         assert_eq!(
-            crate::secrets::memory::keychain()
+            crate::secrets::Keychain
                 .get("github-cursor.GITHUB_TOKEN")
                 .unwrap()
                 .unwrap()

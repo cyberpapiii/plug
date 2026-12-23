@@ -45,7 +45,7 @@ fn build_configured_http_runtime(
                 &event_config.team_id,
                 &event_config.app_id,
             )?
-            .load(&plug_core::slack_events::credentials::KeychainSigningSecrets)?;
+            .load()?;
             plug_core::slack_events::SlackEvents::open(
                 event_config.clone(),
                 secret,

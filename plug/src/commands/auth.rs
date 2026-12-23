@@ -204,7 +204,10 @@ fn persisted_oauth_client_state(
 
     PersistedOauthClientState {
         reusable_registration,
-        has_persisted_credentials: persisted_store.credential_snapshot().credentials.is_some(),
+        has_persisted_credentials: persisted_store
+            .snapshot(oauth::KeychainRead::Always)
+            .credentials
+            .is_some(),
     }
 }
 
@@ -305,7 +308,7 @@ fn require_interactive_signing_secret_entry(
 }
 
 fn cmd_slack_event_credential(command: SlackEventCredentialCommands) -> anyhow::Result<()> {
-    use plug_core::slack_events::credentials::{KeychainSigningSecrets, SigningCredential};
+    use plug_core::slack_events::credentials::SigningCredential;
     use std::io::IsTerminal;
     match command {
         SlackEventCredentialCommands::Set { team_id, app_id } => {
@@ -318,13 +321,13 @@ fn cmd_slack_event_credential(command: SlackEventCredentialCommands) -> anyhow::
                 .with_prompt("Slack MCP signing secret (input hidden)")
                 .with_confirmation("Confirm signing secret", "Inputs do not match")
                 .interact()?;
-            credential.save(&KeychainSigningSecrets, &secret.into())?;
+            credential.save(&secret.into())?;
             ui::print_success_line(
                 "Stored Slack Events signing secret in the OS Keychain. Enable configuration and restart only through Plug.app when ready.",
             );
         }
         SlackEventCredentialCommands::Remove { team_id, app_id } => {
-            SigningCredential::new(&team_id, &app_id)?.remove(&KeychainSigningSecrets)?;
+            SigningCredential::new(&team_id, &app_id)?.remove()?;
             ui::print_success_line(
                 "Removed stored Slack Events signing secret. A running receiver keeps its loaded secret until the managed restart.",
             );
@@ -1008,7 +1011,7 @@ async fn inject_credentials(
         token.set_expires_in(Some(&std::time::Duration::from_secs(secs)));
     }
 
-    let snapshot = store.credential_snapshot();
+    let snapshot = store.snapshot(oauth::KeychainRead::Always);
     let existing_client_id = snapshot
         .credentials
         .as_ref()
@@ -1090,7 +1093,7 @@ fn resolve_auth_server_row(
     live: Option<&plug_core::ipc::IpcAuthServerInfo>,
 ) -> AuthServerRow {
     let snapshot = if live.is_none() {
-        Some(oauth::get_or_create_store(name).fallback_auth_snapshot())
+        Some(oauth::get_or_create_store(name).snapshot(oauth::KeychainRead::IfNeeded))
     } else {
         None
     };

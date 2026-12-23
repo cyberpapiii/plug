@@ -150,10 +150,13 @@ impl Supervision {
         }
     }
 
-    /// Drop the restart history of `name`, so a server stopped by a reload
-    /// starts fresh.
+    /// Drop everything kept for `name`, so a server stopped by a reload starts
+    /// fresh. Its background tasks see that their generation is gone and end.
+    /// The claims stay: whoever holds one is still at work.
     pub(crate) fn forget(&self, name: &str) {
         self.history.remove(name);
+        self.health_tasks.clear(name);
+        self.refresh_tasks.clear(name);
     }
 
     /// Take the operator restart slot for `name`, or say how long is left.

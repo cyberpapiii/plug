@@ -19,9 +19,8 @@ use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::platform_keyring;
-
-use crate::config::ServerConfig;
+use crate::config::{CredentialField, ServerConfig};
+use crate::keychain;
 use crate::types::SecretString;
 
 pub use crate::config::{CommandStoreConfig, FILE, KEYCHAIN, OP, SecretsConfig};
@@ -87,19 +86,12 @@ pub trait SecretStore: Send + Sync {
     }
 }
 
-/// The values of `server` that may be a reference.
-pub(crate) fn reference_values(server: &ServerConfig) -> impl Iterator<Item = &str> {
-    server
-        .auth_token
-        .iter()
-        .map(|token| token.as_str())
-        .chain(server.env.values().map(String::as_str))
-}
-
 /// Whether a value of `server` names `store` as its store, whether or not
 /// that store exists.
 pub fn names_store(server: &ServerConfig, store: &str) -> bool {
-    reference_values(server).any(|value| value.split_once(':').is_some_and(|(id, _)| id == store))
+    server
+        .credentials()
+        .any(|(_, value)| value.split_once(':').is_some_and(|(id, _)| id == store))
 }
 
 /// A secret name is safe to print, to pass to a command, and to use as a
@@ -202,22 +194,34 @@ fn made_for(server: &str, field: &str, name: &str) -> bool {
 /// Whether `name` holds `field` of `server` or of the server it is a second
 /// account of: a copy is named `<server>-<account>` and refers to the
 /// secrets made for `<server>`.
-fn stored_for(server: &str, field: &str, name: &str) -> bool {
-    made_for(server, field, name)
+fn stored_for(server: &str, field: CredentialField<'_>, name: &str) -> bool {
+    let field = stored_field(field);
+    made_for(server, &field, name)
         || server
             .rsplit_once('-')
-            .is_some_and(|(base, _)| made_for(base, field, name))
+            .is_some_and(|(base, _)| made_for(base, &field, name))
 }
 
-/// The field an `env` entry is stored under. Its own name, except that an
-/// entry called `token` would take the bearer token's name, so it is marked
-/// as an `env` entry. An entry whose name already starts with the mark is
-/// marked again, so no two entries can come out the same.
-fn env_field(key: &str) -> Cow<'_, str> {
-    if key == "token" || key.starts_with(ENV_MARK) {
-        Cow::Owned(format!("{ENV_MARK}{key}"))
-    } else {
-        Cow::Borrowed(key)
+/// The field a credential is stored under: `token` for the bearer token, and
+/// its own name for an `env` entry. An entry called `token` would take the
+/// bearer token's name, so it is marked as an `env` entry. An entry whose name
+/// already starts with the mark is marked again, so no two entries can come
+/// out the same.
+fn stored_field(field: CredentialField<'_>) -> Cow<'_, str> {
+    match field {
+        CredentialField::Token => Cow::Borrowed("token"),
+        CredentialField::Env(key) if key == "token" || key.starts_with(ENV_MARK) => {
+            Cow::Owned(format!("{ENV_MARK}{key}"))
+        }
+        CredentialField::Env(key) => Cow::Borrowed(key),
+    }
+}
+
+/// Whether a value typed into `field` is taken for a credential.
+fn holds_secret(field: CredentialField<'_>) -> bool {
+    match field {
+        CredentialField::Token => true,
+        CredentialField::Env(key) => looks_secret(key),
     }
 }
 
@@ -236,43 +240,29 @@ fn is_literal(value: &str) -> bool {
 pub struct Keychain;
 
 impl Keychain {
-    fn entry(name: &str) -> Result<platform_keyring::Entry, SecretError> {
-        crate::keychain::entry(&format!("secret:{name}")).map_err(|reason| {
-            SecretError::Unavailable {
-                store: KEYCHAIN.to_string(),
-                reason,
-            }
-        })
+    fn account(name: &str) -> String {
+        format!("secret:{name}")
     }
 
-    fn unavailable(error: platform_keyring::Error) -> SecretError {
+    fn unavailable(reason: String) -> SecretError {
         SecretError::Unavailable {
             store: KEYCHAIN.to_string(),
-            reason: error.to_string(),
+            reason,
         }
     }
 }
 
 impl SecretStore for Keychain {
     fn get(&self, name: &str) -> Result<Option<SecretString>, SecretError> {
-        match Self::entry(name)?.get_password() {
-            Ok(value) => Ok(Some(value.into())),
-            Err(platform_keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(Self::unavailable(error)),
-        }
+        keychain::get(&Self::account(name)).map_err(Self::unavailable)
     }
 
     fn set(&self, name: &str, value: &SecretString) -> Result<(), SecretError> {
-        Self::entry(name)?
-            .set_password(value.as_str())
-            .map_err(Self::unavailable)
+        keychain::set(&Self::account(name), value.as_str()).map_err(Self::unavailable)
     }
 
     fn remove(&self, name: &str) -> Result<(), SecretError> {
-        match Self::entry(name)?.delete_credential() {
-            Ok(()) | Err(platform_keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(Self::unavailable(error)),
-        }
+        keychain::remove(&Self::account(name)).map_err(Self::unavailable)
     }
 }
 
@@ -320,24 +310,12 @@ pub struct Stores {
 
 impl Stores {
     /// The stores every Plug has.
-    ///
-    /// Where the isolated test credential backend is installed, the Keychain
-    /// is a map in memory, so no test reads or writes the Keychain of the
-    /// person running it. A test build's config folder is already temporary.
     pub fn builtin() -> Self {
         let file = file::File::new(crate::config::env::env_file_path(
             &crate::paths::default_config_path(),
         ));
-        #[cfg(any(test, feature = "test-helpers"))]
-        if crate::oauth::uses_test_credentials() {
-            return Self::with_keychain_and_file(memory::keychain(), file);
-        }
-        Self::with_keychain_and_file(Arc::new(Keychain), file)
-    }
-
-    fn with_keychain_and_file(keychain: Arc<dyn SecretStore>, file: file::File) -> Self {
         Self::default()
-            .with_made_from(KEYCHAIN, keychain, MadeFrom::Builtin)
+            .with_made_from(KEYCHAIN, Arc::new(Keychain), MadeFrom::Builtin)
             .with_made_from(FILE, Arc::new(file), MadeFrom::Builtin)
             .with_made_from(
                 OP,
@@ -386,7 +364,9 @@ impl Stores {
     /// Whether `server` refers to any store, so the caller can prepare what
     /// a store needs before the first read.
     pub fn refers(&self, server: &ServerConfig) -> bool {
-        reference_values(server).any(|value| self.parse(value).is_some())
+        server
+            .credentials()
+            .any(|(_, value)| self.parse(value).is_some())
     }
 
     pub fn with(self, id: &str, store: Arc<dyn SecretStore>) -> Self {
@@ -432,22 +412,21 @@ impl Stores {
     /// credentials. `server` must be as the file has it, before `$VAR`
     /// expansion.
     pub fn plaintext(&self, server: &ServerConfig) -> Vec<String> {
-        let clear = |value: &str| is_literal(value) && self.parse(value).is_none();
-        let mut fields: Vec<String> = server
-            .env
-            .iter()
-            .filter(|(key, value)| looks_secret(key) && clear(value))
-            .map(|(key, _)| key.clone())
+        let mut fields: Vec<CredentialField<'_>> = server
+            .credentials()
+            .filter(|(field, value)| {
+                holds_secret(*field) && is_literal(value) && self.parse(value).is_none()
+            })
+            .map(|(field, _)| field)
             .collect();
         fields.sort();
-        if server
-            .auth_token
-            .as_ref()
-            .is_some_and(|token| clear(token.as_str()))
-        {
-            fields.insert(0, "token".to_string());
-        }
         fields
+            .into_iter()
+            .map(|field| match field {
+                CredentialField::Token => "token".to_string(),
+                CredentialField::Env(key) => key.to_string(),
+            })
+            .collect()
     }
 
     /// Move the credentials typed into `server` to the store named `id` and
@@ -468,47 +447,32 @@ impl Stores {
             return Vec::new();
         };
         let mut kept = Vec::new();
-        let mut put = |field: &str, value: &str| -> Option<String> {
-            if !is_literal(value) || self.parse(value).is_some() {
-                return None;
+        server.retain_credentials(|field, value| {
+            if !holds_secret(field) || !is_literal(value) || self.parse(value).is_some() {
+                return true;
             }
-            let name = name_for(server_name, field);
+            let name = name_for(server_name, &stored_field(field));
             // Without the old value there is no undoing this, so a store
             // that cannot be read is not written to.
-            let before = match store.get(&name) {
-                Ok(before) => before,
-                Err(error) => {
-                    tracing::warn!(server = %server_name, %error, "secret stays in the config file");
-                    return None;
-                }
-            };
-            match store.set(&name, &value.to_string().into()) {
-                Ok(()) => {
+            let stored = store.get(&name).and_then(|before| {
+                store.set(&name, &value.clone().into())?;
+                Ok(before)
+            });
+            match stored {
+                Ok(before) => {
+                    *value = reference(id, &name);
                     // The first value seen under a name is the one to go
                     // back to, however often the name is written.
                     if !kept.iter().any(|(seen, _)| seen == &name) {
-                        kept.push((name.clone(), before));
+                        kept.push((name, before));
                     }
-                    Some(reference(id, &name))
                 }
                 Err(error) => {
                     tracing::warn!(server = %server_name, %error, "secret stays in the config file");
-                    None
                 }
             }
-        };
-        if let Some(token) = &server.auth_token
-            && let Some(reference) = put("token", token.as_str())
-        {
-            server.auth_token = Some(reference.into());
-        }
-        for (key, value) in &mut server.env {
-            if looks_secret(key)
-                && let Some(reference) = put(&env_field(key), value)
-            {
-                *value = reference;
-            }
-        }
+            true
+        });
         kept
     }
 
@@ -531,9 +495,9 @@ impl Stores {
             return Vec::new();
         };
         let mut moved = Vec::new();
-        let mut copy = |field: &str, value: &str| -> Option<String> {
+        let mut copy = |field: CredentialField<'_>, value: &str| -> Option<String> {
             let (_, name) = self.parse(value).filter(|(found, _)| *found == id)?;
-            let to = name_for(new, field);
+            let to = name_for(new, &stored_field(field));
             if !stored_for(old, field, name) || taken.contains(&reference(id, &to)) {
                 return None;
             }
@@ -554,16 +518,12 @@ impl Stores {
                 }
             }
         };
-        if let Some(token) = &server.auth_token
-            && let Some(reference) = copy("token", token.as_str())
-        {
-            server.auth_token = Some(reference.into());
-        }
-        for (key, value) in &mut server.env {
-            if let Some(reference) = copy(&env_field(key), value) {
+        server.retain_credentials(|field, value| {
+            if let Some(reference) = copy(field, value) {
                 *value = reference;
             }
-        }
+            true
+        });
         moved
     }
 
@@ -601,29 +561,17 @@ impl Stores {
         server: &ServerConfig,
         remaining: impl IntoIterator<Item = &'a ServerConfig>,
     ) {
-        fn fields(server: &ServerConfig) -> impl Iterator<Item = (Cow<'_, str>, &str)> {
-            server
-                .auth_token
-                .iter()
-                .map(|token| (Cow::Borrowed("token"), token.as_str()))
-                .chain(
-                    server
-                        .env
-                        .iter()
-                        .map(|(key, value)| (env_field(key), value.as_str())),
-                )
-        }
         let in_use: HashSet<&str> = remaining
             .into_iter()
-            .flat_map(|server| fields(server).map(|(_, value)| value))
+            .flat_map(|server| server.credentials().map(|(_, value)| value))
             .collect();
-        for (field, value) in fields(server) {
+        for (field, value) in server.credentials() {
             if in_use.contains(value) {
                 continue;
             }
             if let Some((id, name)) = self.parse(value)
                 && WRITABLE.contains(&id)
-                && stored_for(server_name, &field, name)
+                && stored_for(server_name, field, name)
                 && let Some(store) = self.get(id)
                 && let Err(error) = store.remove(name)
             {
@@ -692,49 +640,43 @@ impl Stores {
         config: &'a ServerConfig,
         path: Option<&'static OsStr>,
     ) -> Result<Cow<'a, ServerConfig>, SecretError> {
-        let mut resolved = Cow::Borrowed(config);
-        if let Some(token) = &config.auth_token
-            && let Some(secret) = self.follow(token.as_str(), path).await?
-        {
-            resolved.to_mut().auth_token = Some(secret);
-        }
-        for (key, value) in &config.env {
+        let mut found = Vec::new();
+        for (field, value) in config.credentials() {
             if let Some(secret) = self.follow(value, path).await? {
-                resolved
-                    .to_mut()
-                    .env
-                    .insert(key.clone(), secret.as_str().to_string());
+                found.push((field, secret));
             }
         }
-        Ok(resolved)
+        if found.is_empty() {
+            return Ok(Cow::Borrowed(config));
+        }
+        let mut resolved = config.clone();
+        resolved.retain_credentials(|field, value| {
+            if let Some((_, secret)) = found.iter().find(|(found, _)| *found == field) {
+                secret.as_str().clone_into(value);
+            }
+            true
+        });
+        Ok(Cow::Owned(resolved))
     }
 }
 
-/// The stand-in for the Keychain under test.
-#[cfg(any(test, feature = "test-helpers"))]
-pub(crate) mod memory {
+#[cfg(test)]
+mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
 
+    /// A store of its own for one test.
     #[derive(Default)]
-    pub(crate) struct Memory(Mutex<HashMap<String, String>>);
+    struct Memory(Mutex<HashMap<String, SecretString>>);
 
     impl SecretStore for Memory {
         fn get(&self, name: &str) -> Result<Option<SecretString>, SecretError> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .get(name)
-                .cloned()
-                .map(SecretString::from))
+            Ok(self.0.lock().unwrap().get(name).cloned())
         }
         fn set(&self, name: &str, value: &SecretString) -> Result<(), SecretError> {
             self.0
                 .lock()
                 .unwrap()
-                .insert(name.to_string(), value.as_str().to_string());
+                .insert(name.to_string(), value.clone());
             Ok(())
         }
         fn remove(&self, name: &str) -> Result<(), SecretError> {
@@ -742,18 +684,6 @@ pub(crate) mod memory {
             Ok(())
         }
     }
-
-    /// The one store every `Stores::builtin` shares under test.
-    pub(crate) fn keychain() -> Arc<Memory> {
-        static KEYCHAIN: OnceLock<Arc<Memory>> = OnceLock::new();
-        Arc::clone(KEYCHAIN.get_or_init(Arc::default))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::memory::Memory;
-    use super::*;
 
     struct Locked;
 
@@ -1041,7 +971,10 @@ OPENAI_API_KEY = "keychain:mine"
         stores.keep_staged(KEYCHAIN, "slack", &mut renamed);
         let mut other = server("command = \"server\"\nauth_token = \"two\"\n");
         stores.keep_staged(KEYCHAIN, "chat", &mut other);
-        let taken = reference_values(&other).map(str::to_string).collect();
+        let taken = other
+            .credentials()
+            .map(|(_, value)| value.to_string())
+            .collect();
 
         let moved = stores.rename_staged(KEYCHAIN, "slack", "chat", &mut renamed, &taken);
         assert!(moved.is_empty());
