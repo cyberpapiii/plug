@@ -471,7 +471,18 @@ private final class SystemDaemonServiceBackend: DaemonServiceBackend {
         guard record.programURL != nil else { throw DaemonServiceError.invalidJobEvidence }
         switch try await probe.verify(record) {
         case .unchanged:
-            try await launchctl(["bootout", "gui/\(getuid())/\(record.label)"])
+            do {
+                try await launchctl(["bootout", "gui/\(getuid())/\(record.label)"])
+            } catch {
+                // launchctl can give up while a daemon is still finishing its
+                // calls. launchd ends it within `ExitTimeOut`, 20 seconds.
+                let deadline = ContinuousClock.now + .seconds(25)
+                while ContinuousClock.now < deadline {
+                    if try await probe.verify(record) == .vanished { return }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+                throw error
+            }
         case .vanished:
             // Already torn down, by a formula uninstall or an earlier bootout.
             // The end state this call wanted is the state on the machine.

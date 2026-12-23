@@ -151,6 +151,20 @@ struct LaunchdJobRecord: Equatable, Sendable {
         self.arguments = arguments
         self.managedBy = managedBy
     }
+
+    /// The record as launchd prints it for a job SMAppService registered:
+    /// the inspector works the program out itself.
+    var withoutProgram: Self {
+        Self(
+            label: label,
+            programURL: nil,
+            parentBundleIdentifier: parentBundleIdentifier,
+            parentBundleVersion: parentBundleVersion,
+            programIdentifier: programIdentifier,
+            arguments: arguments,
+            managedBy: managedBy
+        )
+    }
 }
 
 /// Keep in lockstep with `is_recognized_legacy_program` in `plug/src/service.rs`.

@@ -255,7 +255,7 @@ struct LaunchdJobInspector: LaunchdJobInspecting {
 /// the same label can come to belong to a different program.
 struct LaunchdJobProbe: Sendable {
     enum Outcome: Equatable {
-        /// The label still names the program the record described.
+        /// The label still names the job the record described.
         case unchanged
         case vanished
         /// The label now names a different program, or one that cannot be read.
@@ -284,8 +284,13 @@ struct LaunchdJobProbe: Sendable {
             label: record.label,
             output: String(decoding: result.stdout, as: UTF8.self)
         )
-        // A job that reports no program path cannot be matched against the record,
-        // so it is treated as replaced rather than assumed unchanged.
+        // launchd gives no path for a job SMAppService registered, so everything it
+        // does say has to be what it said when the job was proved to be the app's.
+        if record.managedBy == LaunchdJobInspector.serviceManagement {
+            return current == record.withoutProgram ? .unchanged : .replaced(current.programURL)
+        }
+        // Any other job that reports no program path cannot be matched against the
+        // record, so it is treated as replaced rather than assumed unchanged.
         guard let program = current.programURL else { return .replaced(nil) }
         let same = program.resolvedStandardized == expected.resolvedStandardized
         return same ? .unchanged : .replaced(program)
