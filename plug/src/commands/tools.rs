@@ -1,6 +1,7 @@
 use dialoguer::console::style;
 use dialoguer::{MultiSelect, Select};
 
+use crate::OutputFormat;
 use crate::commands::config::load_editable_config;
 use crate::runtime::ensure_daemon_with_feedback;
 use crate::ui::{
@@ -11,8 +12,32 @@ use crate::views::tools::{
     ToolInventoryGroup, ToolInventoryItem, print_empty_tool_inventory, print_tool_inventory,
     tools_json,
 };
-use crate::{OutputFormat, ToolCommands};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(clap::Subcommand)]
+pub(crate) enum ToolCommands {
+    /// Switch tools off for every client
+    #[command(name = "off", alias = "disable")]
+    Disable {
+        /// Switch off every tool from this server
+        #[arg(long)]
+        server: Option<String>,
+        /// Tool names or glob patterns, such as `github__delete_*`
+        patterns: Vec<String>,
+    },
+    /// Switch tools back on
+    #[command(name = "on", alias = "enable")]
+    Enable {
+        /// Switch on every tool from this server
+        #[arg(long)]
+        server: Option<String>,
+        /// Tool names or glob patterns, such as `github__delete_*`
+        patterns: Vec<String>,
+    },
+    /// List the tools that are off
+    #[command(name = "off-list", alias = "disabled")]
+    Disabled,
+}
 
 pub(crate) async fn cmd_tool_command(
     config_path: Option<&std::path::PathBuf>,

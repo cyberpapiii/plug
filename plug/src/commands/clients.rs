@@ -79,24 +79,52 @@ pub(crate) enum ClientCommands {
     },
 }
 
+pub(crate) async fn cmd_clients(
+    config_path: Option<&PathBuf>,
+    command: Option<ClientCommands>,
+    output: &OutputFormat,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    match command {
+        None => cmd_client_list(config_path, output, verbose).await,
+        Some(ClientCommands::Rename { client, name }) => {
+            cmd_client_rename(config_path, client, name).await
+        }
+        Some(ClientCommands::Place { client, place }) => {
+            cmd_client_place(config_path, client, place).await
+        }
+        Some(ClientCommands::Block {
+            client,
+            servers,
+            tools,
+        }) => cmd_client_block(config_path, client, servers, tools, true).await,
+        Some(ClientCommands::Unblock {
+            client,
+            servers,
+            tools,
+        }) => cmd_client_block(config_path, client, servers, tools, false).await,
+        Some(ClientCommands::Only {
+            client,
+            servers,
+            tools,
+            remove,
+            off,
+        }) => cmd_client_only(config_path, client, servers, tools, remove, off).await,
+    }
+}
+
 /// Work out which client `plug clients rename` means.
 ///
 /// A connected client can be picked by the name it shows under or by the
 /// start of a session id. Anything else has to be a key, since a name only
 /// means something while its client is connected.
-pub(crate) fn resolve_client_key(
-    wanted: &str,
-    sessions: &[LiveSessionView],
-) -> anyhow::Result<String> {
+fn resolve_client_key(wanted: &str, sessions: &[LiveSessionView]) -> anyhow::Result<String> {
     resolve_client_key_by(wanted, sessions, |session| session.key.clone())
 }
 
 /// Work out which client `plug clients block` means: the same search, but
 /// the answer is the key the client's requests carry.
-pub(crate) fn resolve_client_access_key(
-    wanted: &str,
-    sessions: &[LiveSessionView],
-) -> anyhow::Result<String> {
+fn resolve_client_access_key(wanted: &str, sessions: &[LiveSessionView]) -> anyhow::Result<String> {
     resolve_client_key_by(wanted, sessions, |session| session.access_key.clone())
 }
 
@@ -149,7 +177,7 @@ fn client_settings(config_path: Option<&PathBuf>, key: &str) -> plug_core::confi
         .unwrap_or_default()
 }
 
-pub(crate) async fn cmd_client_rename(
+async fn cmd_client_rename(
     config_path: Option<&PathBuf>,
     client: String,
     name: String,
@@ -172,7 +200,7 @@ pub(crate) async fn cmd_client_rename(
     Ok(())
 }
 
-pub(crate) async fn cmd_client_place(
+async fn cmd_client_place(
     config_path: Option<&PathBuf>,
     client: String,
     place: String,
@@ -197,7 +225,7 @@ pub(crate) async fn cmd_client_place(
 
 /// `plug clients block` and `unblock`: one mutation per server or tool named,
 /// then what the client is kept from now.
-pub(crate) async fn cmd_client_block(
+async fn cmd_client_block(
     config_path: Option<&PathBuf>,
     client: String,
     servers: Vec<String>,
@@ -239,7 +267,7 @@ pub(crate) async fn cmd_client_block(
 
 /// `plug clients only`: put servers and tools on a client's allow list, take
 /// them off, or drop the list.
-pub(crate) async fn cmd_client_only(
+async fn cmd_client_only(
     config_path: Option<&PathBuf>,
     client: String,
     servers: Vec<String>,
@@ -961,7 +989,7 @@ async fn prompt_client_actions(config_path: Option<&PathBuf>) -> anyhow::Result<
     }
 }
 
-pub(crate) async fn cmd_client_list(
+async fn cmd_client_list(
     config_path: Option<&PathBuf>,
     output: &OutputFormat,
     verbose: bool,

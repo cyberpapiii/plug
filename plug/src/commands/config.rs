@@ -1,9 +1,19 @@
 use dialoguer::console::style;
 
+use crate::OutputFormat;
 use crate::ui::{
     print_banner, print_heading, print_label_value, print_success_line, print_warning_line,
 };
-use crate::{ConfigCommands, OutputFormat};
+
+#[derive(clap::Subcommand)]
+pub(crate) enum ConfigCommands {
+    /// Print the config file path
+    Path,
+    /// Validate config syntax and rules
+    Check,
+    /// Print the resolved downstream configuration without secrets
+    Resolved,
+}
 
 /// Resolve the config path and load it the one way every editor does:
 /// defaults under the file, no environment overlay.

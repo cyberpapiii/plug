@@ -14,6 +14,124 @@ use crate::OutputFormat;
 use crate::ipc_client::{IpcClientError, unexpected};
 use crate::ui;
 
+#[derive(clap::Subcommand)]
+pub(crate) enum AuthCommands {
+    /// Authenticate with an OAuth-protected upstream server
+    Login {
+        /// Server name from config
+        #[arg(long)]
+        server: String,
+        /// Print auth URL instead of opening browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Inject pre-obtained OAuth tokens for a server
+    Inject {
+        /// Server name
+        #[arg(long)]
+        server: String,
+        /// Access token value
+        #[arg(long)]
+        access_token: String,
+        /// Refresh token value (enables auto-renewal)
+        #[arg(long)]
+        refresh_token: Option<String>,
+        /// Token lifetime in seconds
+        #[arg(long)]
+        expires_in: Option<u64>,
+    },
+    /// Store or remove the Slack Events signing secret in the OS Keychain
+    SlackEvents {
+        #[command(subcommand)]
+        command: SlackEventCredentialCommands,
+    },
+    /// Show OAuth authentication status for all servers
+    Status,
+    /// Complete an OAuth flow non-interactively with a pre-obtained code
+    Complete {
+        /// Server name from config
+        #[arg(long)]
+        server: String,
+        /// Authorization code from the OAuth callback
+        #[arg(long)]
+        code: String,
+        /// CSRF state parameter from the OAuth callback
+        #[arg(long)]
+        state: String,
+        /// Optional RFC 9207 issuer parameter from the OAuth callback
+        #[arg(long)]
+        issuer: Option<String>,
+    },
+    /// Clear stored OAuth credentials for a server
+    Logout {
+        /// Server name
+        #[arg(long)]
+        server: String,
+    },
+    /// List or revoke downstream OAuth client registrations
+    Clients {
+        #[command(subcommand)]
+        command: DownstreamOauthClientCommands,
+    },
+    /// Enroll or administer downstream OAuth owner passkeys
+    Owner {
+        #[command(subcommand)]
+        command: OwnerCommands,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum SlackEventCredentialCommands {
+    /// Enter the source app signing secret interactively without echo
+    Set {
+        #[arg(long)]
+        team_id: String,
+        #[arg(long)]
+        app_id: String,
+    },
+    /// Remove the stored signing secret; first disable events and restart through Plug.app
+    Remove {
+        #[arg(long)]
+        team_id: String,
+        #[arg(long)]
+        app_id: String,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum DownstreamOauthClientCommands {
+    /// List registered downstream OAuth clients without exposing credentials
+    List,
+    /// Revoke a client and every code or token issued to it
+    Revoke {
+        /// Registered client ID
+        client_id: String,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum OwnerCommands {
+    /// Enroll a new owner passkey
+    Enroll {
+        /// Print enrollment URL instead of opening browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// List enrolled owner passkeys
+    List,
+    /// Remove an enrolled owner passkey
+    Remove {
+        /// Owner credential ID
+        credential_id: String,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 fn auth_recovery_hint(
     name: &str,
     authenticated: bool,
@@ -135,20 +253,20 @@ async fn refresh_live_daemon_server(server_name: &str) -> anyhow::Result<bool> {
 
 pub(crate) async fn cmd_auth(
     config_path: Option<&PathBuf>,
-    command: crate::AuthCommands,
+    command: AuthCommands,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
     match command {
-        crate::AuthCommands::Login { server, no_browser } => {
+        AuthCommands::Login { server, no_browser } => {
             cmd_auth_login(config_path, &server, no_browser).await
         }
-        crate::AuthCommands::Complete {
+        AuthCommands::Complete {
             server,
             code,
             state,
             issuer,
         } => cmd_auth_complete(config_path, &server, &code, &state, issuer.as_deref()).await,
-        crate::AuthCommands::Inject {
+        AuthCommands::Inject {
             server,
             access_token,
             refresh_token,
@@ -163,13 +281,13 @@ pub(crate) async fn cmd_auth(
             )
             .await
         }
-        crate::AuthCommands::SlackEvents { command } => cmd_slack_event_credential(command),
-        crate::AuthCommands::Status => cmd_auth_status(config_path, output).await,
-        crate::AuthCommands::Logout { server } => cmd_auth_logout(&server).await,
-        crate::AuthCommands::Clients { command } => {
+        AuthCommands::SlackEvents { command } => cmd_slack_event_credential(command),
+        AuthCommands::Status => cmd_auth_status(config_path, output).await,
+        AuthCommands::Logout { server } => cmd_auth_logout(&server).await,
+        AuthCommands::Clients { command } => {
             cmd_downstream_oauth_clients(config_path, command, output).await
         }
-        crate::AuthCommands::Owner { command } => {
+        AuthCommands::Owner { command } => {
             cmd_downstream_oauth_owner(config_path, command, output).await
         }
     }
@@ -186,11 +304,11 @@ fn require_interactive_signing_secret_entry(
     Ok(())
 }
 
-fn cmd_slack_event_credential(command: crate::SlackEventCredentialCommands) -> anyhow::Result<()> {
+fn cmd_slack_event_credential(command: SlackEventCredentialCommands) -> anyhow::Result<()> {
     use plug_core::slack_events::credentials::{KeychainSigningSecrets, SigningCredential};
     use std::io::IsTerminal;
     match command {
-        crate::SlackEventCredentialCommands::Set { team_id, app_id } => {
+        SlackEventCredentialCommands::Set { team_id, app_id } => {
             let credential = SigningCredential::new(&team_id, &app_id)?;
             require_interactive_signing_secret_entry(
                 std::io::stdin().is_terminal(),
@@ -205,7 +323,7 @@ fn cmd_slack_event_credential(command: crate::SlackEventCredentialCommands) -> a
                 "Stored Slack Events signing secret in the OS Keychain. Enable configuration and restart only through Plug.app when ready.",
             );
         }
-        crate::SlackEventCredentialCommands::Remove { team_id, app_id } => {
+        SlackEventCredentialCommands::Remove { team_id, app_id } => {
             SigningCredential::new(&team_id, &app_id)?.remove(&KeychainSigningSecrets)?;
             ui::print_success_line(
                 "Removed stored Slack Events signing secret. A running receiver keeps its loaded secret until the managed restart.",
@@ -233,19 +351,19 @@ async fn daemon_snapshot() -> anyhow::Result<plug_core::ipc::OperatorSnapshot> {
 
 async fn cmd_downstream_oauth_clients(
     config_path: Option<&PathBuf>,
-    command: crate::DownstreamOauthClientCommands,
+    command: DownstreamOauthClientCommands,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
     ensure_daemon(config_path).await?;
     match command {
-        crate::DownstreamOauthClientCommands::List => {
+        DownstreamOauthClientCommands::List => {
             let clients = daemon_snapshot().await?.downstream_clients;
             match output {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&clients)?),
                 OutputFormat::Text => print_registered_clients(&clients),
             }
         }
-        crate::DownstreamOauthClientCommands::Revoke { client_id, yes } => {
+        DownstreamOauthClientCommands::Revoke { client_id, yes } => {
             if !yes
                 && !dialoguer::Confirm::new()
                     .with_prompt(format!("Revoke {client_id} and all of its Plug tokens?"))
@@ -435,13 +553,13 @@ async fn remove_owner_passkey(
 
 async fn cmd_downstream_oauth_owner(
     config_path: Option<&PathBuf>,
-    command: crate::OwnerCommands,
+    command: OwnerCommands,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
     let public_base_url = owner_sign_in_base_url(config_path)?;
     ensure_daemon(config_path).await?;
     match command {
-        crate::OwnerCommands::Enroll { no_browser } => {
+        OwnerCommands::Enroll { no_browser } => {
             let enrollment_url = owner_enrollment_url(&public_base_url).await?;
             let browser_opened = !no_browser
                 && open::that(&enrollment_url)
@@ -469,7 +587,7 @@ async fn cmd_downstream_oauth_owner(
                 }
             }
         }
-        crate::OwnerCommands::List => {
+        OwnerCommands::List => {
             let credentials = daemon_snapshot().await?.owner_passkeys;
             match output {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&credentials)?),
@@ -490,7 +608,7 @@ async fn cmd_downstream_oauth_owner(
                 }
             }
         }
-        crate::OwnerCommands::Remove { credential_id, yes } => {
+        OwnerCommands::Remove { credential_id, yes } => {
             let removed = remove_owner_passkey(&credential_id, yes, |prompt| {
                 Ok(dialoguer::Confirm::new()
                     .with_prompt(prompt)
