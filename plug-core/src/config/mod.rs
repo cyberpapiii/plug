@@ -891,8 +891,10 @@ pub fn validate_config(config: &Config) -> Vec<String> {
 
 /// Visit every value `$NAME` expands in, mutably, with the server it belongs
 /// to and the field it is in. Expansion and `plug doctor` both walk this one
-/// list. `token_in` and `operations` are names, not values, so they are not
-/// on it.
+/// list. It names every field, so a new one does not compile until someone
+/// decides whether it is on the list. `token_in` and `operations` are names,
+/// not values; the text in the client, event and secret store tables is taken
+/// as written.
 pub(crate) fn for_each_expandable(
     config: &mut Config,
     mut visit: impl FnMut(Option<&str>, &str, &mut String),
@@ -917,99 +919,157 @@ pub(crate) fn for_each_expandable(
             .collect();
     }
 
+    let Config {
+        log_level,
+        prefix_delimiter,
+        priority_tools,
+        disabled_tools,
+        lazy_tools:
+            LazyToolsConfig {
+                clients: lazy_clients,
+                mode: _,
+            },
+        http,
+        servers,
+        enable_prefix: _,
+        startup_concurrency: _,
+        tool_filter_enabled: _,
+        tool_description_max_chars: _,
+        tool_search_threshold: _,
+        meta_tool_mode: _,
+        clients: _,
+        events: _,
+        secrets: _,
+        modern_upstream_enabled: _,
+        supervision: _,
+    } = config;
+    let HttpConfig {
+        bind_address,
+        allowed_origins,
+        tls_cert_path,
+        tls_key_path,
+        public_base_url,
+        oauth_scopes,
+        slack_events: _,
+        modern_downstream_enabled: _,
+        auth_mode: _,
+        port: _,
+        session_timeout_secs: _,
+        max_sessions: _,
+        sse_channel_capacity: _,
+    } = http;
+
     let mut top = |field: &str, value: &mut String| visit(None, field, value);
-    top("log_level", &mut config.log_level);
-    top("prefix_delimiter", &mut config.prefix_delimiter);
-    config
-        .priority_tools
+    top("log_level", log_level);
+    top("prefix_delimiter", prefix_delimiter);
+    priority_tools
         .iter_mut()
         .for_each(|v| top("priority_tools", v));
-    config
-        .disabled_tools
+    disabled_tools
         .iter_mut()
         .for_each(|v| top("disabled_tools", v));
-    let http = &mut config.http;
-    top("http.bind_address", &mut http.bind_address);
-    http.allowed_origins
+    top("http.bind_address", bind_address);
+    allowed_origins
         .iter_mut()
         .for_each(|v| top("http.allowed_origins", v));
-    if let Some(cert) = &mut http.tls_cert_path {
+    if let Some(cert) = tls_cert_path {
         path(cert, |v| top("http.tls_cert_path", v));
     }
-    if let Some(key) = &mut http.tls_key_path {
+    if let Some(key) = tls_key_path {
         path(key, |v| top("http.tls_key_path", v));
     }
-    if let Some(url) = &mut http.public_base_url {
+    if let Some(url) = public_base_url {
         top("http.public_base_url", url);
     }
-    for scope in http.oauth_scopes.iter_mut().flatten() {
+    for scope in oauth_scopes.iter_mut().flatten() {
         top("http.oauth_scopes", scope);
     }
-    keys(
-        &mut config.lazy_tools.clients,
-        "lazy_tools.clients.key",
-        None,
-        &mut visit,
-    );
+    keys(lazy_clients, "lazy_tools.clients.key", None, &mut visit);
 
-    for (name, server) in &mut config.servers {
+    for (name, server) in servers {
+        let ServerConfig {
+            command,
+            url,
+            auth,
+            oauth_client_id,
+            spec,
+            args,
+            env,
+            auth_token,
+            oauth_scopes,
+            tool_renames,
+            tool_groups,
+            sandbox,
+            enabled: _,
+            transport: _,
+            protocol_mode: _,
+            timeout_secs: _,
+            call_timeout_secs: _,
+            max_concurrent: _,
+            health_check_interval_secs: _,
+            circuit_breaker_enabled: _,
+            operations: _,
+            token_in: _,
+        } = server;
         let name = Some(name.as_str());
         let mut at = |field: &str, value: &mut String| visit(name, field, value);
         for (field, value) in [
-            ("command", &mut server.command),
-            ("url", &mut server.url),
-            ("auth", &mut server.auth),
-            ("oauth_client_id", &mut server.oauth_client_id),
-            ("spec", &mut server.spec),
+            ("command", command),
+            ("url", url),
+            ("auth", auth),
+            ("oauth_client_id", oauth_client_id),
+            ("spec", spec),
         ] {
             if let Some(value) = value {
                 at(field, value);
             }
         }
-        server.args.iter_mut().for_each(|v| at("args", v));
-        for (key, value) in &mut server.env {
+        args.iter_mut().for_each(|v| at("args", v));
+        for (key, value) in env {
             at(&format!("env.{key}"), value);
         }
-        if let Some(token) = &mut server.auth_token {
+        if let Some(token) = auth_token {
             let mut text = token.as_str().to_string();
             at("auth_token", &mut text);
             *token = text.into();
         }
-        for scope in server.oauth_scopes.iter_mut().flatten() {
+        for scope in oauth_scopes.iter_mut().flatten() {
             at("oauth_scopes", scope);
         }
-        server
-            .tool_renames
+        tool_renames
             .values_mut()
             .for_each(|v| at("tool_renames.value", v));
-        for group in &mut server.tool_groups {
-            at("tool_groups.prefix", &mut group.prefix);
-            group
-                .contains
+        for group in tool_groups {
+            let ToolGroupRule {
+                prefix,
+                contains,
+                strip,
+            } = group;
+            at("tool_groups.prefix", prefix);
+            contains
                 .iter_mut()
                 .for_each(|v| at("tool_groups.contains", v));
-            group
-                .strip
-                .iter_mut()
-                .for_each(|v| at("tool_groups.strip", v));
+            strip.iter_mut().for_each(|v| at("tool_groups.strip", v));
         }
-        if let Some(sandbox) = &mut server.sandbox {
+        if let Some(sandbox) = sandbox {
+            let StdioSandboxConfig {
+                allow_read,
+                allow_write,
+                profile_path,
+                enabled: _,
+                allow_network: _,
+            } = sandbox;
             for (field, paths) in [
-                ("sandbox.allow_read", &mut sandbox.allow_read),
-                ("sandbox.allow_write", &mut sandbox.allow_write),
+                ("sandbox.allow_read", allow_read),
+                ("sandbox.allow_write", allow_write),
             ] {
                 paths.iter_mut().for_each(|p| path(p, |v| at(field, v)));
             }
-            if let Some(profile) = &mut sandbox.profile_path {
+            if let Some(profile) = profile_path {
                 path(profile, |v| at("sandbox.profile_path", v));
             }
         }
-        keys(
-            &mut server.tool_renames,
-            "tool_renames.key",
-            name,
-            &mut visit,
-        );
+        keys(tool_renames, "tool_renames.key", name, &mut visit);
     }
 }
 
