@@ -22,7 +22,7 @@ use crate::downstream_identity::DownstreamTransport;
 use crate::error::ProtocolError;
 use crate::health::Recovery;
 use crate::notifications::{ListsChanged, NotificationTarget, ProtocolNotification};
-use crate::server::ServerManager;
+use crate::server::{Fault, ServerManager};
 use crate::tasks::{TaskOwner, TaskStore, TaskUpstreamRef};
 use crate::tool_patterns::is_disabled_tool;
 use crate::types::{
@@ -4877,25 +4877,13 @@ enum LostSession {
 }
 
 impl LostSession {
-    /// rmcp reports transport failures only as text: an HTTP 404 "Session
-    /// not found" and refused or reset connections arrive as
-    /// `TransportSend` with the cause in its message. Tool errors
-    /// (`McpError`), timeouts and cancels are not lost sessions.
+    /// Tool errors, timeouts and cancels are not lost sessions, nor is a
+    /// refusal that does not deny the session.
     fn of(error: &rmcp::service::ServiceError) -> Option<Self> {
-        match error {
-            rmcp::service::ServiceError::TransportSend(error) => {
-                let msg = error.to_string().to_lowercase();
-                let has = |needles: &[&str]| needles.iter().any(|needle| msg.contains(needle));
-                if has(&["404", "session not found", "connection refused"]) {
-                    Some(Self::NeverArrived)
-                } else if has(&["connection reset", "broken pipe"]) {
-                    Some(Self::MayHaveArrived)
-                } else {
-                    None
-                }
-            }
-            rmcp::service::ServiceError::TransportClosed => Some(Self::MayHaveArrived),
-            _ => None,
+        match Fault::of(error)? {
+            Fault::SessionGone | Fault::NeverConnected => Some(Self::NeverArrived),
+            Fault::Broke => Some(Self::MayHaveArrived),
+            Fault::Refused { .. } => None,
         }
     }
 }

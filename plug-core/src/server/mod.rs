@@ -37,9 +37,12 @@ use crate::transport::sse_client::{LegacySseClientTransport, LegacySseTransportC
 use crate::types::{Availability, HealthState, ServerHealth, ServerStatus, UpstreamServerMetadata};
 
 mod failure;
+mod fault;
 pub(crate) mod path;
 mod promotion;
 use failure::StderrTail;
+pub(crate) use fault::Fault;
+use fault::refused_with;
 use path::{resolve_stdio_command, spawn_error, stdio_path};
 
 type McpClient = rmcp::service::RunningService<rmcp::RoleClient, Arc<UpstreamClientHandler>>;
@@ -87,86 +90,12 @@ fn client_lifecycle_mode(mode: UpstreamProtocolMode) -> ClientLifecycleMode {
     }
 }
 
-/// The HTTP status an upstream refused a streamable-HTTP request with.
-///
-/// rmcp 3.1.0 turns a 401 or 403 that carries `WWW-Authenticate` into
-/// `AuthRequired` / `InsufficientScope`, and any other refusal into
-/// `UnexpectedServerResponse("HTTP {status}: {body}")` (its reqwest client's
-/// `post_message`), where the status exists only as text. This is the one
-/// place that reads that text.
-fn refused_with(error: &StreamableHttpError<reqwest::Error>) -> Option<u16> {
-    match error {
-        StreamableHttpError::AuthRequired(_) => Some(401),
-        StreamableHttpError::InsufficientScope(_) => Some(403),
-        StreamableHttpError::UnexpectedServerResponse(message) => {
-            message.strip_prefix("HTTP ")?.get(..3)?.parse().ok()
-        }
-        _ => None,
-    }
-}
-
-/// The streamable-HTTP error behind a failed `initialize`.
-fn initialize_http_error(
-    error: &rmcp::service::ClientInitializeError,
-) -> Option<&StreamableHttpError<reqwest::Error>> {
-    let rmcp::service::ClientInitializeError::TransportError { error, .. } = error else {
-        return None;
-    };
-    error
-        .error
-        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
-}
-
-/// [`refused_with`] for a failed `initialize` over streamable HTTP.
-fn initialize_refused_with(error: &rmcp::service::ClientInitializeError) -> Option<u16> {
-    initialize_http_error(error).and_then(refused_with)
-}
-
-/// [`crate::transport::refusal_needs_sign_in`] on a streamable-HTTP refusal;
-/// `None` when `error` is not one.
-fn http_refusal_needs_sign_in(error: &StreamableHttpError<reqwest::Error>) -> Option<bool> {
-    let status = refused_with(error)?;
-    Some(crate::transport::refusal_needs_sign_in(
-        status,
-        error.auth_challenge(),
-    ))
-}
-
-/// [`crate::transport::refusal_needs_sign_in`] on a cause that carries the
-/// HTTP status it was refused with; `None` for any other cause.
-fn status_refusal_needs_sign_in(cause: &(dyn std::error::Error + 'static)) -> Option<bool> {
-    use crate::transport::sse_client::LegacySseError;
-    use rmcp::service::{ClientInitializeError, ServiceError};
-    // rmcp names neither error's transport error as its source, so the
-    // chain stops at them.
-    let transport = match (
-        cause.downcast_ref::<ClientInitializeError>(),
-        cause.downcast_ref::<ServiceError>(),
-    ) {
-        (Some(ClientInitializeError::TransportError { error, .. }), _)
-        | (_, Some(ServiceError::TransportSend(error))) => Some(&*error.error),
-        _ => None,
-    };
-    let cause: &(dyn std::error::Error + 'static) = match transport {
-        Some(error) => error,
-        None => cause,
-    };
-    if let Some(error) = cause.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
-        return http_refusal_needs_sign_in(error);
-    }
-    match cause.downcast_ref::<LegacySseError>()? {
-        error @ LegacySseError::UnexpectedStatus { .. } => Some(error.refuses_credentials()),
-        _ => None,
-    }
-}
-
-/// Whether `error` means the server refused Plug's credentials. A refusal
-/// that carries its HTTP status is judged by that status; only an error
-/// without one has its words read, as [`crate::oauth::is_auth_rejection`]
-/// does for rmcp's text-only OAuth failures.
+/// Whether `error` means the server refused Plug's credentials. An error that
+/// says what happened to the connection is judged by that; only the words of
+/// one that does not are read, as [`crate::oauth::is_auth_rejection`] does.
 fn refuses_credentials(error: &anyhow::Error) -> bool {
-    match error.chain().find_map(status_refusal_needs_sign_in) {
-        Some(needs_sign_in) => needs_sign_in,
+    match error.chain().find_map(Fault::of) {
+        Some(fault) => fault.needs_sign_in(),
         None => crate::oauth::is_auth_rejection(error),
     }
 }
@@ -184,7 +113,8 @@ fn should_fallback_to_legacy_sse(
     mode: UpstreamProtocolMode,
     error: &rmcp::service::ClientInitializeError,
 ) -> bool {
-    mode == UpstreamProtocolMode::Legacy && initialize_refused_with(error) == Some(405)
+    mode == UpstreamProtocolMode::Legacy
+        && matches!(Fault::of(error), Some(Fault::Refused { status: 405, .. }))
 }
 
 /// RMCP 3.x intentionally dropped SEP-1686's top-level `capabilities.tasks`,
@@ -3167,10 +3097,10 @@ mod tests {
                 &refused(message)
             ));
         }
-        assert_eq!(
-            initialize_refused_with(&refused("HTTP 401 Unauthorized: ")),
-            Some(401)
-        );
+        assert!(matches!(
+            Fault::of(&refused("HTTP 401 Unauthorized: ")),
+            Some(Fault::Refused { status: 401, .. })
+        ));
         assert!(initialize_needs_sign_in(refused("HTTP 401 Unauthorized: ")));
         assert!(!initialize_needs_sign_in(refused("HTTP 403 Forbidden: ")));
     }

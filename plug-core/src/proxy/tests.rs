@@ -1437,38 +1437,119 @@ fn detect_tool_definition_drift_reports_changed_tools_only() {
     );
 }
 
-#[test]
-fn only_a_lost_connection_is_a_lost_session_and_only_a_refused_one_proves_the_call_never_arrived() {
+/// What sending to `url` fails with.
+async fn failed_send(url: &str) -> reqwest::Error {
+    crate::tls::http_client_builder()
+        .build()
+        .unwrap()
+        .post(url)
+        .body("{}")
+        .send()
+        .await
+        .expect_err("nothing answers here")
+}
+
+#[tokio::test]
+async fn only_a_lost_connection_is_a_lost_session_and_only_a_refused_one_proves_the_call_never_arrived()
+ {
     use rmcp::service::ServiceError;
-    let send_failure = |message: &str| {
+    use rmcp::transport::streamable_http_client::{HttpStatusError, StreamableHttpError};
+    use std::io::ErrorKind;
+
+    use crate::transport::sse_client::LegacySseError;
+
+    type HttpError = StreamableHttpError<reqwest::Error>;
+    fn send_failure(error: impl std::error::Error + Send + Sync + 'static) -> ServiceError {
         ServiceError::TransportSend(rmcp::transport::DynamicTransportError::from_parts(
             "test",
             std::any::TypeId::of::<()>(),
-            message.to_string().into(),
+            Box::new(error),
         ))
+    }
+    let answered =
+        |text: &'static str| send_failure(HttpError::UnexpectedServerResponse(text.into()));
+    let sse_refused = |status, body: &str| {
+        send_failure(LegacySseError::UnexpectedStatus {
+            status,
+            challenge: None,
+            body: body.into(),
+        })
     };
+
+    // One port nothing listens on, and one where every connection is taken
+    // and dropped once the request is in.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nobody = format!("http://{}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hangs_up = format!("http://{}/404/mcp", listener.local_addr().unwrap());
+    let hanging_up = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut [0; 4096]).await;
+        }
+    });
+
     let cases = [
         (
-            send_failure("HTTP 404: Session not found"),
+            send_failure(HttpError::SessionExpired),
             Some(LostSession::NeverArrived),
         ),
         (
-            send_failure("Connection refused (os error 61)"),
+            answered("HTTP 404 Not Found: Session not found"),
             Some(LostSession::NeverArrived),
         ),
         (
-            send_failure("connection reset by peer"),
+            answered("HTTP 400 Bad Request: Session not found"),
+            Some(LostSession::NeverArrived),
+        ),
+        (
+            sse_refused(reqwest::StatusCode::NOT_FOUND, ""),
+            Some(LostSession::NeverArrived),
+        ),
+        (
+            send_failure(HttpError::Client(failed_send(&nobody).await)),
+            Some(LostSession::NeverArrived),
+        ),
+        (
+            send_failure(LegacySseError::Reqwest(failed_send(&nobody).await)),
+            Some(LostSession::NeverArrived),
+        ),
+        (
+            send_failure(std::io::Error::from(ErrorKind::ConnectionRefused)),
+            Some(LostSession::NeverArrived),
+        ),
+        // The address has a 404 in it; the server has not said one.
+        (
+            send_failure(HttpError::Client(failed_send(&hangs_up).await)),
             Some(LostSession::MayHaveArrived),
         ),
         (
-            send_failure("Broken pipe"),
+            send_failure(std::io::Error::from(ErrorKind::ConnectionReset)),
+            Some(LostSession::MayHaveArrived),
+        ),
+        (
+            send_failure(std::io::Error::from(ErrorKind::BrokenPipe)),
             Some(LostSession::MayHaveArrived),
         ),
         (
             ServiceError::TransportClosed,
             Some(LostSession::MayHaveArrived),
         ),
-        (send_failure("invalid header value"), None),
+        // The tool ran, and its unreadable answer mentions a 404.
+        (answered("could not parse JSON response: page 404"), None),
+        (answered("HTTP 400 Bad Request: no such page (404)"), None),
+        (
+            sse_refused(reqwest::StatusCode::BAD_REQUEST, "no such page (404)"),
+            None,
+        ),
+        (
+            send_failure(HttpError::HttpStatus(HttpStatusError::new(503, None))),
+            None,
+        ),
+        (
+            send_failure(std::io::Error::from(ErrorKind::InvalidData)),
+            None,
+        ),
         (
             ServiceError::McpError(McpError::internal_error("tool failed", None)),
             None,
@@ -1482,8 +1563,9 @@ fn only_a_lost_connection_is_a_lost_session_and_only_a_refused_one_proves_the_ca
         (ServiceError::UnexpectedResponse, None),
     ];
     for (error, expected) in cases {
-        assert_eq!(LostSession::of(&error), expected, "{error}");
+        assert_eq!(LostSession::of(&error), expected, "{error:?}");
     }
+    hanging_up.abort();
 }
 
 #[test]

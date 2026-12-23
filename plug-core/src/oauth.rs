@@ -1365,13 +1365,24 @@ pub(crate) struct AuthRejected(pub(crate) String);
 
 /// Whether `error` means the server needs its owner to sign in again.
 ///
-/// Plug's own refusals are [`AuthRejected`]. rmcp 3.1.0 reports its OAuth
-/// failures (`AuthError`, a refused token refresh) and some transport
-/// failures only as text, so for those the words in each cause are read.
+/// Plug's own refusals are [`AuthRejected`], and rmcp types a refresh token
+/// that was rejected or never there. Its other OAuth failures give the
+/// server's answer only as text, so the words in each cause are read.
 pub(crate) fn is_auth_rejection(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause.downcast_ref::<AuthRejected>().is_some() || is_auth_error(&cause.to_string())
+        cause.downcast_ref::<AuthRejected>().is_some()
+            || cause
+                .downcast_ref::<AuthError>()
+                .is_some_and(is_definite_rejection)
+            || is_auth_error(&cause.to_string())
     })
+}
+
+fn is_definite_rejection(error: &AuthError) -> bool {
+    matches!(
+        error,
+        AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)
+    )
 }
 
 fn is_auth_error(message: &str) -> bool {
@@ -1541,10 +1552,13 @@ pub async fn refresh_access_token(
             RefreshResult::Refreshed
         }
         Err(e) => {
-            if is_auth_rejection(&anyhow::anyhow!("{e:#}")) {
-                RefreshResult::AuthError(format!("{e}"))
+            let message = e.to_string();
+            // `TokenRefreshFailed` covers both an unreachable server and one
+            // that answered 401, so its words still decide.
+            if is_definite_rejection(&e) || is_auth_error(&message) {
+                RefreshResult::AuthError(message)
             } else {
-                RefreshResult::TransientError(format!("{e}"))
+                RefreshResult::TransientError(message)
             }
         }
     }
@@ -1610,6 +1624,21 @@ mod tests {
         assert!(is_auth_error(
             "AuthRequired(AuthRequiredError { www_authenticate_header: \"Bearer\" })"
         ));
+    }
+
+    #[test]
+    fn a_rejected_refresh_token_needs_sign_in_whatever_the_server_wrote() {
+        for error in [
+            AuthError::TokenRefreshRejected("the grant has ended".into()),
+            AuthError::AuthorizationRequired,
+            // Not typed as a rejection, but its text says the server refused.
+            AuthError::TokenRefreshFailed("Server returned 401 Unauthorized".into()),
+        ] {
+            assert!(is_auth_rejection(&anyhow::Error::new(error)));
+        }
+        assert!(!is_auth_rejection(&anyhow::Error::new(
+            AuthError::TokenRefreshFailed("Request failed".into())
+        )));
     }
 
     #[test]
