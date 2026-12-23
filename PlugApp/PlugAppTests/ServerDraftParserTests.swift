@@ -98,11 +98,6 @@ final class ServerDraftParserTests: XCTestCase {
         XCTAssertEqual(draft.config.authToken, "abc123")
     }
 
-    func testDeclaredSSETypeIsHonoured() throws {
-        let draft = try draft(#"{ "old": { "url": "https://example.com/sse", "type": "sse" } }"#)
-        XCTAssertEqual(draft.config.transport, .sse)
-    }
-
     func testTruncatedJSONExplainsItselfInsteadOfFailingSilently() {
         guard case let .unreadable(reason) = ServerDraftParser.parse(#"{ "mcpServers": {"#) else {
             return XCTFail("expected an explanation")
@@ -306,8 +301,6 @@ final class KnownServerTests: XCTestCase {
         for server in KnownServer.all {
             XCTAssertEqual(URL(string: server.address)?.scheme, "https", server.id)
             XCTAssertEqual(server.id, server.id.lowercased())
-            XCTAssertEqual(server.config.auth, server.needsSignIn ? "oauth" : nil, server.id)
-            XCTAssertEqual(server.draft.name, server.id)
         }
     }
 

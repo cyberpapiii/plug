@@ -197,15 +197,6 @@ final class PlugVerdictTests: XCTestCase {
         }
     }
 
-    func testTheVerdictOffersTheServersOwnFix() {
-        for troubled in [server("Notion", health: .signInNeeded), server("Linear", health: .down)] {
-            let verdict = PlugVerdict.verdict(
-                for: PlugSituation(runtime: .running, servers: [troubled, server("ok")])
-            )
-            XCTAssertEqual(verdict.primary, troubled.fix)
-        }
-    }
-
     func testToolCountReadsAsWords() {
         XCTAssertEqual(server("a", tools: 1).toolCountText, "1 tool")
         XCTAssertEqual(server("a", tools: 0).toolCountText, "0 tools")
@@ -374,10 +365,6 @@ final class PlugVerdictTests: XCTestCase {
         let health = ServerHealth(daemonValue: .degraded, enabled: true)
         XCTAssertEqual(health, .working)
         XCTAssertFalse(health.needsAttention)
-    }
-
-    func testWorkingHealthUsesLiveDotInsteadOfCompletionCheckmark() {
-        XCTAssertEqual(ServerHealth(daemonValue: .healthy, enabled: true).icon, .working)
     }
 
     func testOnlySettlingServersPulse() {

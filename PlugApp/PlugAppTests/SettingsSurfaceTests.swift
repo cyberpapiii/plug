@@ -130,6 +130,7 @@ final class AppIconTests: XCTestCase {
         XCTAssertEqual(AppIcons.symbol(target: "amp"), "terminal")
         XCTAssertEqual(AppIcons.symbol(target: "openclaw"), "terminal")
         XCTAssertEqual(AppIcons.symbol(target: "muse-code"), "terminal")
+        XCTAssertEqual(AppIcons.symbol(target: "grok-build", name: "Grok Build"), "terminal")
         XCTAssertEqual(SiteIcon.brandHost(forName: "LM Studio"), "lmstudio.ai")
         XCTAssertEqual(SiteIcon.brandHost(forName: "Muse Code"), "meta.ai")
         XCTAssertEqual(AppIcons.symbol(target: "poke"), "message")
@@ -160,10 +161,6 @@ final class AppIconTests: XCTestCase {
         XCTAssertEqual(MonogramTile.letter(for: "-exa"), "E")
         XCTAssertEqual(MonogramTile.letter(for: ""), "?")
         XCTAssertEqual(MonogramTile.tintIndex(for: "Workspace"), MonogramTile.tintIndex(for: "workspace"))
-    }
-
-    func testAGrokBuildIsACommandLineTool() {
-        XCTAssertEqual(AppIcons.symbol(target: "grok-build", name: "Grok Build"), "terminal")
     }
 }
 
@@ -376,8 +373,7 @@ final class FoundIconTests: XCTestCase {
           {"server_id":"b","health":"Failed","tool_count":0}
         ],"clients":0,"uptime_secs":5}
         """
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         guard case let .status(servers) = try decoder.decode(IPCResponse.self, from: Data(json.utf8)) else {
             return XCTFail("expected a status answer")
         }

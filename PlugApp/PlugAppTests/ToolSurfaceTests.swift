@@ -276,9 +276,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     private func sessions(_ json: String) throws -> [LiveSession] {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode([LiveSession].self, from: Data(json.utf8))
+        return try JSONDecoder.daemon().decode([LiveSession].self, from: Data(json.utf8))
     }
 
     private func roster(
@@ -297,9 +295,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     private func grant(_ id: String, _ name: String, signedIn: Bool = true) throws -> DownstreamClient {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(DownstreamClient.self, from: Data(
+        return try JSONDecoder.daemon().decode(DownstreamClient.self, from: Data(
             #"{"client_id":"\#(id)","client_name":"\#(name)","redirect_uris":[],"source":"dynamic","created_at":1,"expires_at":3000000,"signed_in":\#(signedIn),"client_key":"oauth:\#(id)"}"#.utf8
         ))
     }
@@ -498,8 +494,7 @@ final class AppRosterTests: XCTestCase {
         )
         XCTAssertEqual(ClientPlaces.ordered(["Cloud"]), ["Cloud"])
 
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let places = try decoder.decode(
             [ClientPlace].self,
             from: Data(#"[{"key":"oauth:abc","place":"Work laptop"},{"key":"oauth:def","place":"Cloud"}]"#.utf8)
@@ -551,8 +546,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     func testAClientNamedAsOnePlugKnowsTakesThatClientsIcon() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let stored = try decoder.decode(
             [ClientName].self,
             from: Data(#"[{"key":"oauth:abc","name":"GrokBot"},{"key":"oauth:def","name":"Work laptop"}]"#.utf8)
@@ -579,8 +573,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     func testANameTheOwnerGaveWinsAndFollowsTheClientNotTheSession() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let key = "host:/opt/hermes_agent/bin/python3"
         let stored = try decoder.decode(
             [ClientName].self,
@@ -605,8 +598,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     func testAClientIsKeptFromWhatItsOwnKeyNamesAndNothingElse() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let servers = try decoder.decode(
             [ConfiguredServer].self,
             from: Data(
@@ -653,8 +645,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     func testAClientWithAnAllowListSwitchesToolsOnTheList() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let servers = try decoder.decode(
             [ConfiguredServer].self,
             from: Data(
@@ -692,8 +683,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     func testARemoteSessionIsNamedAfterItsGrantUnlessPlugKnowsTheProduct() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let grants = try decoder.decode(
             [DownstreamClient].self,
             from: Data(
@@ -1053,8 +1043,7 @@ final class PopoverRecentTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 2_000_000)
         func grant(_ id: String, _ name: String, at created: UInt64, used: UInt64? = 1) -> DownstreamClient {
             let json = #"{"client_id":"\#(id)","client_name":"\#(name)","redirect_uris":[],"source":"dynamic","created_at":\#(created),"expires_at":3000000,"signed_in":true,"client_key":"oauth:\#(id)"}"#
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let decoder = JSONDecoder.daemon()
             var client = try! decoder.decode(DownstreamClient.self, from: Data(json.utf8))
             client.lastUsedAt = used
             return client

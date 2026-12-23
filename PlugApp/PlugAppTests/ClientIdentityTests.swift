@@ -80,8 +80,7 @@ final class ClientIdentityTests: XCTestCase {
 
     /// A session the daemon names gets the registry's name for it.
     func testADaemonNamedSessionGetsItsRegistryName() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let session = try decoder.decode(
             LiveSession.self,
             from: Data(#"{"transport":"daemon_proxy","session_id":"z1","client_type":"Unknown","target":"junie","connected_secs":1}"#.utf8)

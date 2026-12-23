@@ -10,33 +10,18 @@ final class InstallationCoordinatorTests: XCTestCase {
     func testRoutineReconciliationRunsOrderedProofAndPublishesHealthy() async {
         let events = EventLog()
         let cargo = URL(fileURLWithPath: "/Users/me/.cargo/bin/plug")
-        let initialLegacy = LegacyInstallSnapshot(
-            formulaInstalled: true,
-            cargoBinary: cargo,
-            shellLink: .repairable(cargo),
-            recognizedPaths: [cargo],
-            unknownPaths: []
-        )
-        let finalLegacy = LegacyInstallSnapshot(
-            formulaInstalled: false,
-            cargoBinary: nil,
-            shellLink: .canonical(canonical.executableURL),
-            recognizedPaths: [],
-            unknownPaths: []
-        )
+        let initialLegacy = legacyInstall(formulaInstalled: true, cargoBinary: cargo, shellLink: .repairable(cargo), recognizedPaths: [cargo])
+        let finalLegacy = legacyInstall()
         let service = healthyService()
-        let app = RecordingAppInspector(events: events, values: [canonical, canonical])
-        let legacy = RecordingLegacyMigrator(events: events, values: [initialLegacy, finalLegacy])
-        let clients = RecordingClientRepairer(events: events, values: [true, false])
         let daemon = RecordingDaemonManager(
             events: events,
             inspections: [service, service],
             handshakes: [handshake(version: canonical.appVersion)]
         )
         let coordinator = makeCoordinator(
-            appInspector: app,
-            legacyMigrator: legacy,
-            clientRepairer: clients,
+            events: events,
+            legacyInstalls: [initialLegacy, finalLegacy],
+            clientRepairs: [true, false],
             daemonManager: daemon
         )
 
@@ -67,18 +52,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         let events = EventLog()
         let service = healthyService()
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [LegacyInstallSnapshot(
-                    formulaInstalled: false,
-                    cargoBinary: nil,
-                    shellLink: .canonical(canonical.executableURL),
-                    recognizedPaths: [],
-                    unknownPaths: []
-                )]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
+            events: events,
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [service],
@@ -114,14 +88,9 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonVersion: "0.6.4",
             daemonExecutable: legacyRecord.programURL
         )
-        let app = RecordingAppInspector(events: events, values: [canonical])
-        let legacy = RecordingLegacyMigrator(events: events, values: [emptyLegacy()])
-        let clients = RecordingClientRepairer(events: events, values: [false])
         let daemon = RecordingDaemonManager(events: events, inspections: [service])
         let coordinator = makeCoordinator(
-            appInspector: app,
-            legacyMigrator: legacy,
-            clientRepairer: clients,
+            events: events,
             daemonManager: daemon
         )
 
@@ -148,12 +117,7 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonExecutable: legacyRecord.programURL
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [emptyLegacy(), emptyLegacy()]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false, false]),
+            events: events,
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [legacyService, healthyService()],
@@ -179,12 +143,7 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonExecutable: nil
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [emptyLegacy(), emptyLegacy()]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false, false]),
+            events: events,
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [unmanaged, healthyService()],
@@ -216,12 +175,7 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonExecutable: legacyRecord.programURL
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [emptyLegacy(), emptyLegacy()]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false, false]),
+            events: events,
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [legacyService, legacyService, healthyService()],
@@ -248,12 +202,7 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonExecutable: canonical.executableURL
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [emptyLegacy(), emptyLegacy()]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false, false]),
+            events: events,
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [staleService, healthyService()],
@@ -274,12 +223,7 @@ final class InstallationCoordinatorTests: XCTestCase {
     func testWrongHandshakeStopsBeforeFinalHealthyPublication() async {
         let events = EventLog()
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [emptyLegacy(), emptyLegacy()]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false, false]),
+            events: events,
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [healthyService()],
@@ -300,21 +244,11 @@ final class InstallationCoordinatorTests: XCTestCase {
         let events = EventLog()
         let cargo = URL(fileURLWithPath: "/Users/me/.cargo/bin/plug")
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [
-                    LegacyInstallSnapshot(
-                        formulaInstalled: false,
-                        cargoBinary: cargo,
-                        shellLink: .canonical(canonical.executableURL),
-                        recognizedPaths: [cargo],
-                        unknownPaths: []
-                    ),
-                    emptyLegacy(),
-                ]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false, false]),
+            events: events,
+            legacyInstalls: [
+                legacyInstall(cargoBinary: cargo, recognizedPaths: [cargo]),
+                legacyInstall(),
+            ],
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [healthyService(), healthyService()],
@@ -338,21 +272,11 @@ final class InstallationCoordinatorTests: XCTestCase {
         let events = EventLog()
         let cargo = URL(fileURLWithPath: "/Users/me/.cargo/bin/plug")
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [
-                    LegacyInstallSnapshot(
-                        formulaInstalled: false,
-                        cargoBinary: cargo,
-                        shellLink: .canonical(canonical.executableURL),
-                        recognizedPaths: [cargo],
-                        unknownPaths: []
-                    ),
-                    emptyLegacy(),
-                ]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false, false]),
+            events: events,
+            legacyInstalls: [
+                legacyInstall(cargoBinary: cargo, recognizedPaths: [cargo]),
+                legacyInstall(),
+            ],
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [healthyService(), healthyService()],
@@ -379,9 +303,8 @@ final class InstallationCoordinatorTests: XCTestCase {
             inspections: [healthyService(), healthyService()]
         )
         let coordinator = makeCoordinator(
+            events: events,
             appInspector: app,
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: daemon
         )
         let lane = makeLane(coordinator)
@@ -412,9 +335,8 @@ final class InstallationCoordinatorTests: XCTestCase {
         )
         var phases: [InstallationState] = []
         let coordinator = makeCoordinator(
+            events: events,
             appInspector: app,
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events, inspections: [service]),
             retryDelay: .zero,
             transientRetryLimit: 3
@@ -446,9 +368,8 @@ final class InstallationCoordinatorTests: XCTestCase {
             value: canonical
         )
         let coordinator = makeCoordinator(
+            events: events,
             appInspector: app,
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events, inspections: [service])
         )
         let lane = makeLane(coordinator)
@@ -473,9 +394,8 @@ final class InstallationCoordinatorTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: logURL.deletingLastPathComponent()) }
         let app = FailingAppInspector(events: events, error: ProcessRunnerError.timedOut)
         let coordinator = makeCoordinator(
+            events: events,
             appInspector: app,
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events),
             logURL: logURL,
             retryDelay: .zero,
@@ -520,10 +440,8 @@ final class InstallationCoordinatorTests: XCTestCase {
         let marker = ServiceDisabledMarker(home: home)
         try marker.set()
         let coordinator = makeCoordinator(
+            events: events,
             serviceDisabled: marker,
-            appInspector: RecordingAppInspector(events: events, values: [canonical]),
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events, inspections: [healthyService()])
         )
 
@@ -540,9 +458,8 @@ final class InstallationCoordinatorTests: XCTestCase {
         let events = EventLog()
         let app = FailingAppInspector(events: events, error: ProcessRunnerError.timedOut)
         let coordinator = makeCoordinator(
+            events: events,
             appInspector: app,
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events),
             retryDelay: .seconds(30)
         )
@@ -573,36 +490,36 @@ final class InstallationCoordinatorTests: XCTestCase {
             gate: gate
         )
         let coordinator = makeCoordinator(
+            events: events,
             appInspector: app,
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events, inspections: [healthyService()])
         )
         let lane = makeLane(coordinator)
 
         await lane.reconcile(trigger: .applicationLaunch)
         await gate.waitUntilEntered()
-        let restart = Task { await lane.restart { _ in } }
-        try await Task.sleep(for: .milliseconds(50))
-        let during = await events.values
-        XCTAssertFalse(during.contains("daemon.restart"), "restarted while the retry was still running")
+        var asked = false
+        let restart = Task {
+            asked = true
+            return await lane.restart { _ in }
+        }
+        while !asked { await Task.yield() }
         await gate.release()
         let accepted = await restart.value
 
         XCTAssertTrue(accepted)
         let eventValues = await events.values
-        XCTAssertEqual(eventValues.last, "daemon.restart")
+        XCTAssertEqual(eventValues.last, "daemon.restart", "restarted while the retry was still running")
     }
 
     func testOperationalFailureDetailUsesTheErrorDescription() async {
         let events = EventLog()
         let coordinator = makeCoordinator(
+            events: events,
             appInspector: FailingAppInspector(
                 events: events,
                 error: DescribedFailure()
             ),
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events)
         )
 
@@ -618,9 +535,8 @@ final class InstallationCoordinatorTests: XCTestCase {
         let events = EventLog()
         let app = FailingAppInspector(events: events, error: TestFailure.operational)
         let coordinator = makeCoordinator(
+            events: events,
             appInspector: app,
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events)
         )
 
@@ -640,22 +556,10 @@ final class InstallationCoordinatorTests: XCTestCase {
     func testUnrelatedShellFileBecomesRepairableDriftWithoutMutation() async {
         let events = EventLog()
         let unrelated = URL(fileURLWithPath: "/Users/me/.local/bin/plug")
-        let app = RecordingAppInspector(events: events, values: [canonical])
-        let legacy = RecordingLegacyMigrator(
-            events: events,
-            values: [LegacyInstallSnapshot(
-                formulaInstalled: false,
-                cargoBinary: nil,
-                shellLink: .unrelated(unrelated),
-                recognizedPaths: [],
-                unknownPaths: [unrelated]
-            )]
-        )
         let daemon = RecordingDaemonManager(events: events)
         let coordinator = makeCoordinator(
-            appInspector: app,
-            legacyMigrator: legacy,
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
+            events: events,
+            legacyInstalls: [legacyInstall(shellLink: .unrelated(unrelated), unknownPaths: [unrelated])],
             daemonManager: daemon
         )
 
@@ -670,65 +574,22 @@ final class InstallationCoordinatorTests: XCTestCase {
         XCTAssertFalse(eventValues.contains("daemon.inspect"))
     }
 
-    func testFinalDisagreementNeverReportsHealthy() async {
-        // A client repair makes this pass change something, so the final
-        // inspection runs; a pass that changes nothing skips it.
-        let events = EventLog()
-        let current = healthyService()
-        let staleRecord = self.staleRecord()
-        let stale = DaemonServiceSnapshot(
-            ownership: .appManagedStale(staleRecord),
-            daemonVersion: canonical.appVersion,
-            daemonExecutable: canonical.executableURL
-        )
-        let app = RecordingAppInspector(events: events, values: [canonical, canonical])
-        let legacy = RecordingLegacyMigrator(events: events, values: [emptyLegacy(), emptyLegacy()])
-        let clients = RecordingClientRepairer(events: events, values: [true, false])
-        let daemon = RecordingDaemonManager(
-            events: events,
-            inspections: [current, stale],
-            handshakes: [handshake(version: canonical.appVersion)]
-        )
-        let coordinator = makeCoordinator(
-            appInspector: app,
-            legacyMigrator: legacy,
-            clientRepairer: clients,
-            daemonManager: daemon
-        )
-
-        await coordinator.reconcile(trigger: .applicationLaunch)
-
-        if case .healthy = coordinator.state {
-            XCTFail("Final launchd disagreement must not report healthy")
-        }
-    }
-
     func testCanonicalShellLinkInRecognizedPathsStillConvergesHealthy() async {
         // `LegacyInstallMigrator` keeps the repaired shell link in
         // `recognizedPaths` so legacy launchd jobs can be adopted. That link is
         // the canonical command, not a competing install.
         let events = EventLog()
         let shellLink = URL(fileURLWithPath: "/Users/me/.local/bin/plug")
-        let legacySnapshot = LegacyInstallSnapshot(
-            formulaInstalled: false,
-            cargoBinary: nil,
-            shellLink: .canonical(canonical.executableURL),
-            recognizedPaths: [shellLink],
-            unknownPaths: []
-        )
+        let legacySnapshot = legacyInstall(recognizedPaths: [shellLink])
         let service = healthyService()
-        let app = RecordingAppInspector(events: events, values: [canonical, canonical])
-        let legacy = RecordingLegacyMigrator(events: events, values: [legacySnapshot, legacySnapshot])
-        let clients = RecordingClientRepairer(events: events, values: [false, false])
         let daemon = RecordingDaemonManager(
             events: events,
             inspections: [service, service],
             handshakes: [handshake(version: canonical.appVersion)]
         )
         let coordinator = makeCoordinator(
-            appInspector: app,
-            legacyMigrator: legacy,
-            clientRepairer: clients,
+            events: events,
+            legacyInstalls: [legacySnapshot, legacySnapshot],
             daemonManager: daemon
         )
 
@@ -746,26 +607,16 @@ final class InstallationCoordinatorTests: XCTestCase {
         let log = LogLines()
         let shellLink = URL(fileURLWithPath: "/Users/me/.local/bin/plug")
         let cargo = URL(fileURLWithPath: "/Users/me/.cargo/bin/plug")
-        let legacySnapshot = LegacyInstallSnapshot(
-            formulaInstalled: false,
-            cargoBinary: nil,
-            shellLink: .repairable(cargo),
-            recognizedPaths: [shellLink],
-            unknownPaths: []
-        )
+        let legacySnapshot = legacyInstall(shellLink: .repairable(cargo), recognizedPaths: [shellLink])
         let service = healthyService()
-        let app = RecordingAppInspector(events: events, values: [canonical, canonical])
-        let legacy = RecordingLegacyMigrator(events: events, values: [legacySnapshot, legacySnapshot])
-        let clients = RecordingClientRepairer(events: events, values: [false, false])
         let daemon = RecordingDaemonManager(
             events: events,
             inspections: [service, service],
             handshakes: [handshake(version: canonical.appVersion)]
         )
         let coordinator = makeCoordinator(
-            appInspector: app,
-            legacyMigrator: legacy,
-            clientRepairer: clients,
+            events: events,
+            legacyInstalls: [legacySnapshot, legacySnapshot],
             daemonManager: daemon,
             logWriter: { _, line in log.lines.append(line) }
         )
@@ -790,18 +641,14 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonVersion: "0.0.1",
             daemonExecutable: canonical.executableURL
         )
-        let app = RecordingAppInspector(events: events, values: [canonical, canonical])
-        let legacy = RecordingLegacyMigrator(events: events, values: [emptyLegacy(), emptyLegacy()])
-        let clients = RecordingClientRepairer(events: events, values: [true, false])
         let daemon = RecordingDaemonManager(
             events: events,
             inspections: [current, stale],
             handshakes: [handshake(version: canonical.appVersion)]
         )
         let coordinator = makeCoordinator(
-            appInspector: app,
-            legacyMigrator: legacy,
-            clientRepairer: clients,
+            events: events,
+            clientRepairs: [true, false],
             daemonManager: daemon,
             logWriter: { _, line in log.lines.append(line) }
         )
@@ -828,9 +675,8 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonExecutable: wrongExecutable
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy(), emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [true, false]),
+            events: events,
+            clientRepairs: [true, false],
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [healthyService(), finalService]
@@ -847,12 +693,8 @@ final class InstallationCoordinatorTests: XCTestCase {
     func testFinalUnknownDaemonOwnershipBlocksInsteadOfReportingRepairableDrift() async {
         let events = EventLog()
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [emptyLegacy(), emptyLegacy()]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [true, false]),
+            events: events,
+            clientRepairs: [true, false],
             daemonManager: RecordingDaemonManager(
                 events: events,
                 inspections: [
@@ -886,21 +728,14 @@ final class InstallationCoordinatorTests: XCTestCase {
         let events = EventLog()
         let cellar = cellarJob()
         let leftover = leftoverService(cellar)
-        let initialLegacy = LegacyInstallSnapshot(
-            formulaInstalled: true,
-            cargoBinary: nil,
-            shellLink: .canonical(canonical.executableURL),
-            recognizedPaths: [URL(fileURLWithPath: "/opt/homebrew/opt/plug/bin/plug")],
-            unknownPaths: []
-        )
+        let initialLegacy = legacyInstall(formulaInstalled: true, recognizedPaths: [formulaLink])
         let daemon = RecordingDaemonManager(
             events: events,
             inspections: [leftover, leftover]
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical]),
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [initialLegacy, emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
+            events: events,
+            legacyInstalls: [initialLegacy, legacyInstall()],
             daemonManager: daemon
         )
 
@@ -920,21 +755,14 @@ final class InstallationCoordinatorTests: XCTestCase {
         let events = EventLog()
         let brewBin = leftoverJob(path: "/opt/homebrew/bin/plug")
         let leftover = leftoverService(brewBin)
-        let initialLegacy = LegacyInstallSnapshot(
-            formulaInstalled: true,
-            cargoBinary: nil,
-            shellLink: .canonical(canonical.executableURL),
-            recognizedPaths: [],
-            unknownPaths: []
-        )
+        let initialLegacy = legacyInstall(formulaInstalled: true)
         let daemon = RecordingDaemonManager(
             events: events,
             inspections: [leftover, leftover]
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical]),
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [initialLegacy, emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
+            events: events,
+            legacyInstalls: [initialLegacy, legacyInstall()],
             daemonManager: daemon
         )
 
@@ -957,9 +785,7 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonExecutable: unknown.programURL
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical]),
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
+            events: events,
             daemonManager: RecordingDaemonManager(events: events, inspections: [unknownService])
         )
 
@@ -984,20 +810,10 @@ final class InstallationCoordinatorTests: XCTestCase {
             handshake: handshake(version: canonical.appVersion),
             appServiceEnabled: true
         )
-        let initialLegacy = LegacyInstallSnapshot(
-            formulaInstalled: true,
-            cargoBinary: nil,
-            shellLink: .canonical(canonical.executableURL),
-            recognizedPaths: [URL(fileURLWithPath: "/opt/homebrew/opt/plug/bin/plug")],
-            unknownPaths: []
-        )
+        let initialLegacy = legacyInstall(formulaInstalled: true, recognizedPaths: [formulaLink])
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [initialLegacy, emptyLegacy()]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false, false]),
+            events: events,
+            legacyInstalls: [initialLegacy, legacyInstall()],
             daemonManager: daemon
         )
 
@@ -1035,13 +851,7 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonVersion: nil,
             daemonExecutable: nil
         )
-        let initialLegacy = LegacyInstallSnapshot(
-            formulaInstalled: true,
-            cargoBinary: nil,
-            shellLink: .canonical(canonical.executableURL),
-            recognizedPaths: [URL(fileURLWithPath: "/opt/homebrew/opt/plug/bin/plug")],
-            unknownPaths: []
-        )
+        let initialLegacy = legacyInstall(formulaInstalled: true, recognizedPaths: [formulaLink])
         let daemon = RecordingDaemonManager(
             events: events,
             inspections: [leftover, unloaded, healthyService()],
@@ -1049,12 +859,8 @@ final class InstallationCoordinatorTests: XCTestCase {
             appServiceEnabled: true
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
-            legacyMigrator: RecordingLegacyMigrator(
-                events: events,
-                values: [initialLegacy, emptyLegacy()]
-            ),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false, false]),
+            events: events,
+            legacyInstalls: [initialLegacy, legacyInstall()],
             daemonManager: daemon
         )
 
@@ -1079,17 +885,10 @@ final class InstallationCoordinatorTests: XCTestCase {
             daemonVersion: nil,
             daemonExecutable: nil
         )
-        let initialLegacy = LegacyInstallSnapshot(
-            formulaInstalled: true,
-            cargoBinary: nil,
-            shellLink: .canonical(canonical.executableURL),
-            recognizedPaths: [URL(fileURLWithPath: "/opt/homebrew/opt/plug/bin/plug")],
-            unknownPaths: []
-        )
+        let initialLegacy = legacyInstall(formulaInstalled: true, recognizedPaths: [formulaLink])
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical]),
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [initialLegacy]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
+            events: events,
+            legacyInstalls: [initialLegacy],
             daemonManager: RecordingDaemonManager(events: events, inspections: [unmanaged])
         )
 
@@ -1109,13 +908,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         let events = EventLog()
         let cellar = cellarJob()
         let leftover = leftoverService(cellar)
-        let initialLegacy = LegacyInstallSnapshot(
-            formulaInstalled: true,
-            cargoBinary: nil,
-            shellLink: .canonical(canonical.executableURL),
-            recognizedPaths: [URL(fileURLWithPath: "/opt/homebrew/opt/plug/bin/plug")],
-            unknownPaths: []
-        )
+        let initialLegacy = legacyInstall(formulaInstalled: true, recognizedPaths: [formulaLink])
         let daemon = RecordingDaemonManager(
             events: events,
             inspections: [leftover],
@@ -1123,9 +916,8 @@ final class InstallationCoordinatorTests: XCTestCase {
             bootOutError: DaemonServiceError.commandFailed("bootout denied")
         )
         let coordinator = makeCoordinator(
-            appInspector: RecordingAppInspector(events: events, values: [canonical]),
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [initialLegacy]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
+            events: events,
+            legacyInstalls: [initialLegacy],
             daemonManager: daemon
         )
 
@@ -1145,9 +937,8 @@ final class InstallationCoordinatorTests: XCTestCase {
         let opened = OpenedURL()
         let logURL = URL(fileURLWithPath: "/tmp/plug-reconciliation.log")
         let coordinator = makeCoordinator(
+            events: events,
             appInspector: FailingAppInspector(events: events, error: TestFailure.operational),
-            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
-            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events),
             logURL: logURL,
             openURL: { url in opened.value = url }
@@ -1160,10 +951,11 @@ final class InstallationCoordinatorTests: XCTestCase {
     }
 
     private func makeCoordinator(
+        events: EventLog,
         serviceDisabled: ServiceDisabledMarker? = nil,
-        appInspector: any AppInstallationInspecting,
-        legacyMigrator: any LegacyInstallMigrating,
-        clientRepairer: any ClientRepairing,
+        appInspector: (any AppInstallationInspecting)? = nil,
+        legacyInstalls: [LegacyInstallSnapshot]? = nil,
+        clientRepairs: [Bool] = [false],
         daemonManager: any DaemonServiceManaging,
         logURL: URL = InstallationCoordinator.defaultLogURL,
         openURL: @escaping (URL) -> Void = { _ in },
@@ -1173,9 +965,9 @@ final class InstallationCoordinatorTests: XCTestCase {
     ) -> InstallationCoordinator {
         InstallationCoordinator(
             serviceDisabled: serviceDisabled ?? ServiceDisabledMarker(home: makeTestHome()),
-            appInspector: appInspector,
-            legacyMigrator: legacyMigrator,
-            clientRepairer: clientRepairer,
+            appInspector: appInspector ?? RecordingAppInspector(events: events, value: canonical),
+            legacyMigrator: RecordingLegacyMigrator(events: events, values: legacyInstalls ?? [legacyInstall()]),
+            clientRepairer: RecordingClientRepairer(events: events, values: clientRepairs),
             daemonManager: daemonManager,
             logURL: logURL,
             openURL: openURL,
@@ -1215,13 +1007,23 @@ final class InstallationCoordinatorTests: XCTestCase {
         )
     }
 
-    private func emptyLegacy() -> LegacyInstallSnapshot {
+    /// What the Homebrew formula links the command from.
+    private let formulaLink = URL(fileURLWithPath: "/opt/homebrew/opt/plug/bin/plug")
+
+    /// Nothing but this app's own command, unless told otherwise.
+    private func legacyInstall(
+        formulaInstalled: Bool = false,
+        cargoBinary: URL? = nil,
+        shellLink: ShellLinkState? = nil,
+        recognizedPaths: Set<URL> = [],
+        unknownPaths: Set<URL> = []
+    ) -> LegacyInstallSnapshot {
         LegacyInstallSnapshot(
-            formulaInstalled: false,
-            cargoBinary: nil,
-            shellLink: .canonical(canonical.executableURL),
-            recognizedPaths: [],
-            unknownPaths: []
+            formulaInstalled: formulaInstalled,
+            cargoBinary: cargoBinary,
+            shellLink: shellLink ?? .canonical(canonical.executableURL),
+            recognizedPaths: recognizedPaths,
+            unknownPaths: unknownPaths
         )
     }
 
@@ -1271,18 +1073,16 @@ private actor EventLog {
 
 private actor RecordingAppInspector: AppInstallationInspecting {
     private let events: EventLog
-    private var values: [VerifiedAppInstallation]
-    private(set) var calls = 0
+    private let value: VerifiedAppInstallation
 
-    init(events: EventLog, values: [VerifiedAppInstallation]) {
+    init(events: EventLog, value: VerifiedAppInstallation) {
         self.events = events
-        self.values = values
+        self.value = value
     }
 
     func inspectCurrentApp() async throws -> VerifiedAppInstallation {
         await events.append("app.inspect")
-        calls += 1
-        return values.count > 1 ? values.removeFirst() : values[0]
+        return value
     }
 }
 

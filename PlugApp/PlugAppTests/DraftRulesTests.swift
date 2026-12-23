@@ -59,9 +59,7 @@ final class DraftRulesTests: XCTestCase {
     }
 
     private func rules() throws -> Rules {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(Rules.self, from: Data(contentsOf: testDataURL("draft_rules.json")))
+        return try JSONDecoder.daemon().decode(Rules.self, from: Data(contentsOf: testDataURL("draft_rules.json")))
     }
 
     func testAnAPIServerTakesTheDaemonsNumberOfOperations() throws {
