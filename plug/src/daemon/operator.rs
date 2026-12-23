@@ -473,6 +473,14 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::dispatch;
+    use crate::daemon::test_support::*;
+    use plug_core::engine::Engine;
+    use plug_core::http::server::HttpState;
+    use plug_core::ipc::IpcRequest;
+    use plug_core::test_helpers::mock_server;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn a_device_signs_in_the_way_the_file_works_out() {
@@ -549,5 +557,191 @@ mod tests {
         let upstream = statuses[0].upstream.as_ref().expect("metadata is kept");
         assert!(upstream.icons.is_none(), "icons must not ride the snapshot");
         assert_eq!(upstream.title.as_deref(), Some("Branded"));
+    }
+
+    /// The snapshot says which servers each limited client gets nothing of,
+    /// as the router enforces its lists, so the app need not work it out.
+    #[tokio::test]
+    async fn operator_snapshot_says_what_each_client_is_kept_from() {
+        let config_path = temp_config_path("snapshot-client-blocks");
+        std::fs::write(
+            &config_path,
+            r#"
+[servers.git]
+command = "git-mcp"
+[servers.slack]
+command = "slack-mcp"
+[servers.notes]
+command = "notes-mcp"
+
+[clients.cursor]
+blocked_servers = ["git"]
+
+[clients.pi]
+allowed_servers = ["slack"]
+"#,
+        )
+        .unwrap();
+        let daemon = auth_status_test_daemon(config_path);
+
+        let response = dispatch(
+            &daemon,
+            None,
+            &IpcRequest::Operator {
+                auth_token: "test-token".to_string().into(),
+                request: OperatorRequest::Snapshot,
+            },
+        )
+        .await;
+        let IpcResponse::OperatorSnapshot { snapshot } = response else {
+            panic!("expected a snapshot, got {response:?}");
+        };
+
+        let off: Vec<(&str, Vec<&str>)> = snapshot
+            .client_blocks
+            .iter()
+            .map(|blocks| {
+                (
+                    blocks.key.as_str(),
+                    blocks.off_servers.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            off,
+            vec![("cursor", vec!["git"]), ("pi", vec!["git", "notes"])]
+        );
+    }
+
+    /// The app polls this snapshot every few seconds. A config.toml saved
+    /// mid-edit used to fail the whole snapshot and blank the app while the
+    /// daemon kept serving its last good config.
+    #[tokio::test]
+    async fn operator_snapshot_survives_an_unparsable_config_file() {
+        let config_path = temp_config_path("snapshot-bad-config");
+        let server_name = format!("oauth-snapshot-{}", std::process::id());
+        write_oauth_config(&config_path, &[server_name.as_str()]);
+        clear_store(&server_name).await;
+        let daemon = auth_status_test_daemon(config_path);
+        std::fs::write(
+            &daemon.config_path,
+            "[servers.broken]\nauth_token = \"sk-secret-value\n",
+        )
+        .unwrap();
+
+        let response = dispatch(
+            &daemon,
+            None,
+            &IpcRequest::Operator {
+                auth_token: "test-token".to_string().into(),
+                request: OperatorRequest::Snapshot,
+            },
+        )
+        .await;
+        let IpcResponse::OperatorSnapshot { snapshot } = response else {
+            panic!("expected a snapshot, got {response:?}");
+        };
+
+        let configured: Vec<_> = snapshot
+            .configured_servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect();
+        assert_eq!(configured, vec![server_name.as_str()]);
+        assert_eq!(snapshot.upstream_auth.len(), 1);
+        assert_eq!(snapshot.upstream_auth[0].name, server_name);
+
+        clear_store(&server_name).await;
+    }
+
+    /// The app and `plug auth clients revoke` revoke over the socket. That
+    /// used to end the client's sessions but leave the tasks it owned.
+    #[tokio::test]
+    async fn revoking_a_client_over_ipc_ends_its_sessions_and_its_tasks() {
+        let mut config = plug_core::config::Config::default();
+        config
+            .servers
+            .insert("mock".to_string(), mock_server("echo"));
+        let engine = Engine::new(config);
+        engine.start().await;
+        let oauth_path = plug_core::paths::test::scratch("daemon-revoke").join("state.json");
+        let manager = plug_core::downstream_oauth::DownstreamOauthManager::new_with_state_path(
+            plug_core::downstream_oauth::DownstreamOauthConfig {
+                public_base_url: "https://plug.example.com".to_string(),
+                oauth_scopes: vec!["tools:read".to_string()],
+            },
+            oauth_path.clone(),
+        )
+        .expect("OAuth manager");
+        let client = manager
+            .register_client(
+                plug_core::downstream_oauth::ClientRegistrationRequest {
+                    redirect_uris: vec!["https://client.example/callback".to_string()],
+                    client_name: Some("revoked client".to_string()),
+                    token_endpoint_auth_method: Some("none".to_string()),
+                    grant_types: Some(vec!["authorization_code".to_string()]),
+                    response_types: Some(vec!["code".to_string()]),
+                    scope: None,
+                },
+                "daemon-revoke-test",
+            )
+            .await
+            .expect("register client");
+        let mut daemon = test_daemon(&engine, plug_core::paths::default_config_path());
+        daemon.http = Arc::new(
+            HttpState::new(
+                Arc::clone(engine.tool_router()),
+                Arc::new(plug_core::session::SessionStore::new(1800, 100)),
+                CancellationToken::new(),
+            )
+            .with_auth(plug_core::http::server::HttpAuth::Oauth(manager.clone())),
+        );
+        let session_id = daemon.http.sessions.create_session().expect("session");
+        daemon
+            .http
+            .sessions
+            .bind(
+                &session_id,
+                plug_core::session::SessionBinding {
+                    grant: Some(plug_core::session::GrantBinding {
+                        client_id: client.client_id.clone(),
+                        still_allowed: Arc::new(|| true),
+                    }),
+                    broadcast_audience: plug_core::session::BroadcastAudience::unrestricted(),
+                },
+            )
+            .expect("bind session");
+        let resource = manager.resource();
+        let owner = plug_core::downstream_identity::HttpCredential::Grant {
+            issuer: manager.base_url(),
+            client_id: &client.client_id,
+            resource: &resource,
+        }
+        .task_owner(None);
+        let router = Arc::clone(engine.tool_router());
+        router
+            .enqueue_tool_task("Mock__echo", None, None, owner.clone(), None, None)
+            .await
+            .expect("enqueue a task for the client");
+
+        let response = dispatch(
+            &daemon,
+            None,
+            &IpcRequest::Operator {
+                auth_token: "test-token".to_string().into(),
+                request: OperatorRequest::RevokeDownstreamClient {
+                    client_id: client.client_id.clone(),
+                },
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(response, IpcResponse::DownstreamClientRevoked { .. }),
+            "{response:?}"
+        );
+        assert!(daemon.http.sessions.validate(&session_id).is_err());
+        assert_eq!(router.task_count_for_owner(&owner).await, 0);
+        engine.shutdown().await;
     }
 }

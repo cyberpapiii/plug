@@ -82,11 +82,32 @@ pub(super) async fn auth_status_from_statuses(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::tests::{
-        auth_status_test_daemon, clear_store, seeded_credentials, temp_config_path,
-        write_oauth_config, write_oauth_config_with_enabled,
+    use crate::daemon::test_support::{
+        auth_status_test_daemon, clear_store, temp_config_path, write_oauth_config,
+        write_oauth_config_with_enabled,
     };
+    use oauth2::{AccessToken, RefreshToken, basic::BasicTokenType};
     use rmcp::transport::auth::CredentialStore;
+    use rmcp::transport::auth::{StoredCredentials, VendorExtraTokenFields};
+    use std::time::Duration;
+
+    fn seeded_credentials() -> StoredCredentials {
+        let mut token =
+            oauth2::StandardTokenResponse::<VendorExtraTokenFields, BasicTokenType>::new(
+                AccessToken::new("access-token".to_string()),
+                BasicTokenType::Bearer,
+                VendorExtraTokenFields::default(),
+            );
+        token.set_refresh_token(Some(RefreshToken::new("refresh-token".to_string())));
+        token.set_expires_in(Some(&Duration::from_secs(3600)));
+
+        StoredCredentials::new(
+            "test-client".to_string(),
+            Some(token),
+            vec!["read".to_string()],
+            Some(0),
+        )
+    }
 
     #[tokio::test]
     async fn auth_status_without_credentials_reports_auth_required() {
