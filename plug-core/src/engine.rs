@@ -3,6 +3,7 @@
 //! The Engine owns all shared state (servers, routing, config, health) and
 //! exposes it through a query API. The daemon and CLI are thin frontends.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -715,6 +716,7 @@ impl Engine {
             KeyChange::Added | KeyChange::Written(_) => None,
             KeyChange::Renamed(old) => Some(old.clone()),
         };
+        let running = self.config.load_full();
         let names = wrote.join("`, `");
         let store = store.to_string();
         let stores = self.server_manager.secret_stores();
@@ -724,14 +726,14 @@ impl Engine {
                 let Some(mut server) = config.servers.remove(name) else {
                     continue;
                 };
+                let mut taken: HashSet<String> = config
+                    .servers
+                    .values()
+                    .flat_map(ServerConfig::credentials)
+                    .map(|(_, value)| value.to_string())
+                    .collect();
                 match &renamed_from {
                     Some(old) if old != name => {
-                        let taken = config
-                            .servers
-                            .values()
-                            .flat_map(crate::config::ServerConfig::credentials)
-                            .map(|(_, value)| value.to_string())
-                            .collect();
                         for id in crate::secrets::WRITABLE {
                             let moved = stores.rename_staged(id, old, name, &mut server, &taken);
                             staged.push((id.to_string(), moved));
@@ -739,7 +741,16 @@ impl Engine {
                     }
                     Some(_) => {}
                     None => {
-                        let kept = stores.keep_staged(&store, name, &mut server);
+                        // A key it shares already is replaced for all.
+                        for (_, own) in running
+                            .servers
+                            .get(name)
+                            .iter()
+                            .flat_map(|s| s.credentials())
+                        {
+                            taken.remove(own);
+                        }
+                        let kept = stores.keep_staged(&store, name, &mut server, &taken);
                         staged.push((store.clone(), kept));
                     }
                 }
@@ -2029,6 +2040,94 @@ mod tests {
             .await
             .unwrap();
         assert!(keychain.get("keeper.API_TOKEN").unwrap().is_none());
+    }
+
+    /// A second account keeps using the first one's key after that server is
+    /// removed. A new server of the old name must not replace it.
+    #[tokio::test]
+    async fn a_new_server_leaves_a_key_another_server_uses() {
+        use crate::operator::OperatorMutation;
+        use crate::secrets::SecretStore;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[servers.lent-work]
+command = "echo"
+enabled = false
+auth_token = "keychain:lent.token"
+"#,
+        )
+        .unwrap();
+        let engine = Engine::for_file(
+            crate::config::load_config(Some(&path)).unwrap(),
+            path.clone(),
+        );
+        let keychain = crate::secrets::Keychain;
+        keychain
+            .set("lent.token", &"work".to_string().into())
+            .unwrap();
+        let typed = |token: &str| -> ServerConfig {
+            serde_json::from_value(serde_json::json!({
+                "command": "echo", "enabled": false, "auth_token": token
+            }))
+            .unwrap()
+        };
+        let held = |name: &str| {
+            keychain
+                .get(name)
+                .unwrap()
+                .map(|value| value.as_str().to_string())
+        };
+        let own_name = || {
+            let saved = crate::config::load_editable_config(&path).unwrap();
+            let token = saved.servers["lent"].auth_token.clone().unwrap();
+            token
+                .as_str()
+                .strip_prefix("keychain:")
+                .unwrap()
+                .to_string()
+        };
+
+        engine
+            .apply_operator_mutation(
+                OperatorMutation::AddServer {
+                    name: "lent".into(),
+                    server: typed("new"),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(held("lent.token").as_deref(), Some("work"));
+        assert_eq!(held(&own_name()).as_deref(), Some("new"));
+
+        engine
+            .apply_operator_mutation(
+                OperatorMutation::UpdateServer {
+                    name: "lent".into(),
+                    server: typed("newer"),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(held("lent.token").as_deref(), Some("work"));
+        let own = own_name();
+        assert_eq!(held(&own).as_deref(), Some("newer"));
+
+        engine
+            .apply_operator_mutation(
+                OperatorMutation::RemoveServer {
+                    name: "lent".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(held(&own), None);
+        assert_eq!(held("lent.token").as_deref(), Some("work"));
     }
 
     #[tokio::test]
