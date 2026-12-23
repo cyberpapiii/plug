@@ -401,6 +401,9 @@ public struct OperatorSnapshot: Codable, Equatable, Sendable {
 /// How one kind of client is given its tools. Each value is one of the
 /// daemon's words: `auto`, `standard`, `native` or `bridge`.
 public struct ClientToolLoading: Codable, Equatable, Sendable {
+    /// How `restartPending` names a change to this that waits for a restart.
+    public static let restartKey = "lazy_tools"
+
     /// The client's slug, as `plug link` takes it.
     public let target: String
     /// What the file sets for it; `auto` when nothing is.

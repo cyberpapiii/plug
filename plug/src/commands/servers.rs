@@ -513,7 +513,7 @@ pub(crate) async fn cmd_server_add(
                 transport,
                 url,
                 auth_token: bearer_token.map(Into::into),
-                max_concurrent: 4,
+                max_concurrent: plug_core::openapi::CALLS_AT_ONCE,
                 spec: Some(spec),
                 operations,
                 token_in,

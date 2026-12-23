@@ -40,6 +40,7 @@
 		337DE539E3D9414911A93597 /* IconViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59A17BC02D4033FB753EBFFE /* IconViews.swift */; };
 		35AA6667AB3B76728E5FB385 /* Explain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8ED784B5E25355F76D511A51 /* Explain.swift */; };
 		3A88F7B8DAA6D4AAF6FF0ED0 /* AuthFlowServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC27919600003A59354FBEF6 /* AuthFlowServiceTests.swift */; };
+		3C5FC99EBC9CD95B37D76320 /* ServerName.swift in Sources */ = {isa = PBXBuildFile; fileRef = 986F9437A70D647D6D7BF9FB /* ServerName.swift */; };
 		3D747D867506C1EEB0371353 /* SiteIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92F4D0C1AD907B367573C2A1 /* SiteIcon.swift */; };
 		3F4AA7F9205B184BCD780539 /* AppModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 907978AE95DA344593F3BCA3 /* AppModelTests.swift */; };
 		41353FD5A02B0974ECCA4B44 /* InstallationState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64E2869334004AD1B34ADA93 /* InstallationState.swift */; };
@@ -192,6 +193,7 @@
 		92F4D0C1AD907B367573C2A1 /* SiteIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiteIcon.swift; sourceTree = "<group>"; };
 		9487B911B8789572D0369E57 /* LaunchdJobProbeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchdJobProbeTests.swift; sourceTree = "<group>"; };
 		9506B593C3A1BAAECD5ACB83 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		986F9437A70D647D6D7BF9FB /* ServerName.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerName.swift; sourceTree = "<group>"; };
 		9E74E670F2DF448E93AF7AC1 /* ClientRepairServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientRepairServiceTests.swift; sourceTree = "<group>"; };
 		A1015D7CD55CB6A482B63AD2 /* AppInstallationInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppInstallationInspector.swift; sourceTree = "<group>"; };
 		A23AD7DAA7A354D4BD19C47A /* TestHome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestHome.swift; sourceTree = "<group>"; };
@@ -283,6 +285,7 @@
 				D5F30B9BDD40BF87EACD202D /* PlugPaths.swift */,
 				FBC2D67DE9038B09D240E689 /* PlugStatus.swift */,
 				8C6821515ABD49E1CF6DD496 /* ServerDraftParser.swift */,
+				986F9437A70D647D6D7BF9FB /* ServerName.swift */,
 				7E4992C088CE31961C6537D0 /* ToolCatalog.swift */,
 			);
 			path = Core;
@@ -793,6 +796,7 @@
 				3033A18407F2E2063809099D /* ServerDetailView.swift in Sources */,
 				6D02466341A5E96732383E80 /* ServerDraftParser.swift in Sources */,
 				93B4A8DCE0DC0EB78733EFAA /* ServerForm.swift in Sources */,
+				3C5FC99EBC9CD95B37D76320 /* ServerName.swift in Sources */,
 				12F2AF20446996F31FA23F77 /* ServerSettingsPlace.swift in Sources */,
 				6C979F41AD0669EF1B229C11 /* ServersView.swift in Sources */,
 				03E03124F4FD470CB50D26D3 /* ServiceDisabledMarker.swift in Sources */,

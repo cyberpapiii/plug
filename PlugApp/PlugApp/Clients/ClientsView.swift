@@ -174,7 +174,7 @@ struct ClientsView: View {
                         places: names.ownerPlaces,
                         canMutate: model.canMutate,
                         toolLoading: Self.toolLoading(for: selected, in: model.snapshot),
-                        toolLoadingWaits: (model.snapshot.restartPending ?? []).contains("lazy_tools"),
+                        toolLoadingWaits: (model.snapshot.restartPending ?? []).contains(ClientToolLoading.restartKey),
                         run: run
                     )
                         .id(selected.id)

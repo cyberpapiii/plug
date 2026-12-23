@@ -320,17 +320,15 @@ private struct ExpirationEditor: View {
     }
 
     private var setting: String? {
-        guard mode == "custom" else { return mode }
-        guard let value = UInt64(amount), value > 0, value <= 315_360_000 / unit else { return nil }
-        return String(value * unit)
+        mode == "custom" ? EventExpiration.maximum(amount, unit: unit) : mode
     }
 
     var body: some View {
         Section {
             Picker("Expiration", selection: $mode) {
-                Text("Automatic").tag("automatic")
-                Text("Never expire when requested").tag("never")
-                Text("Never expire by default").tag("permanent")
+                Text("Automatic").tag(EventExpiration.automatic.rawValue)
+                Text("Never expire when requested").tag(EventExpiration.never.rawValue)
+                Text("Never expire by default").tag(EventExpiration.permanent.rawValue)
                 Text("Custom maximum").tag("custom")
             }
             if mode == "custom" {
@@ -341,7 +339,7 @@ private struct ExpirationEditor: View {
                     Text("Minutes").tag(UInt64(60))
                     Text("Seconds").tag(UInt64(1))
                 }
-                if setting == nil { Text("Enter a whole number from 1 to \(315_360_000 / unit).").foregroundStyle(.secondary) }
+                if setting == nil { Text("Enter a whole number from 1 to \(EventExpiration.longestSecs / unit).").foregroundStyle(.secondary) }
             }
             Button("Save expiration") {
                 if let setting { save(setting) }
@@ -351,10 +349,11 @@ private struct ExpirationEditor: View {
             SectionLabel(text: "Subscription policy")
         } footer: {
             Text("Applies at registration or renewal. A shorter client request always wins.")
-            if mode == "permanent" {
+            switch EventExpiration(rawValue: mode) {
+            case .permanent:
                 Text("A blank duration keeps delivery active until unsubscribe or loss of access. Some clients require a deadline.")
-            } else if mode == "never" || mode == "automatic" {
-                Text("A blank duration grants one day.")
+            case .never, .automatic: Text("A blank duration grants one day.")
+            case nil: EmptyView()
             }
         }
     }

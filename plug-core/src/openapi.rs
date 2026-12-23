@@ -29,6 +29,9 @@ use crate::response_body::read_up_to;
 /// operations it wants, so one document cannot flood every client's tool list.
 pub const MAX_OPERATIONS: usize = 50;
 
+/// Calls a newly added API server takes at once.
+pub const CALLS_AT_ONCE: usize = 4;
+
 /// Largest document Plug reads.
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 /// Largest response body handed back to a client; the rest is cut off.

@@ -5,10 +5,14 @@
 
 use std::path::PathBuf;
 
-use plug_core::config::ServerConfig;
+use plug_core::clients::is_connect_args;
+use plug_core::config::{Config, EventsConfig, ServerConfig, WatchConfig};
+use plug_core::config::{server_from_segment, server_segment};
 use plug_core::downstream_identity::{CUSTOM_CLIENT_PREFIX, link_target_key};
-use plug_core::openapi::MAX_OPERATIONS;
+use plug_core::openapi::{CALLS_AT_ONCE, MAX_OPERATIONS};
 use plug_core::operator::{OperatorMutation, apply_operator_mutation};
+use plug_core::reload::restart_only_changes;
+use plug_core::types::LazyToolSetting;
 
 #[derive(serde::Deserialize)]
 struct Rules {
@@ -17,6 +21,42 @@ struct Rules {
     custom_client_prefix: String,
     custom_clients: Vec<CustomClient>,
     refused_custom_targets: Vec<String>,
+    server_segments: Vec<Segment>,
+    renames: Vec<Rename>,
+    connect_arguments: Vec<Connect>,
+    watch_names: Vec<WatchName>,
+    expirations: Vec<Expiration>,
+    tool_loading_restart_key: String,
+    api_calls_at_once: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct Segment {
+    server: String,
+    segment: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Rename {
+    from: String,
+    to: String,
+    accepted: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct Connect {
+    arguments: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct WatchName {
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Expiration {
+    setting: String,
+    accepted: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -36,17 +76,21 @@ fn rules() -> Rules {
     serde_json::from_str(&std::fs::read_to_string(path).expect("read fixture")).expect("parse")
 }
 
+fn remote_server() -> ServerConfig {
+    toml::from_str("transport = \"http\"\nurl = \"https://example.test/mcp\"\n").unwrap()
+}
+
 #[test]
 fn an_api_server_takes_the_shared_number_of_operations() {
     assert_eq!(rules().api_operation_limit, MAX_OPERATIONS);
+    assert_eq!(rules().api_calls_at_once, CALLS_AT_ONCE);
 }
 
 #[test]
 fn an_account_is_named_by_the_shared_rule() {
     for case in rules().accounts {
         let path = plug_core::paths::test::scratch("draft-rules").join("config.toml");
-        let server: ServerConfig =
-            toml::from_str("transport = \"http\"\nurl = \"https://example.test/mcp\"\n").unwrap();
+        let server = remote_server();
         apply_operator_mutation(
             &path,
             OperatorMutation::AddServer {
@@ -83,4 +127,98 @@ fn a_custom_client_key_follows_the_shared_rule() {
     for target in rules.refused_custom_targets {
         assert_eq!(link_target_key(&target), None, "{target}");
     }
+}
+
+#[test]
+fn a_server_has_the_shared_address() {
+    for case in rules().server_segments {
+        assert_eq!(
+            server_segment(&case.server),
+            case.segment,
+            "{}",
+            case.server
+        );
+        if let Some(segment) = case.segment {
+            assert_eq!(server_from_segment(&segment), Some(case.server));
+        }
+    }
+}
+
+#[test]
+fn a_server_is_renamed_by_the_shared_rule() {
+    for case in rules().renames {
+        let path = plug_core::paths::test::scratch("draft-renames").join("config.toml");
+        for name in ["workspace", "gmail"] {
+            apply_operator_mutation(
+                &path,
+                OperatorMutation::AddServer {
+                    name: name.to_string(),
+                    server: remote_server(),
+                },
+            )
+            .unwrap();
+        }
+        let renamed = apply_operator_mutation(
+            &path,
+            OperatorMutation::RenameServer {
+                old_name: case.from,
+                new_name: case.to.clone(),
+            },
+        );
+        assert_eq!(renamed.is_ok(), case.accepted, "{:?}", case.to);
+    }
+}
+
+#[test]
+fn a_connector_runs_with_the_shared_arguments() {
+    for case in rules().connect_arguments {
+        assert!(is_connect_args(&case.arguments), "{:?}", case.arguments);
+    }
+}
+
+fn watch(name: &str) -> WatchConfig {
+    toml::from_str(&format!(
+        "name = \"{name}\"\nserver = \"mail\"\ntool = \"list\"\n"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_watch_takes_the_shared_names() {
+    for case in rules().watch_names {
+        let events = EventsConfig {
+            watch: vec![watch(&case.name)],
+            ..Default::default()
+        };
+        assert!(events.validate().is_empty(), "{:?}", events.validate());
+    }
+}
+
+#[test]
+fn an_event_expires_by_the_shared_settings() {
+    for case in rules().expirations {
+        let events = EventsConfig {
+            watch: vec![watch("inbox")],
+            expiration: [("mail.inbox".to_string(), case.setting.clone())].into(),
+        };
+        assert_eq!(
+            events.validate().is_empty(),
+            case.accepted,
+            "{:?}",
+            case.setting
+        );
+    }
+}
+
+#[test]
+fn tool_loading_waits_for_a_restart_under_the_shared_key() {
+    let old = Config::default();
+    let mut new = old.clone();
+    new.lazy_tools
+        .clients
+        .insert("codex-cli".to_string(), LazyToolSetting::Bridge);
+    assert_eq!(
+        restart_only_changes(&old, &new),
+        [rules().tool_loading_restart_key]
+    );
 }

@@ -108,14 +108,15 @@ enum AddClient {
         return slug.isEmpty ? nil : customPrefix + slug
     }
 
-    /// What follows Plug's command. A target makes the client its own row.
-    static func arguments(target: String?) -> [String] {
-        target.map { ["connect", "--client", $0] } ?? ["connect"]
+    /// What follows Plug's command. A target makes the client its own row;
+    /// a server gives it that server alone.
+    static func arguments(target: String?, server: String? = nil) -> [String] {
+        ["connect"] + (target.map { ["--client", $0] } ?? []) + (server.map { ["--server", $0] } ?? [])
     }
 
     /// The settings entry most clients take, for pasting whole.
     static func settingsEntry(command: String, target: String? = nil, server: String? = nil) -> String {
-        entry(["command": command, "args": arguments(target: target) + (server.map { ["--server", $0] } ?? [])], server: server)
+        entry(["command": command, "args": arguments(target: target, server: server)], server: server)
     }
 
     static func settingsEntry(address: String, server: String? = nil) -> String {
@@ -434,7 +435,7 @@ struct AddClientView: View {
         case .command:
             ForEach(picking ? selection : [""], id: \.self) { name in
                 let server = name.isEmpty ? nil : name
-                let args = [command] + AddClient.arguments(target: customTarget) + (server.map { ["--server", $0] } ?? [])
+                let args = [command] + AddClient.arguments(target: customTarget, server: server)
                 paste(label: server ?? "Command", value: args.map(Self.quote).joined(separator: " "),
                       entry: AddClient.settingsEntry(command: command, target: customTarget, server: server))
             }
@@ -443,8 +444,9 @@ struct AddClientView: View {
             if let address {
                 ForEach(picking ? selection : [""], id: \.self) { name in
                     let server = name.isEmpty ? nil : name
-                    let endpoint = server.flatMap { URL(string: address)?.appending(path: $0).absoluteString } ?? address
-                    paste(label: server ?? "Address", value: endpoint, entry: AddClient.settingsEntry(address: endpoint, server: server))
+                    if let endpoint = server.map({ ServerName.address(of: $0, under: address) }) ?? address {
+                        paste(label: server ?? "Address", value: endpoint, entry: AddClient.settingsEntry(address: endpoint, server: server))
+                    }
                 }
                 caption("\(notFoundNote)\(AddClient.addressAdvice(address, name: chosenName)) \(namingNote)")
             } else {
