@@ -138,7 +138,7 @@ pub(super) fn notification_to_sse_message(
 
 /// Whether a session opened under `grant` may be sent `notification`. See
 /// [`crate::proxy::ToolRouter::client_may_be_told`].
-pub(super) fn may_be_told(
+fn may_be_told(
     router: &crate::proxy::ToolRouter,
     grant: Option<&str>,
     notification: &ProtocolNotification,
@@ -229,7 +229,7 @@ mod tests {
             crate::notifications::ProtocolNotification::ToolListChanged,
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events
                 .iter()
@@ -353,7 +353,7 @@ mod tests {
             },
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events.iter().any(|event| {
                 event.contains("notifications/progress")
@@ -376,7 +376,7 @@ mod tests {
             },
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events.iter().any(|event| {
                 event.contains("notifications/message")
@@ -399,7 +399,7 @@ mod tests {
             },
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events.iter().any(|event| {
                 event.contains("notifications/message")

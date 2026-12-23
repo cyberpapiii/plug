@@ -27,9 +27,9 @@ use crate::config::{Expiration, Lifetime};
 use crate::types::SecretString;
 
 const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_QUEUE: usize = 128;
+const MAX_QUEUE: usize = 128;
 /// Sends of one event before it is dropped.
-pub(crate) const MAX_ATTEMPTS: u32 = 8;
+const MAX_ATTEMPTS: u32 = 8;
 /// The longest wait between two sends of one event.
 const MAX_BACKOFF_SECS: u64 = 300;
 /// How long a replaced secret keeps signing beside the new one.
@@ -43,7 +43,6 @@ const DELIVERY_TICK: Duration = Duration::from_secs(1);
 pub enum Access {
     Allowed,
     Denied,
-    /// Could not tell right now. Try again later.
     Unavailable,
 }
 
@@ -160,7 +159,7 @@ impl<X: SourceState> State<X> {
         self.subscriptions.iter().filter(move |s| s.expires > at)
     }
 
-    /// Queue `pending` unless the queue is full. Returns whether it was queued.
+    /// Returns whether there was room.
     pub(crate) fn enqueue(&mut self, pending: Pending) -> bool {
         if self.queue.len() >= MAX_QUEUE {
             return false;
@@ -217,7 +216,6 @@ pub trait Source: Send + Sync + Sized + 'static {
     const STATE_VERSION: u8;
     /// How many live subscriptions it holds at once.
     const MAX_SUBSCRIPTIONS: usize;
-    /// Its name in logs.
     const LABEL: &'static str;
     /// Where it takes events pushed to it from outside, if anywhere.
     const INGEST_PATH: Option<&'static str> = None;
@@ -417,7 +415,6 @@ impl<S: Source> Hub<S> {
         status.subscribers = status.listeners.len();
     }
 
-    /// Tell delivery an event was queued.
     pub(crate) fn wake(&self) {
         self.wake.notify_one();
     }

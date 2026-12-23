@@ -170,7 +170,6 @@ pub(super) fn events_discoverable(state: &HttpState, caller: &Caller) -> bool {
     EventView::of(state, caller).is_some()
 }
 
-/// Answer one MCP Events request.
 pub(super) async fn event_request(
     state: &Arc<HttpState>,
     caller: &Caller,

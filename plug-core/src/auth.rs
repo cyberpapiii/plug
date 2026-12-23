@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-/// Generate a 256-bit (32-byte) cryptographic random auth token, hex-encoded.
 pub fn generate_auth_token() -> String {
     use rand::TryRng as _;
     let mut bytes = [0u8; 32];
@@ -15,19 +14,16 @@ pub fn verify_auth_token(provided: &str, expected: &str) -> bool {
     use subtle::ConstantTimeEq;
     let a = provided.as_bytes();
     let b = expected.as_bytes();
-    // Lengths must match first (not timing-sensitive since token length is public)
+    // Token length is public, so this early return leaks nothing.
     if a.len() != b.len() {
         return false;
     }
     a.ct_eq(b).into()
 }
 
-/// Load the auth token kept at `path`, or generate one and keep it there.
-///
-/// A token already there is reused, and its file made owner-only if it was
-/// not. A new one replaces the file only when there was none or it held
-/// something that is not a token. Any other failure to read it is returned:
-/// replacing the token would disconnect every client that holds it.
+/// Load the auth token kept at `path`, or generate one and keep it there. A
+/// file that cannot be read is an error, not a reason for a new token:
+/// replacing it would disconnect every client that holds it.
 pub fn load_or_generate_token(path: &Path) -> anyhow::Result<String> {
     if let Some(token) = load_token(path)? {
         return Ok(token);
@@ -75,7 +71,6 @@ pub fn write_token_file(path: &Path, token: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Return the path for an HTTP auth token file for a given port.
 pub fn http_auth_token_path(port: u16) -> PathBuf {
     crate::paths::dir().join(format!("http_auth_token_{port}"))
 }
@@ -139,7 +134,6 @@ mod tests {
         let token = load_or_generate_token(&path).unwrap();
         assert_eq!(token.len(), 64);
 
-        // Second call reuses the same token
         let token2 = load_or_generate_token(&path).unwrap();
         assert_eq!(token, token2);
     }

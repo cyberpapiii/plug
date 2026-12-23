@@ -39,12 +39,9 @@ pub enum HttpError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
-    /// A request body that is not parseable as JSON-RPC. Distinct from
-    /// [`HttpError::BadRequest`] because it answers with a JSON-RPC error
-    /// envelope rather than a plain-text body: the client sent something that
-    /// was *meant* to be JSON-RPC, so it can parse a JSON-RPC reply. Carries the
-    /// standard code — `-32700` for malformed JSON, `-32600` for well-formed
-    /// JSON of the wrong shape.
+    /// A body that is not parseable as JSON-RPC: `-32700` for malformed JSON,
+    /// `-32600` for well-formed JSON of the wrong shape. Unlike
+    /// [`HttpError::BadRequest`] it is answered with a JSON-RPC error.
     #[error("malformed JSON-RPC request")]
     MalformedJsonRpc { code: i32, message: &'static str },
 
@@ -95,7 +92,7 @@ impl IntoResponse for HttpError {
         if !matches!(self, HttpError::Unauthorized { .. }) {
             tracing::warn!(reason = %self, "refused an HTTP request");
         }
-        // SECURITY: Do NOT include session IDs or internal details in error bodies.
+        // Never put session ids or internal details in an error body.
         let (status, message) = match &self {
             HttpError::Unauthorized { challenge } => {
                 let authenticate = match challenge {

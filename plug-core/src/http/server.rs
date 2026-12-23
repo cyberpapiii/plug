@@ -45,7 +45,7 @@ use crate::session::{OpenSession, SessionEnd, SessionStore};
 pub(super) const SESSION_ID_HEADER: &str = "Mcp-Session-Id";
 
 pub(super) const PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
-pub(super) const PLUG_TRACE_ID_HEADER: &str = "x-plug-trace-id";
+const PLUG_TRACE_ID_HEADER: &str = "x-plug-trace-id";
 
 use crate::protocol::{
     EraRefusal, ProtocolEra, SUPPORTED_PROTOCOL_VERSION, classify_http_request_era,
@@ -106,7 +106,6 @@ impl HeldForSessions {
     }
 }
 
-/// What revoking a downstream OAuth client came to.
 #[derive(Debug)]
 pub enum ClientRevocation {
     /// Its grant is gone, its sessions ended, and the tasks it owned went.
@@ -179,7 +178,6 @@ impl HttpState {
         self
     }
 
-    /// The authorization server, when callers sign in with OAuth.
     pub fn downstream_oauth(&self) -> Option<&crate::downstream_oauth::DownstreamOauthManager> {
         match &self.auth {
             HttpAuth::Oauth(manager) => Some(manager),
@@ -215,7 +213,7 @@ impl HttpState {
 
     /// End a session and release what Plug holds for it. Returns whether it
     /// was open.
-    pub(crate) async fn end_session(&self, session_id: &str, why: SessionEnd) -> bool {
+    async fn end_session(&self, session_id: &str, why: SessionEnd) -> bool {
         if !self.sessions.end(session_id, why) {
             return false;
         }
@@ -305,7 +303,7 @@ fn validate_routing_headers(headers: &HeaderMap) -> Result<(), HttpError> {
     Ok(())
 }
 
-pub(super) async fn post_mcp(
+async fn post_mcp(
     axum::Extension(resource): axum::Extension<Resource>,
     State(state): State<Arc<HttpState>>,
     axum::Extension(caller): axum::Extension<Caller>,
@@ -509,7 +507,7 @@ fn validate_legacy_protocol_version(headers: &HeaderMap) -> Result<(), HttpError
 
 /// The trace a request belongs to: the W3C `traceparent` it carries, else
 /// the id a Plug client sent, else a new one.
-pub(super) fn extract_trace_id(headers: &HeaderMap) -> String {
+fn extract_trace_id(headers: &HeaderMap) -> String {
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
     if let Some(trace_id) = header(TRACEPARENT_HEADER)
         .filter(|value| crate::extension_envelope::valid_traceparent(value))
@@ -525,7 +523,7 @@ pub(super) fn extract_trace_id(headers: &HeaderMap) -> String {
     crate::proxy::new_trace_id()
 }
 
-pub(super) async fn get_mcp(
+async fn get_mcp(
     axum::Extension(resource): axum::Extension<Resource>,
     State(state): State<Arc<HttpState>>,
     axum::Extension(caller): axum::Extension<Caller>,
@@ -560,7 +558,7 @@ pub(super) async fn get_mcp(
     Ok(finish(sse.into_response(), ProtocolEra::Legacy, true))
 }
 
-pub(super) async fn delete_mcp(
+async fn delete_mcp(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
@@ -687,7 +685,7 @@ async fn handle_request(
             return Err(HttpError::SessionNotFound);
         }
     }
-    // Fixed protocol metadata only: never log credentials, identifiers or parameters.
+    // Never log credentials, identifiers or parameters here.
     let discovery_method = match &request {
         ClientRequest::InitializeRequest(_) => Some("initialize"),
         ClientRequest::DiscoverRequest(_) => Some("server/discover"),
@@ -763,15 +761,30 @@ async fn handle_request(
         }
         _ => Some(open_session(headers, &state.sessions)?),
     };
-    let ctx = HttpDownstreamContext::new(
+    let is_call = matches!(request, ClientRequest::CallToolRequest(_));
+    let accepts_stream = headers.get_all(header::ACCEPT).iter().any(|value| {
+        value
+            .to_str()
+            .is_ok_and(|accept| accept.contains("text/event-stream"))
+    });
+    let progress_stream = is_call
+        && !modern
+        && accepts_stream
+        && params
+            .as_ref()
+            .and_then(|params| params.pointer("/_meta/progressToken"))
+            .is_some();
+    let mut ctx = HttpDownstreamContext::new(
         state,
         caller,
         session_id.as_deref(),
         request_id.clone(),
         trace_id,
         request_meta.as_ref(),
-    )
-    .in_own_exchange();
+    );
+    if modern || progress_stream {
+        ctx = ctx.in_own_exchange();
+    }
 
     if modern && let ClientRequest::SubscriptionsListenRequest(listen) = &request {
         let mut filter = listen.params.notifications.clone();
@@ -783,23 +796,7 @@ async fn handle_request(
         return listen_response(state, &ctx, &filter);
     }
 
-    if matches!(request, ClientRequest::CallToolRequest(_)) {
-        let accepts_stream = headers.get_all(header::ACCEPT).iter().any(|value| {
-            value
-                .to_str()
-                .is_ok_and(|accept| accept.contains("text/event-stream"))
-        });
-        let progress_stream = !modern
-            && accepts_stream
-            && params
-                .as_ref()
-                .and_then(|params| params.pointer("/_meta/progressToken"))
-                .is_some();
-        let ctx = if progress_stream {
-            ctx.with_progress_stream()
-        } else {
-            ctx
-        };
+    if is_call {
         let downstream = ctx.downstream_call_context();
         let target = downstream.progress_target();
         let router = Arc::clone(&state.router);
@@ -843,7 +840,7 @@ async fn handle_request(
     }
 }
 
-pub(super) fn dispatch_message(
+fn dispatch_message(
     outcome: Result<serde_json::Value, McpError>,
     request_id: RequestId,
 ) -> ServerJsonRpcMessage {
@@ -958,17 +955,22 @@ mod tests {
         let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
         let audience = format!("{}/mail", manager.resource());
         let (client, pair) = issue_grant_for(&manager, "tools:read", &audience).await;
-        assert_eq!(
-            manager
-                .refresh_resource(&client, pair.refresh_token.as_deref().unwrap())
-                .await
-                .as_deref(),
-            Some(audience.as_str())
-        );
         let rotated = manager
-            .exchange_refresh_token(&client, pair.refresh_token.as_deref().unwrap(), &audience)
+            .exchange_refresh_token(&client, pair.refresh_token.as_deref().unwrap(), None)
             .await
             .unwrap();
+        for wrong in [
+            "https://plug.example.com/mcp/docs",
+            manager.resource().as_str(),
+        ] {
+            let token = rotated.refresh_token.as_deref().unwrap();
+            assert!(matches!(
+                manager
+                    .exchange_refresh_token(&client, token, Some(wrong))
+                    .await,
+                Err(crate::downstream_oauth::DownstreamOauthError::InvalidGrant)
+            ));
+        }
         assert!(
             manager
                 .list_clients()
@@ -1091,10 +1093,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tools.status(), StatusCode::OK);
-        let tools_body = axum::body::to_bytes(tools.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let tools_value: serde_json::Value = serde_json::from_slice(&tools_body).unwrap();
+        let tools_value = json_body(tools).await;
         assert!(
             tools_value["result"]["tools"].is_array(),
             "granted tools:read must keep tools/list working, got {tools_value}"
@@ -1114,10 +1113,7 @@ mod tests {
             StatusCode::OK,
             "legacy denial stays inside an HTTP 200 envelope"
         );
-        let resources_body = axum::body::to_bytes(resources.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let resources_value: serde_json::Value = serde_json::from_slice(&resources_body).unwrap();
+        let resources_value = json_body(resources).await;
         assert_eq!(
             resources_value["error"]["code"],
             serde_json::json!(-32005),
@@ -1148,10 +1144,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let value = json_body(response).await;
             assert!(
                 value.get("error").is_none(),
                 "default-grant token must not be denied {method}, got {value}"
@@ -1198,9 +1191,8 @@ mod tests {
             crate::dispatch::project_capabilities(every_legacy_capability(), &context, false)
         }
 
-        // Telling a client a capability exists and then denying every method
-        // behind it is the inaccuracy this guards against. Before this
-        // projection, legacy advertised the full upstream union to everyone.
+        // A client must not be told of a capability and then be denied every
+        // method behind it.
         let tools_only = advertised(&["tools:read"]);
         assert!(tools_only.tools.is_some());
         assert!(
@@ -1216,9 +1208,8 @@ mod tests {
         assert!(resources_only.resources.is_some());
         assert!(resources_only.tools.is_none() && resources_only.prompts.is_none());
 
-        // The logging capability covers both halves -- `logging/setLevel` and
-        // log delivery -- so it is advertised only to a grant holding both
-        // scopes. Half a grant would promise something the gate then refuses.
+        // The capability covers both `logging/setLevel` and log delivery, so it
+        // is advertised only to a grant holding both scopes.
         assert!(
             advertised(&["logging:configure", "logging:read"])
                 .logging
@@ -1235,13 +1226,10 @@ mod tests {
             );
         }
 
-        // The full default grant sees the whole union, so this is not a
-        // behavior change for a client that consented to everything.
         let full = advertised(&crate::admission::DEFAULT_DOWNSTREAM_OAUTH_SCOPES);
         assert_eq!(full, every_legacy_capability());
 
-        // The live deployment pins the six families that predate
-        // `logging:configure`; those clients keep everything they use.
+        // Clients whose grant predates `logging:configure` keep the rest.
         let six: Vec<&str> = crate::admission::DEFAULT_DOWNSTREAM_OAUTH_SCOPES
             .iter()
             .copied()
@@ -1310,17 +1298,13 @@ mod tests {
             StatusCode::OK,
             "legacy denial stays inside an HTTP 200 envelope"
         );
-        let denied_body = axum::body::to_bytes(denied.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let denied_value: serde_json::Value = serde_json::from_slice(&denied_body).unwrap();
+        let denied_value = json_body(denied).await;
         assert_eq!(
             denied_value["error"]["code"],
             serde_json::json!(-32005),
             "ungranted logging/setLevel must deny with -32005, got {denied_value}"
         );
 
-        // The default grant carries the scope, so no ordinary client regresses.
         let default_scopes: Vec<String> = crate::admission::DEFAULT_DOWNSTREAM_OAUTH_SCOPES
             .iter()
             .map(ToString::to_string)
@@ -1334,10 +1318,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
-        let allowed_body = axum::body::to_bytes(allowed.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let allowed_value: serde_json::Value = serde_json::from_slice(&allowed_body).unwrap();
+        let allowed_value = json_body(allowed).await;
         assert!(
             allowed_value.get("error").is_none(),
             "default-grant token must not be denied logging/setLevel, got {allowed_value}"
@@ -1367,14 +1348,9 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("2026-07-28")
         );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(response).await;
         assert_eq!(value["result"]["resultType"], "complete");
-        // Both revisions: the same port still serves `2025-11-25` through
-        // `initialize`, so omitting it would tell a modern client that legacy
-        // support had been dropped.
+        // The same port still serves `2025-11-25` through `initialize`.
         assert_eq!(
             value["result"]["supportedVersions"],
             json!([SUPPORTED_PROTOCOL_VERSION, "2026-07-28"])
@@ -1415,8 +1391,7 @@ mod tests {
                 refused.1.contains(crate::protocol::MODERN_PROTOCOL_VERSION),
                 "{method}: {refused:?}"
             );
-            // With the gate open the same request reaches the task methods,
-            // so the refusal above is the gate's.
+            // The same request passes with the gate open: the gate refused it.
             assert_ne!(answer(true).await, refused, "{method}");
         }
     }
@@ -1491,25 +1466,45 @@ mod tests {
     async fn modern_catalog_is_sessionless_and_deterministic() {
         let state = test_state();
         state.router.set_modern_downstream_enabled(true);
+        let published = ["Zeta__one", "Alpha__two", "Mid__three", "Beta__four"];
+        state
+            .router
+            .replace_snapshot(crate::proxy::RouterSnapshot::for_test(
+                published
+                    .iter()
+                    .map(|name| (name.to_string(), ("mock".to_string(), name.to_string())))
+                    .collect(),
+                published
+                    .iter()
+                    .map(|name| Tool::new(*name, "A tool", Arc::new(serde_json::Map::new())))
+                    .collect(),
+            ));
         let app = build_router(state);
-        let first = app
-            .clone()
-            .oneshot(modern_request("tools/list", json!({})))
-            .await
-            .unwrap();
-        let second = app
-            .oneshot(modern_request("tools/list", json!({})))
-            .await
-            .unwrap();
-        assert_eq!(first.status(), StatusCode::OK);
-        assert_eq!(second.status(), StatusCode::OK);
-        let first = axum::body::to_bytes(first.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let second = axum::body::to_bytes(second.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(first, second);
+
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(modern_request("tools/list", json!({})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers().get(SESSION_ID_HEADER).is_none());
+            answers.push(
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(answers[0], answers[1]);
+        let answer: serde_json::Value = serde_json::from_slice(&answers[0]).unwrap();
+        let listed: Vec<&str> = answer["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, published);
     }
 
     #[tokio::test]
@@ -1566,10 +1561,7 @@ mod tests {
 
         let tools = app.oneshot(authorized("tools/list")).await.unwrap();
         assert_eq!(tools.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(tools.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(tools).await;
         assert_eq!(value["error"]["data"]["kind"], "permission_denied");
     }
 
@@ -1700,44 +1692,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_initialize_returns_session_id() {
-        let state = test_state();
-        let app = build_router(state);
-
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-05",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "test-client",
-                    "version": "1.0"
-                }
-            }
-        });
-
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().get(SESSION_ID_HEADER).is_some());
-        assert!(resp.headers().get(PROTOCOL_VERSION_HEADER).is_some());
-        assert_eq!(
-            resp.headers()
-                .get(PROTOCOL_VERSION_HEADER)
-                .and_then(|value| value.to_str().ok()),
-            Some(SUPPORTED_PROTOCOL_VERSION)
-        );
-    }
-
-    #[tokio::test]
     async fn post_rejects_mismatched_mcp_method_header() {
         let app = build_router(test_state());
 
@@ -1765,10 +1719,7 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(resp).await;
         assert_eq!(value["error"]["code"], HEADER_MISMATCH_CODE);
         assert_eq!(value["id"], 9);
         assert!(
@@ -1806,10 +1757,7 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(resp).await;
         assert_eq!(value["error"]["code"], HEADER_MISMATCH_CODE);
         assert_eq!(value["id"], 2);
         assert!(
@@ -1840,10 +1788,7 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some(crate::protocol::MODERN_PROTOCOL_VERSION)
         );
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(response).await;
         assert_eq!(value["error"]["code"], HEADER_MISMATCH_CODE);
         assert!(
             value["error"]["message"]
@@ -1862,12 +1807,7 @@ mod tests {
             "method": "tools/list"
         });
 
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(None, &body);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -1885,23 +1825,6 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn delete_with_valid_session_returns_200() {
-        let state = test_state();
-        let session_id = open_for_tests(&state.sessions, None);
-        let app = build_router(state);
-
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri("/mcp")
-            .header(SESSION_ID_HEADER, &session_id)
-            .body(Body::empty())
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     /// A task created in a legacy session asks whether the session is still
@@ -1924,14 +1847,7 @@ mod tests {
         assert!(probe());
 
         let response = build_router(Arc::clone(&state))
-            .oneshot(
-                HttpRequest::builder()
-                    .method("DELETE")
-                    .uri("/mcp")
-                    .header(SESSION_ID_HEADER, &session_id)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(delete_session(&session_id))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1943,8 +1859,7 @@ mod tests {
         let state = test_state();
         let session_id = open_for_tests(&state.sessions, None);
 
-        // Give the router a routable tool so `enqueue_tool_task` can create a
-        // task record for this session without needing a live upstream.
+        // A routable tool, so a task record can be made without an upstream.
         state
             .router
             .replace_snapshot(crate::proxy::RouterSnapshot::for_test(
@@ -1968,12 +1883,7 @@ mod tests {
         assert_eq!(state.router.task_count_for_owner(&owner).await, 1);
 
         let app = build_router(state.clone());
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri("/mcp")
-            .header(SESSION_ID_HEADER, &session_id)
-            .body(Body::empty())
-            .unwrap();
+        let req = delete_session(&session_id);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2076,11 +1986,8 @@ mod tests {
         assert_eq!(state.router.task_count_for_owner(&owner).await, 0);
     }
 
-    /// Drop guard that flips a flag when the future holding it stops
-    /// running. Proves teardown actually stops execution, not just that the
-    /// task's store record disappears — a bare `retain` that drops a
-    /// `JoinHandle` without aborting it would detach the future (it keeps
-    /// running) while still passing a record-count-only assertion.
+    /// Flips a flag when the future holding it stops running: a task whose
+    /// record is gone may still run if its handle was dropped without an abort.
     struct AbortObserver(Arc<AtomicBool>);
 
     impl Drop for AbortObserver {
@@ -2099,9 +2006,7 @@ mod tests {
         let observer = AbortObserver(Arc::clone(&dropped));
         let handle = tokio::spawn(async move {
             let _observer = observer;
-            // Never resolves on its own — only `DELETE /mcp` teardown
-            // aborting the handle can stop it, mirroring a real task future
-            // parked waiting on a slow/unresponsive upstream.
+            // Only teardown can stop it.
             std::future::pending::<()>().await;
         });
         state
@@ -2116,21 +2021,14 @@ mod tests {
         );
 
         let app = build_router(state.clone());
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri("/mcp")
-            .header(SESSION_ID_HEADER, &session_id)
-            .body(Body::empty())
-            .unwrap();
+        let req = delete_session(&session_id);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(state.router.task_count_for_owner(&owner).await, 0);
 
-        // `JoinHandle::abort()` only requests cancellation — the aborted
-        // future is dropped the next time the runtime polls/schedules it,
-        // which is inherently async relative to the DELETE response above —
-        // so poll within a bound instead of asserting immediately.
+        // `JoinHandle::abort()` only asks: the future is dropped when the
+        // runtime next schedules it.
         let mut stopped = false;
         for _ in 0..200 {
             if dropped.load(Ordering::SeqCst) {
@@ -2162,12 +2060,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
     }
 
-    /// Full session lifecycle: initialize → tools/list → ping → delete
     #[tokio::test]
     async fn full_session_lifecycle() {
         let state = test_state();
 
-        // 1. Initialize — get session ID
         let app = build_router(state.clone());
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -2179,12 +2075,7 @@ mod tests {
                 "clientInfo": { "name": "lifecycle-test", "version": "1.0" }
             }
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(None, &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let session_id = resp
@@ -2195,25 +2086,17 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // 2. tools/list with session
         let app = build_router(state.clone());
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/list"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 3. ping with session, and no MCP-Protocol-Version header
+        // With no MCP-Protocol-Version header.
         let app = build_router(state.clone());
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -2234,32 +2117,18 @@ mod tests {
             "a request without MCP-Protocol-Version must be served"
         );
 
-        // 4. DELETE session
         let app = build_router(state.clone());
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri("/mcp")
-            .header(SESSION_ID_HEADER, &session_id)
-            .body(Body::empty())
-            .unwrap();
+        let req = delete_session(&session_id);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 5. Verify session is gone — tools/list should fail
         let app = build_router(state);
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/list"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
@@ -2278,22 +2147,12 @@ mod tests {
                 "uri": "memory://missing"
             }
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let json = json_body(resp).await;
         assert_eq!(json["id"], "request-123");
         assert!(json["error"]["code"].is_number());
     }
@@ -2333,21 +2192,11 @@ mod tests {
             "id": 2,
             "method": "tools/list"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let json = json_body(resp).await;
         let names = json["result"]["tools"]
             .as_array()
             .unwrap()
@@ -2372,12 +2221,7 @@ mod tests {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(None, &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
@@ -2392,23 +2236,13 @@ mod tests {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
     }
 
-    /// A body that was meant to be JSON-RPC gets a JSON-RPC error back, not the
-    /// plain-text 400 this path used to return. `-32700` for malformed JSON,
-    /// `-32600` for well-formed JSON of the wrong shape, `id: null` for both
-    /// (there is no id to echo). Other 400s — session, header, metadata
-    /// rejections — deliberately keep their plain-text bodies.
+    /// A body meant to be JSON-RPC gets a JSON-RPC error, with a null id
+    /// because there is none to echo. Other 400s keep their plain-text bodies.
     #[tokio::test]
     async fn malformed_body_returns_jsonrpc_error_envelope() {
         for (raw, expected_code) in [
@@ -2459,18 +2293,12 @@ mod tests {
                 "clientInfo": { "name": "info-test", "version": "1.0" }
             }
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(None, &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Header and body must advertise the same version on one response. A
-        // remote Claude connector saw no tools when they disagreed, so pin the
-        // pair together rather than in two separate tests.
+        // A remote Claude connector sees no tools when header and body name
+        // different versions.
         assert_eq!(
             resp.headers()
                 .get(PROTOCOL_VERSION_HEADER)
@@ -2478,10 +2306,7 @@ mod tests {
             Some(SUPPORTED_PROTOCOL_VERSION)
         );
 
-        let resp_body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+        let json = json_body(resp).await;
         assert_eq!(
             json["result"]["protocolVersion"],
             SUPPORTED_PROTOCOL_VERSION

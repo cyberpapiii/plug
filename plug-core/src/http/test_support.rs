@@ -309,6 +309,36 @@ pub(crate) async fn issue_grant_for(
     (registration.client_id, tokens)
 }
 
+/// A legacy POST to `/mcp`, in `session` when one is given.
+pub(crate) fn legacy_post(session: Option<&str>, message: &serde_json::Value) -> HttpRequest<Body> {
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(id) = session {
+        request = request
+            .header(SESSION_ID_HEADER, id)
+            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION);
+    }
+    request.body(Body::from(message.to_string())).unwrap()
+}
+
+pub(crate) fn delete_session(id: &str) -> HttpRequest<Body> {
+    HttpRequest::builder()
+        .method("DELETE")
+        .uri("/mcp")
+        .header(SESSION_ID_HEADER, id)
+        .body(Body::empty())
+        .unwrap()
+}
+
+pub(crate) async fn json_body(response: Response) -> serde_json::Value {
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    serde_json::from_slice(&body).expect("response is JSON")
+}
+
 pub(crate) fn legacy_oauth_session_request(
     access_token: &str,
     session_id: &str,

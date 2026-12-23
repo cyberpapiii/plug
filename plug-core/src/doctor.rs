@@ -215,7 +215,7 @@ async fn check_downstream_oauth_owner_with_state_dir(
             }
         }
         crate::downstream_oauth::OwnerEnrollmentStatus::UnsafePermissions => {
-            let path = crate::downstream_oauth::owner_enrollment_state_path_in_dir(&oauth, state_dir);
+            let path = crate::downstream_oauth::state_file_path_in_dir(&oauth, state_dir);
             CheckResult {
                 name,
                 status: CheckStatus::Fail,
@@ -1678,7 +1678,7 @@ auth_token = "keychain:b.token"
         config.http.oauth_scopes = Some(vec!["tools:read".to_string()]);
         let oauth = crate::downstream_oauth::DownstreamOauthConfig::from_http_config(&config.http)
             .expect("OAuth config");
-        let path = crate::downstream_oauth::owner_enrollment_state_path_in_dir(&oauth, &state_dir);
+        let path = crate::downstream_oauth::state_file_path_in_dir(&oauth, &state_dir);
         let secret = "refresh-token-that-must-not-appear";
         std::fs::write(
             &path,
@@ -1720,7 +1720,7 @@ auth_token = "keychain:b.token"
         config.http.oauth_scopes = Some(vec!["tools:read".to_string()]);
         let oauth = crate::downstream_oauth::DownstreamOauthConfig::from_http_config(&config.http)
             .expect("OAuth config");
-        let path = crate::downstream_oauth::owner_enrollment_state_path_in_dir(&oauth, &state_dir);
+        let path = crate::downstream_oauth::state_file_path_in_dir(&oauth, &state_dir);
         std::fs::write(&path, r#"{"version":3,"owner_credentials":{}}"#).expect("write state");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
             .expect("weaken permissions");

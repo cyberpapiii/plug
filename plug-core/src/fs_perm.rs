@@ -5,7 +5,6 @@ use std::path::Path;
 
 pub const DIR_SYNC_ATTEMPTS: usize = 3;
 
-/// Permission bits (`0o777`) of `metadata`.
 pub fn file_mode_bits(metadata: &std::fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
     metadata.permissions().mode() & 0o777
@@ -16,8 +15,7 @@ pub fn is_private_mode(metadata: &std::fs::Metadata) -> bool {
     file_mode_bits(metadata) & 0o077 == 0
 }
 
-/// Open (creating if needed) a mode-0600 advisory lock file, ensuring its
-/// parent directory exists with mode 0700.
+/// Open or create an owner-only lock file, and its directory if missing.
 pub fn open_private_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let dir = path.parent().ok_or_else(|| {
@@ -35,11 +33,8 @@ pub fn open_private_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Create `path` (and any missing parents) with mode 0700.
-///
-/// Only directories this call actually creates get the restrictive mode
-/// (`DirBuilder` semantics) — directories that already exist are left
-/// untouched, so deliberately customized permissions are preserved.
+/// Create `path` and any missing parents with mode 0700. A directory that
+/// exists keeps the permissions it has.
 pub fn ensure_dir_0700(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     std::fs::DirBuilder::new()
@@ -58,15 +53,13 @@ pub enum Durability {
     Uncertain(std::io::Error),
 }
 
-/// Replace `path` with `contents`, readable by its owner only. A reader
-/// sees the old file or the new one, never part of either. An error means
-/// `path` was left as it was.
+/// Replace `path` with `contents`, readable by its owner only. A reader sees
+/// the old file or the new one, never part of either. An error means `path` was
+/// left as it was.
 ///
-/// Missing parents are created with mode 0700. The bytes go to a temporary
-/// file beside `path`, created exclusively with mode 0600 (so a file or link
-/// planted under that name is refused, not written through), synced, and
-/// renamed over `path`. The rename replaces a link at `path` instead of
-/// following it.
+/// The temporary file beside `path` is created exclusively, so a file or link
+/// planted under its name is refused, not written through. The rename replaces
+/// a link at `path` instead of following it.
 pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<Durability> {
     replace(path, contents, Some(0o600), ensure_dir_0700)
 }

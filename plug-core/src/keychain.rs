@@ -78,10 +78,10 @@ mod os {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) const LINUX_KEYRING_PREFIX: &str = "keyring-rs:";
+    const LINUX_KEYRING_PREFIX: &str = "keyring-rs:";
 
     #[cfg(target_os = "linux")]
-    pub(super) fn linux_keyring_store()
+    fn linux_keyring_store()
     -> platform_keyring::Result<std::sync::Arc<linux_keyutils_keyring_store::Store>> {
         linux_keyutils_keyring_store::Store::new_with_configuration(
             &std::collections::HashMap::from([("prefix", LINUX_KEYRING_PREFIX)]),
@@ -110,7 +110,6 @@ pub(crate) mod memory {
         MEMORY.lock().expect("test Keychain mutex poisoned")
     }
 
-    /// The items, unless a test made the Keychain refuse `account`.
     fn unlocked(account: &str) -> Result<MutexGuard<'static, Memory>, String> {
         let memory = memory();
         if memory.locked.contains(account) {
@@ -137,7 +136,6 @@ pub(crate) mod memory {
         Ok(())
     }
 
-    /// How often `account` has been read.
     #[cfg(test)]
     pub(crate) fn reads(account: &str) -> usize {
         memory().reads.get(account).copied().unwrap_or_default()
@@ -158,8 +156,8 @@ pub(crate) mod memory {
 mod tests {
     use std::sync::{Arc, Barrier};
 
-    /// Two servers starting together used to race the keyring crate's lazy
-    /// store setup: the loser got `NoDefaultStore`, read as an empty Keychain.
+    /// Two servers starting together race the keyring crate's lazy store setup:
+    /// unguarded, the loser gets `NoDefaultStore`, read as an empty Keychain.
     /// Run alone, so this process has not touched the keyring yet.
     #[test]
     fn concurrent_first_keyring_entries_all_see_the_store() {

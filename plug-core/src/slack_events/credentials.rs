@@ -28,7 +28,7 @@ impl SigningCredential {
             account: format!("slack-events-signing:{team_id}:{app_id}"),
         })
     }
-    pub fn validate_secret(secret: &SecretString) -> Result<(), CredentialError> {
+    fn validate_secret(secret: &SecretString) -> Result<(), CredentialError> {
         if secret.as_str().len() != 32 || !secret.as_str().bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(CredentialError::InvalidSecret);
         }

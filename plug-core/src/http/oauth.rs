@@ -282,8 +282,8 @@ async fn oauth_token(
     if params.contains_key("client_secret") {
         return oauth_error_response(&DownstreamOauthError::UnsupportedClientAuthMethod);
     }
-    // This endpoint advertises only public-client authentication. Never ignore
-    // an assertion or an Authorization header and treat it as verified.
+    // Plug accepts public clients only. Never ignore an assertion or an
+    // Authorization header, which would pass for having verified it.
     if params.contains_key("client_assertion")
         || params.contains_key("client_assertion_type")
         || headers.contains_key(header::AUTHORIZATION)
@@ -293,32 +293,18 @@ async fn oauth_token(
     let Some(client_id) = params.get("client_id") else {
         return oauth_error_response(&DownstreamOauthError::InvalidClient);
     };
-    // A refresh token is already bound to this resource, and a client that
-    // renews before it has read the metadata again leaves the field out.
-    let renewing = params.get("grant_type").map(String::as_str) == Some("refresh_token");
-    let own_resource = if renewing && !params.contains_key("resource") {
-        manager
-            .refresh_resource(
-                client_id,
-                params
-                    .get("refresh_token")
-                    .map(String::as_str)
-                    .unwrap_or_default(),
-            )
-            .await
-            .unwrap_or_else(|| manager.resource())
-    } else {
-        manager.resource()
-    };
-    let Some(resource) = params.get("resource").or(renewing.then_some(&own_resource)) else {
+    let grant_type = params.get("grant_type").map(String::as_str);
+    let resource = params.get("resource").map(String::as_str);
+    if resource.is_none() && grant_type != Some("refresh_token") {
         return oauth_error_response(&DownstreamOauthError::InvalidResource);
-    };
-    let result = match params.get("grant_type").map(String::as_str) {
+    }
+    let result = match grant_type {
         Some("authorization_code") => {
-            let (Some(code), Some(redirect_uri), Some(code_verifier)) = (
+            let (Some(code), Some(redirect_uri), Some(code_verifier), Some(resource)) = (
                 params.get("code"),
                 params.get("redirect_uri"),
                 params.get("code_verifier"),
+                resource,
             ) else {
                 return oauth_error_response(&DownstreamOauthError::InvalidGrant);
             };
@@ -586,23 +572,14 @@ fn browser_request_allowed(
 
 /// Bucket a registration attempt by caller.
 ///
-/// The forwarding headers are attacker-controlled unless something trustworthy
-/// wrote them, so they are consulted only when the request arrived from a
-/// same-host reverse proxy — a loopback peer. That is the deployment plug
-/// actually has: `cloudflared` runs beside the daemon and connects over
-/// loopback. A caller reaching the listener directly is bucketed by the address
-/// it connected from, which it cannot forge.
-///
-/// Within a trusted hop the two headers are read differently on purpose.
-/// `cf-connecting-ip` is written by the edge and overwrites whatever the client
-/// sent. `x-forwarded-for` is *appended* to, so the leftmost entry is the value
-/// the client supplied and the rightmost is the one the nearest proxy added;
-/// only the rightmost is worth anything.
+/// A caller can forge the forwarding headers, so they are read only when the
+/// request came from a proxy on this Mac, as `cloudflared` does over loopback.
+/// Of the two, the edge overwrites `cf-connecting-ip`, while `x-forwarded-for`
+/// is appended to: only its rightmost entry was written by the nearest proxy.
 fn registration_rate_key(peer: Option<std::net::IpAddr>, headers: &HeaderMap) -> String {
     let Some(peer) = peer else {
-        // No connection info means no way to tell a proxy from a client, so
-        // neither source is trustworthy. One shared bucket is a worse rate
-        // limit than a per-caller one, and a safer one.
+        // Nothing here can be trusted, and one shared bucket is the safer
+        // limit.
         return "unknown-peer".to_string();
     };
     if !peer.is_loopback() {
@@ -749,10 +726,7 @@ mod tests {
                 "grant_type=refresh_token&client_id={client_id}&refresh_token={refresh_token}&resource=https%3A%2F%2Fplug.example.com%2Fmcp{extra}"
             ))).unwrap()).await.unwrap();
             let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), 10_000)
-                .await
-                .unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let value = json_body(response).await;
             if extra.is_empty() && authorization.is_none() {
                 assert_eq!(status, StatusCode::OK);
                 assert!(value["access_token"].is_string());
@@ -791,10 +765,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 10_000)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(response).await;
         assert!(value["access_token"].is_string());
 
         // A first sign-in still has to say which resource it is for.
@@ -839,7 +810,6 @@ mod tests {
             );
         }
 
-        // Behind the same-host tunnel the edge-written header is the caller.
         assert_eq!(
             registration_rate_key(
                 Some(loopback),
@@ -848,9 +818,8 @@ mod tests {
             "198.51.100.1"
         );
 
-        // `x-forwarded-for` is appended to, so the client's own value sits on
-        // the left and the nearest proxy's on the right. Only the right one is
-        // written by something we trust.
+        // The client's own value is on the left, the nearest proxy's on the
+        // right.
         assert_eq!(
             registration_rate_key(
                 Some(loopback),
@@ -860,7 +829,6 @@ mod tests {
             "the rightmost forwarded entry is the trusted one"
         );
 
-        // Nothing usable to key on still has to produce a bucket.
         assert_eq!(
             registration_rate_key(
                 Some(loopback),
@@ -903,18 +871,7 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_mode_metadata_endpoint_returns_server_metadata() {
-        let sm = Arc::new(crate::server::ServerManager::new());
-        let router = Arc::new(ToolRouter::new(sm, crate::proxy::RouterConfig::default()));
-        let state = Arc::new(
-            HttpState::new(
-                router,
-                Arc::new(crate::session::SessionStore::new(1800, 100)),
-                CancellationToken::new(),
-            )
-            .with_auth(crate::http::server::HttpAuth::Oauth(
-                isolated_oauth_manager(vec!["tools:read".to_string()]),
-            )),
-        );
+        let state = oauth_test_state();
         let app = build_router(state);
 
         let req = HttpRequest::builder()
@@ -925,10 +882,7 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 10_000)
-            .await
-            .expect("body bytes");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
+        let value = json_body(resp).await;
         assert_eq!(
             value["authorization_endpoint"],
             "https://plug.example.com/oauth/authorize"
@@ -938,40 +892,6 @@ mod tests {
             "https://plug.example.com/oauth/token"
         );
         assert_eq!(value["scopes_supported"][0], "tools:read");
-        assert_eq!(
-            value["token_endpoint_auth_methods_supported"],
-            json!(["none"])
-        );
-    }
-
-    #[tokio::test]
-    async fn oauth_mode_metadata_advertises_public_clients_only() {
-        let sm = Arc::new(crate::server::ServerManager::new());
-        let router = Arc::new(ToolRouter::new(sm, crate::proxy::RouterConfig::default()));
-        let state = Arc::new(
-            HttpState::new(
-                router,
-                Arc::new(crate::session::SessionStore::new(1800, 100)),
-                CancellationToken::new(),
-            )
-            .with_auth(crate::http::server::HttpAuth::Oauth(
-                isolated_oauth_manager(vec!["tools:read".to_string()]),
-            )),
-        );
-        let app = build_router(state);
-
-        let req = HttpRequest::builder()
-            .method("GET")
-            .uri("/.well-known/oauth-authorization-server")
-            .body(Body::empty())
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 10_000)
-            .await
-            .expect("body bytes");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
         assert_eq!(
             value["token_endpoint_auth_methods_supported"],
             json!(["none"])
@@ -1014,10 +934,7 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 10_000)
-            .await
-            .expect("body bytes");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
+        let value = json_body(resp).await;
         assert_eq!(value["resource"], "https://plug.example.com/mcp");
         assert_eq!(
             value["authorization_servers"],
@@ -1075,10 +992,7 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("application/json")
         );
-        let body = axum::body::to_bytes(response.into_body(), 10_000)
-            .await
-            .expect("OAuth error body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("OAuth error JSON");
+        let body = json_body(response).await;
         assert_eq!(body["error"], "invalid_request");
         assert!(
             body["error_description"]
@@ -1145,6 +1059,33 @@ mod tests {
         assert!(!debug.contains("secret-state-value"));
     }
 
+    /// A POST the way the consent and enrollment pages send it.
+    fn page_post(path: &str, body: impl Into<Body>) -> HttpRequest<Body> {
+        HttpRequest::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::HOST, "plug.example.com")
+            .header(header::ORIGIN, "https://plug.example.com")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.into())
+            .unwrap()
+    }
+
+    fn approval_body(ceremony_id: &str, credential: &AuthenticationResponse) -> String {
+        json!({
+            "decision": "approve",
+            "ceremony_id": ceremony_id,
+            "credential": {
+                "id": credential.id,
+                "authenticatorData": credential.authenticator_data,
+                "signature": credential.signature,
+                "clientDataJSON": credential.client_data_json,
+                "userHandle": credential.user_handle,
+            },
+        })
+        .to_string()
+    }
+
     async fn oauth_error_json(response: Response) -> serde_json::Value {
         assert_eq!(
             response
@@ -1160,10 +1101,7 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("no-store")
         );
-        let body = axum::body::to_bytes(response.into_body(), 10_000)
-            .await
-            .expect("OAuth error body");
-        serde_json::from_slice(&body).expect("OAuth error JSON")
+        json_body(response).await
     }
 
     async fn oauth_error_html(response: Response) -> String {
@@ -1394,16 +1332,10 @@ mod tests {
         let app = build_router(oauth_test_state_with_manager(manager));
 
         for duplicate in [header::HOST, header::ORIGIN] {
-            let mut request = HttpRequest::builder()
-                .method("POST")
-                .uri("/oauth/consent/challenge")
-                .header(header::HOST, "plug.example.com")
-                .header(header::ORIGIN, "https://plug.example.com")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({"consent_id": consent.consent_id}).to_string(),
-                ))
-                .expect("challenge request");
+            let mut request = page_post(
+                "/oauth/consent/challenge",
+                json!({"consent_id": consent.consent_id}).to_string(),
+            );
             let duplicate_value = if duplicate == header::HOST {
                 "plug.example.com"
             } else {
@@ -1427,24 +1359,15 @@ mod tests {
         enroll_test_owner(&manager).await;
         let consent = oauth_test_consent(&manager, "Challenge test").await;
         let app = build_router(oauth_test_state_with_manager(manager));
-        let request = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/challenge")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({"consent_id": consent.consent_id}).to_string(),
-            ))
-            .expect("challenge request");
+        let request = page_post(
+            "/oauth/consent/challenge",
+            json!({"consent_id": consent.consent_id}).to_string(),
+        );
 
         let response = app.oneshot(request).await.expect("challenge response");
         assert_eq!(response.status(), StatusCode::OK);
         assert_oauth_html_security_headers(&response);
-        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("challenge body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("challenge JSON");
+        let body = json_body(response).await;
         assert!(
             body["ceremony_id"]
                 .as_str()
@@ -1462,24 +1385,15 @@ mod tests {
             .expire_pending_consent_for_tests(&consent.consent_id)
             .await;
         let app = build_router(oauth_test_state_with_manager(manager));
-        let request = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/challenge")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({"consent_id": consent.consent_id}).to_string(),
-            ))
-            .expect("challenge request");
+        let request = page_post(
+            "/oauth/consent/challenge",
+            json!({"consent_id": consent.consent_id}).to_string(),
+        );
 
         let response = app.oneshot(request).await.expect("challenge response");
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::LOCATION).is_none());
-        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("challenge callback body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("callback JSON");
+        let body = json_body(response).await;
         assert_eq!(
             body["redirect_uri"],
             "https://client.example.com/callback?error=authorization_expired&error_description=This+connection+request+expired.+Return+to+your+MCP+client+and+select+Connect+again.&state=public-ui-state"
@@ -1494,29 +1408,20 @@ mod tests {
             .expire_pending_consent_for_tests(&consent.consent_id)
             .await;
         let app = build_router(oauth_test_state_with_manager(manager));
-        let request = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/decision")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "decision": "deny",
-                    "consent_id": consent.consent_id,
-                    "csrf_token": consent.csrf_token,
-                })
-                .to_string(),
-            ))
-            .expect("denial request");
+        let request = page_post(
+            "/oauth/consent/decision",
+            json!({
+                "decision": "deny",
+                "consent_id": consent.consent_id,
+                "csrf_token": consent.csrf_token,
+            })
+            .to_string(),
+        );
 
         let response = app.oneshot(request).await.expect("denial response");
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::LOCATION).is_none());
-        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("denial callback body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("callback JSON");
+        let body = json_body(response).await;
         assert_eq!(
             body["redirect_uri"],
             "https://client.example.com/callback?error=authorization_expired&error_description=This+connection+request+expired.+Return+to+your+MCP+client+and+select+Connect+again.&state=public-ui-state"
@@ -1525,23 +1430,20 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_consent_never_redirects_to_an_unvalidated_callback() {
-        let app = build_router(oauth_test_state());
-        let request = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/challenge")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({"consent_id": "unknown"}).to_string()))
-            .expect("challenge request");
+        let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
+        // Without an owner the challenge is refused before the consent is read.
+        enroll_test_owner(&manager).await;
+        let app = build_router(oauth_test_state_with_manager(manager));
+        let request = page_post(
+            "/oauth/consent/challenge",
+            json!({"consent_id": "unknown"}).to_string(),
+        );
 
         let response = app.oneshot(request).await.expect("challenge response");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.headers().get(header::LOCATION).is_none());
-        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("unknown consent body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("OAuth error JSON");
+        let body = oauth_error_json(response).await;
+        assert_eq!(body["error"], "invalid_request");
         assert!(body.get("redirect_uri").is_none());
     }
 
@@ -1559,20 +1461,10 @@ mod tests {
 
         let mut locations = Vec::new();
         for _ in 0..2 {
-            let request = HttpRequest::builder()
-                .method("POST")
-                .uri("/oauth/consent/decision")
-                .header(header::HOST, "plug.example.com")
-                .header(header::ORIGIN, "https://plug.example.com")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.clone()))
-                .expect("denial request");
+            let request = page_post("/oauth/consent/decision", body.clone());
             let response = app.clone().oneshot(request).await.expect("denial response");
             assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-                .await
-                .expect("denial body");
-            let body: serde_json::Value = serde_json::from_slice(&body).expect("denial JSON");
+            let body = json_body(response).await;
             locations.push(
                 body["redirect_uri"]
                     .as_str()
@@ -1600,39 +1492,18 @@ mod tests {
             "https://plug.example.com",
             true,
         );
-        let body = json!({
-            "decision": "approve",
-            "ceremony_id": challenge.ceremony_id,
-            "credential": {
-                "id": credential.id,
-                "authenticatorData": credential.authenticator_data,
-                "signature": credential.signature,
-                "clientDataJSON": credential.client_data_json,
-                "userHandle": credential.user_handle,
-            },
-        })
-        .to_string();
+        let body = approval_body(&challenge.ceremony_id, &credential);
         let app = build_router(oauth_test_state_with_manager(manager));
         let mut locations = Vec::new();
         for _ in 0..2 {
-            let request = HttpRequest::builder()
-                .method("POST")
-                .uri("/oauth/consent/decision")
-                .header(header::HOST, "plug.example.com")
-                .header(header::ORIGIN, "https://plug.example.com")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.clone()))
-                .expect("approval request");
+            let request = page_post("/oauth/consent/decision", body.clone());
             let response = app
                 .clone()
                 .oneshot(request)
                 .await
                 .expect("approval response");
             assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-                .await
-                .expect("approval body");
-            let body: serde_json::Value = serde_json::from_slice(&body).expect("approval JSON");
+            let body = json_body(response).await;
             locations.push(
                 body["redirect_uri"]
                     .as_str()
@@ -1678,33 +1549,13 @@ mod tests {
         )
         .expect("restarted manager");
         let app = build_router(oauth_test_state_with_manager(restarted));
-        let request = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/decision")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "decision": "approve",
-                    "ceremony_id": challenge.ceremony_id,
-                    "credential": {
-                        "id": credential.id,
-                        "authenticatorData": credential.authenticator_data,
-                        "signature": credential.signature,
-                        "clientDataJSON": credential.client_data_json,
-                        "userHandle": credential.user_handle,
-                    }
-                })
-                .to_string(),
-            ))
-            .expect("approval request");
+        let request = page_post(
+            "/oauth/consent/decision",
+            approval_body(&challenge.ceremony_id, &credential),
+        );
         let response = app.oneshot(request).await.expect("approval response");
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("approval body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("approval JSON");
+        let body = json_body(response).await;
         assert!(
             body["redirect_uri"]
                 .as_str()
@@ -1734,25 +1585,17 @@ mod tests {
             .expect("enrollment page body");
         assert!(!String::from_utf8_lossy(&page_body).contains(&bootstrap));
 
-        let challenge_request = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/owner/enroll/challenge")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({"bootstrap": bootstrap}).to_string()))
-            .expect("registration challenge request");
+        let challenge_request = page_post(
+            "/oauth/owner/enroll/challenge",
+            json!({"bootstrap": bootstrap}).to_string(),
+        );
         let challenge_response = app
             .clone()
             .oneshot(challenge_request)
             .await
             .expect("registration challenge response");
         assert_eq!(challenge_response.status(), StatusCode::OK);
-        let challenge_body = axum::body::to_bytes(challenge_response.into_body(), 64 * 1024)
-            .await
-            .expect("registration challenge body");
-        let challenge: serde_json::Value =
-            serde_json::from_slice(&challenge_body).expect("registration challenge JSON");
+        let challenge = json_body(challenge_response).await;
         let ceremony_id = challenge["ceremony_id"].as_str().expect("ceremony ID");
         let challenge_value = challenge["public_key"]["challenge"]
             .as_str()
@@ -1770,26 +1613,16 @@ mod tests {
             "attestationObject": credential.attestation_object,
             "clientDataJSON": credential.client_data_json,
         });
-        let complete_request = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/owner/enroll/complete")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({"ceremony_id": ceremony_id, "credential": credential}).to_string(),
-            ))
-            .expect("registration complete request");
+        let complete_request = page_post(
+            "/oauth/owner/enroll/complete",
+            json!({"ceremony_id": ceremony_id, "credential": credential}).to_string(),
+        );
         let complete_response = app
             .oneshot(complete_request)
             .await
             .expect("registration complete response");
         assert_eq!(complete_response.status(), StatusCode::OK);
-        let complete_body = axum::body::to_bytes(complete_response.into_body(), 64 * 1024)
-            .await
-            .expect("registration complete body");
-        let complete: serde_json::Value =
-            serde_json::from_slice(&complete_body).expect("registration complete JSON");
+        let complete = json_body(complete_response).await;
         assert!(complete["credential_id"].as_str().is_some());
         assert!(complete.get("passkey").is_none());
     }
@@ -1963,28 +1796,14 @@ mod tests {
     #[tokio::test]
     async fn malformed_and_unknown_public_consent_are_safe_and_wrong_origin_is_forbidden() {
         let app = build_router(oauth_test_state());
-        let malformed = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/decision")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from("{not-json"))
-            .unwrap();
+        let malformed = page_post("/oauth/consent/decision", "{not-json");
         let malformed = app.clone().oneshot(malformed).await.unwrap();
         assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
         let malformed = oauth_error_json(malformed).await;
         assert_eq!(malformed["error"], "invalid_request");
         assert!(!malformed.to_string().contains("not-json"));
 
-        let unknown = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/challenge")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"consent_id":"unknown"}"#))
-            .unwrap();
+        let unknown = page_post("/oauth/consent/challenge", r#"{"consent_id":"unknown"}"#);
         let unknown = app.clone().oneshot(unknown).await.unwrap();
         assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
         let unknown = oauth_error_json(unknown).await;
@@ -2055,27 +1874,10 @@ mod tests {
         std::fs::remove_file(&state_path).expect("remove state file");
         std::fs::create_dir(&state_path).expect("block state-file rename");
         let app = build_router(oauth_test_state_with_manager(manager));
-        let request = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/decision")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "decision": "approve",
-                    "ceremony_id": challenge.ceremony_id,
-                    "credential": {
-                        "id": credential.id,
-                        "authenticatorData": credential.authenticator_data,
-                        "signature": credential.signature,
-                        "clientDataJSON": credential.client_data_json,
-                        "userHandle": credential.user_handle,
-                    }
-                })
-                .to_string(),
-            ))
-            .unwrap();
+        let request = page_post(
+            "/oauth/consent/decision",
+            approval_body(&challenge.ceremony_id, &credential),
+        );
 
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -2257,40 +2059,21 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_client_credentials_flow_is_rejected() {
-        let sm = Arc::new(crate::server::ServerManager::new());
-        let router = Arc::new(ToolRouter::new(sm, crate::proxy::RouterConfig::default()));
-        let state = Arc::new(
-            HttpState::new(
-                router,
-                Arc::new(crate::session::SessionStore::new(1800, 100)),
-                CancellationToken::new(),
-            )
-            .with_auth(crate::http::server::HttpAuth::Oauth(
-                isolated_oauth_manager(vec![
-                    "tools:read".to_string(),
-                    "offline_access".to_string(),
-                ]),
-            )),
-        );
-        let app = build_router(state);
-
-        let token_req = HttpRequest::builder()
+        let app = build_router(oauth_test_state());
+        let request = HttpRequest::builder()
             .method("POST")
             .uri("/oauth/token")
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header(header::AUTHORIZATION, "Basic Y2xpZW50LTEyMzpzZWNyZXQtMTIz")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(
-                "grant_type=client_credentials&scope=tools%3Aread+offline_access",
+                "grant_type=client_credentials&client_id=client-123&scope=tools%3Aread\
+                 &resource=https%3A%2F%2Fplug.example.com%2Fmcp",
             ))
             .unwrap();
 
-        let token_resp = app.clone().oneshot(token_req).await.unwrap();
-        assert_eq!(token_resp.status(), StatusCode::UNAUTHORIZED);
-        let body = axum::body::to_bytes(token_resp.into_body(), 10_000)
-            .await
-            .expect("body bytes");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
-        assert_eq!(value["error"], "invalid_client");
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = oauth_error_json(response).await;
+        assert_eq!(body["error"], "unsupported_grant_type");
     }
 
     #[tokio::test]
@@ -2319,11 +2102,7 @@ mod tests {
             .unwrap();
         let registration_resp = app.clone().oneshot(registration_req).await.unwrap();
         assert_eq!(registration_resp.status(), StatusCode::CREATED);
-        let registration_body = axum::body::to_bytes(registration_resp.into_body(), 10_000)
-            .await
-            .expect("registration body");
-        let registration: serde_json::Value =
-            serde_json::from_slice(&registration_body).expect("registration json");
+        let registration = json_body(registration_resp).await;
         let client_id = registration["client_id"]
             .as_str()
             .expect("client id")
@@ -2347,21 +2126,13 @@ mod tests {
             .and_then(|value| value.split('\"').next())
             .expect("consent id");
 
-        let challenge_request = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/challenge")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({"consent_id": consent_id}).to_string()))
-            .unwrap();
+        let challenge_request = page_post(
+            "/oauth/consent/challenge",
+            json!({"consent_id": consent_id}).to_string(),
+        );
         let challenge_response = app.clone().oneshot(challenge_request).await.unwrap();
         assert_eq!(challenge_response.status(), StatusCode::OK);
-        let challenge_body = axum::body::to_bytes(challenge_response.into_body(), 20_000)
-            .await
-            .expect("approval challenge body");
-        let challenge: serde_json::Value =
-            serde_json::from_slice(&challenge_body).expect("approval challenge JSON");
+        let challenge = json_body(challenge_response).await;
         let ceremony_id = challenge["ceremony_id"]
             .as_str()
             .expect("approval ceremony ID");
@@ -2375,34 +2146,24 @@ mod tests {
             true,
         );
 
-        let consent_req = HttpRequest::builder()
-            .method("POST")
-            .uri("/oauth/consent/decision")
-            .header(header::HOST, "plug.example.com")
-            .header(header::ORIGIN, "https://plug.example.com")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "decision": "approve",
-                    "ceremony_id": ceremony_id,
-                    "credential": {
-                        "id": credential.id,
-                        "authenticatorData": credential.authenticator_data,
-                        "signature": credential.signature,
-                        "clientDataJSON": credential.client_data_json,
-                        "userHandle": credential.user_handle,
-                    }
-                })
-                .to_string(),
-            ))
-            .unwrap();
+        let consent_req = page_post(
+            "/oauth/consent/decision",
+            json!({
+                "decision": "approve",
+                "ceremony_id": ceremony_id,
+                "credential": {
+                    "id": credential.id,
+                    "authenticatorData": credential.authenticator_data,
+                    "signature": credential.signature,
+                    "clientDataJSON": credential.client_data_json,
+                    "userHandle": credential.user_handle,
+                }
+            })
+            .to_string(),
+        );
         let consent_resp = app.clone().oneshot(consent_req).await.unwrap();
         assert_eq!(consent_resp.status(), StatusCode::OK);
-        let consent_body = axum::body::to_bytes(consent_resp.into_body(), 20_000)
-            .await
-            .expect("approval decision body");
-        let consent: serde_json::Value =
-            serde_json::from_slice(&consent_body).expect("approval decision JSON");
+        let consent = json_body(consent_resp).await;
         let location = consent["redirect_uri"].as_str().expect("redirect location");
         let code = location
             .split("code=")
@@ -2435,11 +2196,7 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("no-cache")
         );
-        let token_body = axum::body::to_bytes(token_resp.into_body(), 10_000)
-            .await
-            .expect("token body");
-        let token_value: serde_json::Value =
-            serde_json::from_slice(&token_body).expect("token json");
+        let token_value = json_body(token_resp).await;
         let access_token = token_value["access_token"]
             .as_str()
             .expect("access token")
@@ -2480,11 +2237,7 @@ mod tests {
         let list_req = oauth_tools_list_request(&access_token, &session_id);
         let list_resp = app.clone().oneshot(list_req).await.unwrap();
         assert_eq!(list_resp.status(), StatusCode::OK);
-        let list_body = axum::body::to_bytes(list_resp.into_body(), 10_000)
-            .await
-            .expect("tools/list body");
-        let list_value: serde_json::Value =
-            serde_json::from_slice(&list_body).expect("tools/list JSON");
+        let list_value = json_body(list_resp).await;
         assert!(list_value["result"]["tools"].is_array());
 
         let refresh_req = HttpRequest::builder()
@@ -2511,11 +2264,7 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("no-cache")
         );
-        let refresh_body = axum::body::to_bytes(refresh_resp.into_body(), 10_000)
-            .await
-            .expect("refresh body");
-        let refresh_value: serde_json::Value =
-            serde_json::from_slice(&refresh_body).expect("refresh JSON");
+        let refresh_value = json_body(refresh_resp).await;
         let rotated_access_token = refresh_value["access_token"]
             .as_str()
             .expect("rotated access token")
@@ -2527,9 +2276,7 @@ mod tests {
         assert_ne!(rotated_access_token, access_token);
         assert_ne!(rotated_refresh_token, refresh_token);
 
-        // Replaying `refresh_token` here would revoke the whole family and kill
-        // every token this test goes on to use. Reuse detection has its own
-        // end-to-end coverage in
+        // Replaying `refresh_token` here would revoke the whole family. See
         // `replayed_refresh_token_returns_invalid_grant_and_kills_the_family`.
 
         drop(app);
@@ -2596,11 +2343,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refresh_after_restart.status(), StatusCode::OK);
-        let refresh_after_restart = axum::body::to_bytes(refresh_after_restart.into_body(), 10_000)
-            .await
-            .expect("post-restart refresh body");
-        let refresh_after_restart: serde_json::Value =
-            serde_json::from_slice(&refresh_after_restart).expect("post-restart refresh JSON");
+        let refresh_after_restart = json_body(refresh_after_restart).await;
         let final_access_token = refresh_after_restart["access_token"]
             .as_str()
             .expect("post-restart access token")
@@ -2629,11 +2372,7 @@ mod tests {
                 "Bearer resource_metadata=\"https://plug.example.com/.well-known/oauth-protected-resource\", scope=\"tools:read\""
             )
         );
-        let revoked_body = axum::body::to_bytes(revoked.into_body(), 10_000)
-            .await
-            .expect("revoked access body");
-        let revoked_value: serde_json::Value =
-            serde_json::from_slice(&revoked_body).expect("revoked access JSON");
+        let revoked_value = json_body(revoked).await;
         assert_eq!(revoked_value["error"]["code"], -32001);
 
         restarted_http_state.cancel.cancel();
@@ -2663,11 +2402,9 @@ mod tests {
         assert_eq!(revoked_after_restart.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// RFC 9700 section 4.14.2: a refresh token presented after it was already
-    /// spent means the chain leaked, so the whole rotation family dies — not
-    /// just the replayed token. Covered end to end here because the damage is
-    /// only visible through the resource endpoint, and it has to outlive a
-    /// restart to be worth anything.
+    /// RFC 9700 section 4.14.2: a spent refresh token presented again means the
+    /// chain leaked, so the whole family dies. Tested end to end because only
+    /// the resource endpoint shows the damage.
     #[tokio::test]
     async fn replayed_refresh_token_returns_invalid_grant_and_kills_the_family() {
         let state_path = crate::paths::test::scratch("oauth-refresh-replay").join("state.json");
@@ -2695,10 +2432,7 @@ mod tests {
             .unwrap();
         let rotate = app.clone().oneshot(rotate).await.unwrap();
         assert_eq!(rotate.status(), StatusCode::OK);
-        let rotate = axum::body::to_bytes(rotate.into_body(), 10_000)
-            .await
-            .expect("rotation body");
-        let rotate: serde_json::Value = serde_json::from_slice(&rotate).expect("rotation JSON");
+        let rotate = json_body(rotate).await;
         let rotated_access_token = rotate["access_token"]
             .as_str()
             .expect("rotated access token")
@@ -2708,8 +2442,7 @@ mod tests {
             .expect("rotated refresh token")
             .to_string();
 
-        // The rotated pair works before the replay, so the assertions after it
-        // are measuring the replay and not some unrelated breakage.
+        // It works before the replay, so what follows measures the replay.
         let initialize = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -2757,15 +2490,11 @@ mod tests {
             .unwrap();
         let replay = app.clone().oneshot(replay).await.unwrap();
         assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
-        let replay_body = axum::body::to_bytes(replay.into_body(), 10_000)
-            .await
-            .expect("replay body");
-        let replay_value: serde_json::Value =
-            serde_json::from_slice(&replay_body).expect("replay JSON");
+        let replay_value = json_body(replay).await;
         assert_eq!(replay_value["error"], "invalid_grant");
 
-        // The replayed token was already dead. What the replay buys the
-        // attacker's victim is the rest of the chain going with it.
+        // The replayed token was dead already; now the rest of the chain is
+        // too.
         let after_replay = app
             .clone()
             .oneshot(oauth_tools_list_request(&rotated_access_token, &session_id))
@@ -2804,8 +2533,7 @@ mod tests {
         drop(http_state);
         drop(manager);
 
-        // Revocation is only real if it is on disk: a restart must not resurrect
-        // the family.
+        // A restart must not resurrect the family.
         let restarted = crate::downstream_oauth::DownstreamOauthManager::new_with_state_path(
             oauth_config,
             state_path,
