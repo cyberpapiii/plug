@@ -464,7 +464,7 @@ impl DaemonMux {
     fn close(&self, failure: TransportFailure) {
         let pending = {
             let mut state = self.lock_state();
-            state.closed.get_or_insert_with(|| failure.message.clone());
+            state.closed.get_or_insert_with(|| failure.to_string());
             std::mem::take(&mut state.pending)
         };
         for waiter in pending.into_values() {
@@ -485,7 +485,7 @@ impl DaemonMux {
     fn writes_failed(&self, failure: &TransportFailure) {
         self.lock_state()
             .closed
-            .get_or_insert_with(|| failure.message.clone());
+            .get_or_insert_with(|| failure.to_string());
     }
 
     /// Fail the requests currently waiting without closing the connection:
@@ -528,40 +528,29 @@ impl DaemonMux {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let payload = ipc::encode_tagged(Some(id), request).map_err(|e| TransportFailure {
-            message: format!("failed to encode IPC request: {e}"),
-            reconnectable: false,
-            never_sent: false,
-        })?;
+        let payload = ipc::encode_tagged(Some(id), request)
+            .map_err(|e| TransportFailure::Request(format!("failed to encode IPC request: {e}")))?;
         if payload.len() > ipc::MAX_FRAME_SIZE as usize {
-            return Err(TransportFailure {
-                message: format!(
-                    "IPC write failed: payload too large: {} bytes (max {})",
-                    payload.len(),
-                    ipc::MAX_FRAME_SIZE
-                ),
-                reconnectable: false,
-                never_sent: false,
-            });
+            return Err(TransportFailure::Request(format!(
+                "IPC write failed: payload too large: {} bytes (max {})",
+                payload.len(),
+                ipc::MAX_FRAME_SIZE
+            )));
         }
 
-        let permit = self
-            .outbound
-            .try_reserve()
-            .map_err(|error| TransportFailure {
-                message: format!("IPC writer unavailable: {error}"),
-                reconnectable: self.outbound.is_closed(),
-                never_sent: true,
-            })?;
+        let permit = self.outbound.try_reserve().map_err(|error| {
+            let message = format!("IPC writer unavailable: {error}");
+            if self.outbound.is_closed() {
+                TransportFailure::NeverSent(message)
+            } else {
+                TransportFailure::Request(message)
+            }
+        })?;
         let (waiter, mut reply) = tokio::sync::oneshot::channel();
         {
             let mut state = self.lock_state();
             if let Some(reason) = &state.closed {
-                return Err(TransportFailure {
-                    message: reason.clone(),
-                    reconnectable: true,
-                    never_sent: true,
-                });
+                return Err(TransportFailure::NeverSent(reason.clone()));
             }
             if state.pending.is_empty() {
                 self.touch();
@@ -578,11 +567,9 @@ impl DaemonMux {
             match tokio::time::timeout_at(deadline, &mut reply).await {
                 Ok(Ok(result)) => return result,
                 Ok(Err(_)) => {
-                    return Err(TransportFailure {
-                        message: "daemon connection closed".to_string(),
-                        reconnectable: true,
-                        never_sent: false,
-                    });
+                    return Err(TransportFailure::Lost(
+                        "daemon connection closed".to_string(),
+                    ));
                 }
                 Err(_elapsed) => {
                     let now = tokio::time::Instant::now();
@@ -592,14 +579,10 @@ impl DaemonMux {
                             secs = self.ceiling.as_secs(),
                             "daemon never answered an IPC request; giving up on it"
                         );
-                        return Err(TransportFailure {
-                            message: format!(
-                                "daemon did not answer within {}s",
-                                self.ceiling.as_secs()
-                            ),
-                            reconnectable: false,
-                            never_sent: false,
-                        });
+                        return Err(TransportFailure::Request(format!(
+                            "daemon did not answer within {}s",
+                            self.ceiling.as_secs()
+                        )));
                     }
                     if now < self.last_activity().max(started) + watchdog {
                         continue;
@@ -608,14 +591,10 @@ impl DaemonMux {
                         secs = watchdog.as_secs(),
                         "daemon read watchdog expired; forcing reconnect"
                     );
-                    let failure = TransportFailure {
-                        message: format!(
-                            "daemon read watchdog expired after {}s",
-                            watchdog.as_secs()
-                        ),
-                        reconnectable: true,
-                        never_sent: false,
-                    };
+                    let failure = TransportFailure::Lost(format!(
+                        "daemon read watchdog expired after {}s",
+                        watchdog.as_secs()
+                    ));
                     self.close(failure.clone());
                     return Err(failure);
                 }
@@ -655,11 +634,7 @@ impl DaemonMux {
             let frame = match ipc::read_frame(&mut reader).await {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
-                    break TransportFailure {
-                        message: "daemon closed connection".to_string(),
-                        reconnectable: true,
-                        never_sent: false,
-                    };
+                    break TransportFailure::Lost("daemon closed connection".to_string());
                 }
                 Err(error) => break TransportFailure::from_io("IPC read failed", error),
             };
@@ -691,11 +666,9 @@ impl DaemonMux {
                                     && (payload.len() > ipc::MAX_FRAME_SIZE as usize
                                         || mux.outbound.try_send(payload).is_err())
                                 {
-                                    mux.close(TransportFailure {
-                                        message: "IPC writer cannot deliver reverse reply".into(),
-                                        reconnectable: true,
-                                        never_sent: false,
-                                    });
+                                    mux.close(TransportFailure::Lost(
+                                        "IPC writer cannot deliver reverse reply".into(),
+                                    ));
                                 }
                             }
                             Err(error) => {
@@ -704,11 +677,7 @@ impl DaemonMux {
                         }
                     });
                 }
-                Err(error) => mux_ref.fail_pending(TransportFailure {
-                    message: error.to_string(),
-                    reconnectable: false,
-                    never_sent: false,
-                }),
+                Err(error) => mux_ref.fail_pending(TransportFailure::Request(error.to_string())),
             }
         };
         if let Some(mux) = mux.upgrade() {
@@ -772,18 +741,22 @@ enum RetryPolicy {
     UnsafeToRetry,
 }
 
+/// Why a request got no reply, which decides what may be done next.
 #[derive(Clone, Debug)]
-struct TransportFailure {
-    message: String,
-    reconnectable: bool,
-    /// The request never reached the wire, so sending it again cannot run it
-    /// twice.
-    never_sent: bool,
+enum TransportFailure {
+    /// This request failed; a new connection would not help it.
+    Request(String),
+    /// The connection was gone before the request reached the wire, so
+    /// sending it again cannot run it twice.
+    NeverSent(String),
+    /// The connection went with the request possibly already delivered.
+    Lost(String),
 }
 
 impl TransportFailure {
     fn from_io(context: &str, error: anyhow::Error) -> Self {
-        let reconnectable = error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        let message = format!("{context}: {error}");
+        let connection_lost = error.downcast_ref::<std::io::Error>().is_some_and(|io| {
             matches!(
                 io.kind(),
                 std::io::ErrorKind::BrokenPipe
@@ -793,12 +766,18 @@ impl TransportFailure {
                     | std::io::ErrorKind::UnexpectedEof
             )
         });
-
-        Self {
-            message: format!("{context}: {error}"),
-            reconnectable,
-            never_sent: false,
+        if connection_lost {
+            Self::Lost(message)
+        } else {
+            Self::Request(message)
         }
+    }
+}
+
+impl std::fmt::Display for TransportFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Request(message) | Self::NeverSent(message) | Self::Lost(message)) = self;
+        f.write_str(message)
     }
 }
 
@@ -1014,12 +993,13 @@ impl IpcProxyHandler {
         let (session_id, mux) = Self::current_connection(shared).await;
         match mux.round_trip(&build_request(&session_id)).await {
             Ok(response) => Ok(response),
-            Err(failure) if failure.reconnectable => {
-                tracing::warn!(error = %failure.message, "daemon IPC connection lost; reconnecting");
+            Err(TransportFailure::Request(message)) => Err(McpError::internal_error(message, None)),
+            Err(failure) => {
+                tracing::warn!(error = %failure, "daemon IPC connection lost; reconnecting");
                 let (session_id, mux) = Self::reconnect_after(shared, &mux).await?;
                 // A request that found the connection already closed was
                 // never written, so it is sent now whatever its policy.
-                let retry_policy = if failure.never_sent {
+                let retry_policy = if matches!(failure, TransportFailure::NeverSent(_)) {
                     RetryPolicy::SafeToRetry
                 } else {
                     retry_policy
@@ -1030,7 +1010,7 @@ impl IpcProxyHandler {
                         .await
                         .map_err(|e| {
                             McpError::internal_error(
-                                format!("IPC retry failed after reconnect: {}", e.message),
+                                format!("IPC retry failed after reconnect: {e}"),
                                 None,
                             )
                         }),
@@ -1043,7 +1023,6 @@ impl IpcProxyHandler {
                     )),
                 }
             }
-            Err(failure) => Err(McpError::internal_error(failure.message, None)),
         }
     }
 
@@ -1083,12 +1062,12 @@ impl IpcProxyHandler {
                 format!("unexpected IPC ping response: {other:?}"),
                 None,
             )),
-            Err(failure) if failure.reconnectable => {
-                tracing::warn!(error = %failure.message, "daemon heartbeat lost connection; reconnecting");
+            Err(TransportFailure::Request(message)) => Err(McpError::internal_error(message, None)),
+            Err(failure) => {
+                tracing::warn!(error = %failure, "daemon heartbeat lost connection; reconnecting");
                 Self::reconnect_after(shared, &mux).await?;
                 Ok(())
             }
-            Err(failure) => Err(McpError::internal_error(failure.message, None)),
         }
     }
 
@@ -1124,11 +1103,9 @@ impl IpcProxyHandler {
         );
         // Requests still waiting on the old connection fail over to the new
         // one through their own retry policy.
-        replaced.close(TransportFailure {
-            message: "daemon session replaced by reconnect".to_string(),
-            reconnectable: true,
-            never_sent: false,
-        });
+        replaced.close(TransportFailure::Lost(
+            "daemon session replaced by reconnect".to_string(),
+        ));
         Self::replay_host_state(shared, conn).await;
         Self::catch_the_host_up(shared);
         Ok(())
@@ -1177,7 +1154,7 @@ impl IpcProxyHandler {
                 .map_err(|error| error.message.to_string()),
             Ok(IpcResponse::Error { code, message }) => Err(format!("{code}: {message}")),
             Ok(other) => Err(format!("unexpected IPC response: {other:?}")),
-            Err(failure) => Err(failure.message),
+            Err(failure) => Err(failure.to_string()),
         }
     }
 
@@ -4172,11 +4149,9 @@ mod tests {
 
         // The connection is known dead before the request is made.
         let mux = Arc::clone(&*proxy.shared.conn.lock().await);
-        mux.close(TransportFailure {
-            message: "daemon connection closed".to_string(),
-            reconnectable: true,
-            never_sent: false,
-        });
+        mux.close(TransportFailure::Lost(
+            "daemon connection closed".to_string(),
+        ));
 
         let response = proxy
             .session_round_trip(RetryPolicy::UnsafeToRetry, |session_id| IpcRequest::Ping {
@@ -4426,14 +4401,14 @@ mod tests {
             // Write a frame length prefix promising a body, then close
             // before sending it — read_frame's read_exact hits
             // UnexpectedEof mid-body, which TransportFailure::from_io classifies
-            // reconnectable=true. NOTE: this is the ONE "malformed frame"
+            // as `Lost`. NOTE: this is the ONE "malformed frame"
             // flavor the current code treats as reconnectable. A
             // syntactically-complete frame containing garbage JSON, or a
             // length prefix over MAX_FRAME_SIZE, are BOTH classified
-            // reconnectable=false today (a parse error / anyhow::bail, not
+            // as `Request` today (a parse error / anyhow::bail, not
             // a std::io::Error) and do NOT auto-recover — see
             // the read loop, which fails a frame it cannot decode with
-            // `reconnectable: false`.
+            // `Request`.
             writer1
                 .write_u32(64)
                 .await
@@ -4576,11 +4551,9 @@ mod tests {
             .expect("read request")
             .expect("connection open");
         let ipc_id = ipc::FrameIds::peek(&frame).ipc_id;
-        mux.writes_failed(&TransportFailure {
-            message: "IPC write failed: broken pipe".to_string(),
-            reconnectable: true,
-            never_sent: false,
-        });
+        mux.writes_failed(&TransportFailure::Lost(
+            "IPC write failed: broken pipe".to_string(),
+        ));
         ipc::send_chunked_response_with_id(&mut daemon_writer, ipc_id, &IpcResponse::Pong)
             .await
             .expect("send reply");
@@ -4595,10 +4568,7 @@ mod tests {
         assert!(
             matches!(
                 later,
-                Err(TransportFailure {
-                    reconnectable: true,
-                    ..
-                })
+                Err(TransportFailure::NeverSent(_) | TransportFailure::Lost(_))
             ),
             "a request after the failed write must reconnect"
         );
