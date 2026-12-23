@@ -259,9 +259,15 @@ pub(crate) async fn run_daemon_with_lock(
     );
 
     let cancel = engine.cancel_token().clone();
-    let auth_token: Arc<str> = Arc::from(auth_token.as_str());
-    let started_id = uuid::Uuid::new_v4().as_u64_pair().0;
-    let client_registry = Arc::new(ClientRegistry::new());
+    let daemon = Arc::new(Daemon {
+        auth_token: Arc::from(auth_token.as_str()),
+        engine,
+        config_path,
+        client_registry: Arc::new(ClientRegistry::new()),
+        http,
+        ownership,
+        started_id: uuid::Uuid::new_v4().as_u64_pair().0,
+    });
 
     #[cfg(target_os = "macos")]
     menu_bar::spawn(cancel.clone());
@@ -275,20 +281,9 @@ pub(crate) async fn run_daemon_with_lock(
             result = listener.accept() => {
                 match result {
                     Ok((stream, _addr)) => {
-                        let ctx = ConnectionContext {
-                            cancel: cancel.clone(),
-                            auth_token: Arc::clone(&auth_token),
-                            engine: Arc::clone(&engine),
-                            config_path: config_path.clone(),
-                            client_registry: Arc::clone(&client_registry),
-                            http: Arc::clone(&http),
-                            ownership,
-                            started_id,
-                            session_id: None,
-                            reverse_request_rx: None,
-                        };
+                        let connection = Connection::new(Arc::clone(&daemon));
                         tokio::spawn(async move {
-                            if let Err(e) = handle_ipc_connection(stream, ctx).await {
+                            if let Err(e) = handle_ipc_connection(stream, connection).await {
                                 tracing::debug!(error = %e, "IPC connection ended");
                             }
                         });
@@ -405,11 +400,10 @@ impl DownstreamBridge for DaemonBridge {
     }
 }
 
-// ──────────────────────── Connection Context ──────────────────────────────────
+// ──────────────────────── Daemon and connections ─────────────────────────────
 
-/// What one IPC connection's requests are answered from.
-struct ConnectionContext {
-    cancel: CancellationToken,
+/// What every request is answered from, whichever connection it came on.
+struct Daemon {
     auth_token: Arc<str>,
     engine: Arc<Engine>,
     config_path: PathBuf,
@@ -419,6 +413,11 @@ struct ConnectionContext {
     ownership: ipc::DaemonOwnershipMode,
     /// [`ipc::OperatorSnapshot::started_id`].
     started_id: u64,
+}
+
+/// One IPC connection. Only `Register` changes it.
+struct Connection {
+    daemon: Arc<Daemon>,
     /// Session ID assigned during Register (for auto-deregister on disconnect).
     session_id: Option<String>,
     /// Receiver for reverse requests from the daemon bridge. Created during
@@ -427,22 +426,102 @@ struct ConnectionContext {
     reverse_request_rx: Option<ReverseRequestRx>,
 }
 
-impl ConnectionContext {
-    /// A copy for one concurrently dispatched request. It sees the session as
-    /// it stood when the request arrived and owns no reverse-request receiver;
-    /// the connection loop keeps that.
-    fn fork(&self) -> Self {
+impl Connection {
+    fn new(daemon: Arc<Daemon>) -> Self {
         Self {
-            cancel: self.cancel.clone(),
-            auth_token: Arc::clone(&self.auth_token),
-            engine: Arc::clone(&self.engine),
-            config_path: self.config_path.clone(),
-            client_registry: Arc::clone(&self.client_registry),
-            http: Arc::clone(&self.http),
-            ownership: self.ownership,
-            started_id: self.started_id,
-            session_id: self.session_id.clone(),
+            daemon,
+            session_id: None,
             reverse_request_rx: None,
+        }
+    }
+
+    /// Register this connection's client, ending the session it had before.
+    async fn register(
+        &mut self,
+        protocol_version: u16,
+        client_id: &str,
+        client_info: &Option<String>,
+        adapter_version: &Option<String>,
+        host: &Option<plug_core::downstream_identity::ClientHost>,
+        link_target: &Option<String>,
+    ) -> IpcResponse {
+        let daemon = Arc::clone(&self.daemon);
+        if protocol_version != plug_core::ipc::IPC_PROTOCOL_VERSION {
+            return IpcResponse::error(
+                ipc::IpcErrorCode::ProtocolVersionUnsupported,
+                format!(
+                    "daemon supports IPC protocol v{}, got v{}",
+                    plug_core::ipc::IPC_PROTOCOL_VERSION,
+                    protocol_version
+                ),
+            );
+        }
+        let previous_session_id = self.session_id.take();
+        let registration = daemon.client_registry.register_hosted(
+            client_id.to_string(),
+            client_info.clone(),
+            adapter_version.clone(),
+            host.clone(),
+        );
+        daemon
+            .client_registry
+            .set_link_target(&registration.session_id, link_target.as_deref());
+        if let Some(ref replaced_session_id) = registration.replaced_session_id {
+            tracing::info!(
+                client_id = %client_id,
+                replaced_session_id = %replaced_session_id,
+                new_session_id = %registration.session_id,
+                "client transport session replaced"
+            );
+            daemon
+                .engine
+                .tool_router()
+                .end_downstream_session(EndedSession::Ipc {
+                    session_id: replaced_session_id,
+                    // The new registration holds the same client id.
+                    connector: ConnectorAfter::StillRegistered,
+                })
+                .await;
+        }
+        // One registration per connection: one this connection made
+        // earlier for another client id ends now.
+        if let Some(previous) = previous_session_id
+            && registration.replaced_session_id.as_ref() != Some(&previous)
+        {
+            end_ipc_session(&daemon, &previous).await;
+        }
+        let session_id = registration.session_id;
+        self.session_id = Some(session_id.clone());
+
+        // Create reverse-request channel and register the daemon bridge
+        // so upstream servers can forward elicitation/sampling requests
+        // to this IPC proxy client.
+        let (reverse_tx, reverse_rx) = tokio::sync::mpsc::channel(8);
+        let bridge = Arc::new(DaemonBridge {
+            session_id: Arc::from(session_id.as_str()),
+            reverse_request_tx: reverse_tx,
+            client_registry: Arc::clone(&daemon.client_registry),
+        });
+        daemon.engine.tool_router().register_downstream_bridge(
+            plug_core::notifications::NotificationTarget::Ipc {
+                client_id: Arc::from(session_id.as_str()),
+            },
+            bridge,
+        );
+        self.reverse_request_rx = Some(reverse_rx);
+
+        IpcResponse::Registered {
+            protocol_version: plug_core::ipc::IPC_PROTOCOL_VERSION,
+            client_id: client_id.to_string(),
+            session_id,
+            modern_downstream_enabled: daemon.engine.tool_router().modern_downstream_enabled(),
+            cancellation_capability: plug_core::ipc::IpcCancellationCapability::new(
+                registration.cancellation_capability,
+            ),
+            request_ceiling_ms: plug_core::ipc::proxy_request_ceiling(&daemon.engine.config())
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
         }
     }
 }
@@ -466,7 +545,7 @@ type PendingReverse =
 /// (clean EOF, error, or idle timeout).
 async fn handle_ipc_connection(
     stream: tokio::net::UnixStream,
-    mut ctx: ConnectionContext,
+    mut connection: Connection,
 ) -> anyhow::Result<()> {
     // Plug.app stops connectors with SIGSTOP while it swaps the daemon, so
     // a reply that finishes during the shutdown drain has to fit in the
@@ -477,8 +556,9 @@ async fn handle_ipc_connection(
     let (reader, mut writer) = stream.into_split();
     let mut reader = FrameReader::new(reader);
     let mut in_flight = InFlight::default();
+    let daemon = Arc::clone(&connection.daemon);
 
-    let result = handle_ipc_loop(&mut reader, &mut writer, &mut ctx, &mut in_flight).await;
+    let result = handle_ipc_loop(&mut reader, &mut writer, &mut connection, &mut in_flight).await;
 
     // Requests still dispatching have nowhere to send a reply. Cancel any
     // upstream calls owned by this session so dropping a local client stops
@@ -486,9 +566,9 @@ async fn handle_ipc_connection(
     // tasks before releasing the session. Dropping the reverse-request receiver
     // first makes any elicitation or sampling they start fail at once instead
     // of waiting on a proxy that is gone. On daemon shutdown they are aborted.
-    ctx.reverse_request_rx = None;
-    if let Some(session_id) = ctx.session_id.as_deref() {
-        ctx.engine.tool_router().cancel_calls_for_session(
+    connection.reverse_request_rx = None;
+    if let Some(session_id) = connection.session_id.as_deref() {
+        daemon.engine.tool_router().cancel_calls_for_session(
             session_id,
             Some("downstream IPC client disconnected".to_string()),
         );
@@ -496,7 +576,7 @@ async fn handle_ipc_connection(
     loop {
         tokio::select! {
             biased;
-            _ = ctx.cancel.cancelled() => {
+            _ = daemon.engine.cancel_token().cancelled() => {
                 in_flight.tasks.abort_all();
                 while in_flight.tasks.join_next().await.is_some() {}
                 break;
@@ -509,8 +589,8 @@ async fn handle_ipc_connection(
         }
     }
 
-    if let Some(session_id) = ctx.session_id.take() {
-        end_ipc_session(&ctx, &session_id).await;
+    if let Some(session_id) = connection.session_id.take() {
+        end_ipc_session(&daemon, &session_id).await;
     }
 
     result
@@ -519,13 +599,14 @@ async fn handle_ipc_connection(
 /// Take `session_id` out of the registry and release what the router holds
 /// for it. A session a newer registration already replaced was released
 /// then; what is released again here is only what it picked up since.
-async fn end_ipc_session(ctx: &ConnectionContext, session_id: &str) {
-    let last_of_client = ctx.client_registry.deregister(session_id);
+async fn end_ipc_session(daemon: &Daemon, session_id: &str) {
+    let last_of_client = daemon.client_registry.deregister(session_id);
     let connector = match last_of_client.as_deref() {
         Some(client_id) => ConnectorAfter::Gone { client_id },
         None => ConnectorAfter::StillRegistered,
     };
-    ctx.engine
+    daemon
+        .engine
         .tool_router()
         .end_downstream_session(EndedSession::Ipc {
             session_id,
@@ -633,7 +714,7 @@ impl Pushes {
         push: Push,
         writer: &mut tokio::net::unix::OwnedWriteHalf,
         in_flight_ids: &mut std::collections::HashMap<tokio::task::Id, u64>,
-        listener: (&Engine, &ClientRegistry, Option<&str>),
+        listener: Listener<'_>,
     ) -> anyhow::Result<()> {
         match push {
             Push::Reply(joined) => write_in_flight_reply(writer, in_flight_ids, joined).await,
@@ -641,7 +722,7 @@ impl Pushes {
                 send_ipc_logging_notification(writer, recv).await
             }
             Push::Control(recv) if may_tell(listener, &recv) => {
-                send_ipc_control_notification(writer, recv, listener.2).await
+                send_ipc_control_notification(writer, recv, listener.1).await
             }
             Push::Logging(_) | Push::Control(_) => Ok(()),
             Push::ModernGate => {
@@ -674,10 +755,12 @@ impl Pushes {
 async fn handle_ipc_loop(
     reader: &mut FrameReader,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
-    ctx: &mut ConnectionContext,
+    connection: &mut Connection,
     in_flight: &mut InFlight,
 ) -> anyhow::Result<()> {
-    let mut pushes = Pushes::new(ctx.engine.tool_router());
+    let daemon = Arc::clone(&connection.daemon);
+    let cancel = daemon.engine.cancel_token();
+    let mut pushes = Pushes::new(daemon.engine.tool_router());
     // Frames read while an inline request was dispatching, in arrival order.
     let mut deferred: std::collections::VecDeque<anyhow::Result<Option<Vec<u8>>>> =
         std::collections::VecDeque::new();
@@ -688,8 +771,8 @@ async fn handle_ipc_loop(
     loop {
         // After registration, subscribe to notification channels for push
         // delivery and move frame reads onto the cancellation-safe reader.
-        if ctx.session_id.is_some() && !pushes.subscribed() {
-            pushes.subscribe(ctx.engine.tool_router());
+        if connection.session_id.is_some() && !pushes.subscribed() {
+            pushes.subscribe(daemon.engine.tool_router());
             reader.ensure_multiplexed();
         }
 
@@ -702,19 +785,19 @@ async fn handle_ipc_loop(
             'select: loop {
                 tokio::select! {
                     biased;
-                    _ = ctx.cancel.cancelled() => {
+                    _ = cancel.cancelled() => {
                         flush_finished_replies(writer, in_flight).await;
                         return Ok(());
                     }
-                    push = pushes.next(in_flight, &mut ctx.reverse_request_rx) => {
-                        pushes.deliver(push, writer, &mut in_flight.ids, ctx.listener()).await?;
+                    push = pushes.next(in_flight, &mut connection.reverse_request_rx) => {
+                        pushes.deliver(push, writer, &mut in_flight.ids, connection.listener()).await?;
                     }
                     result = reader.next() => break 'select result,
                 }
             }
         } else {
             tokio::select! {
-                _ = ctx.cancel.cancelled() => break,
+                _ = cancel.cancelled() => break,
                 result = tokio::time::timeout(CONNECTION_IDLE_TIMEOUT, reader.next()) => {
                     match result {
                         Ok(result) => result,
@@ -762,7 +845,7 @@ async fn handle_ipc_loop(
         };
 
         if let Some(provided) = request.auth_token()
-            && !verify_auth_token(provided, &ctx.auth_token)
+            && !verify_auth_token(provided, &daemon.auth_token)
         {
             let resp = IpcResponse::Error {
                 code: "AUTH_FAILED".to_string(),
@@ -773,7 +856,7 @@ async fn handle_ipc_loop(
         }
 
         if let Some(ipc_id) = ids.ipc_id
-            && ctx.session_id.is_some()
+            && connection.session_id.is_some()
             && !request.runs_inline()
         {
             let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
@@ -787,71 +870,70 @@ async fn handle_ipc_loop(
                 ipc::send_chunked_response_with_id(writer, Some(ipc_id), &busy).await?;
                 continue;
             };
-            let mut task_ctx = ctx.fork();
+            let daemon = Arc::clone(&daemon);
+            let session_id = connection.session_id.clone();
             let handle = in_flight.tasks.spawn(async move {
                 let _permit = permit;
-                dispatch_request(&request, &mut task_ctx).await
+                dispatch(&daemon, session_id.as_deref(), &request).await
             });
             in_flight.ids.insert(handle.id(), ipc_id);
             continue;
         }
 
-        // Dispatch inline. A tools/call may make the upstream send reverse
-        // requests (elicitation, sampling) through the DaemonBridge, which
-        // are serviced while it runs, so the receiver comes out of `ctx`,
-        // which `dispatch_request` borrows mutably.
-        let mut reverse_rx = ctx.reverse_request_rx.take();
-        let dispatch_session_id = ctx.session_id.clone();
-        // Keep reading while this request dispatches, once reads are
-        // cancellation-safe: replies to reverse requests are routed at once,
-        // everything else waits in `deferred` for its turn. Without this an
-        // inline request that triggers elicitation could never read its reply.
-        let mut read_ahead = pushes.subscribed();
-
-        let response = {
-            use std::pin::pin;
-
-            let (engine, registry) = (Arc::clone(&ctx.engine), Arc::clone(&ctx.client_registry));
-            let dispatch_fut = pin!(dispatch_request(&request, ctx));
-            let mut dispatch_fut = dispatch_fut;
-            let mut done = false;
-            let mut result = None;
-
-            while !done {
+        let response = if let IpcRequest::Register {
+            protocol_version,
+            client_id,
+            client_info,
+            adapter_version,
+            host,
+            link_target,
+        } = &request
+        {
+            connection
+                .register(
+                    *protocol_version,
+                    client_id,
+                    client_info,
+                    adapter_version,
+                    host,
+                    link_target,
+                )
+                .await
+        } else {
+            // A tools/call may make the upstream send reverse requests
+            // (elicitation, sampling) through the DaemonBridge, which are
+            // serviced while it runs. Keep reading too, once reads are
+            // cancellation-safe: replies to reverse requests are routed at
+            // once, everything else waits in `deferred` for its turn. Without
+            // this an inline request that triggers elicitation could never
+            // read its reply.
+            let mut read_ahead = pushes.subscribed();
+            let session_id = connection.session_id.as_deref();
+            let mut dispatching = std::pin::pin!(dispatch(&daemon, session_id, &request));
+            loop {
                 tokio::select! {
                     biased;
-                    resp = &mut dispatch_fut, if !done => {
-                        result = Some(resp);
-                        done = true;
+                    response = &mut dispatching => break response,
+                    push = pushes.next(in_flight, &mut connection.reverse_request_rx) => {
+                        pushes
+                            .deliver(push, writer, &mut in_flight.ids, (&daemon, session_id))
+                            .await?;
                     }
-                    push = pushes.next(in_flight, &mut reverse_rx) => {
-                        let listener = (&*engine, &*registry, dispatch_session_id.as_deref());
-                        pushes.deliver(push, writer, &mut in_flight.ids, listener).await?;
-                    }
-                    next = reader.next(), if read_ahead => {
-                        match next {
-                            Ok(Some(frame)) => match ipc::FrameIds::peek(&frame).reverse_id {
-                                Some(reverse_id) => {
-                                    deliver_reverse_reply(&mut pushes.pending_reverse, reverse_id, &frame);
-                                }
-                                None => deferred.push_back(Ok(Some(frame))),
-                            },
-                            end => {
-                                read_ahead = false;
-                                deferred.push_back(end);
+                    next = reader.next(), if read_ahead => match next {
+                        Ok(Some(frame)) => match ipc::FrameIds::peek(&frame).reverse_id {
+                            Some(reverse_id) => {
+                                deliver_reverse_reply(&mut pushes.pending_reverse, reverse_id, &frame);
                             }
+                            None => deferred.push_back(Ok(Some(frame))),
+                        },
+                        end => {
+                            read_ahead = false;
+                            deferred.push_back(end);
                         }
-                    }
+                    },
                 }
             }
-            result.unwrap()
         };
-
-        // The receiver belongs to the session it was taken out with. A
-        // Register made a new one, already in `ctx`, so the old one is dropped.
-        if ctx.reverse_request_rx.is_none() {
-            ctx.reverse_request_rx = reverse_rx;
-        }
 
         ipc::send_chunked_response_with_id(writer, ids.ipc_id, &response).await?;
 
@@ -862,14 +944,14 @@ async fn handle_ipc_loop(
                 ..
             }
         ) {
-            ctx.cancel.cancel();
+            cancel.cancel();
             break;
         }
 
         // Send what queued while the request dispatched.
         while let Some(push) = pushes.queued() {
             pushes
-                .deliver(push, writer, &mut in_flight.ids, ctx.listener())
+                .deliver(push, writer, &mut in_flight.ids, connection.listener())
                 .await?;
         }
     }
@@ -971,29 +1053,26 @@ fn queued<T: Clone>(
     }
 }
 
+/// Whose connection a push is written to: the daemon and the session.
+type Listener<'a> = (&'a Daemon, Option<&'a str>);
+
 /// Whether this connection's client may be sent what `recv` holds. See
 /// [`plug_core::proxy::ToolRouter::client_may_be_told`].
-fn may_tell(
-    (engine, registry, session_id): (&Engine, &ClientRegistry, Option<&str>),
-    recv: &BroadcastRecv,
-) -> bool {
+fn may_tell((daemon, session_id): Listener<'_>, recv: &BroadcastRecv) -> bool {
     let Ok(notification) = recv else {
         return true;
     };
-    let key = session_id.and_then(|session_id| registry.client_key(session_id));
-    engine
+    let key = session_id.and_then(|session_id| daemon.client_registry.client_key(session_id));
+    daemon
+        .engine
         .tool_router()
         .client_may_be_told(key.as_deref(), notification)
 }
 
-impl ConnectionContext {
+impl Connection {
     /// Who [`may_tell`] is asked about on this connection.
-    fn listener(&self) -> (&Engine, &ClientRegistry, Option<&str>) {
-        (
-            &self.engine,
-            &self.client_registry,
-            self.session_id.as_deref(),
-        )
+    fn listener(&self) -> Listener<'_> {
+        (&self.daemon, self.session_id.as_deref())
     }
 }
 
@@ -1082,121 +1161,39 @@ fn current_daemon_executable() -> Option<std::path::PathBuf> {
         .and_then(|path| std::fs::canonicalize(path).ok())
 }
 
-async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> IpcResponse {
+/// Answer one request from `session`, the session its connection registered.
+async fn dispatch(daemon: &Daemon, session: Option<&str>, request: &IpcRequest) -> IpcResponse {
     if let Some(session_id) = request.connection_session_id()
-        && let Some(refusal) = reject_unowned_session(ctx, session_id)
+        && let Some(refusal) = reject_unowned_session(daemon, session, session_id)
     {
         return refusal;
     }
     match request {
         IpcRequest::Status => {
-            let servers = ctx.engine.server_manager().server_statuses();
+            let servers = daemon.engine.server_manager().server_statuses();
             IpcResponse::Status {
                 servers,
-                clients: ctx.client_registry.count(),
-                uptime_secs: ctx.engine.uptime().as_secs(),
+                clients: daemon.client_registry.count(),
+                uptime_secs: daemon.engine.uptime().as_secs(),
                 runtime_version: env!("CARGO_PKG_VERSION").to_string(),
-                resource_subscriptions: ctx.engine.tool_router().active_subscription_count(),
+                resource_subscriptions: daemon.engine.tool_router().active_subscription_count(),
             }
         }
         IpcRequest::OperatorHandshake { .. } => IpcResponse::OperatorHandshake {
             handshake: plug_core::ipc::OperatorHandshake::new(
                 env!("CARGO_PKG_VERSION").to_string(),
                 current_daemon_executable(),
-                ctx.ownership,
+                daemon.ownership,
             ),
         },
-        IpcRequest::Operator { request, .. } => dispatch_operator(request, ctx).await,
-        IpcRequest::Register {
-            protocol_version,
-            client_id,
-            client_info,
-            adapter_version,
-            host,
-            link_target,
-        } => {
-            if *protocol_version != plug_core::ipc::IPC_PROTOCOL_VERSION {
-                return IpcResponse::error(
-                    ipc::IpcErrorCode::ProtocolVersionUnsupported,
-                    format!(
-                        "daemon supports IPC protocol v{}, got v{}",
-                        plug_core::ipc::IPC_PROTOCOL_VERSION,
-                        protocol_version
-                    ),
-                );
-            }
-            let previous_session_id = ctx.session_id.take();
-            let registration = ctx.client_registry.register_hosted(
-                client_id.clone(),
-                client_info.clone(),
-                adapter_version.clone(),
-                host.clone(),
-            );
-            ctx.client_registry
-                .set_link_target(&registration.session_id, link_target.as_deref());
-            if let Some(ref replaced_session_id) = registration.replaced_session_id {
-                tracing::info!(
-                    client_id = %client_id,
-                    replaced_session_id = %replaced_session_id,
-                    new_session_id = %registration.session_id,
-                    "client transport session replaced"
-                );
-                ctx.engine
-                    .tool_router()
-                    .end_downstream_session(EndedSession::Ipc {
-                        session_id: replaced_session_id,
-                        // The new registration holds the same client id.
-                        connector: ConnectorAfter::StillRegistered,
-                    })
-                    .await;
-            }
-            // One registration per connection: one this connection made
-            // earlier for another client id ends now.
-            if let Some(previous) = previous_session_id
-                && registration.replaced_session_id.as_ref() != Some(&previous)
-            {
-                end_ipc_session(ctx, &previous).await;
-            }
-            let session_id = registration.session_id;
-            ctx.session_id = Some(session_id.clone());
-
-            // Create reverse-request channel and register the daemon bridge
-            // so upstream servers can forward elicitation/sampling requests
-            // to this IPC proxy client.
-            let (reverse_tx, reverse_rx) = tokio::sync::mpsc::channel(8);
-            let bridge = Arc::new(DaemonBridge {
-                session_id: Arc::from(session_id.as_str()),
-                reverse_request_tx: reverse_tx,
-                client_registry: Arc::clone(&ctx.client_registry),
-            });
-            ctx.engine.tool_router().register_downstream_bridge(
-                plug_core::notifications::NotificationTarget::Ipc {
-                    client_id: Arc::from(session_id.as_str()),
-                },
-                bridge,
-            );
-            ctx.reverse_request_rx = Some(reverse_rx);
-
-            IpcResponse::Registered {
-                protocol_version: plug_core::ipc::IPC_PROTOCOL_VERSION,
-                client_id: client_id.clone(),
-                session_id,
-                modern_downstream_enabled: ctx.engine.tool_router().modern_downstream_enabled(),
-                cancellation_capability: plug_core::ipc::IpcCancellationCapability::new(
-                    registration.cancellation_capability,
-                ),
-                request_ceiling_ms: plug_core::ipc::proxy_request_ceiling(&ctx.engine.config())
-                    .as_millis()
-                    .try_into()
-                    .unwrap_or(u64::MAX),
-            }
-        }
+        IpcRequest::Operator { request, .. } => dispatch_operator(request, daemon).await,
+        IpcRequest::Register { .. } => unreachable!("the connection answers its own Register"),
 
         IpcRequest::UpdateSession {
             session_id,
             client_info,
         } => {
-            if ctx
+            if daemon
                 .client_registry
                 .update_client_info(session_id, client_info.clone())
             {
@@ -1217,9 +1214,9 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
         IpcRequest::Ping { .. } => IpcResponse::Pong,
 
         IpcRequest::ListTools => {
-            let tool_router = ctx.engine.tool_router();
+            let tool_router = daemon.engine.tool_router();
             let tools = tool_router.list_all_tools_with_risk();
-            let config = ctx.engine.config();
+            let config = daemon.engine.config();
             let ipc_tools = tools
                 .into_iter()
                 .map(|(server_id, tool, risk)| {
@@ -1264,8 +1261,8 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
         }
         IpcRequest::ListLiveSessions => IpcResponse::LiveSessions {
             sessions: plug_core::ipc::live_sessions(
-                ctx.client_registry.list_live_sessions(),
-                &ctx.http.sessions,
+                daemon.client_registry.list_live_sessions(),
+                &daemon.http.sessions,
             ),
         },
         IpcRequest::Capabilities { session_id } => {
@@ -1274,10 +1271,10 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             // would tell a client the daemon has no tools and leave it with no
             // way to learn otherwise. This is the one answer that must not be
             // partial.
-            ctx.engine.wait_until_ready().await;
+            daemon.engine.wait_until_ready().await;
             let caps = plug_core::dispatch::server_capabilities(
-                ctx.engine.tool_router(),
-                &mcp_dispatch::ipc_context(ctx, session_id, None),
+                daemon.engine.tool_router(),
+                &mcp_dispatch::ipc_context(daemon, session_id, None),
             );
             match serde_json::to_value(caps) {
                 Ok(capabilities) => IpcResponse::Capabilities { capabilities },
@@ -1289,7 +1286,7 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
         }
 
         IpcRequest::ModernDownstreamGate { .. } => IpcResponse::ModernDownstreamGate {
-            enabled: ctx.engine.tool_router().modern_downstream_enabled(),
+            enabled: daemon.engine.tool_router().modern_downstream_enabled(),
         },
 
         IpcRequest::UpdateRoots { session_id, roots } => {
@@ -1298,12 +1295,13 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
                     let target = plug_core::notifications::NotificationTarget::Ipc {
                         client_id: std::sync::Arc::from(session_id.as_str()),
                     };
-                    if ctx
+                    if daemon
                         .engine
                         .tool_router()
                         .set_roots_for_target(target, parsed_roots)
                     {
-                        ctx.engine
+                        daemon
+                            .engine
                             .tool_router()
                             .forward_roots_list_changed_to_upstreams()
                             .await;
@@ -1321,7 +1319,7 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             session_id,
             capabilities,
         } => {
-            if ctx
+            if daemon
                 .client_registry
                 .update_capabilities(session_id, *capabilities.clone())
             {
@@ -1342,8 +1340,8 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             let target = plug_core::notifications::NotificationTarget::Ipc {
                 client_id: Arc::from(session_id.as_str()),
             };
-            let tool_router = Arc::clone(ctx.engine.tool_router());
-            let client_key = ctx.client_registry.client_key(session_id);
+            let tool_router = Arc::clone(daemon.engine.tool_router());
+            let client_key = daemon.client_registry.client_key(session_id);
             let uris = uris.clone();
             const MAX_RESTORE_URIS: usize = 256;
             const MAX_RESTORE_IN_FLIGHT: usize = 8;
@@ -1403,7 +1401,16 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             method,
             params,
             context,
-        } => dispatch_mcp_request(ctx, session_id, method, params.as_ref(), context.as_ref()).await,
+        } => {
+            dispatch_mcp_request(
+                daemon,
+                session_id,
+                method,
+                params.as_ref(),
+                context.as_ref(),
+            )
+            .await
+        }
 
         IpcRequest::CancelMcpRequest {
             session_id,
@@ -1417,7 +1424,7 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             // being cancelled. Authorize it against the active registry
             // binding instead of this connection's session field.
             if let Some(response) = reject_invalid_cancellation_identity(
-                &ctx.client_registry,
+                &daemon.client_registry,
                 session_id,
                 client_id,
                 cancellation_capability,
@@ -1428,31 +1435,36 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             let downstream = plug_core::proxy::DownstreamCallContext::ipc(
                 session_id.as_str(),
                 request_id.clone(),
-                ctx.client_registry.client_type(session_id),
+                daemon.client_registry.client_type(session_id),
                 Some(client_id),
             )
-            .with_client_key(ctx.client_registry.client_key(session_id));
-            ctx.engine
+            .with_client_key(daemon.client_registry.client_key(session_id));
+            daemon
+                .engine
                 .tool_router()
                 .cancel_downstream_request(&downstream, reason.clone());
             IpcResponse::Ok
         }
 
-        IpcRequest::AuthStatus => dispatch_auth_status(ctx).await,
+        IpcRequest::AuthStatus => dispatch_auth_status(daemon).await,
     }
 }
 
 /// Reject a request naming a session this connection does not own
 /// (`SESSION_MISMATCH`) or one a newer registration has replaced
 /// (`SESSION_REPLACED`).
-fn reject_unowned_session(ctx: &ConnectionContext, session_id: &str) -> Option<IpcResponse> {
-    if ctx.session_id.as_deref() != Some(session_id) {
+fn reject_unowned_session(
+    daemon: &Daemon,
+    session: Option<&str>,
+    session_id: &str,
+) -> Option<IpcResponse> {
+    if session != Some(session_id) {
         return Some(IpcResponse::error(
             ipc::IpcErrorCode::SessionMismatch,
             "session_id does not match this connection",
         ));
     }
-    if !ctx.client_registry.session_exists(session_id) {
+    if !daemon.client_registry.session_exists(session_id) {
         return Some(IpcResponse::error(
             ipc::IpcErrorCode::SessionReplaced,
             "session is no longer active for this client",
@@ -1682,31 +1694,18 @@ mod tests {
         )
     }
 
-    pub(super) fn auth_status_test_context(config_path: std::path::PathBuf) -> ConnectionContext {
+    pub(super) fn auth_status_test_daemon(config_path: std::path::PathBuf) -> Daemon {
         let config = plug_core::config::load_config(Some(&config_path)).unwrap();
-        let engine = Engine::new(config);
-        let client_registry = ClientRegistry::new();
-        test_connection_context(
-            &engine,
-            CancellationToken::new(),
-            client_registry,
-            config_path,
-        )
+        test_daemon(&Engine::new(config), config_path)
     }
 
-    /// A connection that has not registered yet, holding the token `test-token`.
-    fn test_connection_context(
-        engine: &Arc<Engine>,
-        cancel: CancellationToken,
-        client_registry: ClientRegistry,
-        config_path: impl Into<std::path::PathBuf>,
-    ) -> ConnectionContext {
-        ConnectionContext {
-            cancel,
+    /// A daemon holding the token `test-token`, with no clients.
+    fn test_daemon(engine: &Arc<Engine>, config_path: impl Into<std::path::PathBuf>) -> Daemon {
+        Daemon {
             auth_token: Arc::from("test-token"),
             engine: Arc::clone(engine),
             config_path: config_path.into(),
-            client_registry: Arc::new(client_registry),
+            client_registry: Arc::new(ClientRegistry::new()),
             ownership: ipc::DaemonOwnershipMode::Unknown,
             started_id: 1,
             http: Arc::new(HttpState::new(
@@ -1714,9 +1713,15 @@ mod tests {
                 Arc::new(plug_core::session::SessionStore::new(1800, 100)),
                 CancellationToken::new(),
             )),
-            session_id: None,
-            reverse_request_rx: None,
         }
+    }
+
+    /// A connection that has not registered yet.
+    fn test_connection(engine: &Arc<Engine>) -> Connection {
+        Connection::new(Arc::new(test_daemon(
+            engine,
+            plug_core::paths::default_config_path(),
+        )))
     }
 
     /// The snapshot says which servers each limited client gets nothing of,
@@ -1742,14 +1747,15 @@ allowed_servers = ["slack"]
 "#,
         )
         .unwrap();
-        let mut ctx = auth_status_test_context(config_path);
+        let daemon = auth_status_test_daemon(config_path);
 
-        let response = dispatch_request(
+        let response = dispatch(
+            &daemon,
+            None,
             &IpcRequest::Operator {
                 auth_token: "test-token".to_string().into(),
                 request: OperatorRequest::Snapshot,
             },
-            &mut ctx,
         )
         .await;
         let IpcResponse::OperatorSnapshot { snapshot } = response else {
@@ -1781,19 +1787,20 @@ allowed_servers = ["slack"]
         let server_name = format!("oauth-snapshot-{}", std::process::id());
         write_oauth_config(&config_path, &[server_name.as_str()]);
         clear_store(&server_name).await;
-        let mut ctx = auth_status_test_context(config_path);
+        let daemon = auth_status_test_daemon(config_path);
         std::fs::write(
-            &ctx.config_path,
+            &daemon.config_path,
             "[servers.broken]\nauth_token = \"sk-secret-value\n",
         )
         .unwrap();
 
-        let response = dispatch_request(
+        let response = dispatch(
+            &daemon,
+            None,
             &IpcRequest::Operator {
                 auth_token: "test-token".to_string().into(),
                 request: OperatorRequest::Snapshot,
             },
-            &mut ctx,
         )
         .await;
         let IpcResponse::OperatorSnapshot { snapshot } = response else {
@@ -1817,14 +1824,15 @@ allowed_servers = ["slack"]
         let temp = plug_core::paths::test::scratch("daemon-test");
         let config_path = temp.join("config.toml");
         std::fs::write(&config_path, "").expect("write config");
-        let mut ctx = auth_status_test_context(config_path);
-        let session_id = ctx.http.sessions.create_session().expect("session");
-        ctx.http
+        let daemon = auth_status_test_daemon(config_path);
+        let session_id = daemon.http.sessions.create_session().expect("session");
+        daemon
+            .http
             .sessions
             .set_client_type(&session_id, plug_core::types::ClientType::ClaudeDesktop)
             .expect("set client type");
 
-        let response = dispatch_request(&IpcRequest::ListLiveSessions, &mut ctx).await;
+        let response = dispatch(&daemon, None, &IpcRequest::ListLiveSessions).await;
         let IpcResponse::LiveSessions { sessions } = response else {
             panic!("expected live sessions response");
         };
@@ -1873,13 +1881,8 @@ allowed_servers = ["slack"]
             )
             .await
             .expect("register client");
-        let mut ctx = test_connection_context(
-            &engine,
-            CancellationToken::new(),
-            ClientRegistry::new(),
-            plug_core::paths::default_config_path(),
-        );
-        ctx.http = Arc::new(
+        let mut daemon = test_daemon(&engine, plug_core::paths::default_config_path());
+        daemon.http = Arc::new(
             HttpState::new(
                 Arc::clone(engine.tool_router()),
                 Arc::new(plug_core::session::SessionStore::new(1800, 100)),
@@ -1887,8 +1890,9 @@ allowed_servers = ["slack"]
             )
             .with_auth(plug_core::http::server::HttpAuth::Oauth(manager.clone())),
         );
-        let session_id = ctx.http.sessions.create_session().expect("session");
-        ctx.http
+        let session_id = daemon.http.sessions.create_session().expect("session");
+        daemon
+            .http
             .sessions
             .bind(
                 &session_id,
@@ -1914,14 +1918,15 @@ allowed_servers = ["slack"]
             .await
             .expect("enqueue a task for the client");
 
-        let response = dispatch_request(
+        let response = dispatch(
+            &daemon,
+            None,
             &IpcRequest::Operator {
                 auth_token: "test-token".to_string().into(),
                 request: OperatorRequest::RevokeDownstreamClient {
                     client_id: client.client_id.clone(),
                 },
             },
-            &mut ctx,
         )
         .await;
 
@@ -1929,7 +1934,7 @@ allowed_servers = ["slack"]
             matches!(response, IpcResponse::DownstreamClientRevoked { .. }),
             "{response:?}"
         );
-        assert!(ctx.http.sessions.validate(&session_id).is_err());
+        assert!(daemon.http.sessions.validate(&session_id).is_err());
         assert_eq!(router.task_count_for_owner(&owner).await, 0);
         engine.shutdown().await;
     }
@@ -2322,19 +2327,13 @@ allowed_servers = ["slack"]
             let socket_path = plug_core::paths::test::scratch("ipc").join("s.sock");
 
             let listener = UnixListener::bind(&socket_path).expect("bind temp socket");
-            let cancel = CancellationToken::new();
+            let cancel = engine.cancel_token().clone();
 
             // Server side: accept exactly one connection and run the real handler.
-            let client_registry = ClientRegistry::new();
-            let ctx = test_connection_context(
-                &engine,
-                cancel.clone(),
-                client_registry,
-                plug_core::paths::default_config_path(),
-            );
+            let connection = test_connection(&engine);
             let server_task = tokio::spawn(async move {
                 if let Ok((stream, _addr)) = listener.accept().await {
-                    let _ = handle_ipc_connection(stream, ctx).await;
+                    let _ = handle_ipc_connection(stream, connection).await;
                 }
             });
 
@@ -2500,27 +2499,21 @@ allowed_servers = ["slack"]
 
         let socket_path = plug_core::paths::test::scratch("idle-reverse").join("s.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind temp socket");
-        let cancel = CancellationToken::new();
+        let cancel = engine.cancel_token().clone();
 
-        let client_registry = ClientRegistry::new();
         let session_id = "idle-reverse-session".to_string();
 
         // Pre-seed `session_id` and a hand-built reverse-request channel
         // directly on the initial context, bypassing a real `Register` call
         // (whose handler would create its own channel and discard ours).
         let (reverse_tx, reverse_rx) = tokio::sync::mpsc::channel(8);
-        let mut ctx = test_connection_context(
-            &engine,
-            cancel.clone(),
-            client_registry,
-            plug_core::paths::default_config_path(),
-        );
-        ctx.session_id = Some(session_id.clone());
-        ctx.reverse_request_rx = Some(reverse_rx);
+        let mut connection = test_connection(&engine);
+        connection.session_id = Some(session_id.clone());
+        connection.reverse_request_rx = Some(reverse_rx);
 
         let server_task = tokio::spawn(async move {
             if let Ok((stream, _addr)) = listener.accept().await {
-                let _ = handle_ipc_connection(stream, ctx).await;
+                let _ = handle_ipc_connection(stream, connection).await;
             }
         });
 
@@ -2529,7 +2522,7 @@ allowed_servers = ["slack"]
             .expect("client connect");
 
         // One throwaway request: `log_rx`/`ctrl_rx` only get subscribed right
-        // after a request completes while `ctx.session_id` is already
+        // after a request completes while `connection.session_id` is already
         // `Some`, which is what routes the connection into the labeled
         // select loop this bug lives in for subsequent idling.
         write_ipc(&mut stream, &IpcRequest::Status).await;
@@ -2614,18 +2607,12 @@ allowed_servers = ["slack"]
 
         let socket_path = plug_core::paths::test::scratch("gate-push").join("s.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind temp socket");
-        let cancel = CancellationToken::new();
-        let client_registry = ClientRegistry::new();
-        let mut ctx = test_connection_context(
-            &engine,
-            cancel.clone(),
-            client_registry,
-            plug_core::paths::default_config_path(),
-        );
-        ctx.session_id = Some("gate-push-session".to_string());
+        let cancel = engine.cancel_token().clone();
+        let mut connection = test_connection(&engine);
+        connection.session_id = Some("gate-push-session".to_string());
         let server_task = tokio::spawn(async move {
             if let Ok((stream, _addr)) = listener.accept().await {
-                let _ = handle_ipc_connection(stream, ctx).await;
+                let _ = handle_ipc_connection(stream, connection).await;
             }
         });
 
@@ -3537,26 +3524,11 @@ allowed_servers = ["slack"]
             plug_core::ipc::IPC_PROTOCOL_VERSION - 1,
             plug_core::ipc::IPC_PROTOCOL_VERSION + 1,
         ] {
-            let client_registry = ClientRegistry::new();
             let engine = Engine::new(plug_core::config::Config::default());
-            let mut ctx = test_connection_context(
-                &engine,
-                CancellationToken::new(),
-                client_registry,
-                plug_core::paths::default_config_path(),
-            );
-            let response = dispatch_request(
-                &IpcRequest::Register {
-                    protocol_version: version,
-                    client_id: "client".to_string(),
-                    client_info: None,
-                    adapter_version: None,
-                    host: None,
-                    link_target: None,
-                },
-                &mut ctx,
-            )
-            .await;
+            let mut connection = test_connection(&engine);
+            let response = connection
+                .register(version, "client", &None, &None, &None, &None)
+                .await;
             assert!(
                 matches!(response, IpcResponse::Error { ref code, .. } if code == "PROTOCOL_VERSION_UNSUPPORTED"),
                 "v{version}: {response:?}"

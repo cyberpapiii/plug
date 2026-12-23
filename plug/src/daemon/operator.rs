@@ -4,7 +4,7 @@ use plug_core::http::server::ClientRevocation;
 use plug_core::ipc::{IpcResponse, OperatorRequest};
 use plug_core::proxy::ToolRouter;
 
-use super::ConnectionContext;
+use super::Daemon;
 use super::auth_status::auth_status_from_statuses;
 
 /// How long reading an OpenAPI document for the app may take.
@@ -59,15 +59,16 @@ fn strip_upstream_icons(statuses: &mut [plug_core::types::ServerStatus]) {
 /// cover `disabled_tools`, which the operator tool list reads straight from the
 /// live configuration and which the CLI can edit without any catalog refresh,
 /// so hash that in as well.
-fn tool_catalog_revision(ctx: &ConnectionContext) -> u64 {
+fn tool_catalog_revision(daemon: &Daemon) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    ctx.engine
+    daemon
+        .engine
         .tool_router()
         .catalog_revision()
         .hash(&mut hasher);
-    ctx.engine.config().disabled_tools.hash(&mut hasher);
+    daemon.engine.config().disabled_tools.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -207,14 +208,14 @@ fn remote_access(http: &plug_core::config::HttpConfig) -> plug_core::ipc::Remote
 }
 
 /// The answer to a passkey request while passkey sign-in is not running.
-async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
+async fn snapshot(daemon: &Daemon) -> IpcResponse {
     // The configured servers come from the file, so the app can see a
     // server the daemon has not loaded. A file that does not parse,
     // often one saved mid-edit, must not blank the app while the
     // daemon keeps serving its last good config: list that instead.
-    let config = match plug_core::config::load_editable_config(&ctx.config_path) {
+    let config = match plug_core::config::load_editable_config(&daemon.config_path) {
         Ok(config) => std::sync::Arc::new(config),
-        Err(_) => std::sync::Arc::clone(&ctx.engine.config()),
+        Err(_) => std::sync::Arc::clone(&daemon.engine.config()),
     };
     let mut configured_servers = config
         .servers
@@ -224,8 +225,10 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
         })
         .collect::<Vec<_>>();
     configured_servers.sort_by(|a, b| a.name.cmp(&b.name));
-    let live_sessions =
-        plug_core::ipc::live_sessions(ctx.client_registry.list_live_sessions(), &ctx.http.sessions);
+    let live_sessions = plug_core::ipc::live_sessions(
+        daemon.client_registry.list_live_sessions(),
+        &daemon.http.sessions,
+    );
     let client_names = config
         .clients
         .iter()
@@ -246,12 +249,12 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
             })
         })
         .collect();
-    let client_blocks = client_blocks(&config, &configured_servers, ctx.engine.tool_router());
-    let mut events = ctx.engine.event_statuses(&config).await;
-    let mut server_statuses = ctx.engine.server_manager().server_statuses();
+    let client_blocks = client_blocks(&config, &configured_servers, daemon.engine.tool_router());
+    let mut events = daemon.engine.event_statuses(&config).await;
+    let mut server_statuses = daemon.engine.server_manager().server_statuses();
     strip_upstream_icons(&mut server_statuses);
-    let upstream_auth = auth_status_from_statuses(ctx, &server_statuses).await;
-    let (downstream_clients, owner_passkeys) = match ctx.http.downstream_oauth() {
+    let upstream_auth = auth_status_from_statuses(daemon, &server_statuses).await;
+    let (downstream_clients, owner_passkeys) = match daemon.http.downstream_oauth() {
         Some(manager) => (
             manager.list_clients().await,
             manager.list_owner_credentials().await,
@@ -269,16 +272,17 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
     }
     // Compared as Plug loads it at start, so an environment override
     // or a `$NAME` in the file does not look like a pending change.
-    let restart_pending = plug_core::config::load_config(Some(&ctx.config_path))
+    let restart_pending = plug_core::config::load_config(Some(&daemon.config_path))
         .map(|loaded| {
-            ctx.engine
+            daemon
+                .engine
                 .restart_pending(&loaded)
                 .into_iter()
                 .map(String::from)
                 .collect()
         })
         .unwrap_or_default();
-    let stores = ctx.engine.server_manager().secret_stores();
+    let stores = daemon.engine.server_manager().secret_stores();
     let mut keys_in_file: Vec<String> = config
         .servers
         .iter()
@@ -289,10 +293,10 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
     IpcResponse::OperatorSnapshot {
         snapshot: Box::new(plug_core::ipc::OperatorSnapshot {
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),
-            uptime_secs: ctx.engine.uptime().as_secs(),
-            started_id: ctx.started_id,
-            tool_catalog_revision: tool_catalog_revision(ctx),
-            ownership: ctx.ownership,
+            uptime_secs: daemon.engine.uptime().as_secs(),
+            started_id: daemon.started_id,
+            tool_catalog_revision: tool_catalog_revision(daemon),
+            ownership: daemon.ownership,
             configured_servers,
             servers: server_statuses,
             live_sessions,
@@ -325,17 +329,14 @@ fn passkeys_off() -> IpcResponse {
 }
 
 /// Answer a request that came with the daemon token.
-pub(super) async fn dispatch_operator(
-    request: &OperatorRequest,
-    ctx: &ConnectionContext,
-) -> IpcResponse {
+pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon) -> IpcResponse {
     match request {
         OperatorRequest::Activity {
             after_sequence,
             limit,
             failures_only,
         } => IpcResponse::ActivitySnapshot {
-            events: ctx.engine.tool_router().activity_snapshot(
+            events: daemon.engine.tool_router().activity_snapshot(
                 &plug_core::activity::ActivityFilter {
                     after_sequence: *after_sequence,
                     failures_only: *failures_only,
@@ -343,10 +344,14 @@ pub(super) async fn dispatch_operator(
                 },
             ),
         },
-        OperatorRequest::Snapshot => snapshot(ctx).await,
-        OperatorRequest::GetServerConfig { name } => server_config(&ctx.config_path, name),
+        OperatorRequest::Snapshot => snapshot(daemon).await,
+        OperatorRequest::GetServerConfig { name } => server_config(&daemon.config_path, name),
         OperatorRequest::MoveKeysToKeychain => {
-            match ctx.engine.move_keys_to_keychain(&ctx.config_path).await {
+            match daemon
+                .engine
+                .move_keys_to_keychain(&daemon.config_path)
+                .await
+            {
                 Ok((moved, left)) => IpcResponse::KeysMoved { moved, left },
                 Err(error) => IpcResponse::Error {
                     code: "KEY_MOVE_FAILED".to_string(),
@@ -355,7 +360,7 @@ pub(super) async fn dispatch_operator(
             }
         }
         OperatorRequest::EnrollOwnerPasskey => {
-            let Some(manager) = ctx.http.downstream_oauth() else {
+            let Some(manager) = daemon.http.downstream_oauth() else {
                 return passkeys_off();
             };
             match manager.create_owner_bootstrap().await {
@@ -375,7 +380,7 @@ pub(super) async fn dispatch_operator(
             credential_id,
             allow_last,
         } => {
-            let Some(manager) = ctx.http.downstream_oauth() else {
+            let Some(manager) = daemon.http.downstream_oauth() else {
                 return passkeys_off();
             };
             use plug_core::downstream_oauth::RemoveOwnerCredentialOutcome as Outcome;
@@ -400,7 +405,7 @@ pub(super) async fn dispatch_operator(
             }
         }
         OperatorRequest::RevokeDownstreamClient { client_id } => {
-            match ctx.http.revoke_downstream_client(client_id).await {
+            match daemon.http.revoke_downstream_client(client_id).await {
                 ClientRevocation::Revoked => IpcResponse::DownstreamClientRevoked {
                     client_id: client_id.clone(),
                 },
@@ -422,7 +427,10 @@ pub(super) async fn dispatch_operator(
             name,
             server,
             replacing,
-        } => match ctx.engine.validate_server_draft(name, server, *replacing) {
+        } => match daemon
+            .engine
+            .validate_server_draft(name, server, *replacing)
+        {
             Ok(server) => IpcResponse::ServerValidated { server },
             Err(error) => IpcResponse::Error {
                 code: plug_core::operator::NameTaken::code_or(&error, "INVALID_SERVER").to_string(),
@@ -442,10 +450,10 @@ pub(super) async fn dispatch_operator(
             mutation,
             secret_store,
         } => {
-            match ctx
+            match daemon
                 .engine
                 .apply_operator_mutation_keeping(
-                    &ctx.config_path,
+                    &daemon.config_path,
                     (**mutation).clone(),
                     secret_store.as_deref(),
                 )
@@ -463,7 +471,7 @@ pub(super) async fn dispatch_operator(
             }
         }
         OperatorRequest::RestartServer { server_id } => {
-            match ctx.engine.restart_server(server_id).await {
+            match daemon.engine.restart_server(server_id).await {
                 Ok(()) => IpcResponse::Ok,
                 Err(e) => IpcResponse::Error {
                     code: "RESTART_FAILED".to_string(),
@@ -471,22 +479,24 @@ pub(super) async fn dispatch_operator(
                 },
             }
         }
-        OperatorRequest::Reload => match plug_core::config::load_config(Some(&ctx.config_path)) {
-            Ok(new_config) => {
-                let report = ctx.engine.reload_config(new_config).await;
-                tracing::info!(
-                    added = report.added.len(),
-                    removed = report.removed.len(),
-                    changed = report.changed.len(),
-                    "config reloaded via IPC"
-                );
-                IpcResponse::Reloaded { report }
+        OperatorRequest::Reload => {
+            match plug_core::config::load_config(Some(&daemon.config_path)) {
+                Ok(new_config) => {
+                    let report = daemon.engine.reload_config(new_config).await;
+                    tracing::info!(
+                        added = report.added.len(),
+                        removed = report.removed.len(),
+                        changed = report.changed.len(),
+                        "config reloaded via IPC"
+                    );
+                    IpcResponse::Reloaded { report }
+                }
+                Err(e) => IpcResponse::Error {
+                    code: "CONFIG_LOAD_FAILED".to_string(),
+                    message: e.to_string(),
+                },
             }
-            Err(e) => IpcResponse::Error {
-                code: "CONFIG_LOAD_FAILED".to_string(),
-                message: e.to_string(),
-            },
-        },
+        }
         OperatorRequest::Shutdown => IpcResponse::Ok,
     }
 }
