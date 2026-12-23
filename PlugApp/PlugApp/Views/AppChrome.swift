@@ -374,6 +374,14 @@ struct FirstMomentToast: View {
     }
 }
 
+extension NSPasteboard {
+    /// Puts text on the clipboard, in place of what was there.
+    static func copy(_ text: String) {
+        general.clearContents()
+        general.setString(text, forType: .string)
+    }
+}
+
 extension View {
     /// The section's add button, beside search in the window's bar.
     func sectionAddButton(

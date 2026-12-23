@@ -33,19 +33,16 @@ struct InstallationSnapshot: Equatable, Sendable {
     let app: VerifiedAppInstallation
     let shellLink: ShellLinkState
     let service: DaemonServiceSnapshot
-    let daemonVersion: String?
     let clientRepairNeeded: Bool
     /// Other copies of Plug still on this Mac.
     let shadowInstalls: [URL]
 }
 
 struct InstallationDrift: Equatable, Sendable {
-    let summary: String
     let detail: String
 }
 
 struct InstallationFailure: Equatable, Sendable {
-    let summary: String
     let detail: String
     let logURL: URL?
 }

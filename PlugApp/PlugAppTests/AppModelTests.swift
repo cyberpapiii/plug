@@ -212,8 +212,8 @@ final class AppModelTests: XCTestCase {
         let nonHealthyStates: [InstallationState] = [
             .adoptionRequired(makeInstallationSnapshot()),
             .reconcilingUpdate(.verifying),
-            .repairableDrift(InstallationDrift(summary: "drift", detail: "detail")),
-            .blocked(InstallationFailure(summary: "blocked", detail: "detail", logURL: nil)),
+            .repairableDrift(InstallationDrift(detail: "detail")),
+            .blocked(InstallationFailure(detail: "detail", logURL: nil)),
         ]
         for state in nonHealthyStates {
             coordinator.state = state
@@ -540,7 +540,6 @@ final class AppModelTests: XCTestCase {
         let logURL = URL(fileURLWithPath: "/tmp/plug-reconciliation.log")
         let coordinator = RecordingInstallationCoordinator(
             state: .blocked(InstallationFailure(
-                summary: "Plug needs attention",
                 detail: "daemon skew",
                 logURL: logURL
             )),
@@ -1072,7 +1071,6 @@ final class AppModelTests: XCTestCase {
             app: app,
             shellLink: .canonical(executable),
             service: service,
-            daemonVersion: currentTestAppVersion,
             clientRepairNeeded: false,
             shadowInstalls: []
         )

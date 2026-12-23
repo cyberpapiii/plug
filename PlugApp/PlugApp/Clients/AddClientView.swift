@@ -522,8 +522,7 @@ struct AddClientView: View {
 
     private func copyButton(_ title: String, _ text: String) -> some View {
         Button(copied == text ? "Copied" : title) {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            NSPasteboard.copy(text)
             copied = text
             keepName()
         }

@@ -67,7 +67,7 @@ final class UnifiedReconciliationFixtureTests: XCTestCase {
             return version
         }
         XCTAssertTrue(handshakeVersions.contains(fixture.version))
-        XCTAssertEqual(adopted.daemonVersion, fixture.version)
+        XCTAssertEqual(adopted.service.daemonVersion, fixture.version)
         XCTAssertTrue(harness.connector.waitForReconnect())
         XCTAssertEqual(harness.connector.replayCount, 1)
         XCTAssertEqual(harness.connector.sessions, ["stdio-fixture-1", "stdio-fixture-2"])
@@ -347,7 +347,6 @@ final class UnifiedReconciliationFixtureTests: XCTestCase {
         fixture: SignedReconciliationFixture
     ) {
         XCTAssertEqual(snapshot.app, fixture.canonical)
-        XCTAssertEqual(snapshot.daemonVersion, fixture.version)
         XCTAssertFalse(snapshot.clientRepairNeeded)
         XCTAssertEqual(snapshot.shellLink, .canonical(fixture.canonical.executableURL))
         XCTAssertEqual(snapshot.service.daemonVersion, fixture.version)

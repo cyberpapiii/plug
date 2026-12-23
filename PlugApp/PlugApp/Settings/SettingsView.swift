@@ -600,8 +600,7 @@ private struct ClientAddressSection: View {
             Section {
                 LabeledContent {
                     Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(address, forType: .string)
+                        NSPasteboard.copy(address)
                         copied = true
                         AccessibilityNotification.Announcement("Address copied").post()
                     } label: {

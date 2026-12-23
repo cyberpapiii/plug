@@ -57,7 +57,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(snapshot.app, canonical)
         XCTAssertEqual(snapshot.shellLink, .canonical(canonical.executableURL))
-        XCTAssertEqual(snapshot.daemonVersion, canonical.appVersion)
+        XCTAssertEqual(snapshot.service.daemonVersion, canonical.appVersion)
         XCTAssertFalse(snapshot.clientRepairNeeded)
     }
 
@@ -100,7 +100,7 @@ final class InstallationCoordinatorTests: XCTestCase {
             return XCTFail("Expected healthy state, got \(coordinator.state)")
         }
         XCTAssertEqual(snapshot.service, service)
-        XCTAssertEqual(snapshot.daemonVersion, canonical.appVersion)
+        XCTAssertEqual(snapshot.service.daemonVersion, canonical.appVersion)
         XCTAssertTrue(snapshot.shadowInstalls.isEmpty)
     }
 
@@ -368,7 +368,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         guard case let .blocked(failure) = coordinator.state else {
             return XCTFail("Unknown handshake ownership must block, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.summary, "Plug daemon ownership is unknown")
+        XCTAssertEqual(failure.detail, "Plug could not confirm that the running copy belongs to this app.")
         let eventValues = await events.values
         XCTAssertFalse(eventValues.contains("legacy.removeCargo"))
     }
@@ -891,7 +891,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         guard case let .blocked(failure) = coordinator.state else {
             return XCTFail("Unknown final ownership must block, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.summary, "Plug daemon ownership is unknown")
+        XCTAssertEqual(failure.detail, "Plug could not confirm that the running copy belongs to this app.")
     }
 
     func testLaunchWithHomebrewDaemonOffersAdoptWithoutStoppingItOrUninstalling() async {
@@ -980,7 +980,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         guard case let .blocked(failure) = coordinator.state else {
             return XCTFail("Unknown leftover must stay blocked, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.summary, "Plug daemon ownership is unknown")
+        XCTAssertEqual(failure.detail, "Plug could not confirm that the running copy belongs to this app.")
         let eventValues = await events.values
         XCTAssertFalse(eventValues.contains("daemon.adopt"))
         XCTAssertFalse(eventValues.contains("daemon.bootOutLegacy"))
@@ -1146,7 +1146,6 @@ final class InstallationCoordinatorTests: XCTestCase {
         guard case let .blocked(failure) = coordinator.state else {
             return XCTFail("Bootout failure must stay blocked, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.summary, "Plug installation reconciliation failed")
         XCTAssertTrue(failure.detail.contains("bootout denied"), failure.detail)
         let eventValues = await events.values
         XCTAssertTrue(eventValues.contains("daemon.bootOutLegacy"))

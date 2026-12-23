@@ -29,8 +29,7 @@ struct ServerDetailView: View {
                     LabeledContent("Server address") {
                         Text(address).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
                         Button("Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(address, forType: .string)
+                            NSPasteboard.copy(address)
                         }
                     }
                 }

@@ -47,13 +47,6 @@ struct EventFacts: Identifiable, Equatable, Sendable {
         return "Public Slack mentions of your Dot and human replies in tracked threads. Excludes your own messages, bots and DMs."
     }
 
-    /// Where the event comes from, as one line under its name.
-    var source: String {
-        guard let tool else { return "Sent by \(server)" }
-        guard let everySecs else { return "\(tool) on \(server)" }
-        return "\(tool) on \(server), \(Self.interval(everySecs))"
-    }
-
     var listenerLine: String {
         switch listeners {
         case 0: "Nobody"

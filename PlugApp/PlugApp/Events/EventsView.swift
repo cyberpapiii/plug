@@ -65,7 +65,7 @@ struct EventsView: View {
                                 .tag(event.name)
                                 .listRowSeparator(.hidden)
                                 .contextMenu {
-                                    Button("Copy Event Name") { copy(event.name) }
+                                    Button("Copy Event Name") { NSPasteboard.copy(event.name) }
                                     if event.canRemove, model.canMutate {
                                         Button("Stop Watching…", role: .destructive) { askToStop(event) }
                                     }
@@ -118,11 +118,6 @@ struct EventsView: View {
     private func askToStop(_ event: EventFacts) {
         stoppingName = event.name
         stopping = event
-    }
-
-    private func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
     }
 }
 

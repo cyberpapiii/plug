@@ -271,7 +271,6 @@ final class InstallationCoordinator {
             if case .unrelatedShellCommand = error {
                 state = .repairableDrift(
                     InstallationDrift(
-                        summary: "A local Plug command conflict needs repair",
                         detail: error.localizedDescription
                     )
                 )
@@ -421,11 +420,6 @@ final class InstallationCoordinator {
         if snapshot.app != canonical {
             failures.append("The app bundle changed during reconciliation.")
         }
-        if snapshot.daemonVersion != canonical.appVersion {
-            failures.append(
-                "The daemon reports version \(snapshot.daemonVersion ?? "unknown"), expected \(canonical.appVersion)."
-            )
-        }
         if snapshot.clientRepairNeeded {
             failures.append("A linked client still needs repair.")
         }
@@ -434,7 +428,7 @@ final class InstallationCoordinator {
         }
         if snapshot.service.daemonVersion != canonical.appVersion {
             failures.append(
-                "The login service reports version \(snapshot.service.daemonVersion ?? "unknown"), expected \(canonical.appVersion)."
+                "The daemon reports version \(snapshot.service.daemonVersion ?? "unknown"), expected \(canonical.appVersion)."
             )
         }
         if snapshot.service.daemonExecutable.map(canonical.isExecutable) != true {
@@ -462,7 +456,6 @@ final class InstallationCoordinator {
             app: app,
             shellLink: legacy.shellLink,
             service: service,
-            daemonVersion: service.daemonVersion,
             clientRepairNeeded: clientRepairNeeded,
             shadowInstalls: shadowInstalls(
                 legacy: legacy,
@@ -602,7 +595,6 @@ final class InstallationCoordinator {
             log("timed out \(attempt) times; giving up until Try Again")
             state = .blocked(
                 InstallationFailure(
-                    summary: "Plug installation reconciliation failed",
                     detail: "Plug is taking too long to check itself. Try again in a minute.",
                     logURL: logURL
                 )
@@ -631,14 +623,12 @@ final class InstallationCoordinator {
         case let .unrelatedShellCommand(path):
             state = .repairableDrift(
                 InstallationDrift(
-                    summary: "A local Plug command conflict needs repair",
                     detail: LegacyInstallError.unrelatedShellCommand(path).localizedDescription
                 )
             )
         case let .unknownLocalState(paths):
             state = .repairableDrift(
                 InstallationDrift(
-                    summary: "Unknown local Plug state needs review",
                     detail: "Plug found copies of itself it does not recognize: \(paths)."
                 )
             )
@@ -646,7 +636,6 @@ final class InstallationCoordinator {
             if case .adoptionRequired = state { return }
             state = .blocked(
                 InstallationFailure(
-                    summary: "Plug adoption is required",
                     detail: "An older copy of Plug is still running and has to be replaced.",
                     logURL: logURL
                 )
@@ -654,7 +643,6 @@ final class InstallationCoordinator {
         case .unknownOwnership:
             state = .blocked(
                 InstallationFailure(
-                    summary: "Plug daemon ownership is unknown",
                     detail: "Plug could not confirm that the running copy belongs to this app.",
                     logURL: logURL
                 )
@@ -662,7 +650,6 @@ final class InstallationCoordinator {
         case .proofDisagreement, .finalDisagreement:
             state = .repairableDrift(
                 InstallationDrift(
-                    summary: "Plug installation did not converge",
                     detail: "Plug's parts are out of step with each other. Repair puts them back in line."
                 )
             )
@@ -674,7 +661,6 @@ final class InstallationCoordinator {
         log("reconcile failed: \(detail)")
         state = .blocked(
             InstallationFailure(
-                summary: "Plug installation reconciliation failed",
                 detail: detail,
                 logURL: logURL
             )
