@@ -2037,59 +2037,49 @@ mod tests {
         engine.shutdown().await;
     }
 
+    /// What the listener makes of a browser asking for `target`, and the page
+    /// it answers with.
+    async fn callback_result(
+        target: &str,
+    ) -> (anyhow::Result<(String, String, Option<String>)>, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let browser = async {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut page = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut client, &mut page)
+                .await
+                .unwrap();
+            page
+        };
+        tokio::join!(
+            await_oauth_callback(listener, Duration::from_secs(5)),
+            browser
+        )
+    }
+
     #[tokio::test]
     async fn callback_extracts_code_and_state() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (result, page) =
+            callback_result("/callback?code=abc123&state=xyz789&iss=https%3A%2F%2Fauth.example")
+                .await;
 
-        let handle =
-            tokio::spawn(
-                async move { await_oauth_callback(listener, Duration::from_secs(5)).await },
-            );
-
-        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        client
-            .write_all(
-                b"GET /callback?code=abc123&state=xyz789&iss=https%3A%2F%2Fauth.example HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            )
-            .await
-            .unwrap();
-
-        let (code, state, issuer) = handle.await.unwrap().unwrap();
+        let (code, state, issuer) = result.unwrap();
         assert_eq!(code, "abc123");
         assert_eq!(state, "xyz789");
         assert_eq!(issuer.as_deref(), Some("https://auth.example"));
-        let mut response = String::new();
-        tokio::io::AsyncReadExt::read_to_string(&mut client, &mut response)
-            .await
-            .unwrap();
-        assert!(response.contains("Response received"));
-        assert!(!response.contains("Authentication successful"));
+        assert!(page.contains("Response received"));
+        assert!(!page.contains("Authentication successful"));
     }
 
     #[tokio::test]
     async fn callback_decodes_percent_encoded_code_and_state() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (result, _) =
+            callback_result("/callback?code=abc%2F123%2Bxyz%3D&state=hello%20world").await;
 
-        let handle =
-            tokio::spawn(
-                async move { await_oauth_callback(listener, Duration::from_secs(5)).await },
-            );
-
-        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        client
-            .write_all(
-                b"GET /callback?code=abc%2F123%2Bxyz%3D&state=hello%20world HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            )
-            .await
-            .unwrap();
-
-        let (code, state, issuer) = handle.await.unwrap().unwrap();
+        let (code, state, issuer) = result.unwrap();
         assert_eq!(code, "abc/123+xyz=");
         assert_eq!(state, "hello world");
         assert_eq!(issuer, None);
@@ -2097,48 +2087,19 @@ mod tests {
 
     #[tokio::test]
     async fn callback_returns_error_on_oauth_error() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (result, _) =
+            callback_result("/callback?error=access_denied&error_description=user+refused").await;
 
-        let handle =
-            tokio::spawn(
-                async move { await_oauth_callback(listener, Duration::from_secs(5)).await },
-            );
-
-        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        client
-            .write_all(
-                b"GET /callback?error=access_denied&error_description=user+refused HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            )
-            .await
-            .unwrap();
-
-        let err = handle.await.unwrap().unwrap_err();
+        let err = result.unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("access_denied"), "got: {msg}");
     }
 
     #[tokio::test]
     async fn callback_rejects_missing_code() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (result, _) = callback_result("/callback?state=xyz789").await;
 
-        let handle =
-            tokio::spawn(
-                async move { await_oauth_callback(listener, Duration::from_secs(5)).await },
-            );
-
-        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        client
-            .write_all(b"GET /callback?state=xyz789 HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-
-        let err = handle.await.unwrap().unwrap_err();
+        let err = result.unwrap_err();
         assert!(err.to_string().contains("missing 'code'"), "got: {}", err);
     }
 

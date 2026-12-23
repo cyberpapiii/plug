@@ -1466,52 +1466,34 @@ mod tests {
         );
     }
 
+    fn server_status(name: &str, health: ServerHealth, error: Option<&str>) -> ServerStatus {
+        ServerStatus {
+            server_id: name.to_string(),
+            health,
+            tool_count: 1,
+            auth_status: "none".to_string(),
+            upstream: None,
+            metrics: None,
+            availability: Default::default(),
+            protocol_note: None,
+            selected_protocol_era: None,
+            selected_protocol_version: None,
+            error: error.map(str::to_string),
+            last_seen: None,
+        }
+    }
+
     #[test]
     fn runtime_checks_split_summary_from_named_failures() {
         let checks = runtime_health_checks(
             &[
-                ServerStatus {
-                    server_id: "healthy".to_string(),
-                    health: ServerHealth::Healthy,
-                    tool_count: 1,
-                    auth_status: "none".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: None,
-                    last_seen: None,
-                },
-                ServerStatus {
-                    server_id: "oura".to_string(),
-                    health: ServerHealth::Failed,
-                    tool_count: 0,
-                    auth_status: "none".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: Some("failed to spawn `node`: not found on PATH".to_string()),
-                    last_seen: None,
-                },
-                ServerStatus {
-                    server_id: "notion".to_string(),
-                    health: ServerHealth::AuthRequired,
-                    tool_count: 0,
-                    auth_status: "oauth".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: None,
-                    last_seen: None,
-                },
+                server_status("healthy", ServerHealth::Healthy, None),
+                server_status(
+                    "oura",
+                    ServerHealth::Failed,
+                    Some("failed to spawn `node`: not found on PATH"),
+                ),
+                server_status("notion", ServerHealth::AuthRequired, None),
             ],
             4,
             120,
@@ -1537,34 +1519,8 @@ mod tests {
     fn runtime_checks_include_named_degraded_servers() {
         let checks = runtime_health_checks(
             &[
-                ServerStatus {
-                    server_id: "healthy".to_string(),
-                    health: ServerHealth::Healthy,
-                    tool_count: 1,
-                    auth_status: "none".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: None,
-                    last_seen: None,
-                },
-                ServerStatus {
-                    server_id: "figma".to_string(),
-                    health: ServerHealth::Degraded,
-                    tool_count: 12,
-                    auth_status: "oauth".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: None,
-                    last_seen: None,
-                },
+                server_status("healthy", ServerHealth::Healthy, None),
+                server_status("figma", ServerHealth::Degraded, None),
             ],
             2,
             45,

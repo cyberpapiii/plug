@@ -1030,6 +1030,27 @@ mod tests {
         }
     }
 
+    /// Write a config whose one server is `demo`.
+    fn save_demo(config_path: &std::path::Path, server: ServerConfig) {
+        let mut config = plug_core::config::Config::default();
+        config.servers.insert("demo".to_string(), server);
+        plug_core::operator::persist_config_atomic(config_path, &config).unwrap();
+    }
+
+    /// Edit `demo`, changing only `fields`.
+    async fn edit_demo(
+        config_path: &std::path::PathBuf,
+        fields: ServerFields,
+        output: OutputFormat,
+    ) -> anyhow::Result<()> {
+        let edit = EditServer {
+            name: Some("demo".to_string()),
+            fields,
+            ..Default::default()
+        };
+        cmd_server_edit(Some(config_path), edit, &output).await
+    }
+
     #[test]
     fn parse_scope_list_ignores_empty_entries() {
         assert_eq!(
@@ -1173,21 +1194,15 @@ mod tests {
     #[tokio::test]
     async fn cmd_server_edit_requires_command_when_switching_remote_to_stdio() {
         let config_path = test_config_path("remote-to-stdio");
-        let mut config = plug_core::config::Config::default();
-        config.servers.insert("demo".to_string(), remote_server());
-        plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
+        save_demo(&config_path, remote_server());
 
-        let error = cmd_server_edit(
-            Some(&config_path),
-            EditServer {
-                name: Some("demo".to_string()),
-                fields: ServerFields {
-                    transport: Some("stdio".to_string()),
-                    ..Default::default()
-                },
+        let error = edit_demo(
+            &config_path,
+            ServerFields {
+                transport: Some("stdio".to_string()),
                 ..Default::default()
             },
-            &OutputFormat::Text,
+            OutputFormat::Text,
         )
         .await
         .unwrap_err();
@@ -1202,23 +1217,15 @@ mod tests {
     #[tokio::test]
     async fn cmd_server_edit_requires_url_when_switching_stdio_to_remote() {
         let config_path = test_config_path("stdio-to-remote");
-        let mut config = plug_core::config::Config::default();
-        config
-            .servers
-            .insert("demo".to_string(), stdio_server("echo"));
-        plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
+        save_demo(&config_path, stdio_server("echo"));
 
-        let error = cmd_server_edit(
-            Some(&config_path),
-            EditServer {
-                name: Some("demo".to_string()),
-                fields: ServerFields {
-                    transport: Some("http".to_string()),
-                    ..Default::default()
-                },
+        let error = edit_demo(
+            &config_path,
+            ServerFields {
+                transport: Some("http".to_string()),
                 ..Default::default()
             },
-            &OutputFormat::Text,
+            OutputFormat::Text,
         )
         .await
         .unwrap_err();
@@ -1233,27 +1240,21 @@ mod tests {
     #[tokio::test]
     async fn cmd_server_edit_switches_remote_to_stdio_and_clears_remote_fields() {
         let config_path = test_config_path("switch-remote-to-stdio");
-        let mut config = plug_core::config::Config::default();
         let mut server = remote_server();
         server.auth = Some("oauth".to_string());
         server.oauth_client_id = Some("client-123".to_string());
         server.oauth_scopes = Some(vec!["read".to_string()]);
-        config.servers.insert("demo".to_string(), server);
-        plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
+        save_demo(&config_path, server);
 
-        cmd_server_edit(
-            Some(&config_path),
-            EditServer {
-                name: Some("demo".to_string()),
-                fields: ServerFields {
-                    command: Some("node".to_string()),
-                    args: Some(vec!["server.js".to_string()]),
-                    transport: Some("stdio".to_string()),
-                    ..Default::default()
-                },
+        edit_demo(
+            &config_path,
+            ServerFields {
+                command: Some("node".to_string()),
+                args: Some(vec!["server.js".to_string()]),
+                transport: Some("stdio".to_string()),
                 ..Default::default()
             },
-            &OutputFormat::Text,
+            OutputFormat::Text,
         )
         .await
         .unwrap();
@@ -1306,12 +1307,10 @@ mod tests {
     #[tokio::test]
     async fn cmd_server_edit_updates_stdio_env_assignments() {
         let config_path = test_config_path("edit-stdio-env");
-        let mut config = plug_core::config::Config::default();
         let mut server = stdio_server("node");
         server.env.insert("OLD".to_string(), "1".to_string());
         server.env.insert("KEEP".to_string(), "yes".to_string());
-        config.servers.insert("demo".to_string(), server);
-        plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
+        save_demo(&config_path, server);
 
         cmd_server_edit(
             Some(&config_path),
@@ -1344,21 +1343,15 @@ mod tests {
     #[tokio::test]
     async fn cmd_server_edit_rejects_env_flags_for_remote_servers() {
         let config_path = test_config_path("remote-env-flags");
-        let mut config = plug_core::config::Config::default();
-        config.servers.insert("demo".to_string(), remote_server());
-        plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
+        save_demo(&config_path, remote_server());
 
-        let error = cmd_server_edit(
-            Some(&config_path),
-            EditServer {
-                name: Some("demo".to_string()),
-                fields: ServerFields {
-                    env: vec!["FOO=bar".to_string()],
-                    ..Default::default()
-                },
+        let error = edit_demo(
+            &config_path,
+            ServerFields {
+                env: vec!["FOO=bar".to_string()],
                 ..Default::default()
             },
-            &OutputFormat::Text,
+            OutputFormat::Text,
         )
         .await
         .unwrap_err();
@@ -1373,25 +1366,17 @@ mod tests {
     #[tokio::test]
     async fn cmd_server_edit_json_mode_persists_the_edit() {
         let config_path = test_config_path("edit-json-persists");
-        let mut config = plug_core::config::Config::default();
-        config
-            .servers
-            .insert("demo".to_string(), stdio_server("node"));
-        plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
+        save_demo(&config_path, stdio_server("node"));
 
         // With a field, JSON mode must save the change and not echo the old
         // config.
-        cmd_server_edit(
-            Some(&config_path),
-            EditServer {
-                name: Some("demo".to_string()),
-                fields: ServerFields {
-                    command: Some("deno".to_string()),
-                    ..Default::default()
-                },
+        edit_demo(
+            &config_path,
+            ServerFields {
+                command: Some("deno".to_string()),
                 ..Default::default()
             },
-            &OutputFormat::Json,
+            OutputFormat::Json,
         )
         .await
         .unwrap();
@@ -1408,11 +1393,7 @@ mod tests {
     #[tokio::test]
     async fn cmd_server_edit_json_mode_without_field_flags_errors() {
         let config_path = test_config_path("edit-json-no-flags");
-        let mut config = plug_core::config::Config::default();
-        config
-            .servers
-            .insert("demo".to_string(), stdio_server("node"));
-        plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
+        save_demo(&config_path, stdio_server("node"));
 
         let error = cmd_server_edit(
             Some(&config_path),
@@ -1436,11 +1417,7 @@ mod tests {
     #[tokio::test]
     async fn cmd_server_edit_json_mode_without_name_errors() {
         let config_path = test_config_path("edit-json-no-name");
-        let mut config = plug_core::config::Config::default();
-        config
-            .servers
-            .insert("demo".to_string(), stdio_server("node"));
-        plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
+        save_demo(&config_path, stdio_server("node"));
 
         // JSON mode must not open the server picker.
         let error = cmd_server_edit(
@@ -1485,20 +1462,14 @@ mod tests {
         fields: ServerFields,
     ) -> serde_json::Value {
         let config_path = test_config_path("switch");
-        let mut config = plug_core::config::Config::default();
-        config.servers.insert("demo".to_string(), stored);
-        plug_core::operator::persist_config_atomic(&config_path, &config).unwrap();
-        cmd_server_edit(
-            Some(&config_path),
-            EditServer {
-                name: Some("demo".to_string()),
-                fields: ServerFields {
-                    transport: Some(transport.to_string()),
-                    ..fields
-                },
-                ..Default::default()
+        save_demo(&config_path, stored);
+        edit_demo(
+            &config_path,
+            ServerFields {
+                transport: Some(transport.to_string()),
+                ..fields
             },
-            &OutputFormat::Text,
+            OutputFormat::Text,
         )
         .await
         .unwrap();

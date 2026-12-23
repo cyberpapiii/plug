@@ -74,8 +74,7 @@ pub(super) async fn auth_status_from_statuses(
 mod tests {
     use super::*;
     use crate::daemon::test_support::{
-        auth_status_test_daemon, clear_store, temp_config_path, write_oauth_config,
-        write_oauth_config_with_enabled,
+        auth_status_test_daemon, clear_store, temp_config_path, write_oauth_config_with_enabled,
     };
     use oauth2::{AccessToken, RefreshToken, basic::BasicTokenType};
     use rmcp::transport::auth::CredentialStore;
@@ -100,19 +99,37 @@ mod tests {
         )
     }
 
+    /// A daemon with one OAuth server, named after `label`, and whatever
+    /// credentials it has stored.
+    async fn daemon_with_oauth_server(
+        label: &str,
+        enabled: bool,
+        credentials: Option<StoredCredentials>,
+    ) -> (String, Daemon) {
+        let config_path = temp_config_path(label);
+        let server_name = format!("{label}-{}", std::process::id());
+        write_oauth_config_with_enabled(&config_path, &[server_name.as_str()], enabled);
+        clear_store(&server_name).await;
+        if let Some(credentials) = credentials {
+            plug_core::oauth::get_or_create_store(&server_name)
+                .save(credentials)
+                .await
+                .unwrap();
+        }
+        (server_name, auth_status_test_daemon(config_path))
+    }
+
+    async fn reported(daemon: &Daemon) -> Vec<plug_core::ipc::IpcAuthServerInfo> {
+        match dispatch_auth_status(daemon).await {
+            IpcResponse::AuthStatus { servers } => servers,
+            other => panic!("expected auth status response, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn auth_status_without_credentials_reports_auth_required() {
-        let config_path = temp_config_path("auth-status-missing");
-        let server_name = format!("oauth-missing-{}", std::process::id());
-        write_oauth_config(&config_path, &[server_name.as_str()]);
-
-        clear_store(&server_name).await;
-
-        let daemon = auth_status_test_daemon(config_path);
-        let response = dispatch_auth_status(&daemon).await;
-        let IpcResponse::AuthStatus { servers } = response else {
-            panic!("expected auth status response");
-        };
+        let (server_name, daemon) = daemon_with_oauth_server("oauth-missing", true, None).await;
+        let servers = reported(&daemon).await;
 
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, server_name);
@@ -129,19 +146,9 @@ mod tests {
 
     #[tokio::test]
     async fn auth_status_with_credentials_and_no_runtime_reports_degraded() {
-        let config_path = temp_config_path("auth-status-degraded");
-        let server_name = format!("oauth-degraded-{}", std::process::id());
-        write_oauth_config(&config_path, &[server_name.as_str()]);
-
-        let store = plug_core::oauth::get_or_create_store(&server_name);
-        clear_store(&server_name).await;
-        store.save(seeded_credentials()).await.unwrap();
-
-        let daemon = auth_status_test_daemon(config_path);
-        let response = dispatch_auth_status(&daemon).await;
-        let IpcResponse::AuthStatus { servers } = response else {
-            panic!("expected auth status response");
-        };
+        let (server_name, daemon) =
+            daemon_with_oauth_server("oauth-degraded", true, Some(seeded_credentials())).await;
+        let servers = reported(&daemon).await;
 
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, server_name);
@@ -155,18 +162,10 @@ mod tests {
 
     #[tokio::test]
     async fn auth_status_does_not_probe_keyring_only_credentials() {
-        let config_path = temp_config_path("auth-status-keyring-only");
-        let server_name = format!("oauth-keyring-only-{}", std::process::id());
-        write_oauth_config(&config_path, &[server_name.as_str()]);
-
-        clear_store(&server_name).await;
+        let (server_name, daemon) =
+            daemon_with_oauth_server("oauth-keyring-only", true, None).await;
         plug_core::oauth::seed_test_keyring_credentials(&server_name, &seeded_credentials());
-
-        let daemon = auth_status_test_daemon(config_path);
-        let response = dispatch_auth_status(&daemon).await;
-        let IpcResponse::AuthStatus { servers } = response else {
-            panic!("expected auth status response");
-        };
+        let servers = reported(&daemon).await;
 
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, server_name);
@@ -189,19 +188,9 @@ mod tests {
     /// as `Degraded` for that.
     #[tokio::test]
     async fn auth_status_omits_disabled_servers_with_stored_credentials() {
-        let config_path = temp_config_path("auth-status-disabled");
-        let server_name = format!("oauth-disabled-{}", std::process::id());
-        write_oauth_config_with_enabled(&config_path, &[server_name.as_str()], false);
-
-        let store = plug_core::oauth::get_or_create_store(&server_name);
-        clear_store(&server_name).await;
-        store.save(seeded_credentials()).await.unwrap();
-
-        let daemon = auth_status_test_daemon(config_path);
-        let response = dispatch_auth_status(&daemon).await;
-        let IpcResponse::AuthStatus { servers } = response else {
-            panic!("expected auth status response");
-        };
+        let (server_name, daemon) =
+            daemon_with_oauth_server("oauth-disabled", false, Some(seeded_credentials())).await;
+        let servers = reported(&daemon).await;
 
         assert!(
             servers.is_empty(),
@@ -213,24 +202,14 @@ mod tests {
 
     #[tokio::test]
     async fn auth_status_prefers_runtime_auth_required_over_cached_credentials() {
-        let config_path = temp_config_path("auth-status-runtime");
-        let server_name = format!("oauth-runtime-{}", std::process::id());
-        write_oauth_config(&config_path, &[server_name.as_str()]);
-
-        let store = plug_core::oauth::get_or_create_store(&server_name);
-        clear_store(&server_name).await;
-        store.save(seeded_credentials()).await.unwrap();
-
-        let daemon = auth_status_test_daemon(config_path);
+        let (server_name, daemon) =
+            daemon_with_oauth_server("oauth-runtime", true, Some(seeded_credentials())).await;
         daemon
             .engine
             .server_manager()
             .mark_auth_required(&server_name);
 
-        let response = dispatch_auth_status(&daemon).await;
-        let IpcResponse::AuthStatus { servers } = response else {
-            panic!("expected auth status response");
-        };
+        let servers = reported(&daemon).await;
 
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, server_name);
