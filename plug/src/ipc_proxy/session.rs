@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use plug_core::ipc::{self, IpcRequest, IpcResponse};
 
+use crate::install::Install;
 use crate::ipc_client::{Connection, IpcClientError};
 
 /// How long session setup may wait for the daemon. The daemon has already
@@ -249,38 +250,16 @@ fn validate_proxy_daemon_handshake(
     Ok(())
 }
 
-// Unit tests run an in-process daemon (or a fake daemon) from the test
-// executable. Keep that identity hermetic: tests must not depend on an
-// installed app or on the process-global PLUG_DEV environment variable.
-#[cfg(test)]
+/// The executable the daemon has to be running, and whether Plug.app has to
+/// have started it.
 fn expected_proxy_daemon_identity() -> anyhow::Result<(PathBuf, bool)> {
-    Ok((std::env::current_exe()?, false))
-}
-
-#[cfg(not(test))]
-fn expected_proxy_daemon_identity() -> anyhow::Result<(PathBuf, bool)> {
-    #[cfg(target_os = "macos")]
-    {
-        let development = plug_core::paths::is_development();
-        if !development {
-            // Running from inside Plug.app already means running the bundle the
-            // verifier would check, so verifying would re-prove the code on
-            // this line at the cost of a codesign walk and two subprocesses
-            // per connector. The handshake still has to name this executable.
-            let current = std::env::current_exe()?;
-            if crate::install::is_app_executable(&current) {
-                return Ok((current, true));
-            }
-            let app = crate::install::resolve_verified_app()?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no verified Plug.app is available; open Plug.app to finish installation"
-                )
-            })?;
-            return Ok((app.executable_path, true));
+    match Install::current() {
+        Install::Development => Ok((std::env::current_exe()?, false)),
+        Install::App(executable) => Ok((executable.clone(), true)),
+        Install::Standalone => {
+            anyhow::bail!("no verified Plug.app is available; open Plug.app to finish installation")
         }
     }
-
-    Ok((std::env::current_exe()?, false))
 }
 
 #[cfg(test)]

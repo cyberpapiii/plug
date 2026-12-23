@@ -299,8 +299,9 @@ fn daemon_invocation_is_canonical(
 #[cfg(target_os = "macos")]
 /// Refuse to run unless Plug.app started this daemon, and say who did.
 fn require_canonical_daemon_owner() -> anyhow::Result<plug_core::ipc::DaemonOwnershipMode> {
-    let development = plug_core::paths::is_development();
-    let app_installed = crate::install::resolve_verified_app()?.is_some();
+    // A daemon run from source starts whatever state the installed app is in.
+    let development = *crate::install::Install::current() == crate::install::Install::Development;
+    let app_installed = !development && crate::install::resolve_verified_app()?.is_some();
     let ownership = crate::service::inspect()?.ownership;
     let app_managed = ownership == crate::service::ServiceOwnership::AppManaged;
     let parent = std::process::Command::new("/bin/ps")
