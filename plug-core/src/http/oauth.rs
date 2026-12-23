@@ -282,8 +282,8 @@ async fn oauth_token(
     if params.contains_key("client_secret") {
         return oauth_error_response(&DownstreamOauthError::UnsupportedClientAuthMethod);
     }
-    // This endpoint advertises only public-client authentication. Never ignore
-    // an assertion or an Authorization header and treat it as verified.
+    // Plug accepts public clients only. Never ignore an assertion or an
+    // Authorization header, which would pass for having verified it.
     if params.contains_key("client_assertion")
         || params.contains_key("client_assertion_type")
         || headers.contains_key(header::AUTHORIZATION)
@@ -572,23 +572,14 @@ fn browser_request_allowed(
 
 /// Bucket a registration attempt by caller.
 ///
-/// The forwarding headers are attacker-controlled unless something trustworthy
-/// wrote them, so they are consulted only when the request arrived from a
-/// same-host reverse proxy — a loopback peer. That is the deployment plug
-/// actually has: `cloudflared` runs beside the daemon and connects over
-/// loopback. A caller reaching the listener directly is bucketed by the address
-/// it connected from, which it cannot forge.
-///
-/// Within a trusted hop the two headers are read differently on purpose.
-/// `cf-connecting-ip` is written by the edge and overwrites whatever the client
-/// sent. `x-forwarded-for` is *appended* to, so the leftmost entry is the value
-/// the client supplied and the rightmost is the one the nearest proxy added;
-/// only the rightmost is worth anything.
+/// A caller can forge the forwarding headers, so they are read only when the
+/// request came from a proxy on this Mac, as `cloudflared` does over loopback.
+/// Of the two, the edge overwrites `cf-connecting-ip`, while `x-forwarded-for`
+/// is appended to: only its rightmost entry was written by the nearest proxy.
 fn registration_rate_key(peer: Option<std::net::IpAddr>, headers: &HeaderMap) -> String {
     let Some(peer) = peer else {
-        // No connection info means no way to tell a proxy from a client, so
-        // neither source is trustworthy. One shared bucket is a worse rate
-        // limit than a per-caller one, and a safer one.
+        // Nothing here can be trusted, and one shared bucket is the safer
+        // limit.
         return "unknown-peer".to_string();
     };
     if !peer.is_loopback() {
@@ -825,7 +816,6 @@ mod tests {
             );
         }
 
-        // Behind the same-host tunnel the edge-written header is the caller.
         assert_eq!(
             registration_rate_key(
                 Some(loopback),
@@ -834,9 +824,8 @@ mod tests {
             "198.51.100.1"
         );
 
-        // `x-forwarded-for` is appended to, so the client's own value sits on
-        // the left and the nearest proxy's on the right. Only the right one is
-        // written by something we trust.
+        // The client's own value is on the left, the nearest proxy's on the
+        // right.
         assert_eq!(
             registration_rate_key(
                 Some(loopback),
@@ -846,7 +835,6 @@ mod tests {
             "the rightmost forwarded entry is the trusted one"
         );
 
-        // Nothing usable to key on still has to produce a bucket.
         assert_eq!(
             registration_rate_key(
                 Some(loopback),
@@ -2513,9 +2501,7 @@ mod tests {
         assert_ne!(rotated_access_token, access_token);
         assert_ne!(rotated_refresh_token, refresh_token);
 
-        // Replaying `refresh_token` here would revoke the whole family and kill
-        // every token this test goes on to use. Reuse detection has its own
-        // end-to-end coverage in
+        // Replaying `refresh_token` here would revoke the whole family. See
         // `replayed_refresh_token_returns_invalid_grant_and_kills_the_family`.
 
         drop(app);
@@ -2649,11 +2635,9 @@ mod tests {
         assert_eq!(revoked_after_restart.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// RFC 9700 section 4.14.2: a refresh token presented after it was already
-    /// spent means the chain leaked, so the whole rotation family dies — not
-    /// just the replayed token. Covered end to end here because the damage is
-    /// only visible through the resource endpoint, and it has to outlive a
-    /// restart to be worth anything.
+    /// RFC 9700 section 4.14.2: a spent refresh token presented again means the
+    /// chain leaked, so the whole family dies. Tested end to end because only
+    /// the resource endpoint shows the damage.
     #[tokio::test]
     async fn replayed_refresh_token_returns_invalid_grant_and_kills_the_family() {
         let state_path = crate::paths::test::scratch("oauth-refresh-replay").join("state.json");
@@ -2694,8 +2678,7 @@ mod tests {
             .expect("rotated refresh token")
             .to_string();
 
-        // The rotated pair works before the replay, so the assertions after it
-        // are measuring the replay and not some unrelated breakage.
+        // It works before the replay, so what follows measures the replay.
         let initialize = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -2750,8 +2733,8 @@ mod tests {
             serde_json::from_slice(&replay_body).expect("replay JSON");
         assert_eq!(replay_value["error"], "invalid_grant");
 
-        // The replayed token was already dead. What the replay buys the
-        // attacker's victim is the rest of the chain going with it.
+        // The replayed token was dead already; now the rest of the chain is
+        // too.
         let after_replay = app
             .clone()
             .oneshot(oauth_tools_list_request(&rotated_access_token, &session_id))
@@ -2790,8 +2773,7 @@ mod tests {
         drop(http_state);
         drop(manager);
 
-        // Revocation is only real if it is on disk: a restart must not resurrect
-        // the family.
+        // A restart must not resurrect the family.
         let restarted = crate::downstream_oauth::DownstreamOauthManager::new_with_state_path(
             oauth_config,
             state_path,

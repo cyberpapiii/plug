@@ -40,7 +40,6 @@ impl Resource {
 }
 
 impl DownstreamOauthManager {
-    /// The protected resource that covers every server.
     pub fn resource(&self) -> String {
         self.resource_url(&Resource::default())
     }
@@ -50,7 +49,6 @@ impl DownstreamOauthManager {
         format!("{}{}", self.url(paths::MCP), resource.suffix)
     }
 
-    /// The resource of this issuer at `url`.
     pub fn parse_resource(&self, url: &str) -> Option<Resource> {
         Resource::from_route(url.strip_prefix(self.base_url())?)
     }

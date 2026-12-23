@@ -421,8 +421,6 @@ mod tests {
         let state = test_state_with_auth(token);
         let app = build_router(state);
 
-        // Valid token should pass auth and reach the handler (which will fail
-        // on content type, not on auth — proving auth middleware passed)
         let req = HttpRequest::builder()
             .method("POST")
             .uri("/mcp")
@@ -431,7 +429,7 @@ mod tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Should get past auth (not 401) — will hit content type check (415)
+        // Past auth, and refused by the content type check.
         assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
@@ -447,7 +445,6 @@ mod tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Should NOT be 401 — should hit content type check instead
         assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
@@ -457,7 +454,6 @@ mod tests {
         let state = test_state_with_auth(token);
         let app = build_router(state);
 
-        // Remote origin with valid bearer token — should bypass origin check
         let req = HttpRequest::builder()
             .method("POST")
             .uri("/mcp")
@@ -467,7 +463,6 @@ mod tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        // Should NOT be 403 (origin rejected) — should pass through to handler
         assert_ne!(resp.status(), StatusCode::FORBIDDEN);
         assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
     }

@@ -12,8 +12,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// HTTP-specific bridge for forwarding reverse requests (elicitation, sampling)
-/// to a downstream HTTP client via its SSE stream.
+/// Forwards a server's reverse requests (elicitation, sampling) to a legacy
+/// HTTP client over its session's SSE stream.
 pub(super) struct HttpBridge {
     pub(super) state: Arc<HttpState>,
     pub(super) session_id: Arc<str>,
@@ -76,8 +76,8 @@ impl DownstreamBridge for HttpBridge {
     }
 }
 
-/// Send a reverse JSON-RPC request to an HTTP client via its SSE stream and
-/// await the response posted back via POST.
+/// Send a reverse request down the session's stream and wait for the answer the
+/// client posts back.
 async fn send_http_client_request(
     state: &HttpState,
     session_id: &str,
@@ -157,8 +157,7 @@ impl Drop for PendingReverseRequest<'_> {
     }
 }
 
-/// Handle a client response (POST) that is the answer to a reverse request
-/// we sent via SSE (e.g. roots/list).
+/// Take the client's answer to a reverse request.
 pub(super) async fn handle_client_response(
     response: JsonRpcResponse<ClientResult>,
     session_id: &str,
@@ -182,8 +181,7 @@ pub(super) async fn handle_client_response(
     Ok(())
 }
 
-/// If the session supports roots, spawn a task to request roots via SSE
-/// and cache the result.
+/// Ask a client that supports roots for them, in the background.
 pub(super) fn maybe_request_http_roots(state: Arc<HttpState>, session_id: String) {
     if !state
         .sessions

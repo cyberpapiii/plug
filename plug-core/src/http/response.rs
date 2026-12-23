@@ -132,9 +132,9 @@ pub(super) async fn answer_or_keep_open(
     Ok(finish(response, ProtocolEra::Legacy, true))
 }
 
-/// Return modern server notifications and the final JSON-RPC response on one
-/// finite SSE stream. Streamable HTTP has no session-wide GET channel in the
-/// modern era, so request-scoped progress must travel on the POST response.
+/// Send the call's notifications and then its response on one SSE stream. The
+/// modern era has no session-wide GET channel, so progress must travel on the
+/// POST's own answer.
 pub(super) async fn request_stream_response(
     call: impl Future<Output = ServerJsonRpcMessage> + Send + 'static,
     mut notifications: tokio::sync::broadcast::Receiver<ProtocolNotification>,

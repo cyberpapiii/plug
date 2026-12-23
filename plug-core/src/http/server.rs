@@ -106,7 +106,6 @@ impl HeldForSessions {
     }
 }
 
-/// What revoking a downstream OAuth client came to.
 #[derive(Debug)]
 pub enum ClientRevocation {
     /// Its grant is gone, its sessions ended, and the tasks it owned went.
@@ -179,7 +178,6 @@ impl HttpState {
         self
     }
 
-    /// The authorization server, when callers sign in with OAuth.
     pub fn downstream_oauth(&self) -> Option<&crate::downstream_oauth::DownstreamOauthManager> {
         match &self.auth {
             HttpAuth::Oauth(manager) => Some(manager),
@@ -687,7 +685,7 @@ async fn handle_request(
             return Err(HttpError::SessionNotFound);
         }
     }
-    // Fixed protocol metadata only: never log credentials, identifiers or parameters.
+    // Never log credentials, identifiers or parameters here.
     let discovery_method = match &request {
         ClientRequest::InitializeRequest(_) => Some("initialize"),
         ClientRequest::DiscoverRequest(_) => Some("server/discover"),
@@ -1202,9 +1200,8 @@ mod tests {
             crate::dispatch::project_capabilities(every_legacy_capability(), &context, false)
         }
 
-        // Telling a client a capability exists and then denying every method
-        // behind it is the inaccuracy this guards against. Before this
-        // projection, legacy advertised the full upstream union to everyone.
+        // A client must not be told of a capability and then be denied every
+        // method behind it.
         let tools_only = advertised(&["tools:read"]);
         assert!(tools_only.tools.is_some());
         assert!(
@@ -1220,9 +1217,8 @@ mod tests {
         assert!(resources_only.resources.is_some());
         assert!(resources_only.tools.is_none() && resources_only.prompts.is_none());
 
-        // The logging capability covers both halves -- `logging/setLevel` and
-        // log delivery -- so it is advertised only to a grant holding both
-        // scopes. Half a grant would promise something the gate then refuses.
+        // The capability covers both `logging/setLevel` and log delivery, so it
+        // is advertised only to a grant holding both scopes.
         assert!(
             advertised(&["logging:configure", "logging:read"])
                 .logging
@@ -1239,13 +1235,10 @@ mod tests {
             );
         }
 
-        // The full default grant sees the whole union, so this is not a
-        // behavior change for a client that consented to everything.
         let full = advertised(&crate::admission::DEFAULT_DOWNSTREAM_OAUTH_SCOPES);
         assert_eq!(full, every_legacy_capability());
 
-        // The live deployment pins the six families that predate
-        // `logging:configure`; those clients keep everything they use.
+        // Clients whose grant predates `logging:configure` keep the rest.
         let six: Vec<&str> = crate::admission::DEFAULT_DOWNSTREAM_OAUTH_SCOPES
             .iter()
             .copied()
@@ -1324,7 +1317,6 @@ mod tests {
             "ungranted logging/setLevel must deny with -32005, got {denied_value}"
         );
 
-        // The default grant carries the scope, so no ordinary client regresses.
         let default_scopes: Vec<String> = crate::admission::DEFAULT_DOWNSTREAM_OAUTH_SCOPES
             .iter()
             .map(ToString::to_string)
@@ -1376,9 +1368,7 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["result"]["resultType"], "complete");
-        // Both revisions: the same port still serves `2025-11-25` through
-        // `initialize`, so omitting it would tell a modern client that legacy
-        // support had been dropped.
+        // The same port still serves `2025-11-25` through `initialize`.
         assert_eq!(
             value["result"]["supportedVersions"],
             json!([SUPPORTED_PROTOCOL_VERSION, "2026-07-28"])
@@ -1419,8 +1409,7 @@ mod tests {
                 refused.1.contains(crate::protocol::MODERN_PROTOCOL_VERSION),
                 "{method}: {refused:?}"
             );
-            // With the gate open the same request reaches the task methods,
-            // so the refusal above is the gate's.
+            // The same request passes with the gate open: the gate refused it.
             assert_ne!(answer(true).await, refused, "{method}");
         }
     }
@@ -1947,8 +1936,7 @@ mod tests {
         let state = test_state();
         let session_id = open_for_tests(&state.sessions, None);
 
-        // Give the router a routable tool so `enqueue_tool_task` can create a
-        // task record for this session without needing a live upstream.
+        // A routable tool, so a task record can be made without an upstream.
         state
             .router
             .replace_snapshot(crate::proxy::RouterSnapshot::for_test(
@@ -2080,11 +2068,8 @@ mod tests {
         assert_eq!(state.router.task_count_for_owner(&owner).await, 0);
     }
 
-    /// Drop guard that flips a flag when the future holding it stops
-    /// running. Proves teardown actually stops execution, not just that the
-    /// task's store record disappears — a bare `retain` that drops a
-    /// `JoinHandle` without aborting it would detach the future (it keeps
-    /// running) while still passing a record-count-only assertion.
+    /// Flips a flag when the future holding it stops running: a task whose
+    /// record is gone may still run if its handle was dropped without an abort.
     struct AbortObserver(Arc<AtomicBool>);
 
     impl Drop for AbortObserver {
@@ -2103,9 +2088,7 @@ mod tests {
         let observer = AbortObserver(Arc::clone(&dropped));
         let handle = tokio::spawn(async move {
             let _observer = observer;
-            // Never resolves on its own — only `DELETE /mcp` teardown
-            // aborting the handle can stop it, mirroring a real task future
-            // parked waiting on a slow/unresponsive upstream.
+            // Only teardown can stop it.
             std::future::pending::<()>().await;
         });
         state
@@ -2131,10 +2114,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(state.router.task_count_for_owner(&owner).await, 0);
 
-        // `JoinHandle::abort()` only requests cancellation — the aborted
-        // future is dropped the next time the runtime polls/schedules it,
-        // which is inherently async relative to the DELETE response above —
-        // so poll within a bound instead of asserting immediately.
+        // `JoinHandle::abort()` only asks: the future is dropped when the
+        // runtime next schedules it.
         let mut stopped = false;
         for _ in 0..200 {
             if dropped.load(Ordering::SeqCst) {
@@ -2166,12 +2147,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
     }
 
-    /// Full session lifecycle: initialize → tools/list → ping → delete
     #[tokio::test]
     async fn full_session_lifecycle() {
         let state = test_state();
 
-        // 1. Initialize — get session ID
         let app = build_router(state.clone());
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -2199,7 +2178,6 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // 2. tools/list with session
         let app = build_router(state.clone());
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -2217,7 +2195,7 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 3. ping with session, and no MCP-Protocol-Version header
+        // With no MCP-Protocol-Version header.
         let app = build_router(state.clone());
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -2238,7 +2216,6 @@ mod tests {
             "a request without MCP-Protocol-Version must be served"
         );
 
-        // 4. DELETE session
         let app = build_router(state.clone());
         let req = HttpRequest::builder()
             .method("DELETE")
@@ -2249,7 +2226,6 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 5. Verify session is gone — tools/list should fail
         let app = build_router(state);
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -2408,11 +2384,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
     }
 
-    /// A body that was meant to be JSON-RPC gets a JSON-RPC error back, not the
-    /// plain-text 400 this path used to return. `-32700` for malformed JSON,
-    /// `-32600` for well-formed JSON of the wrong shape, `id: null` for both
-    /// (there is no id to echo). Other 400s — session, header, metadata
-    /// rejections — deliberately keep their plain-text bodies.
+    /// A body meant to be JSON-RPC gets a JSON-RPC error, with a null id
+    /// because there is none to echo. Other 400s keep their plain-text bodies.
     #[tokio::test]
     async fn malformed_body_returns_jsonrpc_error_envelope() {
         for (raw, expected_code) in [
@@ -2472,9 +2445,8 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Header and body must advertise the same version on one response. A
-        // remote Claude connector saw no tools when they disagreed, so pin the
-        // pair together rather than in two separate tests.
+        // A remote Claude connector sees no tools when header and body name
+        // different versions.
         assert_eq!(
             resp.headers()
                 .get(PROTOCOL_VERSION_HEADER)

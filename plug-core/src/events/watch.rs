@@ -27,7 +27,6 @@ pub enum WatchHealth {
     /// Not checked yet, or events are not possible with this config.
     #[default]
     Waiting,
-    /// The last check worked.
     Watching,
     /// The server has no tool by that name, or the server is down.
     ToolMissing,
@@ -164,7 +163,6 @@ pub struct WatchSource {
     pub(super) checked: std::sync::Mutex<HashMap<String, Checked>>,
     /// Watches with a check under way, so a slow one is not started twice.
     pub(super) checking: std::sync::Mutex<HashSet<String>>,
-    /// How many watched tools may be called at once.
     pub(super) check_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -306,7 +304,7 @@ impl Source for WatchSource {
         let hub = Arc::clone(hub);
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            // When each watch is next due. A watch added later is due at once.
+            // A watch added later is due at once.
             let mut due: HashMap<String, u64> = HashMap::new();
             loop {
                 tokio::select! {
@@ -359,12 +357,10 @@ impl Hub<WatchSource> {
         Hub::load(dir, source, sender)
     }
 
-    /// Start a check of each of `watches` whose time has come and note in
-    /// `due` when it is next due. Does not wait for the checks: a tool that
-    /// is slow to answer delays neither the watches due with it nor anyone's
-    /// next round. A watch still being checked from last time is left alone.
-    /// A check that waited its turn asks again whether the watch is still
-    /// configured, and `cancel` stops every check, waiting or under way.
+    /// Start a check of each of `watches` whose time has come and note in `due`
+    /// when it is next due. Does not wait for the checks, so a tool that is
+    /// slow to answer delays no other watch. A watch still being checked from
+    /// last time is left alone.
     pub(super) fn check_due(
         self: &Arc<Self>,
         watches: &[WatchConfig],

@@ -191,7 +191,6 @@ mod tests {
 
     #[tokio::test]
     async fn server_card_accessible_with_external_origin() {
-        // Discovery endpoint must NOT be blocked by origin validation
         let app = build_router(test_state());
 
         let req = HttpRequest::builder()

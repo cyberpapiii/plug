@@ -1,8 +1,6 @@
-//! Standards-based downstream OAuth for remote MCP clients.
-//!
-//! Dynamic registrations, grants, and tokens are issuer-scoped and persisted
-//! in one owner-only file. There is deliberately no compatibility path for the
-//! former single configured client: upgrading is a clean security boundary.
+//! Plug's own OAuth authorization server, for remote MCP clients. Dynamic
+//! registrations, grants and tokens belong to one issuer and are kept in one
+//! owner-only file.
 
 mod ceremonies;
 pub mod owner;
@@ -40,14 +38,12 @@ pub const AUTH_REQUEST_LIFETIME_SECS: u64 = 300;
 const AUTH_CODE_LIFETIME_SECS: u64 = 300;
 const ACCESS_TOKEN_LIFETIME_SECS: u64 = 3600;
 const REFRESH_TOKEN_LIFETIME_SECS: u64 = 30 * 24 * 3600;
-/// How long after a refresh token is spent a second use of it is taken for
-/// the same client's other process, not for a thief. A client that runs as
-/// several processes shares one stored token, and each keeps the copy it
-/// read when it started: one renews, and another presents the spent copy
-/// when its own access token runs out, an hour later or after sitting idle
-/// for days. Codex CLI does this. Without this the later one is a replay and
-/// the whole sign-in is revoked for every process. As long as a spent token
-/// is remembered at all, so a process idle for weeks does not end it either.
+/// How long after a refresh token is spent a second use of it is taken for the
+/// same client's other process, not for a thief. A client that runs as several
+/// processes, as Codex CLI does, shares one stored token, and each keeps the
+/// copy it read when it started. One renews, and another presents the spent
+/// copy when its own access token runs out, an hour or weeks later. Taking that
+/// for a replay would revoke the sign-in for all of them.
 const REFRESH_REUSE_LEEWAY_SECS: u64 = REFRESH_TOKEN_LIFETIME_SECS;
 /// How long a registration lasts after it was last used.
 pub const REGISTRATION_LIFETIME_SECS: u64 = 90 * 24 * 3600;
@@ -61,9 +57,8 @@ const MAX_PENDING_CONSENTS_PER_CLIENT: usize = 5;
 const MAX_ACCESS_TOKENS_PER_CLIENT: usize = 10;
 const MAX_REGISTRATION_RATE_KEYS: usize = 10_000;
 const MAX_METADATA_DOCUMENT_BYTES: usize = 64 * 1024;
-/// Attempts to take the issuer state lock, spread over
-/// [`STATE_LOCK_RETRY_INTERVAL`]. Long enough to outlast a departing writer's
-/// close, short enough that a genuinely occupied lock still fails startup fast.
+/// Long enough to outlast a departing writer's close, short enough that a lock
+/// really in use still fails startup fast.
 const STATE_LOCK_ATTEMPTS: usize = 10;
 const STATE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const CURSOR_NATIVE_REDIRECT: &str = "cursor://anysphere.cursor-mcp/oauth/callback";
@@ -91,11 +86,8 @@ impl DownstreamOauthConfig {
     }
 }
 
-/// Safe operator-facing view of downstream OAuth owner readiness.
-///
-/// This intentionally exposes only whether a valid persisted owner record can
-/// be read and how many credentials exist. OAuth grants, passkey public data,
-/// ceremony state, paths, and parse errors never cross this boundary.
+/// Whether an owner is enrolled, for `plug doctor`. Grants, passkey data, paths
+/// and parse errors never cross this boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerEnrollmentStatus {
     NotEnrolled,
@@ -285,7 +277,6 @@ pub struct PrincipalLifecycleLease {
 /// One sign-in, shared by everything opened under it.
 #[derive(Debug, Default)]
 struct SignIn {
-    /// It was revoked.
     ended: AtomicBool,
     /// When its last token stops working, in seconds since the epoch. Each
     /// refresh moves it on; a sign-in nobody refreshes runs out here.
@@ -477,10 +468,9 @@ struct IssuedAccessToken {
     resource: String,
     issued_at: u64,
     expires_at: u64,
-    /// Rotation lineage. Every pair minted from the same authorization code
-    /// shares one id, so a replayed refresh token can revoke the whole chain.
-    /// A record written before families existed has none, and is dropped on
-    /// load: all such tokens have expired.
+    /// Every pair minted from the same authorization code shares one id, so a
+    /// replayed refresh token can revoke the whole chain. An old record without
+    /// one is dropped on load: its token has expired.
     #[serde(default)]
     family_id: String,
 }
@@ -529,11 +519,9 @@ impl<'a> From<&'a IssuedRefreshToken> for Grant<'a> {
     }
 }
 
-/// A refresh token that was already spent, kept only long enough to recognise a
-/// replay. RFC 9700 section 4.14.2: rotation alone lets an attacker who
-/// exfiltrated a refresh token keep a live chain while the legitimate client
-/// sees an unexplained failure. Detecting the second use is what makes rotation
-/// protective rather than merely tidy.
+/// A refresh token that was already spent, kept to recognise a replay. RFC 9700
+/// section 4.14.2: rotation alone lets whoever stole a refresh token keep a
+/// live chain while the legitimate client sees an unexplained failure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ConsumedRefreshToken {
     family_id: String,
@@ -615,10 +603,8 @@ impl DownstreamOauthState {
         self.owner_authentication_ceremonies
             .retain(|_, item| item.expires_at > now && active_consents.contains(&item.consent_id));
 
-        // Public callers can replace only their own consent's challenge. Keep
-        // one deterministic live record per pending consent when loading older
-        // state that may contain duplicates. Pending consents are themselves
-        // bounded, so approval ceremony storage is bounded without eviction.
+        // Keep one live record per pending consent: older state may hold
+        // several. Pending consents are bounded, so this storage is too.
         let mut newest_by_consent = HashMap::<String, (u64, String)>::new();
         for (id, ceremony) in &self.owner_authentication_ceremonies {
             let candidate = (ceremony.expires_at, id.clone());
@@ -859,7 +845,6 @@ impl DownstreamOauthManager {
         format!("{}{path}", self.base_url())
     }
 
-    /// The scopes a client may be granted.
     pub fn scopes(&self) -> &[String] {
         &self.config.oauth_scopes
     }
@@ -1026,7 +1011,6 @@ impl DownstreamOauthManager {
                 .is_some_and(|sign_in| sign_in.is_over())
     }
 
-    /// The resources `client_id` holds tokens for.
     pub(crate) async fn resources_held_by(&self, client_id: &str) -> HashSet<String> {
         self.state
             .lock()
@@ -1201,9 +1185,9 @@ impl DownstreamOauthManager {
             return Err(DownstreamOauthError::InvalidResource);
         }
         let Some(refresh) = guard.refresh_tokens.get(refresh_token).cloned() else {
-            // Not live. If it was spent earlier, this is a replay: the chain is
-            // in someone else's hands, and whichever side is legitimate, the
-            // family can no longer be trusted. RFC 9700 section 4.14.2.
+            // Not live. If it was spent, this is a replay: the chain is in
+            // someone else's hands, and the family can no longer be trusted.
+            // RFC 9700 section 4.14.2.
             if let Some(consumed) = guard.consumed_refresh_tokens.get(refresh_token).cloned() {
                 // Spent not long ago by this same client: another process of
                 // it still holds the old copy. It gets a pair of its own in
@@ -1261,8 +1245,7 @@ impl DownstreamOauthManager {
             },
         );
         prune_consumed_refresh_tokens(&mut next);
-        // The rotated pair stays in the same family, so a replay of any link in
-        // the chain revokes every descendant of the original authorization.
+        // Same family, so a replay of any link revokes every descendant.
         let token = issue_token_pair(
             &mut next,
             client_id,
@@ -1270,9 +1253,7 @@ impl DownstreamOauthManager {
             resource,
             &refresh.family_id,
         );
-        // A client in use keeps its registration. It used to run out ninety
-        // days after the owner last approved it, however often it was used,
-        // and the client then needed the owner to sign it in again.
+        // A client in use keeps its registration.
         if let Some(client) = next.clients.get_mut(client_id) {
             let now = epoch_secs();
             client.last_used_at = Some(now);
@@ -1575,14 +1556,11 @@ fn validate_metadata_document(
     expected_client_id: &str,
     document: &ClientMetadataDocument,
 ) -> Result<(), DownstreamOauthError> {
-    // A metadata document describes the client's capabilities across every
-    // authorization server it can use. Require the flow Plug will select, but
-    // do not reject unrelated extension capabilities. Dynamic registration is
-    // authorization-server-specific and intentionally remains stricter.
-    // SEP-3149 clients publish all supported methods; the singular field is
-    // only a legacy preference in that case. Plug advertises only `none`, so
-    // require that exact intersection without accepting a confidential-only
-    // client as public. Older documents retain their singular-field behavior.
+    // The document describes the client toward every authorization server, so
+    // only the flow Plug will select is required and other capabilities are no
+    // reason to refuse. A client that lists its methods must list `none`, the
+    // one Plug offers; SEP-3149 makes the singular field a legacy preference
+    // then. An older document has only the singular field.
     let public_client_supported = match &document.token_endpoint_auth_methods_supported {
         Some(methods) => methods.iter().any(|method| method == "none"),
         None => {
@@ -1593,8 +1571,8 @@ fn validate_metadata_document(
                 == "none"
         }
     };
-    // CIMD cannot establish a shared client secret. Reject such declarations
-    // even if the document also offers a public-client method.
+    // A metadata document cannot establish a shared secret. Refuse one that
+    // says it does, even if it also offers a public-client method.
     let declares_shared_secret = document
         .token_endpoint_auth_method
         .iter()
@@ -1761,11 +1739,8 @@ pub(crate) fn redirect_with_params(base: &str, pairs: &[(&str, &str)]) -> String
     )
 }
 
-/// Drop every token descended from `family_id`, live and spent alike.
-///
-/// Returns how many records were removed. Access tokens go too: leaving them
-/// alive would let a stolen chain keep working for up to their remaining
-/// lifetime, which is the window the revocation exists to close.
+/// Drop every token descended from `family_id`, live and spent, and return how
+/// many. Access tokens go too, or a stolen chain would work until they expire.
 fn revoke_token_family(state: &mut DownstreamOauthState, family_id: &str) -> usize {
     let before = state.access_tokens.len()
         + state.refresh_tokens.len()
@@ -1787,8 +1762,7 @@ fn revoke_token_family(state: &mut DownstreamOauthState, family_id: &str) -> usi
 }
 
 /// Forget spent refresh tokens once they are older than a refresh token can
-/// live. Past that point the token would be rejected as expired anyway, so
-/// keeping the tombstone buys no detection and only grows the state file.
+/// live: past that a replay is refused as expired anyway.
 fn prune_consumed_refresh_tokens(state: &mut DownstreamOauthState) {
     let now = epoch_secs();
     state
@@ -1826,7 +1800,7 @@ enum StateFileError {
     Unreadable(String),
 }
 
-/// Read the issuer state file. `Ok(None)` when there is none yet.
+/// `Ok(None)` when there is none yet.
 fn read_state_file(path: &std::path::Path) -> Result<Option<DownstreamOauthState>, StateFileError> {
     use std::io::Read as _;
 
@@ -1887,16 +1861,14 @@ fn persist_state(
         .map_err(|error| DownstreamOauthError::Persistence(error.to_string()))
 }
 
-/// Run a blocking state write without stalling the other tasks scheduled on
-/// this runtime worker.
+/// Run a blocking state write without stalling this runtime worker's other
+/// tasks.
 ///
-/// Deliberately not `spawn_blocking`: that would add an await point between
-/// writing the file and publishing the same state in memory, and a caller
-/// cancelled there (a dropped HTTP request) would leave the disk ahead of
-/// memory, so a restart could resurrect an operation the client never saw
-/// complete. `block_in_place` keeps the commit synchronous with respect to
-/// the caller. A current-thread runtime cannot hand its other tasks to
-/// another worker, so there the write simply runs inline, as before.
+/// Deliberately not `spawn_blocking`: a caller cancelled at its await point (a
+/// dropped HTTP request) would leave the disk ahead of memory, and a restart
+/// could resurrect an operation the client never saw complete. A current-thread
+/// runtime cannot hand its tasks to another worker, so there the write runs
+/// inline.
 fn run_blocking_io<T>(write: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -1918,16 +1890,13 @@ fn acquire_state_lock_waiting(
     let lock_path = path.with_extension("lock");
     let file = crate::fs_perm::open_private_lock_file(&lock_path)
         .map_err(|error| DownstreamOauthError::Persistence(error.to_string()))?;
-    // A restart that races the previous writer's exit is not a second writer.
-    // The old process can still be closing its descriptor when the new one asks,
-    // and refusing there turns an ordinary daemon restart into a startup failure
-    // that only a second restart clears. A live writer still holds the lock well
-    // past this window, so the guard keeps its meaning.
+    // A process that is exiting can still be closing its descriptor when its
+    // successor asks. Refusing at once would turn an ordinary restart into a
+    // startup failure. A live writer holds the lock well past this wait.
     let mut attempt = 1;
     loop {
         match fs4::FileExt::try_lock(&file) {
             Ok(()) => return Ok(file),
-            // An I/O error will not resolve itself by waiting.
             Err(error @ fs4::TryLockError::Error(_)) => {
                 return Err(lock_held_error(path, &error));
             }
@@ -2006,8 +1975,7 @@ mod tests {
     #[test]
     fn ipv6_wrapped_internal_addresses_are_forbidden_metadata_targets() {
         // Each of these reaches an internal IPv4 address through an IPv6
-        // literal. Before canonicalization they matched none of the IPv6
-        // predicates and the metadata fetch would have been attempted.
+        // literal.
         for literal in [
             "::ffff:127.0.0.1",       // IPv4-mapped loopback
             "::ffff:169.254.169.254", // IPv4-mapped cloud metadata service
@@ -2026,7 +1994,6 @@ mod tests {
             );
         }
 
-        // Native IPv6 checks must still fire.
         for literal in [
             "::1",
             "::",
@@ -2040,8 +2007,7 @@ mod tests {
             assert!(forbidden_metadata_ip(ip), "{literal} must stay rejected");
         }
 
-        // A routable address must remain reachable, including one wearing the
-        // IPv4-mapped form, or the denylist would break real clients.
+        // Resolvers may give a public IPv4 address in its IPv4-mapped form.
         for literal in ["2606:4700:4700::1111", "::ffff:93.184.216.34"] {
             let ip: IpAddr = literal.parse().expect("parse IPv6 literal");
             assert!(
@@ -2878,7 +2844,7 @@ mod tests {
             .expect("test manager");
         let mut authenticator = BrowserAuthenticator::new();
         let summary = enroll_owner(&manager, &authenticator).await;
-        // Simulate an enrollment persisted before passkey-auth 0.3.
+        // An enrollment saved by passkey-auth before 0.3.
         {
             let mut state = manager.state.lock().await;
             let credential = &mut state
@@ -3415,9 +3381,9 @@ mod tests {
         );
     }
 
-    /// State files written before the v2 migration code was deleted carry a
-    /// `scope_model` field on every grant. It must keep loading, and the grant
-    /// must keep exactly the scopes it was stored with.
+    /// An older state file carries a `scope_model` field on every grant. It
+    /// must keep loading, and the grant must keep exactly the scopes it was
+    /// stored with.
     #[tokio::test]
     async fn v3_state_with_scope_model_still_loads_with_stored_scopes() {
         let now = epoch_secs();
@@ -3810,7 +3776,6 @@ mod tests {
             .expect("first rotation succeeds");
         let rotated_refresh = rotated.refresh_token.expect("rotated refresh token");
 
-        // The rotated pair works before the replay.
         let Some(open_under_it) = manager
             .validate_access_token_for(&rotated.access_token, "https://plug.example.com/mcp")
             .await
@@ -3819,7 +3784,6 @@ mod tests {
         };
         assert!(open_under_it.principal_lifecycle.is_active());
 
-        // Replay the token that was already spent.
         age_spent_refresh_tokens(&manager).await;
         assert!(matches!(
             manager
@@ -3837,8 +3801,8 @@ mod tests {
         assert!(!open_under_it.principal_lifecycle.is_active());
         assert!(manager.principal_lifecycles.contains_key(&client.client_id));
 
-        // Rejecting the replay is not enough: the chain the attacker did not
-        // present has to die too, or the stolen token keeps a live descendant.
+        // The token the attacker did not present has to die too, or the stolen
+        // chain keeps a live descendant.
         assert_eq!(
             manager
                 .validate_access_token_for(&rotated.access_token, "https://plug.example.com/mcp",)
@@ -3875,7 +3839,6 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
         let compromised = issue_tokens(&manager, &client).await;
         let compromised_refresh = compromised.refresh_token.expect("refresh token");
-        // A second, independent authorization for the same client.
         let bystander = issue_tokens(&manager, &client).await;
 
         manager
@@ -4992,7 +4955,6 @@ mod tests {
             .await
             .expect("rotate refresh token");
         assert_ne!(rotated.refresh_token, cursor_tokens.refresh_token);
-        // The original access token outlives the rotation itself.
         assert!(
             manager
                 .validate_access_token_for(&access, "https://plug.example.com/mcp")
@@ -5010,10 +4972,8 @@ mod tests {
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
         );
-        // It does not outlive a replay of the token it was minted with: the
-        // replay revokes the family. This assertion was inverted when reuse
-        // detection landed (RFC 9700 section 4.14.2) -- before that, rejecting
-        // the replay was the whole response and the chain stayed live.
+        // It does not outlive a replay of the token it was minted with, which
+        // revokes the family (RFC 9700 section 4.14.2).
         assert_eq!(
             manager
                 .validate_access_token_for(&access, "https://plug.example.com/mcp")

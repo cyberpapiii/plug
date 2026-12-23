@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-// Preserve integration coverage for MCP 2025-11-25 features that RMCP 3.1
-// deprecates only in anticipation of future SEP-2577.
+// rmcp marks 2025-11-25 features deprecated ahead of SEP-2577.
 #![allow(deprecated)]
 
 //! Integration tests for plug-core: engines run against mock MCP servers,
@@ -624,8 +623,7 @@ fn lifecycle_sequence(path: &std::path::Path) -> Vec<String> {
 
 #[tokio::test]
 async fn upstream_lifecycle_modes_negotiate_independently_with_live_truth() {
-    // The global gate is the first safety boundary: even a server configured
-    // modern uses initialize while the gate is off.
+    // Even a server configured modern uses `initialize` while the gate is off.
     let gated_log = unique_lifecycle_log("gated");
     let mut gated_config = Config::default();
     gated_config.servers.insert(
@@ -659,7 +657,7 @@ async fn upstream_lifecycle_modes_negotiate_independently_with_live_truth() {
     );
     gated_engine.shutdown().await;
 
-    // Auto uses RMCP's exact method-not-found fallback on the same transport.
+    // Auto falls back when `server/discover` is not a method the server has.
     let auto_log = unique_lifecycle_log("auto");
     let mut auto_config = Config {
         modern_upstream_enabled: true,
@@ -696,8 +694,6 @@ async fn upstream_lifecycle_modes_negotiate_independently_with_live_truth() {
     );
     auto_engine.shutdown().await;
 
-    // Forced modern selects discovery, records live truth, and routes an
-    // ordinary tool call through the existing shared router.
     let modern_log = unique_lifecycle_log("modern");
     let mut modern_config = Config {
         modern_upstream_enabled: true,
@@ -876,13 +872,10 @@ async fn reserve_unused_local_port() -> u16 {
     listener.local_addr().expect("ephemeral local addr").port()
 }
 
-// A connected upstream that stalls on resource listing must be skipped after
-// its per-server call_timeout_secs, not allowed to block the whole refresh.
 #[tokio::test]
 async fn test_refresh_tools_skips_upstream_that_stalls_on_resource_listing() {
     let mut config = Config::default();
     let mut server = mock_server("echo");
-    // Advertise resources and hang on list_resources (fail-mode timeout).
     server.args.push("--resources".to_string());
     server.args.push("--fail-mode".to_string());
     server.args.push("timeout".to_string());
@@ -892,8 +885,7 @@ async fn test_refresh_tools_skips_upstream_that_stalls_on_resource_listing() {
     let engine = Engine::new(config);
     engine.start().await;
 
-    // Without the per-server listing timeout this hangs forever; with it the
-    // stalled upstream is skipped after ~1s and the refresh completes.
+    // Without the per-server timeout this would hang for ever.
     tokio::time::timeout(
         Duration::from_secs(10),
         engine.tool_router().refresh_tools(),
@@ -901,10 +893,8 @@ async fn test_refresh_tools_skips_upstream_that_stalls_on_resource_listing() {
     .await
     .expect("refresh_tools must not block on an upstream that stalls on resource listing");
 
-    // The upstream stalls on its FIRST listing (timeout arm of ListingOutcome::
-    // Unavailable, no last-known-good cached). It is routable but serving nothing,
-    // so it must report `degraded` — not `healthy` (it is failing) and not `absent`
-    // (it is still connected/routable).
+    // It has no earlier listing to fall back on: connected and routable, but
+    // serving nothing, so `degraded`.
     let availability = engine
         .server_statuses()
         .into_iter()
@@ -916,12 +906,8 @@ async fn test_refresh_tools_skips_upstream_that_stalls_on_resource_listing() {
     engine.shutdown().await;
 }
 
-// The three live catalog families (resources, resource templates, prompts)
-// must be fetched concurrently, not serially: a refresh's upstream latency
-// should be ~max(family delays), not ~sum(family delays). One upstream
-// delays all three list responses by 600ms; serial fetching would take
-// >=1800ms while concurrent fetching takes ~600ms plus overhead. The
-// 900ms margin (assert < 1500ms) is deliberate anti-flake headroom.
+// One upstream delays each of its three lists by 600 ms: one after another they
+// take at least 1800 ms, together about 600 ms.
 #[tokio::test]
 async fn catalog_families_fetch_concurrently() {
     let mut config = Config::default();
@@ -950,19 +936,14 @@ async fn catalog_families_fetch_concurrently() {
     engine.shutdown().await;
 }
 
-// A transient listing failure must NOT prune an active resource subscription.
-// The degraded-vs-absent regression: the
-// upstream stays routable, its last-known-good catalog is carried forward, the
-// subscription survives, and the server reports `availability = degraded`. A
-// genuine fresh removal (empty success) must still prune — proving the fix did
-// not simply disable pruning.
+// A failed listing keeps the last good catalog and its subscriptions, and
+// reports the server degraded. A listing that succeeds empty still prunes.
 #[tokio::test]
 async fn degraded_listing_carries_last_known_good_and_keeps_subscription() {
     use plug_core::notifications::NotificationTarget;
     use plug_core::types::Availability;
 
     let tmp = plug_core::paths::test::scratch("degraded");
-    // Neither flag exists initially → the mock lists its resource normally.
     let fail_flag = tmp.join("fail.flag");
     let empty_flag = tmp.join("empty.flag");
 
@@ -990,7 +971,6 @@ async fn degraded_listing_carries_last_known_good_and_keeps_subscription() {
             .expect("mock server status present")
     };
 
-    // ── Healthy: live listing succeeds, resource enters catalog, cache primed ──
     router.refresh_tools().await;
     assert!(
         router
@@ -1002,9 +982,8 @@ async fn degraded_listing_carries_last_known_good_and_keeps_subscription() {
     let target = NotificationTarget::Ipc {
         client_id: Arc::from("c1"),
     };
-    // Subscribe a notification receiver BEFORE subscribing so we capture the
-    // resources/updated the mock emits on subscribe — proving the subscription
-    // delivers end-to-end, not just that a registry entry exists.
+    // Before subscribing: the mock sends `resources/updated` on subscribe,
+    // which shows that the subscription delivers.
     let mut notifications = router.subscribe_notifications();
     router
         .subscribe_resource(uri, target.clone(), None)
@@ -1033,7 +1012,6 @@ async fn degraded_listing_carries_last_known_good_and_keeps_subscription() {
         "an active subscription must deliver resources/updated to its subscriber"
     );
 
-    // ── Degraded: live listing errors → carry last-known-good, keep subscription ──
     std::fs::write(&fail_flag, b"1").expect("set fail flag");
     router.refresh_tools().await;
     assert!(
@@ -1050,13 +1028,11 @@ async fn degraded_listing_carries_last_known_good_and_keeps_subscription() {
     );
     assert_eq!(availability_of(&engine), Availability::Degraded);
 
-    // ── Recovery: live listing succeeds again → healthy, subscription intact ──
     std::fs::remove_file(&fail_flag).expect("clear fail flag");
     router.refresh_tools().await;
     assert_eq!(router.active_subscription_count(), 1);
     assert_eq!(availability_of(&engine), Availability::Healthy);
 
-    // ── Control: a genuine fresh removal (empty success) still prunes ──
     std::fs::write(&empty_flag, b"1").expect("set empty flag");
     router.refresh_tools().await;
     assert!(
@@ -1219,17 +1195,8 @@ async fn test_stdio_crash_restart_recovers_cleanly() {
     engine.shutdown().await;
 }
 
-// HTTP upstream crash-restart supervision. `MockRestartableHttpUpstream`
-// binds port 0 once, captures the port, and re-binds that same port for the
-// restart. If another process takes the port between drop and re-bind, the
-// whole scenario retries (bounded).
-
-/// Per-incarnation state for the restartable mock HTTP upstream.
-///
-/// Sessions are scoped to one incarnation: a restarted incarnation starts
-/// with an empty session set, so requests carrying a stale session id get
-/// HTTP 404 — exactly what a real streamable HTTP server does after losing
-/// its session state in a crash.
+/// A restarted upstream starts with no sessions, so a request with an old
+/// session id gets 404, as from a real server that crashed.
 #[derive(Clone)]
 struct MockRestartableHttpUpstreamState {
     sessions: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -1243,9 +1210,8 @@ struct MockRestartableHttpUpstream {
 }
 
 impl MockRestartableHttpUpstream {
-    /// Bind `addr` and serve a session-aware mock MCP upstream on `/mcp`.
-    /// Pass port 0 to let the OS choose; pass a captured `addr` to restart
-    /// a previous incarnation on the same port.
+    /// Port 0 lets the OS choose; the address of an earlier run restarts it
+    /// there.
     async fn start(addr: SocketAddr) -> Result<Self, std::io::Error> {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
@@ -1277,8 +1243,7 @@ impl MockRestartableHttpUpstream {
         })
     }
 
-    /// Gracefully stop this incarnation and wait until the listener socket is
-    /// released, so the port can be re-bound by the next incarnation.
+    /// Stop, and wait until the port can be bound again.
     async fn stop(self) {
         self.shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(5), self.handle)
@@ -1340,8 +1305,6 @@ async fn mock_restartable_http_upstream_handler(
         return (StatusCode::OK, json_headers(session_id), resp.to_string()).into_response();
     }
 
-    // Every non-initialize message must carry a session id this incarnation
-    // minted; stale/absent sessions get 404 like a real restarted server.
     let session_id = headers
         .get("mcp-session-id")
         .and_then(|value| value.to_str().ok())
@@ -1402,9 +1365,8 @@ enum HttpCrashRestartOutcome {
     PortStolen,
 }
 
-/// One full crash-restart scenario. Returns `PortStolen` if the captured
-/// port was grabbed by another process between drop and re-bind (the caller
-/// retries the whole setup a bounded number of times).
+/// One crash and restart. `PortStolen` when another process took the port in
+/// between, which the caller answers by trying again.
 async fn run_http_upstream_crash_restart_scenario(
     recovery_deadline: Duration,
     recovery_poll: Duration,
@@ -1431,7 +1393,6 @@ async fn run_http_upstream_crash_restart_scenario(
     let engine = Engine::new(config);
     engine.start().await;
 
-    // Phase 1: baseline call succeeds against the live upstream.
     let result = engine
         .tool_router()
         .call_tool(
@@ -1454,8 +1415,6 @@ async fn run_http_upstream_crash_restart_scenario(
         "unexpected baseline result: {rendered}"
     );
 
-    // Phase 2: kill the upstream (graceful shutdown releases the port and
-    // severs keep-alive connections). A call must now fail.
     mock.stop().await;
     let result = engine
         .tool_router()
@@ -1474,7 +1433,6 @@ async fn run_http_upstream_crash_restart_scenario(
         "tools/call should fail while the upstream is down: {result:?}"
     );
 
-    // Phase 3: restart the upstream on the SAME port.
     let mock = match MockRestartableHttpUpstream::start(addr).await {
         Ok(mock) => mock,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
@@ -1484,8 +1442,7 @@ async fn run_http_upstream_crash_restart_scenario(
         Err(error) => panic!("re-bind mock upstream on {addr}: {error}"),
     };
 
-    // Phase 4: poll until calls flow again. The restarted incarnation 404s
-    // the stale session, which the client stack recovers from.
+    // The old session gets 404, which the client stack recovers from.
     let deadline = tokio::time::Instant::now() + recovery_deadline;
     let recovered = loop {
         let result = engine
@@ -1516,12 +1473,9 @@ async fn run_http_upstream_crash_restart_scenario(
         "unexpected post-restart result: {rendered}"
     );
 
-    // Phase 5: deterministically exercise the engine reconnect path
-    // (one fresh connect, commit and `refresh_tools`) against the restarted
-    // upstream — the same entry point
-    // health-monitor proactive recovery and call-path reactive recovery use.
-    // The phase 4 failures may have started a recovery that is still
-    // finishing, and a reconnect then answers AlreadyRunning until it ends.
+    // The reconnect path itself, which the health monitor and a failed call
+    // both use. A recovery that the failures above started may still be
+    // finishing, and a reconnect answers AlreadyRunning until it ends.
     let deadline = tokio::time::Instant::now() + recovery_deadline;
     loop {
         match engine
@@ -1567,8 +1521,6 @@ async fn run_http_upstream_crash_restart_scenario(
 
 #[tokio::test]
 async fn test_http_upstream_crash_restart_recovers_cleanly() {
-    // Poll bounds as named consts: if monitor or
-    // reconnect cadences change in config defaults, adjust these to match.
     const HTTP_CRASH_RECOVERY_DEADLINE: Duration = Duration::from_secs(15);
     const HTTP_CRASH_RECOVERY_POLL: Duration = Duration::from_millis(250);
     const HTTP_CRASH_SETUP_ATTEMPTS: usize = 3;
@@ -2480,14 +2432,10 @@ async fn test_multi_client_shared_engine_isolation() {
     engine.shutdown().await;
 }
 
-// rmcp's StreamableHttpClientTransport adds the MCP-Protocol-Version header
-// after initialization, which Plug's upstream HTTP client relies on; this test
-// also checks Plug sends a single Bearer header from its OAuth store.
-
 #[tokio::test]
 async fn test_upstream_http_sends_protocol_version_header() {
     let _guard = oauth_integration_test_lock().lock().await;
-    /// Captured method name + optional MCP-Protocol-Version + Authorization header value.
+    /// Method, MCP-Protocol-Version and Authorization of each request.
     type CapturedHeaders = Vec<(String, Option<String>, Option<String>)>;
 
     #[derive(Clone)]
@@ -2606,7 +2554,6 @@ async fn test_upstream_http_sends_protocol_version_header() {
     )
     .await;
 
-    // Connect through plug's upstream HTTP path (ServerManager::start_server).
     let sm = Arc::new(ServerManager::new());
     let config = ServerConfig {
         transport: TransportType::Http,
@@ -2625,12 +2572,9 @@ async fn test_upstream_http_sends_protocol_version_header() {
         .await
         .expect("connect to mock HTTP upstream");
 
-    // start_server does: initialize → notifications/initialized → tools/list.
-    // After it returns, all three requests have been made.
-
     let captured = mock_state.captured.lock().await;
 
-    // initialize: should NOT have MCP-Protocol-Version (version unknown yet)
+    // No version is settled yet, so none is named.
     let init = captured
         .iter()
         .find(|(m, _, _)| m == "initialize")
@@ -3338,9 +3282,8 @@ async fn test_downstream_oauth_protected_discovery_card_end_to_end() {
         .nth(1)
         .and_then(|value| value.split('\"').next())
         .expect("consent ID");
-    // Public WebAuthn ceremony coverage lives in server router tests. This
-    // integration test continues from a manager-level grant to focus on the
-    // protected discovery and MCP-token boundary it owns.
+    // The passkey ceremony is tested with the server router; this test starts
+    // from a grant.
     let redirect =
         plug_core::downstream_oauth::test_owner::approve_consent(&approval_manager, consent_id)
             .await
@@ -3467,7 +3410,6 @@ async fn test_elicitation_reverse_request_round_trip() {
         Arc::new(ReverseRequestTestClient),
     );
 
-    // Verify tools are available
     let tools = client.list_all_tools().await.expect("list tools");
     let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
     assert!(
@@ -3475,7 +3417,7 @@ async fn test_elicitation_reverse_request_round_trip() {
         "tools: {names:?}"
     );
 
-    // Call a tool — the mock server will send an elicitation reverse request
+    // The mock sends an elicitation request during the call.
     let result = client
         .call_tool(
             CallToolRequestParams::new("Mock__echo").with_arguments(
@@ -3558,7 +3500,6 @@ async fn test_http_elicitation_reverse_request_round_trip() {
     ));
     let app = build_router(state.clone());
 
-    // 1. Initialize with elicitation + sampling capabilities
     let initialize_body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -3590,7 +3531,6 @@ async fn test_http_elicitation_reverse_request_round_trip() {
         .unwrap()
         .to_string();
 
-    // 2. Send initialized notification (triggers bridge registration)
     let initialized_body = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
@@ -3605,7 +3545,6 @@ async fn test_http_elicitation_reverse_request_round_trip() {
         .unwrap();
     let _ = app.clone().oneshot(initialized_req).await.unwrap();
 
-    // 3. Open SSE stream
     let sse_req = HttpRequest::builder()
         .method("GET")
         .uri("/mcp")
@@ -3615,7 +3554,6 @@ async fn test_http_elicitation_reverse_request_round_trip() {
         .unwrap();
     let sse_resp = app.clone().oneshot(sse_req).await.unwrap();
 
-    // 4. Spawn tools/call POST in background task
     let app_clone = app.clone();
     let session_id_clone = session_id.clone();
     let call_handle = tokio::spawn(async move {
@@ -3643,7 +3581,6 @@ async fn test_http_elicitation_reverse_request_round_trip() {
         serde_json::from_slice::<serde_json::Value>(&call_bytes).unwrap()
     });
 
-    // 5. Read SSE stream for elicitation request
     let mut stream = sse_resp.into_body().into_data_stream();
     use futures::StreamExt;
 
@@ -3669,7 +3606,6 @@ async fn test_http_elicitation_reverse_request_round_trip() {
     );
     let request_id = elicitation_request_id.expect("elicitation request id should be captured");
 
-    // 6. POST elicitation response
     let elicitation_response = serde_json::json!({
         "jsonrpc": "2.0",
         "id": request_id,
@@ -3690,7 +3626,6 @@ async fn test_http_elicitation_reverse_request_round_trip() {
         .unwrap();
     let _ = app.clone().oneshot(resp_req).await.unwrap();
 
-    // 7. Await tools/call completion
     let call_result = tokio::time::timeout(Duration::from_secs(30), call_handle)
         .await
         .expect("tools/call timed out")
@@ -3725,7 +3660,6 @@ async fn test_http_sampling_reverse_request_round_trip() {
     ));
     let app = build_router(state.clone());
 
-    // 1. Initialize with sampling capability
     let initialize_body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -3757,7 +3691,6 @@ async fn test_http_sampling_reverse_request_round_trip() {
         .unwrap()
         .to_string();
 
-    // 2. Send initialized notification (triggers bridge registration)
     let initialized_body = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
@@ -3772,7 +3705,6 @@ async fn test_http_sampling_reverse_request_round_trip() {
         .unwrap();
     let _ = app.clone().oneshot(initialized_req).await.unwrap();
 
-    // 3. Open SSE stream
     let sse_req = HttpRequest::builder()
         .method("GET")
         .uri("/mcp")
@@ -3782,7 +3714,6 @@ async fn test_http_sampling_reverse_request_round_trip() {
         .unwrap();
     let sse_resp = app.clone().oneshot(sse_req).await.unwrap();
 
-    // 4. Spawn tools/call POST in background task
     let app_clone = app.clone();
     let session_id_clone = session_id.clone();
     let call_handle = tokio::spawn(async move {
@@ -3810,7 +3741,6 @@ async fn test_http_sampling_reverse_request_round_trip() {
         serde_json::from_slice::<serde_json::Value>(&call_bytes).unwrap()
     });
 
-    // 5. Read SSE stream for sampling request
     let mut stream = sse_resp.into_body().into_data_stream();
     use futures::StreamExt;
 
@@ -3836,7 +3766,6 @@ async fn test_http_sampling_reverse_request_round_trip() {
     );
     let request_id = sampling_request_id.expect("sampling request id should be captured");
 
-    // 6. POST sampling response
     let sampling_response = serde_json::json!({
         "jsonrpc": "2.0",
         "id": request_id,
@@ -3856,7 +3785,6 @@ async fn test_http_sampling_reverse_request_round_trip() {
         .unwrap();
     let _ = app.clone().oneshot(resp_req).await.unwrap();
 
-    // 7. Await tools/call completion
     let call_result = tokio::time::timeout(Duration::from_secs(30), call_handle)
         .await
         .expect("tools/call timed out")
@@ -3873,27 +3801,16 @@ async fn test_http_sampling_reverse_request_round_trip() {
     engine.shutdown().await;
 }
 
-// OAuth refresh under load. This test needs two things real wall time cannot give it. The background
-// refresh loop in `engine.rs` polls on a 30-second cadence, so observing two of
-// its cycles costs a minute of real time; and token expiry is measured against
-// `SystemTime`, which `tokio::time::pause()` does not touch, so virtual time
-// alone leaves a token that never comes due.
-//
-// So the test runs on a paused Tokio clock and drives `oauth::advance_test_clock`
-// in step with it, keeping the OAuth wall clock and the virtual clock in sync.
-// The per-request timeouts in the server config are set far above the refresh
-// cadence on purpose: under a paused clock Tokio jumps straight to the earliest
-// pending deadline whenever the runtime is idle, so a short call timeout would
-// fire the instant a loopback request had to wait for a byte.
+// The refresh loop polls every 30 seconds, so the test runs on a paused Tokio
+// clock. Token expiry follows `SystemTime`, which pausing does not touch, so
+// `oauth::advance_test_clock` is moved in step. The server's timeouts are far
+// above the refresh cadence: an idle runtime under a paused clock jumps to the
+// next deadline, and a short timeout would fire while a loopback request waits.
 
 #[derive(Default)]
 struct RefreshUnderLoadShared {
-    /// Every access token this provider has ever issued. A real authorization
-    /// server does not invalidate an access token when a refresh mints the next
-    /// one — the old token stays good until its own expiry. The other mocks in
-    /// this file are stricter than that, which would turn every refresh into a
-    /// guaranteed 401 window and make this test assert a property no real
-    /// provider requires.
+    /// A real authorization server does not end an access token when a refresh
+    /// mints the next one, so every token issued stays good.
     issued_access_tokens: std::collections::HashSet<String>,
     current_access_token: String,
     current_refresh_token: String,
@@ -4111,8 +4028,6 @@ async fn test_oauth_refresh_under_load_no_auth_errors() {
                 auth: Some("oauth".to_string()),
                 oauth_client_id: Some("test-client".to_string()),
                 oauth_scopes: Some(vec!["read".to_string()]),
-                // Far above the 30s refresh cadence so a paused-clock jump to
-                // the refresh deadline never trips a request timeout.
                 timeout_secs: 3600,
                 call_timeout_secs: 3600,
                 max_concurrent: 4,
@@ -4135,16 +4050,10 @@ async fn test_oauth_refresh_under_load_no_auth_errors() {
             .name
             .to_string();
 
-        // Startup runs on the real clock — dialing the upstream involves real
-        // loopback I/O, and a paused clock would jump to the first pending
-        // deadline the moment the runtime went idle waiting for a byte. Only the
-        // refresh cadence needs to be virtualized, so pause after the engine is
-        // up and every connect-path timer has already fired.
+        // Pause only now: starting up does real loopback I/O, and a paused
+        // clock would jump to the first deadline while it waited.
         tokio::time::pause();
 
-        // Keeps the OAuth wall clock in step with Tokio's virtual clock, so a
-        // token minted at virtual T comes due at virtual T + its refresh window
-        // exactly as it would in real time.
         let clock = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;

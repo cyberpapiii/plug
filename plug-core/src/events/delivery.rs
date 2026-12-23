@@ -64,7 +64,6 @@ impl EventDelivery for HttpsDelivery {
         headers: HeaderMap,
         body: Vec<u8>,
     ) -> Result<DeliveryResponse, &'static str> {
-        // Overall deadline includes DNS, TLS, send, and bounded response collection.
         tokio::time::timeout(Duration::from_secs(10), async {
             let url = validate_url(value)?;
             let host = url
@@ -78,9 +77,10 @@ impl EventDelivery for HttpsDelivery {
             if addresses.is_empty() || addresses.iter().any(|a| !is_public_address(a.ip())) {
                 return Err("invalid_url");
             }
-            // A new non-pooled client pins this connection's resolution. Keep the
-            // URL hostname for SNI/certificate validation. Never use system proxies
-            // (which could perform an unvalidated second DNS lookup) or redirects.
+            // A new client per send, so a pooled connection cannot outlive the
+            // address check. The URL keeps its hostname for TLS. A system proxy
+            // would look the host up again, past the check, and a redirect
+            // would leave it behind.
             let client = crate::tls::http_client_builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())

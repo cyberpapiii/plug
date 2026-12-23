@@ -9,15 +9,14 @@ use std::sync::{Arc, Weak};
 // They are that server's choices, not Plug's: a rename or a new output shape
 // there is fixed here.
 
-/// Reports the signed-in account as `is_oauth`, `is_bot_token`, and
+/// Reports the account as `is_oauth`, `is_bot_token`, and
 /// `provider_identity.{team_id,user_id}`, under `data` when structured.
 const AUTH_STATUS_TOOL: &str = "slack_auth_status";
-/// Reads a channel. Failing with `error.code` says why.
+/// Its `error.code` says why a channel cannot be read.
 const HISTORY_TOOL: &str = "conversations_history";
 
-/// Only stable, structured permission failures discard a channel's queued
-/// data. Generic tool errors and network/rate-limit failures remain bounded
-/// retries.
+/// Only a structured permission failure discards a channel's queued data. Any
+/// other error is retried within bounds.
 fn channel_error_access(code: Option<&str>) -> Access {
     match code {
         Some(

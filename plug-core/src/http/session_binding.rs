@@ -93,13 +93,11 @@ pub(super) fn wire_session(state: &Arc<HttpState>, session_id: &str) {
     maybe_request_http_roots(Arc::clone(state), session_id.to_string());
 }
 
-/// A client that was connected when Plug restarted, or that stayed quiet past
-/// the session timeout, goes on sending the session it was given. Many never
-/// start a new one when told theirs is gone, and fail every call from then
-/// on. The caller has already proved who it is, so its session is opened
-/// again under the same id, as its own. A session that is someone else's,
-/// open or lost, is not found. Fails otherwise only when there is no room
-/// for it.
+/// Open the caller's session again under the same id when Plug has lost it, by
+/// restarting or by timing it out. Many clients never start a new session when
+/// told theirs is gone, and fail every call from then on. A session that is
+/// someone else's, open or lost, is not found. Fails otherwise only when there
+/// is no room for it.
 pub(super) async fn reopen_lost_session(
     state: &Arc<HttpState>,
     headers: &HeaderMap,
@@ -250,9 +248,7 @@ mod tests {
             "a no-auth loopback listener has no scopes to narrow"
         );
 
-        // The stored default must deny, because a session is visible to the
-        // fan-out task from `create_session` until initialize records the real
-        // audience, and anything delivered in that window is replayed later.
+        // Until its real audience is recorded a session must hear nothing.
         assert_eq!(
             crate::session::BroadcastAudience::default(),
             crate::session::BroadcastAudience {
@@ -512,11 +508,9 @@ mod tests {
                 .unwrap()
         };
 
-        // Expired, still in the store.
         state.sessions.backdate_for_tests(&session_id);
         let resp = app.clone().oneshot(open_stream(&stranger)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        // Expired and gone from the store.
         assert!(state.sessions.validate(&session_id).is_err());
         let resp = app.clone().oneshot(open_stream(&stranger)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);

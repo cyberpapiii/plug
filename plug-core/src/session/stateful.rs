@@ -13,7 +13,6 @@ use super::{
     SseReplayKey,
 };
 
-/// The in-memory store of downstream HTTP sessions.
 pub struct SessionStore {
     sessions: DashMap<String, SessionState>,
     admission_lock: std::sync::Mutex<()>,
@@ -88,7 +87,6 @@ struct SessionState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Liveness {
     Live,
-    /// Idle past the store's timeout.
     Expired,
     /// The sign-in it was opened under no longer holds.
     AccessEnded,
@@ -155,7 +153,6 @@ impl SessionState {
 }
 
 impl SessionStore {
-    /// The live sessions, by session id.
     pub fn snapshots(&self) -> Vec<DownstreamSessionSnapshot> {
         let mut snapshots: Vec<DownstreamSessionSnapshot> = self
             .sessions
@@ -254,7 +251,6 @@ impl SessionStore {
         ended
     }
 
-    /// What a session's leaving implies, once it has left.
     fn forget(&self, session_id: &str, why: SessionEnd, state: SessionState) {
         tracing::debug!(session_id = %session_id, ?why, "session ended");
         let gone = Departed {
@@ -285,7 +281,7 @@ impl SessionStore {
         }
     }
 
-    /// Remove a session found not live for `why`. Returns whether it went.
+    /// Returns whether it went: a session used since may stay.
     fn retire(&self, session_id: &str, why: Liveness) -> bool {
         match why {
             Liveness::Live => false,
@@ -558,8 +554,8 @@ impl SessionStore {
         kind: crate::session::BroadcastKind,
         allowed: &dyn Fn(Option<&str>) -> bool,
     ) {
-        // Snapshot keys first so shard write locks are not held across every
-        // try_send (DashMap `iter_mut` would pin the shard for the whole loop).
+        // Keys first: `iter_mut` would hold a shard's write lock across every
+        // send.
         let session_ids: Vec<String> = self
             .sessions
             .iter()
@@ -575,8 +571,8 @@ impl SessionStore {
                 retired.push((session_id, liveness));
                 continue;
             }
-            // Skipped before `next_event`, so a session that is not admitted
-            // never burns an event id and its replay sequence stays dense.
+            // Skipped before the event is recorded, so a session that may not
+            // have it is not left with a gap in its event ids.
             if !entry.broadcast_audience.admits(kind) || !allowed(entry.grant.as_deref()) {
                 continue;
             }
@@ -596,8 +592,7 @@ impl SessionStore {
         }
     }
 
-    /// Drop sessions that are no longer live every 30 seconds until `cancel` fires or the
-    /// store is gone.
+    /// Sweep every 30 seconds until `cancel` fires or the store is gone.
     pub(crate) fn spawn_cleanup_task(self: &Arc<Self>, cancel: CancellationToken) {
         let store = Arc::downgrade(self);
 
@@ -631,7 +626,6 @@ impl SessionStore {
         self.sessions.get(session_id)?.grant.clone()
     }
 
-    /// The sessions `client_id`'s grant opened.
     pub(crate) fn sessions_of(&self, client_id: &str) -> Vec<String> {
         self.sessions
             .iter()
@@ -1016,18 +1010,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cleanup_task_keeps_running_across_multiple_expiry_cycles() {
-        // The cleanup task must survive its first tick: a panic there is
-        // never seen, because nothing awaits its JoinHandle, and idle-session
-        // reclamation would stop for good, so a second expiry cycle checks
-        // it is still running.
-        //
-        // `last_activity` is a `std::time::Instant`, which is NOT affected by
-        // tokio's paused virtual clock (only `tokio::time::interval` ticks
-        // are). Using a 0s timeout means any real wall-clock elapsed time —
-        // even the nanoseconds consumed by task scheduling — already counts
-        // as expired, so we don't need a real 30s sleep to observe the
-        // cleanup task's fixed 30s tick doing its job; `time::advance` alone
-        // drives the interval.
+        // Nothing awaits the cleanup task's JoinHandle, so a panic in its first
+        // tick would go unseen; a second cycle shows it is still running.
+        // `last_activity` is a `std::time::Instant`, which tokio's paused clock
+        // does not move, so a 0 s timeout makes every session expired at once.
         let store = Arc::new(SessionStore::new(0, 100));
         let cancel = CancellationToken::new();
         store.spawn_cleanup_task(cancel.clone());
@@ -1035,9 +1021,6 @@ mod tests {
         store.open(OpenSession::default()).unwrap();
         assert_eq!(store.sessions.len(), 1);
 
-        // First tick: the interval fires immediately on its first poll, and
-        // the session is already expired (0s timeout) by the time it's
-        // checked.
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
         assert_eq!(
@@ -1049,8 +1032,6 @@ mod tests {
         store.open(OpenSession::default()).unwrap();
         assert_eq!(store.sessions.len(), 1);
 
-        // Second expiry cycle — proves the task is still alive and ticking
-        // rather than having silently died on the first pass.
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
         assert_eq!(
@@ -1313,7 +1294,6 @@ mod tests {
         };
         let narrow_id = store.open(narrow).unwrap();
         let wide_id = store.open(session(None)).unwrap();
-        // Never given an audience.
         let unresolved_id = store.open(OpenSession::default()).unwrap();
 
         let (narrow_tx, mut narrow_rx) = mpsc::channel(4);
@@ -1341,16 +1321,14 @@ mod tests {
             crate::session::BroadcastKind::Logging,
         );
 
-        // The narrow session never sees the resource notification, and the one
-        // it does skip costs it no event id -- its first event is still id 1.
-        // Logging is denied it too: a `tools:read` grant says nothing about
-        // reading another server's log output.
+        // The event it skips costs the narrow session no event id: its first is
+        // still id 1. A `tools:read` grant says nothing about reading another
+        // server's log output, so logging is denied too.
         let first = narrow_rx.try_recv().expect("tools notification delivered");
         assert_eq!(first.message.to_json_value()["type"], "tools");
         assert_eq!(first.id, 1);
         assert!(narrow_rx.try_recv().is_err());
 
-        // An explicitly unrestricted session receives every kind.
         for expected in ["resources", "tools", "logging"] {
             let event = wide_rx
                 .try_recv()
@@ -1358,9 +1336,8 @@ mod tests {
             assert_eq!(event.message.to_json_value()["type"], expected);
         }
 
-        // A session whose audience has not been resolved yet receives nothing
-        // at all -- logging included, now that no kind bypasses the audience.
-        // Nothing is queued for later replay either.
+        // A session with no audience hears nothing, and nothing is queued for
+        // it.
         assert!(
             unresolved_rx.try_recv().is_err(),
             "an unresolved audience must not receive any broadcast"
@@ -1401,8 +1378,6 @@ mod tests {
 
     #[tokio::test]
     async fn closed_sender_is_cleared_when_no_reconnect_races_in() {
-        // Baseline: preserves the pre-fix behavior when nothing installs a new
-        // sender in the window between clear detection and clearing.
         let store = SessionStore::new(1800, 100);
         let id = store.open(OpenSession::default()).unwrap();
 
@@ -1492,8 +1467,6 @@ mod tests {
 
     #[tokio::test]
     async fn replay_send_failure_preserves_tail() {
-        // A `try_send` failure partway through the drain keeps every event
-        // not yet sent, not only the one that failed.
         let store = SessionStore::new(1800, 100);
         let id = store.open(OpenSession::default()).unwrap();
 
@@ -1505,9 +1478,7 @@ mod tests {
             );
         }
 
-        // Capacity 2, receiver never polled: the first two `try_send` calls
-        // fill the buffer and succeed; the third fails with `Full`,
-        // deterministically exercising the mid-drain failure path.
+        // Two sends fill the buffer and the third fails.
         let (tx, _rx) = mpsc::channel(2);
         store.set_sse_sender(&id, tx, None).unwrap();
 
@@ -1551,16 +1522,6 @@ mod tests {
             .collect();
         assert_eq!(sent, [4, 5]);
     }
-
-    // There is no test of an enqueue during replay: `send_replay_events` is
-    // always invoked
-    // while the caller (`set_sse_sender`) holds the session's `DashMap`
-    // `RefMut` for the entire synchronous call (no `.await` inside), and
-    // `DashMap::get_mut` takes an exclusive lock on the shard for the guard's
-    // lifetime. No other call can reach `pending_notifications` for this
-    // session while the drain-and-send loop runs, so "concurrent enqueue
-    // during drain" is not reachable to simulate. Plain re-append (via
-    // `requeue_front`) is therefore order-preserving by construction.
 
     #[tokio::test]
     async fn replay_empty_queue_is_noop() {
