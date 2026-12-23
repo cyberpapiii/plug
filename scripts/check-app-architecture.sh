@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODEL="$ROOT_DIR/PlugApp/PlugApp/Stores/AppModel.swift"
+STORES="$ROOT_DIR/PlugApp/PlugApp/Stores"
 
 for forbidden in \
   'DaemonServiceManager.shared' \
@@ -11,10 +11,10 @@ for forbidden in \
   'launchctl' \
   'Process('
 do
-  if grep -Fq "$forbidden" "$MODEL"; then
-    echo "error: AppModel bypasses the installation coordinator with '$forbidden'" >&2
+  if grep -Fn "$forbidden" "$STORES"/*.swift; then
+    echo "error: a store bypasses the installation coordinator with '$forbidden'" >&2
     exit 1
   fi
 done
 
-echo "AppModel architecture check passed"
+echo "App architecture check passed"
