@@ -11,10 +11,11 @@ use plug_core::ipc::{
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-/// How long an operator request may wait for the daemon to answer. Generous,
-/// because a request can land while the daemon is refreshing credentials, but
-/// bounded, because an unbounded wait reports nothing at all.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request may wait for the daemon to answer. Generous, because a
+/// change is answered once the servers it starts are up, and one may take 30 s
+/// (`timeout_secs`), but bounded, because an unbounded wait reports nothing at
+/// all. The app gives its changes the same limit.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub(crate) enum IpcClientError {
@@ -311,6 +312,12 @@ pub(crate) async fn wait_for_daemon(daemon: &mut tokio::task::JoinHandle<anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_outlasts_the_start_of_a_server() {
+        let start = plug_core::config::ServerConfig::default().timeout_secs;
+        assert!(REQUEST_TIMEOUT > Duration::from_secs(start));
+    }
 
     /// A reply bigger than one frame arrives as chunks; a one-shot request
     /// reads all of them.
