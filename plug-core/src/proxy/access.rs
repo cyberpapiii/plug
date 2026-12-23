@@ -262,15 +262,23 @@ impl ToolRouter {
         };
         match self.cache.load().tools.resolve_own(server, tool) {
             Some(routed) => access.permits(routed),
-            // Not listed now, so asked the way a kept result is, under the
-            // name Plug would list it by.
+            // Not listed now, so asked the way a kept result is, under each
+            // name Plug could list it by.
             None => {
-                let listed = crate::tool_naming::build_wire_name(
-                    &crate::tool_naming::format_server_prefix(server),
-                    &crate::tool_naming::sanitize_tool_name(tool),
-                    &self.config.prefix_delimiter,
-                );
-                !access.keeps_from(server, Some(tool), &listed)
+                let known = self.fetched_server(server);
+                let choice = known.naming(server).choice(tool);
+                [&choice.short, &choice.full].into_iter().all(|name| {
+                    let listed = if self.config.enable_prefix {
+                        crate::tool_naming::build_wire_name(
+                            &choice.prefix,
+                            name,
+                            &self.config.prefix_delimiter,
+                        )
+                    } else {
+                        name.clone()
+                    };
+                    !access.keeps_from(server, Some(tool), &listed)
+                })
             }
         }
     }

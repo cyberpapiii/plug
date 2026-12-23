@@ -2,7 +2,7 @@
 //! whole by a refresh and swapped in at once.
 
 use super::*;
-use crate::tool_naming::INTERNAL_SERVER_ID;
+use crate::tool_naming::{INTERNAL_SERVER_ID, ServerNaming};
 
 /// One tool Plug lists, and everything a call to it is decided by. A name a
 /// caller gives becomes one of these through [`ToolTable::resolve`], so no
@@ -232,6 +232,249 @@ impl Default for RouterSnapshot {
             prompt_routes: HashMap::new(),
         }
     }
+}
+
+/// One pass's answers from the servers, and what naming them needs.
+pub(super) struct Fetched {
+    pub tools: Vec<(String, Tool)>,
+    pub resources: Vec<(String, Resource)>,
+    pub resource_templates: Vec<(String, ResourceTemplate)>,
+    pub prompts: Vec<(String, Prompt)>,
+    /// Every server named above.
+    pub servers: HashMap<String, FetchedServer>,
+}
+
+#[derive(Default)]
+pub(super) struct FetchedServer {
+    pub settings: Option<Arc<crate::config::ServerConfig>>,
+    pub metadata: Option<crate::types::UpstreamServerMetadata>,
+}
+
+impl FetchedServer {
+    pub(super) fn naming<'a>(&'a self, name: &'a str) -> ServerNaming<'a> {
+        ServerNaming::new(
+            name,
+            self.settings.as_deref(),
+            self.metadata.as_ref().map(|said| said.name.as_str()),
+        )
+    }
+
+    fn icons(&self) -> Option<Vec<Icon>> {
+        self.metadata.as_ref()?.icons.clone()
+    }
+}
+
+/// Everything Plug lists for `fetched`. `disabled_tools` is lowercased.
+pub(super) fn build_snapshot(
+    fetched: Fetched,
+    config: &RouterConfig,
+    disabled_tools: &[String],
+) -> RouterSnapshot {
+    let Fetched {
+        tools,
+        resources,
+        resource_templates,
+        prompts,
+        servers,
+    } = fetched;
+    // Peer metadata is admitted before a descriptor enters the catalog, in
+    // the order the lists are built.
+    let mut budget = CatalogMetadataBudget::default();
+    let tools = build_tools(tools, &servers, config, disabled_tools, &mut budget);
+    // Plug's name, title and icons for something a server lists. Returns the
+    // server's own name for it.
+    let present = |server: &str,
+                   prefixed: bool,
+                   name: &mut String,
+                   title: &mut Option<String>,
+                   icons: &mut Option<Vec<Icon>>| {
+        let prefix = crate::tool_naming::format_server_prefix(server);
+        if title.is_none() {
+            *title = Some(crate::tool_naming::generate_title(&prefix, name));
+        }
+        *icons = normalized_icons_with_fallback(
+            icons.as_deref(),
+            servers.get(server).and_then(FetchedServer::icons),
+        );
+        let wire = if prefixed {
+            crate::tool_naming::build_wire_name(&prefix, name, &config.prefix_delimiter)
+        } else {
+            name.clone()
+        };
+        std::mem::replace(name, wire)
+    };
+
+    let mut resource_routes: HashMap<String, String> = HashMap::new();
+    let mut resources_all = Vec::new();
+    for (server, mut resource) in resources {
+        budget.admit(&server, &mut resource.meta, "resource");
+        if let Cow::Owned(named) = skills::outward(&server, &resource.uri) {
+            resource.uri = named;
+        }
+        present(
+            &server,
+            config.enable_prefix,
+            &mut resource.name,
+            &mut resource.title,
+            &mut resource.icons,
+        );
+        let owner = resource_routes
+            .entry(resource.uri.clone())
+            .or_insert_with(|| server.clone());
+        if *owner != server {
+            tracing::warn!(
+                uri = %resource.uri,
+                first_server = %owner,
+                ignored_server = %server,
+                "resource URI collision detected; keeping first route"
+            );
+        }
+        resources_all.push(resource);
+    }
+    resources_all.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut resource_templates_all = Vec::new();
+    for (server, mut template) in resource_templates {
+        budget.admit(&server, &mut template.meta, "resource-template");
+        if let Cow::Owned(named) = skills::outward(&server, &template.uri_template) {
+            template.uri_template = named;
+        }
+        present(
+            &server,
+            config.enable_prefix,
+            &mut template.name,
+            &mut template.title,
+            &mut template.icons,
+        );
+        // Keep template ownership beside exact resource routes. Readers
+        // resolve exact URIs first, then match these RFC 6570-shaped keys.
+        // This makes a template advertised by Plug actually usable rather
+        // than returning `resource not found` for every expansion.
+        resource_routes
+            .entry(template.uri_template.clone())
+            .or_insert(server);
+        resource_templates_all.push(template);
+    }
+    resource_templates_all.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut prompt_name_counts = HashMap::<String, usize>::new();
+    for (_, prompt) in &prompts {
+        *prompt_name_counts.entry(prompt.name.clone()).or_default() += 1;
+    }
+    let mut prompt_routes = HashMap::new();
+    let mut prompts_all = Vec::new();
+    for (server, mut prompt) in prompts {
+        budget.admit(&server, &mut prompt.meta, "prompt");
+        let own_name = present(
+            &server,
+            config.enable_prefix || prompt_name_counts[&prompt.name] > 1,
+            &mut prompt.name,
+            &mut prompt.title,
+            &mut prompt.icons,
+        );
+        prompt_routes
+            .entry(prompt.name.clone())
+            .or_insert((server, own_name));
+        prompts_all.push(prompt);
+    }
+    prompts_all.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let enabled = |mut tools: Vec<Tool>| {
+        tools.retain(|tool| !is_disabled_tool(disabled_tools, &tool.name));
+        Arc::new(tools)
+    };
+    RouterSnapshot {
+        tools: ToolTable::new(tools),
+        meta_tools_all: enabled(build_meta_tools()),
+        legacy_meta_tools: enabled(build_legacy_meta_tools()),
+        resources_all: Arc::new(resources_all),
+        resource_templates_all: Arc::new(resource_templates_all),
+        prompts_all: Arc::new(prompts_all),
+        resource_routes,
+        prompt_routes,
+    }
+}
+
+/// The tools of `fetched`, named, described and in listing order.
+fn build_tools(
+    fetched: Vec<(String, Tool)>,
+    servers: &HashMap<String, FetchedServer>,
+    config: &RouterConfig,
+    disabled_tools: &[String],
+    budget: &mut CatalogMetadataBudget,
+) -> Vec<RoutedTool> {
+    let unknown = FetchedServer::default();
+    // One lookup per server, not per tool: there are far fewer.
+    let namings: HashMap<&str, ServerNaming> = servers
+        .iter()
+        .map(|(name, server)| (name.as_str(), server.naming(name)))
+        .collect();
+    let choices = fetched
+        .iter()
+        .map(|(server, tool)| match namings.get(server.as_str()) {
+            Some(naming) => naming.choice(&tool.name),
+            None => unknown.naming(server).choice(&tool.name),
+        })
+        .collect();
+    let names =
+        crate::tool_naming::listed_names(choices, config.enable_prefix, &config.prefix_delimiter);
+
+    let mut taken: HashMap<String, String> = HashMap::new();
+    let mut tools = Vec::new();
+    for ((server, mut tool), named) in fetched.into_iter().zip(names) {
+        budget.admit(&server, &mut tool.meta, "tool");
+        // A tool switched off stays off when a second account changes its
+        // name, or when the account that changed it is removed.
+        if !disabled_tools.is_empty()
+            && (is_disabled_tool(disabled_tools, &named.wire)
+                || crate::tool_naming::other_names(&named.wire, &server, &config.prefix_delimiter)
+                    .iter()
+                    .any(|name| is_disabled_tool(disabled_tools, name)))
+        {
+            continue;
+        }
+        // One name, one tool. A second claim is dropped and said so rather
+        // than sent to whichever server came last.
+        if let Some(other) = taken.get(&named.wire) {
+            tracing::error!(
+                tool = %named.wire,
+                kept = %other,
+                dropped = %server,
+                "two servers claim one tool name; the second is left out"
+            );
+            continue;
+        }
+        taken.insert(named.wire.clone(), server.clone());
+
+        let declared = tool.annotations.clone();
+        let inferred = crate::enrichment::normalize_annotations(&mut tool, &named.name);
+        let own = std::mem::replace(&mut tool.name, Cow::Owned(named.wire));
+        // Display titles follow the same disambiguation path as wire names.
+        apply_canonical_tool_title(
+            &mut tool,
+            crate::tool_naming::generate_title(&named.prefix, &named.name),
+        );
+        tool.icons = normalized_icons_with_fallback(
+            tool.icons.as_deref(),
+            servers.get(&server).and_then(FetchedServer::icons),
+        );
+        strip_optional_fields(&mut tool, config.tool_description_max_chars);
+        tools.push(RoutedTool {
+            tool,
+            behind: Some(ServerTool::new(server, own)),
+            declared,
+            inferred: Some(inferred),
+        });
+    }
+    tools.sort_unstable_by(|a, b| priority_sort(&a.tool, &b.tool, &config.priority_tools));
+
+    // Past the threshold Plug's search tool leads the list.
+    if tools.len() >= config.tool_search_threshold
+        && !is_disabled_tool(disabled_tools, PlugTool::SearchTools.name())
+    {
+        tools.insert(0, RoutedTool::plugs_own(PlugTool::SearchTools.definition()));
+    }
+    tools
 }
 
 impl RouterSnapshot {

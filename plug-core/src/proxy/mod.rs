@@ -1949,10 +1949,18 @@ impl ToolRouter {
         }
     }
 
+    /// What naming `server`'s tools needs to know of it.
+    fn fetched_server(&self, server: &str) -> snapshot::FetchedServer {
+        snapshot::FetchedServer {
+            settings: self.server_manager.settings(server),
+            metadata: self.server_manager.get_upstream_metadata(server),
+        }
+    }
+
     async fn refresh_tools_once(&self) {
         #[cfg(test)]
         self.refresh_pass_count.fetch_add(1, Ordering::SeqCst);
-        let upstream_tools = self.server_manager.get_tools();
+        let tools = self.server_manager.get_tools();
         let (resources_result, resource_templates_result, prompts_result) = tokio::join!(
             self.server_manager.get_resources(),
             self.server_manager.get_resource_templates(),
@@ -1969,414 +1977,53 @@ impl ToolRouter {
         degraded_servers.extend(prompts_result.degraded.iter().cloned());
         self.server_manager.update_availability(&degraded_servers);
 
-        let upstream_resources = resources_result.items;
-        let upstream_resource_templates = resource_templates_result.items;
-        let upstream_prompts = prompts_result.items;
-
-        // ── Pass 1: classify, sanitize, and try keyword stripping ──
-        struct Classified {
-            server_name: String,
-            tool: Tool,
-            prefix: String,
-            stripped_name: String,
-            full_name: String,
-        }
-
-        // Per-server data resolved at most once per refresh — the distinct
-        // server count is far smaller than the tool count, so this replaces
-        // up to 3 `server_manager` lookups (and a `tool_groups` Vec clone)
-        // PER TOOL with at most one lookup PER SERVER. Reused in pass 3 for
-        // icons so that pass doesn't re-hit `get_upstream_metadata` either.
-        struct ServerRefreshCtx {
-            settings: Option<Arc<crate::config::ServerConfig>>,
-            tool_group_rules: Option<Vec<crate::config::ToolGroupRule>>,
-            icons: Option<Vec<Icon>>,
-        }
-
-        let mut server_ctx: HashMap<String, ServerRefreshCtx> = HashMap::new();
-        let mut classified: Vec<Classified> = Vec::new();
-        let mut catalog_metadata_budget = CatalogMetadataBudget::default();
-        let resolve_server_icons = |server_ctx: &HashMap<String, ServerRefreshCtx>,
-                                    server_name: &str|
-         -> Option<Vec<Icon>> {
-            server_ctx
-                .get(server_name)
-                .and_then(|ctx| ctx.icons.clone())
-                .or_else(|| {
-                    self.server_manager
-                        .get_upstream_metadata(server_name)
-                        .and_then(|metadata| metadata.icons)
-                })
-        };
-
-        for (server_name, mut tool) in upstream_tools {
-            // Peer metadata is admitted before the descriptor enters any
-            // cache, fingerprint, or operator-observable path.
-            catalog_metadata_budget.admit(&server_name, &mut tool.meta, "tool");
-            let mut exposed_name = tool.name.to_string();
-
-            let ctx = server_ctx.entry(server_name.clone()).or_insert_with(|| {
-                let settings = self.server_manager.settings(&server_name);
-                let metadata = self.server_manager.get_upstream_metadata(&server_name);
-                let tool_group_rules = settings.as_ref().and_then(|settings| {
-                    crate::tool_naming::group_rules(
-                        &server_name,
-                        settings,
-                        metadata.as_ref().map(|metadata| metadata.name.as_str()),
-                    )
-                });
-                let icons = metadata.and_then(|metadata| metadata.icons);
-                ServerRefreshCtx {
-                    settings,
-                    tool_group_rules,
-                    icons,
-                }
-            });
-
-            if let Some(settings) = ctx.settings.as_ref()
-                && let Some(new_name) = settings.tool_renames.get(&exposed_name)
-            {
-                exposed_name = new_name.clone();
-            }
-
-            let sanitized = crate::tool_naming::sanitize_tool_name(&exposed_name);
-
-            let (prefix, full_name, stripped_name) = if let Some(ref rules) = ctx.tool_group_rules {
-                match crate::tool_naming::classify_with_rules(&sanitized, rules) {
-                    Some(result) => {
-                        let stripped = crate::tool_naming::strip_keywords(
-                            &result.name,
-                            &result.strip_keywords,
-                        );
-                        (result.prefix, result.name, stripped)
-                    }
-                    None => {
-                        let prefix = crate::tool_naming::format_server_prefix(&server_name);
-                        (prefix, sanitized.clone(), sanitized.clone())
-                    }
-                }
-            } else {
-                let prefix = crate::tool_naming::format_server_prefix(&server_name);
-                let mut name = sanitized.clone();
-
-                // Dedup: strip server_name prefix/suffix if redundant
-                if name.starts_with(&server_name) && name.len() > server_name.len() {
-                    let rest = &name[server_name.len()..];
-                    if rest.starts_with('_') || rest.starts_with('-') {
-                        name = rest[1..].to_string();
-                    }
-                }
-                if name.ends_with(&server_name) && name.len() > server_name.len() {
-                    let prefix_len = name.len() - server_name.len();
-                    let rest = &name[..prefix_len];
-                    if rest.ends_with('_') || rest.ends_with('-') {
-                        name = rest[..rest.len() - 1].to_string();
-                    }
-                }
-
-                (prefix, name.clone(), name)
-            };
-
-            classified.push(Classified {
-                server_name,
-                tool,
-                prefix,
-                stripped_name,
-                full_name,
-            });
-        }
-
-        // Two servers with one name for a tool would leave one tool. Each
-        // gets the prefix with its own name added instead.
-        let shared = crate::tool_naming::shared_prefixes(classified.iter().flat_map(|c| {
-            [&c.stripped_name, &c.full_name]
-                .map(|name| (c.server_name.as_str(), c.prefix.as_str(), name.as_str()))
-        }));
-        if !shared.is_empty() {
-            let qualified = crate::tool_naming::prefixes_for_servers(
-                classified
-                    .iter()
-                    .filter(|c| shared.contains(&c.prefix))
-                    .map(|c| (c.prefix.as_str(), c.server_name.as_str())),
-                classified
-                    .iter()
-                    .filter(|c| !shared.contains(&c.prefix))
-                    .map(|c| c.prefix.as_str()),
+        let resources = resources_result.items;
+        let resource_templates = resource_templates_result.items;
+        let prompts = prompts_result.items;
+        let names: HashSet<&String> = tools
+            .iter()
+            .map(|(server, _)| server)
+            .chain(resources.iter().map(|(server, _)| server))
+            .chain(resource_templates.iter().map(|(server, _)| server))
+            .chain(prompts.iter().map(|(server, _)| server))
+            .collect();
+        let servers = names
+            .into_iter()
+            .map(|name| (name.clone(), self.fetched_server(name)))
+            .collect();
+        let snapshot = Arc::new(snapshot::build_snapshot(
+            snapshot::Fetched {
+                tools,
+                resources,
+                resource_templates,
+                prompts,
+                servers,
+            },
+            &self.config,
+            &self.disabled_tools.load(),
+        ));
+        let drifted_tools = snapshot
+            .tools
+            .drifted_since(&self.cache.load().tools)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if !drifted_tools.is_empty() {
+            tracing::warn!(
+                tools = ?drifted_tools,
+                "detected material tool definition drift during refresh"
             );
-            for c in &mut classified {
-                if let Some(prefix) = qualified.get(&(c.prefix.clone(), c.server_name.clone())) {
-                    c.prefix = prefix.clone();
-                }
-            }
         }
-
-        let disabled_tools = self.disabled_tools.load_full();
-
-        // ── Pass 2: detect collisions in stripped wire names ──
-        // Count how many tools map to each (prefix, stripped_name) pair.
-        let mut wire_name_counts: HashMap<String, usize> = HashMap::new();
-        for c in &classified {
-            let wire = if self.config.enable_prefix {
-                crate::tool_naming::build_wire_name(
-                    &c.prefix,
-                    &c.stripped_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                c.stripped_name.clone()
-            };
-            *wire_name_counts.entry(wire).or_insert(0) += 1;
-        }
-
-        // ── Pass 3: build final tools with collision-safe names ──
-        let mut taken: HashMap<String, String> = HashMap::new();
-        let mut tools = Vec::new();
-
-        for c in classified {
-            let stripped_wire = if self.config.enable_prefix {
-                crate::tool_naming::build_wire_name(
-                    &c.prefix,
-                    &c.stripped_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                c.stripped_name.clone()
-            };
-
-            // Use stripped name unless it would collide, then fall back to full name
-            let use_stripped = wire_name_counts.get(&stripped_wire).copied().unwrap_or(1) == 1;
-
-            let final_name = if use_stripped {
-                c.stripped_name.clone()
-            } else {
-                c.full_name.clone()
-            };
-
-            let prefixed_name = if self.config.enable_prefix || !use_stripped {
-                crate::tool_naming::build_wire_name(
-                    &c.prefix,
-                    &final_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                final_name.clone()
-            };
-
-            // A tool switched off stays off when a second account changes
-            // its name, or when the account that changed it is removed.
-            if !disabled_tools.is_empty()
-                && (is_disabled_tool(&disabled_tools, &prefixed_name)
-                    || crate::tool_naming::other_names(
-                        &prefixed_name,
-                        &c.server_name,
-                        &self.config.prefix_delimiter,
-                    )
-                    .iter()
-                    .any(|name| is_disabled_tool(&disabled_tools, name)))
-            {
-                continue;
-            }
-
-            // One name, one tool. A second claim is dropped and said so
-            // rather than sent to whichever server came last.
-            if let Some(other) = taken.get(&prefixed_name) {
-                tracing::error!(
-                    tool = %prefixed_name,
-                    kept = %other,
-                    dropped = %c.server_name,
-                    "two servers claim one tool name; the second is left out"
-                );
-                continue;
-            }
-            taken.insert(prefixed_name.clone(), c.server_name.clone());
-            let behind = ServerTool::new(c.server_name.clone(), c.tool.name.to_string());
-
-            let upstream_annotations = c.tool.annotations.clone();
-            let mut prefixed_tool = c.tool;
-            let upstream_icons = resolve_server_icons(&server_ctx, &c.server_name);
-
-            let inferred_annotations = {
-                let mut inferred = prefixed_tool.clone();
-                inferred.name = Cow::Owned(final_name.clone());
-                inferred.annotations = None;
-                crate::enrichment::normalize_annotations(&mut inferred, &final_name);
-                inferred.annotations
-            };
-
-            crate::enrichment::normalize_annotations(&mut prefixed_tool, &final_name);
-
-            // Display titles follow the same disambiguation path as wire names.
-            let title_name = crate::tool_naming::generate_title(&c.prefix, &final_name);
-
-            prefixed_tool.name = Cow::Owned(prefixed_name);
-            apply_canonical_tool_title(&mut prefixed_tool, title_name);
-            prefixed_tool.icons =
-                normalized_icons_with_fallback(prefixed_tool.icons.as_deref(), upstream_icons);
-
-            strip_optional_fields(&mut prefixed_tool, self.config.tool_description_max_chars);
-
-            tools.push(RoutedTool {
-                tool: prefixed_tool,
-                behind: Some(behind),
-                declared: upstream_annotations,
-                inferred: inferred_annotations,
-            });
-        }
-
-        tools.sort_unstable_by(|a, b| priority_sort(&a.tool, &b.tool, &self.config.priority_tools));
-
-        // Add search_tools meta-tool if tool count exceeds threshold
-        if tools.len() >= self.config.tool_search_threshold
-            && !is_disabled_tool(&disabled_tools, PlugTool::SearchTools.name())
-        {
-            // Insert at position 0 so it's always visible
-            tools.insert(0, RoutedTool::plugs_own(PlugTool::SearchTools.definition()));
-        }
-
-        let tools = ToolTable::new(tools);
-        {
-            let previous = self.cache.load();
-            let drifted_tools = tools.drifted_since(&previous.tools);
-            if !drifted_tools.is_empty() {
-                tracing::warn!(
-                    tools = ?drifted_tools,
-                    "detected material tool definition drift during refresh"
-                );
-            }
-        }
-
         tracing::info!(
-            tool_count = tools.listing().len(),
-            server_count = tools
+            tool_count = snapshot.tools.listing().len(),
+            server_count = snapshot
+                .tools
                 .iter()
                 .map(|tool| tool.server_id())
                 .collect::<HashSet<_>>()
                 .len(),
             "refreshed tool cache"
         );
-
-        let mut resource_routes = HashMap::new();
-        let mut resources_vec = Vec::new();
-        for (server_name, mut resource) in upstream_resources {
-            catalog_metadata_budget.admit(&server_name, &mut resource.meta, "resource");
-            if let std::borrow::Cow::Owned(named) = skills::outward(&server_name, &resource.uri) {
-                resource.uri = named;
-            }
-            if let Some(existing_server) = resource_routes.get(&resource.uri)
-                && existing_server != &server_name
-            {
-                tracing::warn!(
-                    uri = %resource.uri,
-                    first_server = %existing_server,
-                    ignored_server = %server_name,
-                    "resource URI collision detected; keeping first route"
-                );
-            }
-            resource_routes
-                .entry(resource.uri.clone())
-                .or_insert_with(|| server_name.clone());
-
-            let prefix = crate::tool_naming::format_server_prefix(&server_name);
-            let original_name = resource.name.clone();
-            let routed_name = if self.config.enable_prefix {
-                crate::tool_naming::build_wire_name(
-                    &prefix,
-                    &original_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                original_name.clone()
-            };
-            if resource.title.is_none() {
-                resource.title = Some(crate::tool_naming::generate_title(&prefix, &original_name));
-            }
-            resource.icons = normalized_icons_with_fallback(
-                resource.icons.as_deref(),
-                resolve_server_icons(&server_ctx, &server_name),
-            );
-            resource.name = routed_name;
-            resources_vec.push(resource);
-        }
-        resources_vec.sort_by(|a, b| a.name.cmp(&b.name));
-        let resources_all = Arc::new(resources_vec);
-
-        let mut resource_templates_vec = Vec::new();
-        for (server_name, mut template) in upstream_resource_templates {
-            catalog_metadata_budget.admit(&server_name, &mut template.meta, "resource-template");
-            if let std::borrow::Cow::Owned(named) =
-                skills::outward(&server_name, &template.uri_template)
-            {
-                template.uri_template = named;
-            }
-            let prefix = crate::tool_naming::format_server_prefix(&server_name);
-            let original_name = template.name.clone();
-            let routed_name = if self.config.enable_prefix {
-                crate::tool_naming::build_wire_name(
-                    &prefix,
-                    &original_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                original_name.clone()
-            };
-            if template.title.is_none() {
-                template.title = Some(crate::tool_naming::generate_title(&prefix, &original_name));
-            }
-            template.icons = normalized_icons_with_fallback(
-                template.icons.as_deref(),
-                resolve_server_icons(&server_ctx, &server_name),
-            );
-            template.name = routed_name;
-            // Keep template ownership beside exact resource routes. Readers
-            // resolve exact URIs first, then match these RFC 6570-shaped keys.
-            // This makes a template advertised by Plug actually usable rather
-            // than returning `resource not found` for every expansion.
-            resource_routes
-                .entry(template.uri_template.clone())
-                .or_insert_with(|| server_name.clone());
-            resource_templates_vec.push(template);
-        }
-        resource_templates_vec.sort_by(|a, b| a.name.cmp(&b.name));
-        let resource_templates_all = Arc::new(resource_templates_vec);
-
-        let mut prompt_name_counts = HashMap::<String, usize>::new();
-        for (_, prompt) in &upstream_prompts {
-            *prompt_name_counts
-                .entry(prompt.name.to_string())
-                .or_insert(0) += 1;
-        }
-        let mut prompt_routes = HashMap::new();
-        let mut prompts_vec = Vec::new();
-        for (server_name, mut prompt) in upstream_prompts {
-            catalog_metadata_budget.admit(&server_name, &mut prompt.meta, "prompt");
-            let prefix = crate::tool_naming::format_server_prefix(&server_name);
-            let original_name = prompt.name.clone();
-            let routed_name = if self.config.enable_prefix
-                || prompt_name_counts.get(&original_name).copied().unwrap_or(1) > 1
-            {
-                crate::tool_naming::build_wire_name(
-                    &prefix,
-                    &original_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                original_name.clone()
-            };
-            prompt_routes
-                .entry(routed_name.clone())
-                .or_insert_with(|| (server_name.clone(), original_name.clone()));
-            if prompt.title.is_none() {
-                prompt.title = Some(crate::tool_naming::generate_title(&prefix, &original_name));
-            }
-            prompt.icons = normalized_icons_with_fallback(
-                prompt.icons.as_deref(),
-                resolve_server_icons(&server_ctx, &server_name),
-            );
-            prompt.name = routed_name;
-            prompts_vec.push(prompt);
-        }
-        prompts_vec.sort_by(|a, b| a.name.cmp(&b.name));
-        let prompts_all = Arc::new(prompts_vec);
 
         // The decide-and-mutate phase below (classify → prune execution →
         // snapshot publish → rebind execution) never interleaves with another
@@ -2391,7 +2038,7 @@ impl ToolRouter {
         let reconciliation = {
             let old_snapshot = self.cache.load();
             self.resource_subscriptions
-                .classify_route_changes(&old_snapshot.resource_routes, &resource_routes)
+                .classify_route_changes(&old_snapshot.resource_routes, &snapshot.resource_routes)
         };
 
         // Execute prunes for URIs that lost their route entirely
@@ -2424,24 +2071,6 @@ impl ToolRouter {
             futures::future::join_all(prune_futs).await;
         }
 
-        let enabled = |tools: Vec<Tool>| -> Arc<Vec<Tool>> {
-            Arc::new(
-                tools
-                    .into_iter()
-                    .filter(|tool| !is_disabled_tool(&disabled_tools, tool.name.as_ref()))
-                    .collect(),
-            )
-        };
-        let snapshot = Arc::new(RouterSnapshot {
-            tools,
-            meta_tools_all: enabled(build_meta_tools()),
-            legacy_meta_tools: enabled(build_legacy_meta_tools()),
-            resources_all,
-            resource_templates_all,
-            prompts_all,
-            resource_routes,
-            prompt_routes,
-        });
         // Only material call-routing changes invalidate parked rounds. Tool
         // metadata, resource, or prompt refreshes publish a fresh catalog
         // without breaking a continuation whose exact tool route and upstream

@@ -2,7 +2,7 @@
 //! `x-actions`. `plug` fills the hints a server left out and makes a declared
 //! hint more cautious when its guess says so, never less.
 
-use rmcp::model::Tool;
+use rmcp::model::{Tool, ToolAnnotations};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolSemantics {
@@ -538,7 +538,8 @@ fn infer_world_scope(tool: &Tool, name: &str) -> ToolWorldScope {
 /// A hint the server declared stands unless Plug's guess is more cautious,
 /// because clients decide from these hints whether to ask before a call and
 /// whether to repeat one. A hint the server left out takes the guess.
-pub fn normalize_annotations(tool: &mut Tool, name: &str) {
+/// Returns the guess.
+pub fn normalize_annotations(tool: &mut Tool, name: &str) -> ToolAnnotations {
     let profile = ToolProfile::infer(tool, name);
     let (read_only, destructive) = match profile.semantics {
         ToolSemantics::ReadOnly => (Some(true), Some(false)),
@@ -562,6 +563,13 @@ pub fn normalize_annotations(tool: &mut Tool, name: &str) {
     annotations.destructive_hint = more_cautious(annotations.destructive_hint, destructive, true);
     annotations.idempotent_hint = more_cautious(annotations.idempotent_hint, idempotent, false);
     annotations.open_world_hint = more_cautious(annotations.open_world_hint, open_world, true);
+
+    let mut guess = ToolAnnotations::default();
+    guess.read_only_hint = read_only;
+    guess.destructive_hint = destructive;
+    guess.idempotent_hint = idempotent;
+    guess.open_world_hint = open_world;
+    guess
 }
 
 fn more_cautious(declared: Option<bool>, guessed: Option<bool>, cautious: bool) -> Option<bool> {
@@ -577,7 +585,6 @@ fn more_cautious(declared: Option<bool>, guessed: Option<bool>, cautious: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::model::Tool;
     use serde_json::json;
 
     fn normalize(tool: &mut Tool) {

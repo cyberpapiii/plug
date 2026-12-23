@@ -5101,6 +5101,13 @@ async fn a_wildcard_block_holds_for_every_name_a_call_may_use() {
     block("git__com*");
     assert!(!router.client_may_watch(key, "git", "commit"));
     assert!(router.client_may_watch(key, "git", "push"));
+    // Under the group its server's tools are sorted into, too.
+    router
+        .server_manager
+        .apply_live_settings("workspace", &crate::config::ServerConfig::default());
+    block("Gmail__*");
+    assert!(!router.client_may_watch(key, "workspace", "search_gmail_messages"));
+    assert!(router.client_may_watch(key, "workspace", "search_drive_files"));
 }
 
 #[test]

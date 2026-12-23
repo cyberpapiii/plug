@@ -161,17 +161,17 @@ pub fn build_wire_name(server_prefix: &str, tool_name: &str, delimiter: &str) ->
 }
 
 /// Result of classifying a tool with rules.
-pub struct ClassifyResult {
+struct ClassifyResult {
     /// The group prefix (e.g. "Gmail", "GoogleDrive").
-    pub prefix: String,
+    prefix: String,
     /// The original tool name (unmodified).
-    pub name: String,
+    name: String,
     /// Keywords to strip from the name to avoid redundancy.
-    pub strip_keywords: Vec<String>,
+    strip_keywords: Vec<String>,
 }
 
 /// Classify a tool by the first of `rules` it matches.
-pub fn classify_with_rules(
+fn classify_with_rules(
     tool_name: &str,
     rules: &[crate::config::ToolGroupRule],
 ) -> Option<ClassifyResult> {
@@ -192,7 +192,7 @@ pub fn classify_with_rules(
 }
 
 /// Strip multiple keywords from a tool name, applying each in order.
-pub fn strip_keywords(tool_name: &str, keywords: &[String]) -> String {
+fn strip_keywords(tool_name: &str, keywords: &[String]) -> String {
     let mut result = tool_name.to_string();
     for kw in keywords {
         let stripped = strip_keyword(&result, kw);
@@ -216,7 +216,7 @@ pub fn strip_keywords(tool_name: &str, keywords: &[String]) -> String {
 /// - ("create_sheet", "sheet") -> "create"
 /// - ("get_page", "get_page") -> "get_page" (full match, keep original)
 /// - ("list_spreadsheets", "spreadsheet") -> "list_spreadsheets" (no word boundary match)
-pub fn strip_keyword(tool_name: &str, keyword: &str) -> String {
+fn strip_keyword(tool_name: &str, keyword: &str) -> String {
     // Don't strip if the keyword IS the entire name
     if tool_name == keyword {
         return tool_name.to_string();
@@ -249,7 +249,7 @@ pub fn strip_keyword(tool_name: &str, keyword: &str) -> String {
 
 /// Returns the built-in tool group rules for the Google Workspace MCP server.
 /// Used as defaults when no `tool_groups` config is specified for the `workspace` server.
-pub fn default_workspace_rules() -> Vec<crate::config::ToolGroupRule> {
+fn default_workspace_rules() -> Vec<crate::config::ToolGroupRule> {
     use crate::config::ToolGroupRule;
     vec![
         ToolGroupRule {
@@ -357,7 +357,7 @@ const GOOGLE_WORKSPACE_REPORTED_NAME: &str = "google_workspace";
 /// Google Workspace is known by what the server says it is, so it is grouped
 /// under any name the owner gave it. A server named `workspace` is still
 /// taken for one before it has connected and said so.
-pub fn builtin_group_rules(
+fn builtin_group_rules(
     server_name: &str,
     reported_name: Option<&str>,
 ) -> Option<Vec<crate::config::ToolGroupRule>> {
@@ -406,7 +406,7 @@ pub fn server_prefixes(
 /// Each claim is a server, the prefix it puts a tool under, and the tool's
 /// name. Two servers claiming one name would leave one tool: the second
 /// would replace the first without a word.
-pub fn shared_prefixes<'a>(
+fn shared_prefixes<'a>(
     claims: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
 ) -> std::collections::HashSet<String> {
     let mut servers: std::collections::HashMap<(&str, &str), std::collections::HashSet<&str>> =
@@ -423,7 +423,7 @@ pub fn shared_prefixes<'a>(
 
 /// A shared prefix with the server added, so `Gmail` from `google-work`
 /// becomes `GmailGoogleWork`.
-pub fn prefix_for_server(prefix: &str, server_name: &str) -> String {
+fn prefix_for_server(prefix: &str, server_name: &str) -> String {
     let mut qualified = prefix.to_string();
     for word in server_name
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -440,7 +440,7 @@ pub fn prefix_for_server(prefix: &str, server_name: &str) -> String {
 /// in name order so it does not move between refreshes. A number is passed
 /// over when the result is a prefix already in use, here or in `in_use`:
 /// `Git` numbered 2 must not land on a server called `git2`.
-pub fn prefixes_for_servers<'a>(
+fn prefixes_for_servers<'a>(
     claims: impl IntoIterator<Item = (&'a str, &'a str)>,
     in_use: impl IntoIterator<Item = &'a str>,
 ) -> std::collections::HashMap<(String, String), String> {
@@ -466,6 +466,149 @@ pub fn prefixes_for_servers<'a>(
             };
             taken.insert(qualified.clone());
             ((prefix.to_string(), server.to_string()), qualified)
+        })
+        .collect()
+}
+
+/// How one server's tools are named, from its config and what it says it is.
+pub struct ServerNaming<'a> {
+    server: &'a str,
+    settings: Option<&'a crate::config::ServerConfig>,
+    groups: Option<Vec<crate::config::ToolGroupRule>>,
+}
+
+/// The names one tool may be listed by, before it is known which of them
+/// another tool also has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameChoice {
+    pub server: String,
+    pub prefix: String,
+    /// Without the words its prefix already says.
+    pub short: String,
+    pub full: String,
+}
+
+/// The name a tool is listed by, and the prefix and name it is made of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedName {
+    pub prefix: String,
+    pub name: String,
+    pub wire: String,
+}
+
+impl<'a> ServerNaming<'a> {
+    pub fn new(
+        server: &'a str,
+        settings: Option<&'a crate::config::ServerConfig>,
+        reported_name: Option<&str>,
+    ) -> Self {
+        Self {
+            server,
+            settings,
+            groups: settings.and_then(|settings| group_rules(server, settings, reported_name)),
+        }
+    }
+
+    /// The names the tool this server calls `own` may be listed by: renamed
+    /// by the owner, made snake_case, and put in its group.
+    pub fn choice(&self, own: &str) -> NameChoice {
+        let renamed = self
+            .settings
+            .and_then(|settings| settings.tool_renames.get(own))
+            .map_or(own, String::as_str);
+        let full = sanitize_tool_name(renamed);
+        let choice = |prefix, short, full| NameChoice {
+            server: self.server.to_string(),
+            prefix,
+            short,
+            full,
+        };
+        let Some(groups) = &self.groups else {
+            let name = without_server_name(&full, self.server).to_string();
+            return choice(format_server_prefix(self.server), name.clone(), name);
+        };
+        match classify_with_rules(&full, groups) {
+            Some(group) => {
+                let short = strip_keywords(&group.name, &group.strip_keywords);
+                choice(group.prefix, short, group.name)
+            }
+            None => choice(format_server_prefix(self.server), full.clone(), full),
+        }
+    }
+}
+
+/// `name` without `server` at its start or end, which the prefix repeats.
+fn without_server_name<'n>(name: &'n str, server: &str) -> &'n str {
+    let separators = ['_', '-'];
+    let name = name
+        .strip_prefix(server)
+        .and_then(|rest| rest.strip_prefix(separators))
+        .unwrap_or(name);
+    name.strip_suffix(server)
+        .and_then(|rest| rest.strip_suffix(separators))
+        .unwrap_or(name)
+}
+
+/// The name each of `choices` is listed by, in the same order, once all are
+/// known. Two servers with one name for a tool would leave one tool, so each
+/// gets its prefix with its own name added. A short name two tools share is
+/// given to neither: both keep their full one. `delimiter` stands between a
+/// prefix and a name, and `prefixed` says whether tools get a prefix at all
+/// when no other tool has their name.
+pub fn listed_names(
+    mut choices: Vec<NameChoice>,
+    prefixed: bool,
+    delimiter: &str,
+) -> Vec<ListedName> {
+    let shared = shared_prefixes(choices.iter().flat_map(|c| {
+        [&c.short, &c.full].map(|name| (c.server.as_str(), c.prefix.as_str(), name.as_str()))
+    }));
+    if !shared.is_empty() {
+        let qualified = prefixes_for_servers(
+            choices
+                .iter()
+                .filter(|c| shared.contains(&c.prefix))
+                .map(|c| (c.prefix.as_str(), c.server.as_str())),
+            choices
+                .iter()
+                .filter(|c| !shared.contains(&c.prefix))
+                .map(|c| c.prefix.as_str()),
+        );
+        for c in &mut choices {
+            if let Some(prefix) = qualified.get(&(c.prefix.clone(), c.server.clone())) {
+                c.prefix = prefix.clone();
+            }
+        }
+    }
+
+    let short_wire = |c: &NameChoice| {
+        if prefixed {
+            build_wire_name(&c.prefix, &c.short, delimiter)
+        } else {
+            c.short.clone()
+        }
+    };
+    let mut claims: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for c in &choices {
+        *claims.entry(short_wire(c)).or_default() += 1;
+    }
+    choices
+        .into_iter()
+        .map(|c| {
+            let wire = short_wire(&c);
+            if claims[&wire] == 1 {
+                ListedName {
+                    prefix: c.prefix,
+                    name: c.short,
+                    wire,
+                }
+            } else {
+                ListedName {
+                    wire: build_wire_name(&c.prefix, &c.full, delimiter),
+                    prefix: c.prefix,
+                    name: c.full,
+                }
+            }
         })
         .collect()
 }
@@ -577,6 +720,37 @@ mod tests {
             ["SlackSlack__users_search"]
         );
         assert!(other_names("unprefixed", "slack", "__").is_empty());
+    }
+
+    #[test]
+    fn a_tool_keeps_its_short_name_unless_another_has_it() {
+        let named = |server: &str, tools: &[&str], prefixed| {
+            let config = crate::config::ServerConfig::default();
+            let naming = ServerNaming::new(server, Some(&config), None);
+            let choices = tools.iter().map(|tool| naming.choice(tool)).collect();
+            listed_names(choices, prefixed, "__")
+                .into_iter()
+                .map(|named| named.wire)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named("workspace", &["search_gmail_messages", "getHTTPPage"], true),
+            ["Gmail__search_messages", "Workspace__get_http_page"]
+        );
+        assert_eq!(
+            named(
+                "workspace",
+                &["list_gmail_labels", "gmail_list_labels"],
+                true
+            ),
+            ["Gmail__list_gmail_labels", "Gmail__gmail_list_labels"]
+        );
+        // The server's name says nothing its prefix does not.
+        assert_eq!(
+            named("slack", &["slack_send", "list-slack"], true),
+            ["Slack__send", "Slack__list"]
+        );
+        assert_eq!(named("slack", &["slack_send"], false), ["send"]);
     }
 
     #[test]
