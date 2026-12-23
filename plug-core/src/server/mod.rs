@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::future::Future;
 #[cfg(target_os = "macos")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -238,6 +238,7 @@ fn build_stdio_command(
     command: &str,
     args: &[String],
     config: &ServerConfig,
+    config_path: &Path,
     login_path: Option<&OsStr>,
 ) -> Result<tokio::process::Command, anyhow::Error> {
     let resolved_command = resolve_stdio_command(command, login_path);
@@ -245,7 +246,7 @@ fn build_stdio_command(
     let Some(sandbox) = sandbox else {
         let mut cmd = tokio::process::Command::new(&resolved_command);
         cmd.args(args);
-        apply_stdio_environment(&mut cmd, login_path);
+        apply_stdio_environment(&mut cmd, config_path, login_path);
         return Ok(cmd);
     };
 
@@ -262,7 +263,7 @@ fn build_stdio_command(
         }
         cmd.arg(&resolved_command);
         cmd.args(args);
-        apply_stdio_environment(&mut cmd, login_path);
+        apply_stdio_environment(&mut cmd, config_path, login_path);
         Ok(cmd)
     }
 
@@ -277,10 +278,12 @@ fn build_stdio_command(
 
 /// What a stdio server is given on top of Plug's own environment: the `.env`
 /// variables that environment lacks, then the PATH a terminal would have.
-fn apply_stdio_environment(command: &mut tokio::process::Command, login_path: Option<&OsStr>) {
-    command.envs(crate::config::env::dotenv_to_apply(
-        &crate::paths::default_config_path(),
-    ));
+fn apply_stdio_environment(
+    command: &mut tokio::process::Command,
+    config_path: &Path,
+    login_path: Option<&OsStr>,
+) {
+    command.envs(crate::config::env::dotenv_to_apply(config_path));
     if let Some(path) = login_path {
         command.env("PATH", path);
     }
@@ -977,6 +980,9 @@ pub struct ServerManager {
     /// Plug's own HTTP settings, which say which servers are Plug itself.
     /// A start refuses one. Set from the config when it loads.
     own_http: ArcSwap<crate::config::HttpConfig>,
+    /// The config the servers come from; a stdio server is given the `.env`
+    /// beside it.
+    config_path: PathBuf,
     /// Wakes every health task and every waiting recovery at once. Signalled
     /// when a server's process stops and when the Mac wakes or its network
     /// changes, the moments a wait until the next tick is wasted time.
@@ -985,13 +991,14 @@ pub struct ServerManager {
 
 impl ServerManager {
     /// A manager whose servers report to no one, for running upstreams
-    /// without a router.
+    /// without a router, under the usual config file.
     pub fn new() -> Self {
-        Self::reporting_to(no_events())
+        Self::reporting_to(no_events(), crate::paths::default_config_path())
     }
 
-    /// A manager whose servers report to `events`.
-    pub fn reporting_to(events: Weak<dyn UpstreamEvents>) -> Self {
+    /// A manager for the servers of the config at `config_path`, which report
+    /// to `events`.
+    pub fn reporting_to(events: Weak<dyn UpstreamEvents>, config_path: PathBuf) -> Self {
         let (shutdown_signal, _shutdown_signal_rx) = tokio::sync::watch::channel(false);
         Self {
             servers: ArcSwap::from_pointee(HashMap::new()),
@@ -1003,8 +1010,9 @@ impl ServerManager {
             shutdown_signal,
             check_now: Arc::new(tokio::sync::Notify::new()),
             modern_upstream_gate: AtomicU64::new(ProtocolGate::default().0),
-            secret_stores: ArcSwap::from_pointee(crate::secrets::Stores::builtin()),
+            secret_stores: ArcSwap::from_pointee(crate::secrets::Stores::builtin(&config_path)),
             own_http: ArcSwap::from_pointee(crate::config::HttpConfig::default()),
+            config_path,
         }
     }
 
@@ -1282,9 +1290,15 @@ impl ServerManager {
             None
         };
         let resolved = stores.resolve_server(config, path).await?;
-        let result = Connecting::new(name, &resolved, self.reporting(), protocol_gate)
-            .run()
-            .await;
+        let result = Connecting::new(
+            name,
+            &resolved,
+            &self.config_path,
+            self.reporting(),
+            protocol_gate,
+        )
+        .run()
+        .await;
         if matches!(resolved, std::borrow::Cow::Borrowed(_)) {
             return result;
         }
@@ -2223,8 +2237,9 @@ mod tests {
 
     #[test]
     fn a_stdio_server_gets_the_dotenv_variables_plug_lacks() {
-        let env_file = crate::config::env::env_file_path(&crate::paths::default_config_path());
-        std::fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let env_file = crate::config::env::env_file_path(&config_path);
         std::fs::write(
             &env_file,
             "PLUG_TEST_ONLY_IN_DOTENV=from-dotenv\nHOME=/not/home\nPATH=/from/dotenv\n",
@@ -2234,6 +2249,7 @@ mod tests {
             "/bin/echo",
             &[],
             &test_server_config(),
+            &config_path,
             Some(OsStr::new("/login/path")),
         )
         .unwrap();
@@ -4450,6 +4466,7 @@ mod tests {
         let upstream = Connecting::new(
             "silent",
             &config,
+            &crate::paths::default_config_path(),
             ServerManager::new().reporting(),
             ProtocolGate::default(),
         )

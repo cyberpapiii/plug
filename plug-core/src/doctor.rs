@@ -289,7 +289,7 @@ fn toml_parse(contents: &str) -> Result<(), String> {
 fn keys_written(config_path: &Path) -> Vec<String> {
     let mut found: Vec<String> = crate::config::load_editable_config(config_path)
         .map(|config| {
-            let stores = crate::secrets::Stores::from_config(&config.secrets);
+            let stores = crate::secrets::Stores::from_config(&config.secrets, config_path);
             config
                 .servers
                 .iter()

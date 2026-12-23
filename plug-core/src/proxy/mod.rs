@@ -2949,7 +2949,8 @@ impl ToolRouter {
     pub(crate) fn linked(config: RouterConfig) -> Arc<Self> {
         Arc::new_cyclic(|router: &Weak<Self>| {
             let events: Weak<dyn crate::server::UpstreamEvents> = router.clone();
-            Self::new(Arc::new(ServerManager::reporting_to(events)), config)
+            let servers = ServerManager::reporting_to(events, crate::paths::default_config_path());
+            Self::new(Arc::new(servers), config)
         })
     }
 }
