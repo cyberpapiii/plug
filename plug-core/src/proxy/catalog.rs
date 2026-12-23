@@ -645,12 +645,9 @@ impl super::ToolRouter {
             capabilities.tools = Some(tools);
         }
         if upstream_caps.iter().any(|caps| caps.resources.is_some()) {
-            let any_subscribe = upstream_caps.iter().any(|caps| {
-                caps.resources
-                    .as_ref()
-                    .and_then(|r| r.subscribe)
-                    .unwrap_or(false)
-            });
+            let any_subscribe = upstream_caps
+                .iter()
+                .any(|caps| subscriptions::offers_subscriptions(caps));
             let mut resources = ResourcesCapability::default();
             resources.subscribe = if any_subscribe { Some(true) } else { None };
             resources.list_changed = Some(true);

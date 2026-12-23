@@ -740,19 +740,18 @@ impl ToolRouter {
         let (protocol_notification_tx, _) = broadcast::channel(128);
         let (logging_tx, _) = broadcast::channel(512);
         let cache = Arc::new(ArcSwap::from_pointee(RouterSnapshot::default()));
-        let resource_subscriptions = subscriptions::SubscriptionRegistry::new(tracker);
         // Drains resolve an entry's recorded owning server to a live handle
         // at drain time — never trusting a handle resolved earlier from the
         // route cache, which can point at the wrong server on either side
         // of a refresh_tools snapshot publish.
-        {
+        let owner_resolver: subscriptions::OwnerResolver = {
             let server_manager = Arc::clone(&server_manager);
-            resource_subscriptions.set_owner_resolver(Arc::new(move |server_id: &str| {
+            Arc::new(move |server_id: &str| {
                 server_manager
                     .get_upstream(server_id)
                     .map(subscriptions::as_upstream_ops)
-            }));
-        }
+            })
+        };
         // Post-confirm heal: a subscribe transition can confirm against an
         // owner the published snapshot no longer routes the URI to (the
         // publish landed mid-transition, and that pass classified before
@@ -762,20 +761,16 @@ impl ToolRouter {
         // only spawns: the rebind acquires the same per-URI transition lock
         // the confirming transition still holds, so it must never run
         // inline here.
-        {
+        let post_confirm_hook: subscriptions::PostConfirmHook = {
             let server_manager = Arc::clone(&server_manager);
             let cache = Arc::clone(&cache);
-            // The registry stores this hook, so it must capture the registry
-            // weakly. A strong capture forms registry -> hook -> registry and
-            // retains the router's subscription/cache/server graph forever.
-            let registry = Arc::downgrade(&resource_subscriptions);
-            resource_subscriptions.set_post_confirm_hook(Arc::new(
-                move |uri: String, confirmed_owner: String| {
+            Arc::new(
+                move |registry: &Arc<subscriptions::SubscriptionRegistry>,
+                      uri: String,
+                      confirmed_owner: String| {
                     let server_manager = Arc::clone(&server_manager);
                     let cache = Arc::clone(&cache);
-                    let Some(registry) = registry.upgrade() else {
-                        return;
-                    };
+                    let registry = Arc::clone(registry);
                     tokio::spawn(async move {
                         let published_route =
                             completion::resolve_resource_route(&cache.load().resource_routes, &uri);
@@ -810,8 +805,13 @@ impl ToolRouter {
                         }
                     });
                 },
-            ));
-        }
+            )
+        };
+        let resource_subscriptions = subscriptions::SubscriptionRegistry::new(
+            tracker,
+            Some(owner_resolver),
+            Some(post_confirm_hook),
+        );
         let continuation_registry =
             continuations::ContinuationRegistry::new(admission_quotas.clone(), MRTR_CHAIN_TTL);
         Self {
@@ -1931,13 +1931,7 @@ impl ToolRouter {
         match server_manager.get_upstream(server_id) {
             None => Err(subscriptions::RebindSkipReason::NewOwnerMissing),
             Some(upstream) => {
-                let supports_subscribe = upstream
-                    .capabilities
-                    .resources
-                    .as_ref()
-                    .and_then(|r| r.subscribe)
-                    .unwrap_or(false);
-                if supports_subscribe {
+                if subscriptions::offers_subscriptions(&upstream.capabilities) {
                     Ok(subscriptions::as_upstream_ops(upstream))
                 } else {
                     Err(subscriptions::RebindSkipReason::NewOwnerNoSubscribeSupport)

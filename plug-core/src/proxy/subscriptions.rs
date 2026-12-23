@@ -59,26 +59,21 @@ pub(super) struct SubscriptionRegistry {
     next_generation: AtomicU64,
     /// Where transitions are spawned, so shutdown waits for them.
     tracker: TaskTracker,
-    /// Resolves a server id to its current upstream handle at drain time.
-    /// Set once via `set_owner_resolver()` (production: a
-    /// `ServerManager::get_upstream` lookup). Drains prefer the entry's
-    /// recorded `owner_server_id` through this resolver over whatever
-    /// handle the caller resolved from the live route cache — the route
-    /// cache can point at a different server than the one actually holding
-    /// the upstream subscription on either side of a `refresh_tools`
-    /// snapshot publish.
-    owner_resolver: std::sync::RwLock<Option<OwnerResolver>>,
+    /// Resolves a server id to its current upstream handle at drain time
+    /// (production: a `ServerManager::get_upstream` lookup). Drains prefer
+    /// the entry's recorded `owner_server_id` through this resolver over
+    /// whatever handle the caller resolved from the live route cache — the
+    /// route cache can point at a different server than the one actually
+    /// holding the upstream subscription on either side of a `refresh_tools`
+    /// snapshot publish. Only tests leave it out.
+    owner_resolver: Option<OwnerResolver>,
     /// Invoked from the detached transition task whenever a subscribe
-    /// transition confirms (owner recorded, entry upgraded), with the URI
-    /// and the confirmed owner's server id. Set once via
-    /// `set_post_confirm_hook()` (production: `ToolRouter::new` wires a
-    /// closure that `tokio::spawn`s an owner-vs-published-route check and
-    /// rebinds on drift), so a subscribe that confirms against a stale
-    /// owner gets a heal no downstream cancellation can kill. The hook
-    /// runs while the per-URI transition lock is held, so it must only
-    /// spawn — it must never do async work inline or re-enter the registry
-    /// synchronously.
-    post_confirm_hook: std::sync::RwLock<Option<PostConfirmHook>>,
+    /// transition confirms (owner recorded, entry upgraded), so a subscribe
+    /// that confirms against a stale owner gets a heal no downstream
+    /// cancellation can kill. It runs while the per-URI transition lock is
+    /// held, so it must only spawn — it must never do async work inline or
+    /// re-enter the registry synchronously. Only tests leave it out.
+    post_confirm_hook: Option<PostConfirmHook>,
 }
 
 /// Maps an upstream server id to its current subscription-capable handle.
@@ -88,10 +83,12 @@ pub(super) struct SubscriptionRegistry {
 pub(super) type OwnerResolver =
     Arc<dyn Fn(&str) -> Option<Arc<dyn UpstreamResourceOps>> + Send + Sync>;
 
-/// Post-confirm callback: `(uri, confirmed_owner_server_id)`. See the
-/// `post_confirm_hook` field for the contract (spawn-only, no synchronous
-/// registry re-entry).
-pub(super) type PostConfirmHook = Arc<dyn Fn(String, String) + Send + Sync>;
+/// Post-confirm callback: `(registry, uri, confirmed_owner_server_id)`. See
+/// the `post_confirm_hook` field for the contract (spawn-only, no synchronous
+/// registry re-entry). It is handed the registry, which stores it: a hook
+/// that captured the registry would keep it alive forever.
+pub(super) type PostConfirmHook =
+    Arc<dyn Fn(&Arc<SubscriptionRegistry>, String, String) + Send + Sync>;
 
 /// Signal broadcast to everyone waiting on a particular transition:
 /// `None` while still in flight, `Some(result)` once it resolves.
@@ -228,6 +225,15 @@ impl UpstreamResourceOps for crate::server::UpstreamServer {
     }
 }
 
+/// Whether a server with these capabilities takes `resources/subscribe`.
+pub(super) fn offers_subscriptions(capabilities: &ServerCapabilities) -> bool {
+    capabilities
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.subscribe)
+        .unwrap_or(false)
+}
+
 /// Coerce a resolved upstream into the dyn-compatible trait object the
 /// registry deals in. A plain function (rather than an `as` cast) so the
 /// `Arc<UpstreamServer> -> Arc<dyn UpstreamResourceOps>` unsized coercion is
@@ -283,45 +289,19 @@ enum DrainOrigin {
 }
 
 impl SubscriptionRegistry {
-    pub(super) fn new(tracker: TaskTracker) -> Arc<Self> {
+    pub(super) fn new(
+        tracker: TaskTracker,
+        owner_resolver: Option<OwnerResolver>,
+        post_confirm_hook: Option<PostConfirmHook>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             entries: DashMap::new(),
             transition_locks: DashMap::new(),
             next_generation: AtomicU64::new(0),
             tracker,
-            owner_resolver: std::sync::RwLock::new(None),
-            post_confirm_hook: std::sync::RwLock::new(None),
+            owner_resolver,
+            post_confirm_hook,
         })
-    }
-
-    pub(super) fn set_owner_resolver(&self, resolver: OwnerResolver) {
-        let mut guard = self
-            .owner_resolver
-            .write()
-            .expect("owner resolver RwLock poisoned — prior panic");
-        *guard = Some(resolver);
-    }
-
-    fn owner_resolver_snapshot(&self) -> Option<OwnerResolver> {
-        self.owner_resolver
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
-    }
-
-    pub(super) fn set_post_confirm_hook(&self, hook: PostConfirmHook) {
-        let mut guard = self
-            .post_confirm_hook
-            .write()
-            .expect("post-confirm hook RwLock poisoned — prior panic");
-        *guard = Some(hook);
-    }
-
-    fn post_confirm_hook_snapshot(&self) -> Option<PostConfirmHook> {
-        self.post_confirm_hook
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone())
     }
 
     /// Pick the upstream handle a drain (or a rebind's old-owner
@@ -337,7 +317,7 @@ impl SubscriptionRegistry {
         fallback: Option<Arc<dyn UpstreamResourceOps>>,
     ) -> Option<Arc<dyn UpstreamResourceOps>> {
         if let Some(owner_id) = recorded_owner
-            && let Some(resolver) = self.owner_resolver_snapshot()
+            && let Some(resolver) = &self.owner_resolver
         {
             return resolver(owner_id);
         }
@@ -704,8 +684,8 @@ impl SubscriptionRegistry {
                     // trigger heals from stale ownership info). The hook
                     // only spawns — see the field's contract — so invoking
                     // it under the held transition lock cannot deadlock.
-                    if owner_recorded && let Some(hook) = self.post_confirm_hook_snapshot() {
-                        hook(uri.clone(), owner_server_id.clone());
+                    if owner_recorded && let Some(hook) = &self.post_confirm_hook {
+                        hook(&self, uri.clone(), owner_server_id.clone());
                     }
                 }
                 Err(_) => {
@@ -1378,13 +1358,7 @@ impl super::ToolRouter {
         client_key: Option<&str>,
     ) -> Result<(), McpError> {
         let (server_id, upstream) = self.resource_upstream(uri, client_key)?;
-        let supports_subscribe = upstream
-            .capabilities
-            .resources
-            .as_ref()
-            .and_then(|r| r.subscribe)
-            .unwrap_or(false);
-        if !supports_subscribe {
+        if !offers_subscriptions(&upstream.capabilities) {
             return Err(McpError::invalid_request(
                 format!("server {server_id} does not support resource subscriptions"),
                 None,
@@ -1708,7 +1682,7 @@ mod tests {
 
     #[tokio::test]
     async fn piggy_backer_during_failed_first_subscribe_gets_error() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::with_closed_subscribe_gate();
         mock.set_subscribe_result(Err(some_error()));
 
@@ -1746,7 +1720,7 @@ mod tests {
 
     #[tokio::test]
     async fn piggy_backer_during_successful_first_subscribe_gets_ok() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::with_closed_subscribe_gate();
 
         let entered = mock.subscribe_entered.notified();
@@ -1780,7 +1754,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_during_drain_waits_for_unsubscribe() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::with_closed_unsubscribe_gate();
 
         // A subscribes successfully first (subscribe gate is open, completes
@@ -1841,7 +1815,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribe_last_client_calls_upstream_once() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::new();
 
         registry
@@ -1878,7 +1852,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_during_subscribe_uses_drain_generation() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::with_closed_unsubscribe_gate();
 
         registry
@@ -1951,7 +1925,7 @@ mod tests {
 
     #[tokio::test]
     async fn last_member_leaving_during_pending_subscribe_drains_after_subscribe() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::with_closed_subscribe_gate();
 
         let entered = mock.subscribe_entered.notified();
@@ -1998,7 +1972,7 @@ mod tests {
 
     #[tokio::test]
     async fn prune_during_pending_subscribe_prevents_transient_active_piggyback() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::with_gates(false, false);
 
         let entered_sub = mock.subscribe_entered.notified();
@@ -2073,7 +2047,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_subscriber_cancelled_transition_still_completes() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::with_closed_subscribe_gate();
 
         let entered = mock.subscribe_entered.notified();
@@ -2110,7 +2084,7 @@ mod tests {
 
     #[tokio::test]
     async fn last_unsubscriber_cancelled_mid_flight_then_new_subscriber() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::with_closed_unsubscribe_gate();
 
         registry
@@ -2156,7 +2130,7 @@ mod tests {
 
     #[tokio::test]
     async fn rebind_serializes_against_downstream_transitions() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let old_mock = MockUpstream::new();
         let new_mock = MockUpstream::with_closed_subscribe_gate();
 
@@ -2225,7 +2199,7 @@ mod tests {
     /// migration failed and removed the entry.
     #[tokio::test]
     async fn equivalent_concurrent_rebinds_share_authoritative_failure() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let old_mock = MockUpstream::new();
         let new_mock = MockUpstream::new();
         new_mock.set_subscribe_result(Err(some_error()));
@@ -2293,7 +2267,7 @@ mod tests {
 
     #[tokio::test]
     async fn rebind_of_emptied_entry_drains_old_owner_instead_of_reviving() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let old_mock = MockUpstream::new();
         let new_mock = MockUpstream::new();
 
@@ -2365,17 +2339,20 @@ mod tests {
     /// entry gone and never touch the new owner.
     #[tokio::test]
     async fn drain_prefers_recorded_owner_over_route_resolved_fallback() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
         let old_mock = MockUpstream::new();
         let new_mock = MockUpstream::new();
 
         let resolver_old = Arc::clone(&old_mock);
         let resolver_new = Arc::clone(&new_mock);
-        registry.set_owner_resolver(Arc::new(move |server_id: &str| match server_id {
-            "old-server" => Some(Arc::clone(&resolver_old) as Arc<dyn UpstreamResourceOps>),
-            "new-server" => Some(Arc::clone(&resolver_new) as Arc<dyn UpstreamResourceOps>),
-            _ => None,
-        }));
+        let registry = SubscriptionRegistry::new(
+            TaskTracker::new(),
+            Some(Arc::new(move |server_id: &str| match server_id {
+                "old-server" => Some(Arc::clone(&resolver_old) as Arc<dyn UpstreamResourceOps>),
+                "new-server" => Some(Arc::clone(&resolver_new) as Arc<dyn UpstreamResourceOps>),
+                _ => None,
+            })),
+            None,
+        );
 
         registry
             .subscribe(
@@ -2441,14 +2418,17 @@ mod tests {
     /// the old owner instead of silently leaking the upstream subscription.
     #[tokio::test]
     async fn racing_subscribe_during_prune_records_owner_for_routeless_drain() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
         let mock = MockUpstream::with_closed_unsubscribe_gate();
 
         let resolver_mock = Arc::clone(&mock);
-        registry.set_owner_resolver(Arc::new(move |server_id: &str| {
-            (server_id == "old-server")
-                .then(|| Arc::clone(&resolver_mock) as Arc<dyn UpstreamResourceOps>)
-        }));
+        let registry = SubscriptionRegistry::new(
+            TaskTracker::new(),
+            Some(Arc::new(move |server_id: &str| {
+                (server_id == "old-server")
+                    .then(|| Arc::clone(&resolver_mock) as Arc<dyn UpstreamResourceOps>)
+            })),
+            None,
+        );
 
         registry
             .subscribe(
@@ -2525,17 +2505,20 @@ mod tests {
     /// first poll.
     #[tokio::test]
     async fn different_owner_supersede_releases_the_displaced_upstream() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
         let s1 = MockUpstream::new();
         let s2 = MockUpstream::new();
 
         let resolver_s1 = Arc::clone(&s1);
         let resolver_s2 = Arc::clone(&s2);
-        registry.set_owner_resolver(Arc::new(move |server_id: &str| match server_id {
-            "s1" => Some(Arc::clone(&resolver_s1) as Arc<dyn UpstreamResourceOps>),
-            "s2" => Some(Arc::clone(&resolver_s2) as Arc<dyn UpstreamResourceOps>),
-            _ => None,
-        }));
+        let registry = SubscriptionRegistry::new(
+            TaskTracker::new(),
+            Some(Arc::new(move |server_id: &str| match server_id {
+                "s1" => Some(Arc::clone(&resolver_s1) as Arc<dyn UpstreamResourceOps>),
+                "s2" => Some(Arc::clone(&resolver_s2) as Arc<dyn UpstreamResourceOps>),
+                _ => None,
+            })),
+            None,
+        );
 
         registry
             .subscribe(
@@ -2592,13 +2575,17 @@ mod tests {
     /// gain. One redundant `subscribe` is the accepted cost.
     #[tokio::test]
     async fn same_owner_supersede_does_not_release_the_upstream() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
         let mock = MockUpstream::new();
 
         let resolver_mock = Arc::clone(&mock);
-        registry.set_owner_resolver(Arc::new(move |server_id: &str| {
-            (server_id == "s1").then(|| Arc::clone(&resolver_mock) as Arc<dyn UpstreamResourceOps>)
-        }));
+        let registry = SubscriptionRegistry::new(
+            TaskTracker::new(),
+            Some(Arc::new(move |server_id: &str| {
+                (server_id == "s1")
+                    .then(|| Arc::clone(&resolver_mock) as Arc<dyn UpstreamResourceOps>)
+            })),
+            None,
+        );
 
         registry
             .subscribe(
@@ -2635,7 +2622,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_subscribe_unsubscribe_smoke() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::new();
         let uri = "file:///smoke";
 
@@ -2671,7 +2658,7 @@ mod tests {
     /// confirmed as `owner` (via a real subscribe transition against a
     /// mock upstream).
     async fn registry_with_confirmed_owner(uri: &str, owner: &str) -> Arc<SubscriptionRegistry> {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::new();
         registry
             .subscribe(
@@ -2693,14 +2680,17 @@ mod tests {
         uri: &str,
         owner: &str,
     ) -> (Arc<SubscriptionRegistry>, Arc<MockUpstream>) {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
         let mock = MockUpstream::new();
         let resolver_mock = Arc::clone(&mock);
         let owner_id = owner.to_string();
-        registry.set_owner_resolver(Arc::new(move |server_id: &str| {
-            (server_id == owner_id)
-                .then(|| Arc::clone(&resolver_mock) as Arc<dyn UpstreamResourceOps>)
-        }));
+        let registry = SubscriptionRegistry::new(
+            TaskTracker::new(),
+            Some(Arc::new(move |server_id: &str| {
+                (server_id == owner_id)
+                    .then(|| Arc::clone(&resolver_mock) as Arc<dyn UpstreamResourceOps>)
+            })),
+            None,
+        );
         registry
             .subscribe(
                 uri,
@@ -2782,7 +2772,7 @@ mod tests {
     /// returns success for a subscription that no upstream is holding.
     #[tokio::test]
     async fn subscribe_after_reconnect_does_not_short_circuit_on_active() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::new();
         registry
             .subscribe(
@@ -2819,7 +2809,7 @@ mod tests {
     /// piggybacking subscribe into a redundant upstream round trip.
     #[tokio::test]
     async fn subscribe_on_a_live_connection_still_short_circuits() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         let mock = MockUpstream::new();
         registry
             .subscribe(
@@ -2880,7 +2870,7 @@ mod tests {
     /// rebinds for in-flight subscribes.
     #[test]
     fn classify_unconfirmed_owner_with_unchanged_route_produces_nothing() {
-        let registry = SubscriptionRegistry::new(TaskTracker::new());
+        let registry = SubscriptionRegistry::new(TaskTracker::new(), None, None);
         // Seed helper records no owner (owner_server_id: None).
         registry.insert_active_for_test("file:///x", None, client("a"));
 
