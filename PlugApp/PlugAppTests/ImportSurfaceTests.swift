@@ -47,19 +47,19 @@ final class ImportScanTests: XCTestCase {
         XCTAssertEqual(linear.config.command, "npx")
         XCTAssertEqual(linear.config.args, ["-y", "linear-mcp"])
         XCTAssertEqual(linear.config.env["LINEAR_API_KEY"], "lin_1")
-        XCTAssertEqual(linear.config.transport, "stdio")
+        XCTAssertEqual(linear.config.transport, .stdio)
         XCTAssertEqual(linear.detail, "npx -y linear-mcp")
 
         let notion = result.servers[1]
         XCTAssertEqual(notion.source, "claude-desktop")
         XCTAssertEqual(notion.sourceName, "Claude Desktop")
-        XCTAssertEqual(notion.config.transport, "http")
+        XCTAssertEqual(notion.config.transport, .http)
         XCTAssertEqual(notion.config.url, "https://mcp.notion.com/mcp")
         XCTAssertEqual(notion.detail, "https://mcp.notion.com/mcp")
 
         // Every field the report carries comes along, so an SSE server stays one.
         let events = result.servers[2]
-        XCTAssertEqual(events.config.transport, "sse")
+        XCTAssertEqual(events.config.transport, .sse)
         XCTAssertEqual(events.config.authToken, "$EVENTS_TOKEN")
         XCTAssertEqual(events.config.timeoutSecs, 90)
     }

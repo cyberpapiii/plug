@@ -147,7 +147,7 @@ struct AddServerView: View {
         case let .draft(draft):
             if draft.fromAddress {
                 Picker("This address is", selection: Binding(
-                    get: { draft.config.transport == "openapi" },
+                    get: { draft.config.transport == .openapi },
                     set: { addressIsAPI = $0 }
                 )) {
                     Text("A Server").tag(false)

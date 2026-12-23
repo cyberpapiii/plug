@@ -30,6 +30,12 @@ final class DraftRulesTests: XCTestCase {
             let server: String?
             let arguments: [String]
         }
+        struct Words: Decodable {
+            let toolLoading: [ToolLoading]
+            let signIn: [DeviceSignIn]
+            let serverTransport: [ServerTransport]
+            let sessionTransport: [SessionTransport]
+        }
         struct WatchName: Decodable {
             let tool: String
             let name: String
@@ -43,6 +49,7 @@ final class DraftRulesTests: XCTestCase {
         let connectArguments: [Connect]
         let watchNames: [WatchName]
         let expirations: [Expiration]
+        let words: Words
         let toolLoadingRestartKey: String
         let apiCallsAtOnce: Int
         let apiOperationLimit: Int
@@ -122,5 +129,14 @@ final class DraftRulesTests: XCTestCase {
 
     func testToolLoadingWaitsUnderTheDaemonsKey() throws {
         XCTAssertEqual(try rules().toolLoadingRestartKey, ClientToolLoading.restartKey)
+    }
+
+    /// Decoding refuses a word the app has no case for.
+    func testTheAppHasEveryWordTheDaemonUses() throws {
+        let words = try rules().words
+        XCTAssertEqual(words.toolLoading, ToolLoading.allCases)
+        XCTAssertEqual(words.signIn, DeviceSignIn.allCases)
+        XCTAssertEqual(words.serverTransport, ServerTransport.allCases)
+        XCTAssertEqual(words.sessionTransport, SessionTransport.allCases)
     }
 }

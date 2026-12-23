@@ -217,7 +217,7 @@ struct ClientsView: View {
         case let .app(app):
             [app.name, app.target]
         case .session:
-            client.sessions.flatMap { [names.displayName($0), $0.transport, $0.sessionId] }
+            client.sessions.flatMap { [names.displayName($0), $0.transport.rawValue, $0.sessionId] }
         case let .grant(grant):
             [names.name(forKey: grant.clientKey) ?? "", grant.clientName, grant.source, grant.clientId]
         case let .recent(call):

@@ -70,7 +70,7 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
     var id: String { name }
     let name: String
     let enabled: Bool
-    let transport: String
+    let transport: ServerTransport
     let usesOAuth: Bool
     let health: ServerHealth
     let toolCount: Int
@@ -84,7 +84,7 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
     init(
         name: String,
         enabled: Bool,
-        transport: String,
+        transport: ServerTransport,
         usesOAuth: Bool = false,
         health: ServerHealth,
         toolCount: Int = 0,
@@ -150,11 +150,10 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
     }
 
     var transportLabel: String {
-        switch transport.lowercased() {
-        case "stdio": "On this Mac"
-        case "http", "sse": "Over the network"
-        case "openapi": "Web API"
-        default: transport.capitalized
+        switch transport {
+        case .stdio: "On this Mac"
+        case .http, .sse: "Over the network"
+        case .openapi: "Web API"
         }
     }
 }

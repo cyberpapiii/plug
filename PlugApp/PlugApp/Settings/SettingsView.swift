@@ -701,7 +701,7 @@ private struct AdvancedPage: View {
 
     var body: some View {
         let snapshot = model.snapshot
-        let remote = snapshot.remote ?? RemoteAccess(publicBaseUrl: nil, authMode: "auto", signIn: "none")
+        let remote = snapshot.remote ?? RemoteAccess(publicBaseUrl: nil, authMode: .automatic, signIn: .nothing)
         DetailForm {
             if !(snapshot.restartPending ?? []).isEmpty {
                 Section {
@@ -710,7 +710,7 @@ private struct AdvancedPage: View {
                 }
             }
             OtherDevicesSection(remote: remote, canMutate: model.canMutate, run: run)
-            if remote.signIn == "oauth" {
+            if remote.signIn == .oauth {
                 PasskeysSection(passkeys: snapshot.ownerPasskeys ?? [], canMutate: model.canMutate, run: run)
             }
             KeysSection(servers: snapshot.keysInFile ?? [], canMutate: model.canMutate, run: run)
@@ -746,12 +746,12 @@ private struct OtherDevicesSection: View {
                 get: { remote.authMode },
                 set: { run(.setRemoteAccess(publicURL: remote.publicBaseUrl, authMode: $0)) }
             )) {
-                Text("Automatic").tag("auto")
-                Text("Passkey").tag("oauth")
-                Text("Key").tag("bearer")
+                Text("Automatic").tag(DeviceSignIn.automatic)
+                Text("Passkey").tag(DeviceSignIn.oauth)
+                Text("Key").tag(DeviceSignIn.bearer)
                 // Never offered, only shown when the file already says so.
-                if remote.authMode == "none" {
-                    Text("Nothing").tag("none")
+                if remote.authMode == .nothing {
+                    Text("Nothing").tag(DeviceSignIn.nothing)
                 }
             } label: {
                 Text("Devices sign in with")
@@ -776,10 +776,10 @@ private struct OtherDevicesSection: View {
     /// What a device is asked for, once Automatic is worked out.
     static func note(_ remote: RemoteAccess) -> String {
         switch remote.signIn {
-        case "oauth": "You approve each new device with your passkey."
-        case "bearer": "Each device uses Plug's key."
-        default:
-            remote.authMode == "none"
+        case .oauth: "You approve each new device with your passkey."
+        case .bearer: "Each device uses Plug's key."
+        case .nothing, .automatic:
+            remote.authMode == .nothing
                 ? "Anyone who can reach Plug can use it."
                 : "Only this Mac can reach Plug, so nothing is asked."
         }

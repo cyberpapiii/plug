@@ -41,7 +41,7 @@ struct ServerForm: Equatable, Sendable {
 
     init(config: ServerConfig) {
         base = config
-        isRemote = config.transport.lowercased() != "stdio"
+        isRemote = config.transport != .stdio
         command = config.command ?? ""
         arguments = Self.renderArguments(config.args)
         address = config.url ?? ""
@@ -52,7 +52,7 @@ struct ServerForm: Equatable, Sendable {
     }
 
     var hasKey: Bool { base.authToken != nil }
-    var isAPI: Bool { base.transport == "openapi" }
+    var isAPI: Bool { base.transport == .openapi }
 
     /// Why the variables cannot be saved as typed, if they cannot.
     var settingsProblem: String? {
@@ -81,7 +81,7 @@ struct ServerForm: Equatable, Sendable {
         if isRemote {
             // A server that was already remote keeps its kind: saving must not
             // turn an SSE server or an API server into a plain HTTP one.
-            if config.transport.lowercased() == "stdio" { config.transport = "http" }
+            if config.transport == .stdio { config.transport = .http }
             config.command = nil
             config.args = []
             let trimmed = address.trimmingCharacters(in: .whitespaces)
@@ -93,7 +93,7 @@ struct ServerForm: Equatable, Sendable {
                 config.authToken = nil
             }
         } else {
-            config.transport = "stdio"
+            config.transport = .stdio
             config.command = command.trimmingCharacters(in: .whitespaces)
             config.args = ServerDraftParser.tokenize(arguments)
             config.url = nil

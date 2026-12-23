@@ -177,15 +177,15 @@ final class AppIconTests: XCTestCase {
 
 /// A server says where it runs in words.
 final class ServerPlaceTests: XCTestCase {
-    private func server(transport: String) -> ServerFacts {
+    private func server(transport: ServerTransport) -> ServerFacts {
         ServerFacts(name: "s", enabled: true, transport: transport, health: .working)
     }
 
     func testLocalAndRemoteReadDifferently() {
-        XCTAssertEqual(server(transport: "stdio").transportLabel, "On this Mac")
-        XCTAssertEqual(server(transport: "http").transportLabel, "Over the network")
-        XCTAssertEqual(server(transport: "sse").transportLabel, "Over the network")
-        XCTAssertEqual(server(transport: "openapi").transportLabel, "Web API")
+        XCTAssertEqual(server(transport: .stdio).transportLabel, "On this Mac")
+        XCTAssertEqual(server(transport: .http).transportLabel, "Over the network")
+        XCTAssertEqual(server(transport: .sse).transportLabel, "Over the network")
+        XCTAssertEqual(server(transport: .openapi).transportLabel, "Web API")
     }
 }
 

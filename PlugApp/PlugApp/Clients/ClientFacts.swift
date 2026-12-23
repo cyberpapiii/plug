@@ -63,7 +63,7 @@ struct AppRoster: Equatable {
 
 extension LiveSession {
     /// The session reached Plug over the network rather than from this Mac.
-    var isRemote: Bool { transport == "http" }
+    var isRemote: Bool { transport == .http }
 
     /// The key the daemon keeps this client under: the one its requests
     /// carry, which its calls in Activity carry too. Its name and its place

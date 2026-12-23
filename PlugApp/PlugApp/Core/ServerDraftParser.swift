@@ -155,9 +155,7 @@ enum ServerDraftParser {
         var config: ServerConfig
         if let url {
             config = ServerConfig.remote(url)
-            if let declared = declaredTransport(in: body), declared == "sse" {
-                config.transport = "sse"
-            }
+            if declaredTransport(in: body) == ServerTransport.sse.rawValue { config.transport = .sse }
             if let token = bearerToken(in: body) {
                 config.authToken = token
             }
@@ -339,16 +337,16 @@ enum ServerDraftParser {
     private static func facts(for config: ServerConfig) -> [DraftFact] {
         var facts: [DraftFact] = []
         switch config.transport {
-        case "openapi":
+        case .openapi:
             facts.append(DraftFact(label: "Reads", value: config.spec ?? "—"))
             facts.append(DraftFact(label: "Kind", value: "Web API · one tool per operation"))
-        case "http", "sse":
+        case .http, .sse:
             facts.append(DraftFact(label: "Connects to", value: config.url ?? "—"))
             facts.append(DraftFact(label: "Where", value: "Over the network"))
             if config.authToken != nil {
                 facts.append(DraftFact(label: "Key", value: "Included"))
             }
-        default:
+        case .stdio:
             let invocation = ([config.command ?? ""] + config.args).joined(separator: " ")
             facts.append(DraftFact(label: "Runs", value: invocation.trimmingCharacters(in: .whitespaces)))
             facts.append(DraftFact(label: "Where", value: "On this Mac"))

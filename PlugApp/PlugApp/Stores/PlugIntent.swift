@@ -128,14 +128,14 @@ extension PlugIntent {
         )
     }
 
-    static func setToolLoading(target: String, setting: String) -> Self {
+    static func setToolLoading(target: String, setting: ToolLoading) -> Self {
         .change(
             doing: "change how that client gets its tools",
             .mutate(.setToolLoading(client: target, setting: setting))
         )
     }
 
-    static func setRemoteAccess(publicURL: String?, authMode: String) -> Self {
+    static func setRemoteAccess(publicURL: String?, authMode: DeviceSignIn) -> Self {
         .change(
             doing: "change how other devices reach Plug",
             .mutate(.setRemoteAccess(publicBaseURL: publicURL, authMode: authMode))

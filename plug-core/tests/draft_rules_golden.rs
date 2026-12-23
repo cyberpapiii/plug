@@ -6,13 +6,23 @@
 use std::path::PathBuf;
 
 use plug_core::clients::is_connect_args;
-use plug_core::config::{Config, EventsConfig, ServerConfig, WatchConfig};
-use plug_core::config::{server_from_segment, server_segment};
+use plug_core::config::{Config, DownstreamAuthMode, EventsConfig, ServerConfig, WatchConfig};
+use plug_core::config::{TransportType, server_from_segment, server_segment};
 use plug_core::downstream_identity::{CUSTOM_CLIENT_PREFIX, link_target_key};
+use plug_core::ipc::LiveSessionTransport;
 use plug_core::openapi::{CALLS_AT_ONCE, MAX_OPERATIONS};
 use plug_core::operator::{OperatorMutation, apply_operator_mutation};
 use plug_core::reload::restart_only_changes;
 use plug_core::types::LazyToolSetting;
+
+/// Every value of the daemon's enums that the app holds as enums too.
+#[derive(serde::Deserialize)]
+struct Words {
+    tool_loading: Vec<LazyToolSetting>,
+    sign_in: Vec<DownstreamAuthMode>,
+    server_transport: Vec<TransportType>,
+    session_transport: Vec<LiveSessionTransport>,
+}
 
 #[derive(serde::Deserialize)]
 struct Rules {
@@ -26,6 +36,7 @@ struct Rules {
     connect_arguments: Vec<Connect>,
     watch_names: Vec<WatchName>,
     expirations: Vec<Expiration>,
+    words: Words,
     tool_loading_restart_key: String,
     api_calls_at_once: usize,
 }
@@ -221,4 +232,43 @@ fn tool_loading_waits_for_a_restart_under_the_shared_key() {
         restart_only_changes(&old, &new),
         [rules().tool_loading_restart_key]
     );
+}
+
+/// The matches name every value, so a new one does not build until it is
+/// counted here and added to the shared list.
+#[test]
+fn the_app_knows_every_word() {
+    let words = rules().words;
+    let mut seen = [0; 4];
+    for word in &words.tool_loading {
+        seen[0] |= match word {
+            LazyToolSetting::Auto => 1,
+            LazyToolSetting::Standard => 2,
+            LazyToolSetting::Native => 4,
+            LazyToolSetting::Bridge => 8,
+        };
+    }
+    for word in &words.sign_in {
+        seen[1] |= match word {
+            DownstreamAuthMode::Auto => 1,
+            DownstreamAuthMode::None => 2,
+            DownstreamAuthMode::Bearer => 4,
+            DownstreamAuthMode::Oauth => 8,
+        };
+    }
+    for word in &words.server_transport {
+        seen[2] |= match word {
+            TransportType::Stdio => 1,
+            TransportType::Http => 2,
+            TransportType::Sse => 4,
+            TransportType::OpenApi => 8,
+        };
+    }
+    for word in &words.session_transport {
+        seen[3] |= match word {
+            LiveSessionTransport::DaemonProxy => 1,
+            LiveSessionTransport::Http => 2,
+        };
+    }
+    assert_eq!(seen, [15, 15, 15, 3]);
 }

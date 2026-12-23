@@ -69,6 +69,12 @@
     { "setting": "soon", "accepted": false },
     { "setting": "", "accepted": false }
   ],
+  "words": {
+    "tool_loading": ["auto", "standard", "native", "bridge"],
+    "sign_in": ["auto", "none", "bearer", "oauth"],
+    "server_transport": ["stdio", "http", "sse", "openapi"],
+    "session_transport": ["daemon_proxy", "http"]
+  },
   "tool_loading_restart_key": "lazy_tools",
   "api_calls_at_once": 4
 }

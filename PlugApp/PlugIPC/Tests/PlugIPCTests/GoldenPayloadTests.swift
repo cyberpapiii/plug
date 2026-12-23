@@ -33,7 +33,7 @@ final class GoldenPayloadTests: XCTestCase {
         args: ["workspace-mcp", "--single-user"],
         env: ["WORKSPACE_TOKEN": "$WORKSPACE_TOKEN"],
         enabled: false,
-        transport: "stdio",
+        transport: .stdio,
         timeoutSecs: 45,
         callTimeoutSecs: 600,
         maxConcurrent: 2,
@@ -45,7 +45,7 @@ final class GoldenPayloadTests: XCTestCase {
     )
 
     private static let remoteServer = ServerConfig(
-        transport: "sse",
+        transport: .sse,
         url: "https://example.com/sse",
         auth: "oauth",
         oauthClientID: "plug",
@@ -53,7 +53,7 @@ final class GoldenPayloadTests: XCTestCase {
     )
 
     private static let apiServer = ServerConfig(
-        transport: "openapi",
+        transport: .openapi,
         authToken: "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}",
         maxConcurrent: 4,
         spec: "https://example.com/openapi.json",
@@ -113,8 +113,8 @@ final class GoldenPayloadTests: XCTestCase {
             "reload": op(.reload),
             "revoke_client": op(.revokeClient(clientID: "abc")),
             "shutdown": op(.shutdown),
-            "set_tool_loading": mutate(.setToolLoading(client: "codex-cli", setting: "bridge")),
-            "set_remote_access": mutate(.setRemoteAccess(publicBaseURL: "https://plug.example.com", authMode: "oauth")),
+            "set_tool_loading": mutate(.setToolLoading(client: "codex-cli", setting: .bridge)),
+            "set_remote_access": mutate(.setRemoteAccess(publicBaseURL: "https://plug.example.com", authMode: .oauth)),
             "set_modern_protocol": mutate(.setModernProtocol(clients: true, servers: false)),
             "move_keys_to_keychain": op(.moveKeysToKeychain),
             "enroll_owner_passkey": op(.enrollOwnerPasskey),
@@ -200,7 +200,7 @@ final class GoldenPayloadTests: XCTestCase {
         XCTAssertEqual(snapshot.toolCatalogRevision, 7)
         XCTAssertEqual(snapshot.ownership, .appManaged)
         XCTAssertEqual(snapshot.configuredServers.map(\.name), ["healthy", "degraded", "failed", "auth-required", "notes"])
-        XCTAssertEqual(snapshot.configuredServers.map(\.transport), ["stdio", "stdio", "stdio", "stdio", "sse"])
+        XCTAssertEqual(snapshot.configuredServers.map(\.transport), [.stdio, .stdio, .stdio, .stdio, .sse])
         XCTAssertEqual(snapshot.configuredServers.map(\.oauth), [false, false, false, true, true])
         XCTAssertEqual(snapshot.servers.map(\.health), [.healthy, .degraded, .failed, .authRequired])
         XCTAssertEqual(snapshot.servers.map(\.toolCount), [0, 4, 8, 12])
@@ -208,14 +208,14 @@ final class GoldenPayloadTests: XCTestCase {
         XCTAssertEqual(snapshot.servers[0].upstream?.websiteUrl, "https://example.com")
 
         let local = snapshot.liveSessions[0]
-        XCTAssertEqual(local.transport, "daemon_proxy")
+        XCTAssertEqual(local.transport, .daemonProxy)
         XCTAssertEqual(local.clientType, "ClaudeCode")
         XCTAssertEqual(local.host?.executable, "/opt/homebrew/bin/claude")
         XCTAssertEqual(local.clientKey, "claude-code")
         XCTAssertEqual(local.accessKey, "claude-code")
         XCTAssertEqual(local.target, "claude-code")
         let remote = snapshot.liveSessions[1]
-        XCTAssertEqual(remote.transport, "http")
+        XCTAssertEqual(remote.transport, .http)
         XCTAssertEqual(remote.clientKey, "oauth:abc")
         XCTAssertNil(remote.target)
 
@@ -264,12 +264,12 @@ final class GoldenPayloadTests: XCTestCase {
 
         XCTAssertEqual(snapshot.restartPending, ["lazy_tools", "http.public_base_url"])
         XCTAssertEqual(snapshot.toolLoading, [
-            ClientToolLoading(target: "codex-cli", setting: "auto", automatic: "native"),
-            ClientToolLoading(target: "opencode", setting: "standard", automatic: "bridge"),
+            ClientToolLoading(target: "codex-cli", setting: .automatic, automatic: .native),
+            ClientToolLoading(target: "opencode", setting: .standard, automatic: .bridge),
         ])
         XCTAssertEqual(
             snapshot.remote,
-            RemoteAccess(publicBaseUrl: "https://plug.example.com", authMode: "oauth", signIn: "oauth")
+            RemoteAccess(publicBaseUrl: "https://plug.example.com", authMode: .oauth, signIn: .oauth)
         )
         XCTAssertEqual(snapshot.modernProtocol, ModernProtocol(clients: true, servers: false))
         XCTAssertEqual(snapshot.keysInFile, ["pets"])

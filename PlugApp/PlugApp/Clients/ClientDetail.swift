@@ -214,17 +214,17 @@ struct ClientDetail: View {
     /// Whether the client gets every tool at once or finds them as it needs
     /// them. Its own way is offered only to a client that has one.
     private func loadingPicker(_ loading: ClientToolLoading) -> some View {
-        let now = loading.setting == "auto" ? loading.automatic : loading.setting
+        let now = loading.setting == .automatic ? loading.automatic : loading.setting
         return Picker(selection: Binding(
             get: { loading.setting },
             set: { run(.setToolLoading(target: loading.target, setting: $0)) }
         )) {
-            Text("Automatic (\(Self.loadingName(loading.automatic)))").tag("auto")
+            Text("Automatic (\(Self.loadingName(loading.automatic)))").tag(ToolLoading.automatic)
             Divider()
-            Text(Self.loadingName("standard")).tag("standard")
-            Text(Self.loadingName("bridge")).tag("bridge")
-            if loading.automatic == "native" || loading.setting == "native" {
-                Text(Self.loadingName("native")).tag("native")
+            Text(Self.loadingName(.standard)).tag(ToolLoading.standard)
+            Text(Self.loadingName(.bridge)).tag(ToolLoading.bridge)
+            if loading.automatic == .native || loading.setting == .native {
+                Text(Self.loadingName(.native)).tag(ToolLoading.native)
             }
         } label: {
             Text("Tools")
@@ -234,19 +234,19 @@ struct ClientDetail: View {
         .help("Applies to every connection from this kind of client.")
     }
 
-    static func loadingName(_ mode: String) -> String {
+    static func loadingName(_ mode: ToolLoading) -> String {
         switch mode {
-        case "bridge": "Search When Needed"
-        case "native": "Its Own Way"
-        default: "All at Once"
+        case .bridge: "Search When Needed"
+        case .native: "Its Own Way"
+        case .standard, .automatic: "All at Once"
         }
     }
 
-    static func loadingNote(_ mode: String, client: String) -> String {
+    static func loadingNote(_ mode: ToolLoading, client: String) -> String {
         switch mode {
-        case "bridge": "Plug gives \(client) a search, and loads only the tools it asks for."
-        case "native": "\(client) loads the tools it needs by itself."
-        default: "Every tool is listed from the start."
+        case .bridge: "Plug gives \(client) a search, and loads only the tools it asks for."
+        case .native: "\(client) loads the tools it needs by itself."
+        case .standard, .automatic: "Every tool is listed from the start."
         }
     }
 
