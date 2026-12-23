@@ -198,7 +198,6 @@ impl Engine {
         self.server_manager.shutdown_all().await;
     }
 
-    /// When this engine was created.
     /// Move every key written in the settings file to the Keychain, one
     /// server at a time, the way `plug secret move` does: each server is
     /// saved again with its keys typed in, and the save keeps them in the
@@ -252,6 +251,7 @@ impl Engine {
         crate::reload::restart_only_changes(&self.started_with, config)
     }
 
+    /// When this engine was created.
     pub fn started_at(&self) -> Instant {
         self.started_at
     }
