@@ -280,7 +280,7 @@ async fn a_burst_of_upstream_list_notices_refreshes_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refresh_task_releases_in_progress_flag_for_subsequent_refresh() {
+async fn a_notice_after_a_refresh_starts_another() {
     let (router, state) = router_with_resource_server(&["memory://a"]).await;
     let mut rx = router.subscribe_notifications();
 
@@ -291,24 +291,46 @@ async fn refresh_task_releases_in_progress_flag_for_subsequent_refresh() {
     let first = rx.recv().await.expect("first notification");
     assert_eq!(first, ProtocolNotification::ResourceListChanged);
 
-    // After the cycle completes the in-progress flag must be released —
-    // a wedged flag (the regression) would silently drop every future
+    // A flag left set (the regression) would silently drop every future
     // refresh.
-    tokio::task::yield_now().await;
-    assert!(
-        !router
-            .notification_refresh_in_progress
-            .load(Ordering::SeqCst),
-        "in-progress flag must be cleared after a refresh cycle"
-    );
-
-    // A second schedule must therefore spawn a fresh task and publish
-    // again.
     state.set_resources(&["memory://c"]);
     router.schedule_catalog_refresh();
     tokio::time::advance(LIST_CHANGED_REFRESH_DEBOUNCE).await;
     let second = rx.recv().await.expect("second notification");
     assert_eq!(second, ProtocolNotification::ResourceListChanged);
+}
+
+/// The lists were already read when the notice came, so the running refresh
+/// cannot show the change.
+#[tokio::test(start_paused = true)]
+async fn a_notice_during_a_refresh_is_not_lost() {
+    let (router, state) = router_with_resource_server(&["memory://a"]).await;
+    let gate = state.close_list_gate();
+    let entered = state.list_entered.notified();
+    router.schedule_catalog_refresh();
+    entered.await;
+
+    router.schedule_catalog_refresh();
+    tokio::time::sleep(LIST_CHANGED_REFRESH_DEBOUNCE * 2).await;
+    state.set_resources(&["memory://b"]);
+    state.clear_list_gate();
+    let mut rx = router.subscribe_notifications();
+    gate.open();
+    let heard = rx.recv().await.expect("the change is told");
+    assert_eq!(heard, ProtocolNotification::ResourceListChanged);
+    while router
+        .refresh_coordinator
+        .state
+        .lock()
+        .unwrap()
+        .running_generation
+        .is_some()
+    {
+        tokio::task::yield_now().await;
+    }
+    // The first listing, the one the notice met, and the one it asked for.
+    assert_eq!(router.refresh_pass_count.load(Ordering::SeqCst), 3);
+    assert_eq!(router.list_resources_for_client(None)[0].uri, "memory://b");
 }
 
 /// An upstream's notice that turns out to change nothing tells no client

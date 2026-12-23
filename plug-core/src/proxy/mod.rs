@@ -33,11 +33,10 @@ use crate::types::{
 use continuations::{MRTR_CHAIN_TTL, MRTR_MAX_BYTES, MRTR_MAX_ROUNDS};
 
 const LIST_CHANGED_REFRESH_DEBOUNCE: Duration = Duration::from_millis(750);
-/// Backstop timeout for a single `refresh_tools` pass inside the notification
-/// refresh task. Per-server listing calls are already bounded by
-/// `call_timeout_secs` (see `ServerManager::get_resources`); this is a last
-/// resort so an unforeseen hang can never wedge the refresh task and silently
-/// disable all future `list_changed` delivery.
+/// Backstop for the refresh a list notice starts. Per-server listing calls are
+/// already bounded by `call_timeout_secs` (see `ServerManager::get_resources`);
+/// this is a last resort so an unforeseen hang cannot hold up every refresh
+/// after it.
 const LIST_CHANGED_REFRESH_MAX: Duration = Duration::from_secs(600);
 const BRIDGE_WORKING_SET_MAX_TOOLS: usize = 20;
 const BRIDGE_SEARCH_RESULT_MAX: usize = 10;
@@ -163,8 +162,8 @@ pub struct ToolRouter {
     /// this so a daemon swap lets running calls finish instead of failing them.
     calls_in_flight: AtomicUsize,
     calls_settled: tokio::sync::Notify,
-    notification_refresh_in_progress: AtomicBool,
-    notification_refresh_pending: AtomicBool,
+    /// A refresh is waiting out the debounce, so another notice needs none.
+    catalog_refresh_armed: AtomicBool,
     /// Reconnects a server whose session failed under a call. Weak: the
     /// runtime behind it owns this router.
     recovery: Weak<dyn Recovery>,
@@ -830,8 +829,7 @@ impl ToolRouter {
             active_calls: Default::default(),
             calls_in_flight: AtomicUsize::new(0),
             calls_settled: tokio::sync::Notify::new(),
-            notification_refresh_in_progress: AtomicBool::new(false),
-            notification_refresh_pending: AtomicBool::new(false),
+            catalog_refresh_armed: AtomicBool::new(false),
             recovery,
             artifact_store: ArtifactStore::new(),
             resource_subscriptions,
@@ -1354,87 +1352,23 @@ impl ToolRouter {
     /// once for a burst of such notices. Clients hear about whatever list the
     /// refresh finds different.
     pub fn schedule_catalog_refresh(self: &Arc<Self>) {
-        self.notification_refresh_pending
-            .store(true, Ordering::SeqCst);
-
-        if self
-            .notification_refresh_in_progress
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        if self.catalog_refresh_armed.swap(true, Ordering::SeqCst) {
             return;
         }
-
         let router = Arc::clone(self);
         tokio::spawn(async move {
-            // If this task exits without cleanly clearing the in-progress
-            // flag — a panic, or a cancellation — reset it so future
-            // refreshes can still be scheduled. Without this, a single
-            // abnormal exit permanently wedges `list_changed` delivery.
-            struct RefreshGuard {
-                router: Arc<ToolRouter>,
-                armed: bool,
-            }
-            impl Drop for RefreshGuard {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.router
-                            .notification_refresh_in_progress
-                            .store(false, Ordering::SeqCst);
-                    }
-                }
-            }
-            let mut guard = RefreshGuard {
-                router: Arc::clone(&router),
-                armed: true,
-            };
-
-            loop {
-                router
-                    .notification_refresh_pending
-                    .store(false, Ordering::SeqCst);
-                tokio::time::sleep(LIST_CHANGED_REFRESH_DEBOUNCE).await;
-
-                // Bound the refresh as a backstop: per-server listing is
-                // already timeout-bounded, but an unforeseen hang here must
-                // not wedge the flag. On timeout, log and continue so the
-                // task keeps making forward progress.
-                if tokio::time::timeout(LIST_CHANGED_REFRESH_MAX, router.refresh_tools())
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(
-                        "tool refresh exceeded {}s backstop; retrying on next change",
-                        LIST_CHANGED_REFRESH_MAX.as_secs()
-                    );
-                }
-
-                if router
-                    .notification_refresh_pending
-                    .swap(false, Ordering::SeqCst)
-                {
-                    continue;
-                }
-
-                router
-                    .notification_refresh_in_progress
-                    .store(false, Ordering::SeqCst);
-
-                if router
-                    .notification_refresh_pending
-                    .swap(false, Ordering::SeqCst)
-                    && router
-                        .notification_refresh_in_progress
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
-                    continue;
-                }
-
-                // Clean exit: the flag was just cleared above, so disarm the
-                // guard to avoid a redundant store.
-                guard.armed = false;
-                break;
+            tokio::time::sleep(LIST_CHANGED_REFRESH_DEBOUNCE).await;
+            // Before the refresh reads any list, so a notice from here on
+            // arms another; `refresh_tools` runs the two one after the other.
+            router.catalog_refresh_armed.store(false, Ordering::SeqCst);
+            if tokio::time::timeout(LIST_CHANGED_REFRESH_MAX, router.refresh_tools())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "tool refresh exceeded {}s backstop; retrying on next change",
+                    LIST_CHANGED_REFRESH_MAX.as_secs()
+                );
             }
         });
     }
