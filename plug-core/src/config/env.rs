@@ -94,9 +94,7 @@ pub fn env_refs(input: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse a `.env` file into key-value pairs.
-///
-/// Returns a map so that later lines override earlier ones (last wins).
+/// The last of several lines for one name wins.
 pub fn parse_dotenv(content: &str) -> HashMap<String, String> {
     let mut vars = HashMap::new();
 

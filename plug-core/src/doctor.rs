@@ -35,7 +35,6 @@ pub mod check {
     pub const DOCTOR_INTERPRETATION: &str = "doctor_interpretation";
 }
 
-/// Status of a single diagnostic check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum CheckStatus {
     Pass,
@@ -43,7 +42,6 @@ pub enum CheckStatus {
     Fail,
 }
 
-/// Result of a single diagnostic check.
 #[derive(Debug, Clone)]
 pub struct CheckResult {
     pub name: String,
@@ -128,7 +126,6 @@ impl Serialize for CheckResult {
     }
 }
 
-/// Aggregated report from all diagnostic checks.
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub checks: Vec<CheckResult>,
@@ -524,15 +521,8 @@ fn client_is_linked_to_plug(
         .any(|(_, _, content)| target.layout().plug_entry_count(content, plug) > 0)
 }
 
-/// Published tool ceilings of the clients actually using plug.
-///
-/// Doctor never starts a server, so it cannot know how many tools plug merges.
-/// This check used to multiply the enabled-server count by an assumed ten tools
-/// each and warn when that product cleared a ceiling, which is wrong in both
-/// directions: thirteen small servers invented 130 tools and warned, while four
-/// large ones hid a real 600. The one thing doctor can read from disk is which
-/// clients are pointed at plug, so that is what it reports. The real total is
-/// `plug status`, which counts tools the servers actually returned.
+/// The published tool ceilings of the clients linked to Plug. Doctor starts no
+/// server, so it cannot count the tools; `plug status` has the total.
 fn check_client_limits(plug: &crate::config::HttpConfig) -> CheckResult {
     let linked = crate::clients::TOOL_LIMITS
         .iter()
@@ -554,9 +544,8 @@ fn client_limits_result(linked: Vec<&crate::clients::ClientToolLimit>) -> CheckR
     let ceilings: Vec<String> = linked
         .iter()
         .map(|entry| {
-            // Printing the source alongside the number is the whole
-            // anti-rot mechanism: a reader who doubts the figure can check it
-            // without going and finding this table first.
+            // The date and page let a reader check a figure that may be out of
+            // date.
             format!(
                 "{} caps at {} tools (verified {}, {})",
                 entry.client, entry.limit, entry.verified, entry.source
@@ -630,8 +619,7 @@ async fn check_server_connectivity(config: &Config) -> CheckResult {
     use futures::future::join_all;
 
     let name = check::SERVER_CONNECTIVITY;
-    // Stdio servers are covered by `server_binaries`; reporting a missing
-    // binary here too made one problem show up as two.
+    // `server_binaries` reports on stdio servers.
     let remote_servers: Vec<(&str, &str)> = config
         .servers
         .iter()
@@ -691,7 +679,6 @@ async fn check_server_connectivity(config: &Config) -> CheckResult {
     }
 }
 
-/// Try to connect to an HTTP URL to verify basic reachability.
 async fn check_http_reachable(url: &str) -> Result<(), String> {
     let is_https = url.starts_with("https://");
     let url = url
@@ -824,7 +811,6 @@ fn client_file_issues(
     issues
 }
 
-/// Downstream HTTP auth configuration and token state.
 async fn check_http_auth(config: &Config) -> CheckResult {
     let name = check::HTTP_AUTH;
 
@@ -981,7 +967,6 @@ async fn check_oauth_config(config: &Config) -> CheckResult {
     }
 }
 
-/// Check token status for OAuth-configured servers.
 async fn check_oauth_tokens(config: &Config) -> CheckResult {
     let name = check::OAUTH_TOKENS;
 
@@ -995,10 +980,8 @@ async fn check_oauth_tokens(config: &Config) -> CheckResult {
         return CheckResult::pass(name, "No OAuth-configured servers");
     }
 
-    // Each signed-in server keeps a token file next to its Keychain entry. The
-    // file is the runtime's required mirror, so its presence is expected and
-    // not worth a warning; the only problem worth flagging is one other users
-    // can read.
+    // The runtime keeps a token file beside each Keychain entry, so having one
+    // is normal. One other users can read is not.
     let tokens_dir = crate::paths::tokens_dir();
     let mut signed_in = 0usize;
     let mut exposed = Vec::new();
@@ -1044,12 +1027,9 @@ fn codesign_fix_suggestion() -> &'static str {
     re-sign Plug.app or a release executable by hand."
 }
 
-/// macOS only: warn when the running binary is ad-hoc signed *and* keychain-backed
-/// OAuth upstreams are configured, because the macOS Keychain "Always Allow" ACL
-/// binds to the binary's signature and an ad-hoc signature changes on every
-/// rebuild — so macOS re-prompts for Keychain access constantly. Production
-/// installs should use Plug.app's Developer ID signature; isolated source builds
-/// use the setup sequence in `codesign_fix_suggestion`.
+/// The Keychain's "Always Allow" is tied to the signature of the binary, and
+/// an ad-hoc signature changes with every build, so macOS asks again each
+/// time.
 async fn check_codesign_identity(config: &Config) -> CheckResult {
     let name = check::CODESIGN_IDENTITY;
 
@@ -1092,9 +1072,7 @@ async fn check_codesign_identity(config: &Config) -> CheckResult {
     }
 }
 
-/// Returns `Some(true)` if this binary is ad-hoc signed or unsigned, `Some(false)`
-/// if it carries a real signing authority, or `None` if codesign output was
-/// unrecognized. macOS only.
+/// `None` when `codesign` said nothing recognisable.
 #[cfg(target_os = "macos")]
 fn self_is_adhoc_or_unsigned() -> Option<bool> {
     let exe = std::env::current_exe().ok()?;
@@ -1266,8 +1244,6 @@ mod tests {
         }
     }
 
-    // -- check_config_exists --
-
     #[test]
     fn keys_in_the_config_file_are_named_and_references_are_not() {
         let dir = tempfile::tempdir().unwrap();
@@ -1358,8 +1334,6 @@ auth_token = "keychain:b.token"
         assert!(result.message.contains("world/group-readable"));
     }
 
-    // -- check_port_available --
-
     #[tokio::test]
     async fn a_port_another_program_holds_fails() {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1369,8 +1343,6 @@ auth_token = "keychain:b.token"
         let result = check_port_available(&config).await;
         assert_eq!(result.status, CheckStatus::Fail, "{}", result.message);
     }
-
-    // -- check_env_vars --
 
     #[tokio::test]
     async fn env_vars_all_set() {
@@ -1422,8 +1394,6 @@ auth_token = "keychain:b.token"
         let result = check_env_vars(&config, Path::new("/nonexistent/plug/config.toml")).await;
         assert_eq!(result.status, CheckStatus::Warn);
     }
-
-    // -- check_http_auth --
 
     #[tokio::test]
     async fn http_auth_auto_loopback_passes_without_token() {
@@ -1628,8 +1598,6 @@ auth_token = "keychain:b.token"
         );
     }
 
-    // -- check_oauth_tokens --
-
     #[tokio::test]
     async fn oauth_tokens_pass_without_plaintext_fallback_files() {
         let server_name = format!("oauth-doctor-no-file-{}", std::process::id());
@@ -1714,12 +1682,9 @@ auth_token = "keychain:b.token"
         );
     }
 
-    // -- check_server_binaries --
-
     #[tokio::test]
     async fn server_binaries_found() {
         let mut config = test_config();
-        // "echo" should be in PATH on any Unix system
         config
             .servers
             .insert("test".to_string(), stdio_server("echo"));
@@ -1769,8 +1734,8 @@ auth_token = "keychain:b.token"
     }
 
     /// `node` from a version manager resolves in a shell but not on the PATH
-    /// the daemon falls back to when its login-shell probe fails. Doctor used
-    /// to pass that; the server then failed after a slow reboot.
+    /// the daemon falls back to when its login-shell probe fails, as after a
+    /// slow reboot.
     #[test]
     fn server_binaries_warn_when_only_the_login_shell_finds_one() {
         let mut config = test_config();
@@ -1802,8 +1767,6 @@ auth_token = "keychain:b.token"
         }
     }
 
-    // -- check_client_limits --
-
     #[test]
     fn client_limits_pass_when_no_capped_client_is_linked() {
         let result = client_limits_result(Vec::new());
@@ -1820,8 +1783,6 @@ auth_token = "keychain:b.token"
                 .contains(crate::clients::TOOL_LIMITS[0].source)
         );
     }
-
-    // -- check_pid_staleness --
 
     #[tokio::test]
     async fn pid_staleness_reads_the_pid_file() {

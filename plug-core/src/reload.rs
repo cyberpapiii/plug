@@ -1,11 +1,5 @@
-//! Config hot-reload: what changed between two configs, and what each change
-//! takes. The engine's `reload_config` applies it.
-//!
-//! Reload is triggered by:
-//! - `plug reload` CLI command via daemon IPC
-//! - File watcher (`watcher.rs`, 500ms debounce via `notify`)
-//! - Operator mutations and tool-block pinning, which write the config and
-//!   reload it themselves
+//! What changed between two configs, and what each change takes. The engine's
+//! `reload_config` applies it.
 
 use std::collections::HashSet;
 
@@ -288,7 +282,6 @@ pub fn restart_only_changes(old: &Config, new: &Config) -> Vec<&'static str> {
     settings_changes(old, new).0
 }
 
-/// Report of what happened during a reload.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReloadReport {
     pub added: Vec<String>,

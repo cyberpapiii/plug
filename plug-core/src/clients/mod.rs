@@ -238,8 +238,7 @@ static REGISTRY: [ClientInfo; 30] = [
     },
     // VS Code's own files keep servers under a top-level `servers`, in the
     // workspace file and the user profile file alike; older `settings.json`
-    // nested them under `mcp`. Until 0.8.14 this target wrote
-    // ~/.copilot/mcp-config.json, which belongs to Copilot CLI.
+    // nested them under `mcp`.
     // https://code.visualstudio.com/docs/copilot/customization/mcp-servers
     ClientInfo {
         live: Some(ClientType::VSCodeCopilot),

@@ -1,30 +1,19 @@
 //! Published ceilings on how many MCP tools one client accepts at once.
 //!
-//! These are other products' limits, not plug's. They move when those
-//! products move, and a number compiled in here goes stale silently: nothing
-//! fails, plug just starts asserting something untrue. That already happened
-//! once: the table shipped on 2026-03-04 with `("Cursor", 40)` and was still
-//! claiming it five months later, long after Cursor had dropped the cap.
+//! These are other products' limits and go stale without anything failing, so
+//! each entry carries the page it came from and the date it was last checked.
+//! Move `verified` when you check one again. A client that publishes no fixed
+//! ceiling has no entry.
 //!
-//! So every entry carries the date it was last checked and the page that was
-//! read. Re-verify before trusting one, and move `verified` when you do. A
-//! client that publishes no fixed ceiling does not belong in this table:
-//! omitting it is the accurate answer, and inventing a number to fill the row
-//! is how the Cursor entry got there.
-//!
-//! Deliberately absent, each confirmed 2026-08-08:
-//! - **Cursor.** Older versions warned above roughly 40-50 tools. Current
-//!   versions use Dynamic Context Discovery and publish no ceiling;
-//!   <https://cursor.com/docs/context/mcp> states no limit.
-//! - **Claude Code, Codex CLI, Grok Build.** No published ceiling.
-//! - **The Devin CLI and Devin Desktop's default agent**, which read the file
-//!   the `devin` target writes, publish none;
-//!   <https://docs.devin.ai/cli/extensibility/mcp/configuration> (2026-10-03).
+//! Left out for that reason, checked 2026-08-08: Cursor
+//! (<https://cursor.com/docs/context/mcp>), Claude Code, Codex CLI and Grok
+//! Build; and, checked 2026-10-03, the Devin CLI and Devin Desktop's default
+//! agent, which read the file the `devin` target writes
+//! (<https://docs.devin.ai/cli/extensibility/mcp/configuration>).
 
 use super::ClientTarget;
 use crate::types::ClientType;
 
-/// A published ceiling on how many MCP tools one client will accept at once.
 pub struct ClientToolLimit {
     /// The client, as Plug recognises it on a live session. Its sessions are
     /// served only the first `limit` tools while `tool_filter_enabled` is on.
@@ -77,8 +66,7 @@ impl ClientType {
 mod tests {
     use super::*;
 
-    /// Guards the rule the Cursor entry broke: a client with no published
-    /// ceiling must not be given an invented one.
+    /// A client with no published ceiling must not be given an invented one.
     #[test]
     fn no_client_limit_is_asserted_without_a_dated_source() {
         for entry in TOOL_LIMITS {

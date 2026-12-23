@@ -23,23 +23,18 @@ pub use token_place::TokenPlace;
 /// The name Plug's own tools are listed under, which no server may take.
 pub const RESERVED_NAME: &str = "plug";
 
-/// Top-level configuration for plug.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Log level (trace, debug, info, warn, error).
     pub log_level: String,
-    /// Tool name prefix delimiter.
     pub prefix_delimiter: String,
     /// Whether tool names carry their server's prefix. Off, a tool keeps
     /// its own name unless two servers share it.
     pub enable_prefix: bool,
-    /// How many servers to start in parallel.
-    ///
-    /// Starting a server is process spawn and protocol handshake, so it spends
-    /// almost all of its time waiting rather than computing. A low cap mostly
-    /// buys wall-clock time on a cold start; the knob stays for machines that
-    /// cannot afford the spawn burst.
+    /// How many servers start in parallel. A start spends almost all its time
+    /// waiting, so a low cap only suits a machine that cannot afford the burst
+    /// of processes.
     pub startup_concurrency: usize,
     /// Enable client-aware tool filtering.
     pub tool_filter_enabled: bool,
@@ -246,7 +241,6 @@ impl ClientSettings {
     }
 }
 
-/// Lazy tool discovery policy configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LazyToolsConfig {
@@ -267,7 +261,6 @@ pub struct HttpConfig {
     /// until modern conformance has been run for the installed release.
     #[serde(default)]
     pub modern_downstream_enabled: bool,
-    /// Downstream authentication mode for remote HTTP clients.
     #[serde(default)]
     pub auth_mode: DownstreamAuthMode,
     /// Public base URL used by remote clients to reach this server.
@@ -275,9 +268,7 @@ pub struct HttpConfig {
     /// OAuth scopes available to downstream remote connectors.
     #[serde(default)]
     pub oauth_scopes: Option<Vec<String>>,
-    /// Bind address for HTTP server.
     pub bind_address: String,
-    /// Port for HTTP server.
     pub port: u16,
     /// Explicitly allowed Origin header values for HTTP MCP requests.
     #[serde(default)]
@@ -286,11 +277,8 @@ pub struct HttpConfig {
     pub tls_cert_path: Option<PathBuf>,
     /// PEM-encoded private key for HTTPS serving.
     pub tls_key_path: Option<PathBuf>,
-    /// Session timeout in seconds.
     pub session_timeout_secs: u64,
-    /// Maximum number of concurrent sessions.
     pub max_sessions: usize,
-    /// SSE channel buffer capacity per session.
     pub sse_channel_capacity: usize,
 }
 
@@ -444,27 +432,20 @@ impl HttpConfig {
     }
 }
 
-/// Configuration for a single upstream MCP server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// Command to execute (for stdio transport).
     pub command: Option<String>,
-    /// Arguments for the command.
     pub args: Vec<String>,
-    /// Environment variables to set for the child process.
     #[serde(serialize_with = "in_name_order")]
     pub env: HashMap<String, String>,
-    /// Whether this server is enabled.
     pub enabled: bool,
-    /// Transport type.
     pub transport: TransportType,
     /// MCP lifecycle negotiation policy for this upstream. Omitted is always
     /// `legacy`; `auto` and `modern` only take effect while the global modern
     /// upstream gate is enabled.
     #[serde(rename = "protocol", alias = "protocol_mode")]
     pub protocol_mode: UpstreamProtocolMode,
-    /// URL for HTTP transport.
     pub url: Option<String>,
     /// Bearer token for HTTP upstream authentication.
     pub auth_token: Option<crate::types::SecretString>,
@@ -475,24 +456,17 @@ pub struct ServerConfig {
     pub oauth_client_id: Option<String>,
     /// OAuth scopes to request during authorization.
     pub oauth_scopes: Option<Vec<String>>,
-    /// Startup timeout in seconds.
     pub timeout_secs: u64,
-    /// Tool call timeout in seconds. Set higher for slow tools.
     pub call_timeout_secs: u64,
-    /// Max concurrent requests to this server.
     pub max_concurrent: usize,
-    /// Health check interval in seconds.
     pub health_check_interval_secs: u64,
-    /// Enable circuit breaker for this server.
     pub circuit_breaker_enabled: bool,
     /// Manual tool renames (original_name -> new_name).
     #[serde(serialize_with = "in_name_order")]
     pub tool_renames: HashMap<String, String>,
-    /// Tool group classification for sub-service decomposition.
-    /// Maps group prefix (e.g. "Gmail") to match rules.
-    /// When set, tools matching a rule get `GroupPrefix__tool_name` instead of `ServerName__tool_name`.
+    /// Sorts tools into groups: one that matches a rule is listed as
+    /// `GroupPrefix__tool_name` instead of `ServerName__tool_name`.
     pub tool_groups: Vec<ToolGroupRule>,
-    /// Optional sandbox policy for stdio upstream processes.
     pub sandbox: Option<StdioSandboxConfig>,
     /// OpenAPI document for the openapi transport: a URL or a file path.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -556,7 +530,6 @@ impl ServerConfig {
     }
 }
 
-/// Opt-in sandbox policy for stdio upstream child processes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StdioSandboxConfig {
@@ -578,7 +551,6 @@ pub fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Transport type for upstream servers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransportType {
@@ -626,13 +598,9 @@ pub enum UpstreamProtocolMode {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolGroupRule {
-    /// The group prefix (e.g. "Gmail", "GoogleDrive").
     pub prefix: String,
-    /// Keywords to match in the tool name. Any match triggers this rule.
     pub contains: Vec<String>,
-    /// Keywords to strip from the tool name to avoid redundancy.
-    /// Only these are removed; other `contains` keywords are kept.
-    /// If empty, no stripping is performed.
+    /// The only keywords removed from the tool name. Empty removes none.
     #[serde(default)]
     pub strip: Vec<String>,
 }
@@ -678,9 +646,7 @@ pub fn sanitize_server_name_for_path(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-/// Validate a config and return a list of error messages.
-///
-/// Returns an empty vec if the config is valid.
+/// What is wrong with `config`; empty when it is valid.
 pub fn validate_config(config: &Config) -> Vec<String> {
     let mut errors = Vec::new();
     errors.extend(config.secrets.validate());
@@ -1258,7 +1224,6 @@ LOG_LEVEL = "debug"
         );
     }
 
-    /// Helper to load a Config from a TOML string merged over defaults.
     fn config_from_toml(toml: &str) -> Config {
         Figment::new()
             .merge(Serialized::defaults(Config::default()))
@@ -1270,8 +1235,6 @@ LOG_LEVEL = "debug"
     fn unique_temp_dir(label: &str) -> PathBuf {
         crate::paths::test::scratch(&format!("config-{label}"))
     }
-
-    // ---- TOML loading ----
 
     #[test]
     fn load_from_toml_overrides_defaults() {
@@ -1311,7 +1274,6 @@ LOG_LEVEL = "debug"
         );
         assert_eq!(cfg.log_level, "debug");
         assert_eq!(cfg.startup_concurrency, 5);
-        // Non-overridden fields keep defaults
         assert_eq!(cfg.http.bind_address, "127.0.0.1");
     }
 
@@ -1381,8 +1343,7 @@ LOG_LEVEL = "debug"
         assert!(load_config(Some(&config_path)).is_ok());
     }
 
-    /// A server's `enrichment` setting is gone; a file that still sets it
-    /// loads.
+    /// A file that still sets a server's removed `enrichment` setting loads.
     #[test]
     fn a_server_setting_the_retired_enrichment_still_loads() {
         let config = config_from_toml(
@@ -1395,7 +1356,7 @@ LOG_LEVEL = "debug"
         assert!(config.servers.contains_key("github"));
     }
 
-    /// The idle self-shutdown knob is gone; a file that still sets it loads.
+    /// A file that still sets the removed idle shutdown setting loads.
     #[test]
     fn a_file_setting_the_retired_grace_period_still_loads() {
         let dir = unique_temp_dir("retired-grace-period");
@@ -1515,8 +1476,6 @@ LOG_LEVEL = "debug"
         assert_eq!(srv.url.as_deref(), Some("https://example.com/mcp"));
     }
 
-    // ---- env var override via Figment ----
-
     #[test]
     #[allow(clippy::result_large_err)] // figment::Jail returns figment::Error.
     fn a_plug_variable_beats_the_file() {
@@ -1532,8 +1491,6 @@ LOG_LEVEL = "debug"
             Ok(())
         });
     }
-
-    // ---- validation ----
 
     #[test]
     fn validate_valid_config() {

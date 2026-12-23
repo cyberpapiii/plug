@@ -70,17 +70,11 @@ impl PrincipalId {
     }
 }
 
-/// A string that redacts its value in `Debug`/`Display` output to prevent
-/// secret leakage.
+/// A string that `Debug` and `Display` redact.
 ///
-/// Redaction covers `Debug` and `Display` only. `Serialize` is
-/// `#[serde(transparent)]` and intentionally emits the plaintext value — this
-/// is required for config persistence (`config.toml` round-tripping through
-/// load → edit → save depends on it). This is a deliberate asymmetry, not a
-/// bug: **never** serialize a `Config` (or any struct containing
-/// `SecretString`) into logs, IPC diagnostics, or status output, since that
-/// path bypasses the `Debug`/`Display` redaction entirely and will leak the
-/// secret in plaintext.
+/// `Serialize` writes the plain value, since `config.toml` is saved through
+/// it. Never serialize a `Config`, or anything else holding a `SecretString`,
+/// into logs, IPC diagnostics or status output.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SecretString(String);
@@ -137,11 +131,7 @@ mod tests {
         assert_eq!(format!("{secret}"), "[REDACTED]");
     }
 
-    /// Pins the deliberate asymmetry documented on `SecretString`: `Serialize`
-    /// emits plaintext (required for config persistence) while
-    /// `Debug`/`Display` redact. If this test ever fails because `Serialize`
-    /// stops emitting plaintext, config round-tripping is likely broken;
-    /// don't "fix" it without checking `plug/src/commands/config.rs`.
+    /// Saving the config depends on `Serialize` writing the plain value.
     #[test]
     fn secret_string_serialize_is_plaintext_but_debug_is_redacted() {
         let secret = SecretString::from("value".to_string());
@@ -261,7 +251,6 @@ mod tests {
     }
 }
 
-/// Known AI client types that connect to plug.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClientType {
     ClaudeCode,
@@ -372,46 +361,29 @@ impl ResolvedLazyToolPolicy {
     }
 }
 
-/// Health state of an upstream server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerHealth {
-    /// Server is responding normally.
     Healthy,
     /// Server is responding but with degraded performance (timeouts, partial failures).
     Degraded,
-    /// Server is not responding.
     Failed,
     /// OAuth credentials missing or refresh failed. Server awaits re-auth.
     AuthRequired,
 }
 
 impl ServerHealth {
-    /// Returns true for health states that should participate in tool/resource/prompt routing.
     pub fn is_routable(&self) -> bool {
         matches!(self, ServerHealth::Healthy | ServerHealth::Degraded)
     }
 }
 
-/// Catalog availability of an upstream, distinct from connection health.
+/// What the merged catalog serves for an upstream. [`ServerHealth`] is about
+/// the connection, so the two can differ: a routable server whose listing
+/// timed out is `Healthy` there and `Degraded` here.
 ///
-/// Where [`ServerHealth`] tracks the connection's health-check state (a failure
-/// counter), `Availability` describes what the merged catalog currently serves for
-/// this upstream. The two are orthogonal and can legitimately disagree — a routable
-/// server (`health = Healthy`) whose listing timed out this cycle reports
-/// `availability = Degraded`. Note both enums spell one state `Degraded`; they mean
-/// different things (connection vs. catalog).
-///
-/// - `Healthy`: the last catalog refresh listed this upstream's resources/prompts live.
-/// - `Degraded`: the upstream is still routable but its last refresh failed to list
-///   (timeout/error). Last-known-good catalog entries are carried forward when they
-///   exist (and resource subscriptions are preserved, not pruned); if there is no
-///   last-known-good yet, the upstream contributes nothing this cycle but is still
-///   reported degraded rather than healthy.
-/// - `Absent`: the upstream is not in the routed set — removed from config, failed, or
-///   awaiting auth.
-///
-/// This is independent of [`UpstreamMetricsSnapshot::degraded_since_epoch_secs`], which
-/// times *tool-call* degradation, not catalog-listing degradation.
+/// `Degraded` keeps the entries last listed, if any, and resource
+/// subscriptions. `Absent` is a server that was removed, failed, or awaits
+/// sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Availability {
@@ -421,14 +393,8 @@ pub enum Availability {
     Absent,
 }
 
-/// Tracked health state with consecutive failure counting for state machine transitions.
-///
-/// State machine, counting failures since the last success:
-/// - Healthy → `DEGRADED_AFTER` failures → Degraded
-/// - Degraded → `FAILED_AFTER` failures → Failed
-/// - Failed → 1 success → Degraded
-/// - Degraded → 1 success → Healthy
-/// - AuthRequired stays until something else clears it
+/// Health, moved by a run of failed checks and by single successes.
+/// `AuthRequired` stays until something else clears it.
 #[derive(Debug, Clone)]
 pub struct HealthState {
     pub health: ServerHealth,
@@ -462,7 +428,7 @@ impl HealthState {
         }
     }
 
-    /// Record a successful health check. Returns true if health state changed.
+    /// Returns whether the health changed.
     pub fn record_success(&mut self) -> bool {
         self.consecutive_failures = 0;
         let old = self.health;
@@ -475,7 +441,7 @@ impl HealthState {
         old != self.health
     }
 
-    /// Record a failed health check. Returns true if health state changed.
+    /// Returns whether the health changed.
     pub fn record_failure(&mut self) -> bool {
         self.consecutive_failures += 1;
         let old = self.health;
@@ -511,32 +477,23 @@ impl Default for HealthState {
 /// `plug status --output json`. Read-side only — nothing acts on these.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct UpstreamMetricsSnapshot {
-    /// Total tool calls routed to this upstream since start.
     pub call_count: u64,
-    /// Of those, how many failed (error or timeout).
     pub error_count: u64,
-    /// Latency of the most recent call, in milliseconds.
     pub last_latency_ms: u64,
-    /// Unix epoch seconds since which this upstream has been failing; serialized
-    /// as `null` when the last call succeeded (i.e. currently healthy) — the key
-    /// is always present so the JSON schema is stable for agent consumers.
+    /// Since when this upstream has been failing, in Unix seconds; `null` when
+    /// the last call succeeded.
     #[serde(default)]
     pub degraded_since_epoch_secs: Option<u64>,
     /// Circuit-breaker state: `"closed"`, `"open"`, or `"half-open"`.
     pub circuit_state: String,
-    /// How many times this upstream has been restarted since start by recovery
-    /// or supervision. Always present; `0` for a never-restarted
-    /// upstream.
+    /// Restarts since start, by recovery or supervision.
     #[serde(default)]
     pub restart_count: u64,
-    /// Unix epoch seconds of the most recent supervised restart; serialized as
-    /// `null` when the upstream has never been restarted. Always present so the
-    /// JSON schema stays stable for agent consumers.
+    /// The most recent supervised restart, in Unix seconds.
     #[serde(default)]
     pub last_restart_epoch_secs: Option<u64>,
 }
 
-/// Status information for an upstream server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub server_id: String,
@@ -547,16 +504,10 @@ pub struct ServerStatus {
     pub auth_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<UpstreamServerMetadata>,
-    /// Per-upstream operability metrics (calls, errors, latency, circuit,
-    /// degraded-since). Always present for a configured live server (zero-valued
-    /// before its first call); `null` only for a server no longer in the routed
-    /// set. The key is always present so the agent-facing schema is stable.
+    /// `null` only for a server no longer routed.
     #[serde(default)]
     pub metrics: Option<UpstreamMetricsSnapshot>,
-    /// Catalog availability — whether the merged catalog entries for this upstream
-    /// are live (`healthy`), carried-forward last-known-good after a failed listing
-    /// (`degraded`), or absent. Additive with a default so the agent-facing schema
-    /// stays stable: an older daemon's JSON without the key deserializes as `healthy`.
+    /// `healthy` when an older daemon does not say.
     #[serde(default)]
     pub availability: Availability,
     /// Explanation of a legacy selection, without server-provided error text.

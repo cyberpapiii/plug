@@ -1,7 +1,5 @@
-//! Core Engine — unified runtime for plug MCP multiplexer.
-//!
-//! The Engine owns all shared state (servers, routing, config, health) and
-//! exposes it through a query API. The daemon and CLI are thin frontends.
+//! The runtime behind the daemon and the CLI: servers, routing, config and
+//! health.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -31,10 +29,8 @@ const ARTIFACT_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// held.
 type StagedKeys = Vec<(String, Vec<(String, Option<crate::types::SecretString>)>)>;
 
-/// The core runtime that owns all shared state.
-///
-/// Created by `Engine::new()`, started with `Engine::start()`, stopped with
-/// `Engine::shutdown()`. The daemon and the CLI go through its methods.
+/// Made with [`Engine::new`], started with [`Engine::start`], stopped with
+/// [`Engine::shutdown`].
 pub struct Engine {
     server_manager: Arc<ServerManager>,
     tool_router: Arc<ToolRouter>,
@@ -52,12 +48,10 @@ pub struct Engine {
     reload_lock: Mutex<()>,
     /// Event sources opened by the daemon. See `crate::events`.
     event_sources: std::sync::OnceLock<Vec<Arc<dyn EventSource>>>,
-    /// Whether `start` has finished bringing every configured upstream up.
-    ///
-    /// The daemon binds its IPC socket before `start` runs, so callers that
-    /// need a complete picture of the merged surface — capability negotiation
-    /// above all, which a client performs exactly once and cannot repeat — have
-    /// to wait for this rather than answer from a half-built catalog.
+    /// Whether `start` has finished bringing every configured upstream up. The
+    /// daemon binds its socket before that, and a client negotiates
+    /// capabilities once and cannot repeat it, so it must not be answered from
+    /// a half-built catalog.
     ready: watch::Sender<bool>,
 }
 
@@ -107,8 +101,7 @@ impl crate::operator::Live for Engine {
 }
 
 impl Engine {
-    /// An engine for `config`, read from the usual file. Does NOT start any
-    /// servers — call `start()` to begin.
+    /// An engine for `config`, read from the usual file. No server is started.
     pub fn new(config: Config) -> Arc<Self> {
         Self::for_file(config, crate::paths::default_config_path())
     }
@@ -167,7 +160,6 @@ impl Engine {
         *self.ready.borrow()
     }
 
-    /// Resolve once `start` has finished bringing every configured upstream up.
     pub async fn wait_until_ready(&self) {
         let mut ready = self.ready.subscribe();
         while !*ready.borrow_and_update() {
@@ -183,11 +175,8 @@ impl Engine {
     pub async fn start(self: &Arc<Self>) {
         let config = self.config.load();
 
-        // Each server's health task starts as soon as that server's own start
-        // attempt settles, rather than after every server has settled. A single
-        // slow upstream used to hold back every other server's first health
-        // tick, so an upstream that failed the initial connect but came up
-        // moments later stayed down for the whole of the slow server's start.
+        // Each server's health task starts once its own start attempt settles,
+        // so a slow server does not hold back the others' first checks.
         let servers = config
             .servers
             .iter()
@@ -298,7 +287,6 @@ impl Engine {
         self.server_manager.server_statuses()
     }
 
-    /// The file the config is read from and saved to.
     pub fn config_path(&self) -> &PathBuf {
         &self.config_path
     }
@@ -1408,8 +1396,7 @@ mod tests {
     }
 
     /// Renames, groups, the call limit and the breaker apply to a running
-    /// server. They used to be read from the config it connected with, so an
-    /// edit to them did nothing until some unrelated restart.
+    /// server.
     #[tokio::test]
     async fn settings_that_need_no_restart_apply_to_the_running_server() {
         let config = mock_stdio_config("foo", "echo");
@@ -1470,7 +1457,7 @@ mod tests {
     }
 
     /// A server marked down is not called, so its tools must leave the list
-    /// with it. Nothing used to say so after a failed reconnect.
+    /// with it.
     #[tokio::test]
     async fn a_failed_reconnect_takes_the_servers_tools_off_the_list() {
         let engine = Engine::new(mock_stdio_config("foo", "echo"));
@@ -1512,7 +1499,6 @@ mod tests {
     // `Engine::commit_replacement` keeps a reconnect or restart from
     // bringing back a server that a concurrent reload removed or changed.
 
-    /// No reload in between: the commit installs.
     #[tokio::test]
     async fn commit_installs_when_config_unchanged() {
         let engine = Engine::new(mock_stdio_config("foo", "echo"));
@@ -1550,8 +1536,7 @@ mod tests {
         let engine = Engine::new(initial.clone());
         let snapshot = initial.servers["foo"].clone();
 
-        // Park the old reconnect immediately before commit. Gate-off forces
-        // this Auto server through legacy initialize.
+        // Gate-off forces this Auto server through legacy initialize.
         let stale = engine
             .server_manager()
             .start_server("foo", &snapshot)

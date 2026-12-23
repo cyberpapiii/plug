@@ -56,7 +56,6 @@ impl ToolSource {
 pub fn sanitize_tool_name(name: &str) -> String {
     let mut result = String::with_capacity(name.len() + 4);
 
-    // Replace hyphens and dots with underscores, then handle camelCase
     let chars: Vec<char> = name.chars().collect();
 
     for i in 0..chars.len() {
@@ -68,10 +67,6 @@ pub fn sanitize_tool_name(name: &str) -> String {
         }
 
         if c.is_uppercase() {
-            // Insert underscore before uppercase if:
-            // 1. Not at the start
-            // 2. Previous char is lowercase or digit, OR
-            // 3. Previous char is uppercase and next char is lowercase (end of acronym)
             if i > 0 {
                 let prev = chars[i - 1];
                 let next = chars.get(i + 1);
@@ -91,9 +86,8 @@ pub fn sanitize_tool_name(name: &str) -> String {
         }
     }
 
-    // Collapse multiple underscores and trim leading/trailing
     let mut collapsed = String::with_capacity(result.len());
-    let mut prev_underscore = true; // treat start as underscore to trim leading
+    let mut prev_underscore = true;
     for c in result.chars() {
         if c == '_' {
             if !prev_underscore {
@@ -172,13 +166,9 @@ pub fn build_wire_name(server_prefix: &str, tool_name: &str, delimiter: &str) ->
     format!("{}{}{}", server_prefix, delimiter, tool_name)
 }
 
-/// Result of classifying a tool with rules.
 struct ClassifyResult {
-    /// The group prefix (e.g. "Gmail", "GoogleDrive").
     prefix: String,
-    /// The original tool name (unmodified).
     name: String,
-    /// Keywords to strip from the name to avoid redundancy.
     strip_keywords: Vec<String>,
 }
 
@@ -203,7 +193,6 @@ fn classify_with_rules(
     None
 }
 
-/// Strip multiple keywords from a tool name, applying each in order.
 fn strip_keywords(tool_name: &str, keywords: &[String]) -> String {
     let mut result = tool_name.to_string();
     for kw in keywords {
@@ -229,13 +218,10 @@ fn strip_keywords(tool_name: &str, keywords: &[String]) -> String {
 /// - ("get_page", "get_page") -> "get_page" (full match, keep original)
 /// - ("list_spreadsheets", "spreadsheet") -> "list_spreadsheets" (no word boundary match)
 fn strip_keyword(tool_name: &str, keyword: &str) -> String {
-    // Don't strip if the keyword IS the entire name
     if tool_name == keyword {
         return tool_name.to_string();
     }
 
-    // Split into underscore-delimited words, filtering out empty segments
-    // (handles keywords like "doc_" or "_doc" that have leading/trailing underscores)
     let words: Vec<&str> = tool_name.split('_').filter(|w| !w.is_empty()).collect();
     let kw_words: Vec<&str> = keyword.split('_').filter(|w| !w.is_empty()).collect();
     let kw_len = kw_words.len();
@@ -255,12 +241,10 @@ fn strip_keyword(tool_name: &str, keyword: &str) -> String {
         }
     }
 
-    // No word-boundary match found — return original
     tool_name.to_string()
 }
 
-/// Returns the built-in tool group rules for the Google Workspace MCP server.
-/// Used as defaults when no `tool_groups` config is specified for the `workspace` server.
+/// The group rules a Google Workspace server gets when its config has none.
 pub(crate) fn default_workspace_rules() -> Vec<crate::config::ToolGroupRule> {
     use crate::config::ToolGroupRule;
     vec![
@@ -933,7 +917,7 @@ mod tests {
         assert_eq!(format_server_prefix("supabase"), "Supabase");
         assert_eq!(format_server_prefix("supermemory"), "Supermemory");
         assert_eq!(format_server_prefix("exa"), "Exa");
-        assert_eq!(format_server_prefix("Gmail"), "Gmail"); // already capitalized
+        assert_eq!(format_server_prefix("Gmail"), "Gmail");
         assert_eq!(format_server_prefix("github"), "GitHub");
     }
 
@@ -1015,7 +999,6 @@ mod tests {
 
     #[test]
     fn strip_keywords_applies_strip_list() {
-        // Gmail: strip "gmail"
         assert_eq!(
             strip_keywords("get_gmail_message_content", &["gmail".into()]),
             "get_message_content"
@@ -1039,8 +1022,6 @@ mod tests {
             "create_version"
         ); // no match
     }
-
-    // ---- strip_keyword tests ----
 
     #[test]
     fn strip_keyword_prefix() {
@@ -1097,25 +1078,21 @@ mod tests {
 
     #[test]
     fn enrichment_works_after_sanitization() {
-        // Simulate the full pipeline: original kebab-case -> sanitize -> enrich
         use crate::enrichment::normalize_annotations;
         use rmcp::model::Tool;
         use std::borrow::Cow;
         use std::sync::Arc;
 
-        // Original name from Notion: "get-comments" (hyphens)
         let original = "get-comments";
         let sanitized = sanitize_tool_name(original);
         assert_eq!(sanitized, "get_comments");
 
-        // Create tool with sanitized name (as refresh_tools does before enrichment)
         let mut tool = Tool::new(
             Cow::Owned(sanitized),
             Cow::Borrowed("Get comments"),
             Arc::new(serde_json::Map::new()),
         );
 
-        // Enrich should detect get_* pattern
         normalize_annotations(&mut tool, "get_comments");
         assert_eq!(
             tool.annotations.as_ref().unwrap().read_only_hint,

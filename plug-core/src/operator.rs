@@ -1,4 +1,4 @@
-//! Daemon-owned operator mutations and atomic configuration persistence.
+//! Changes to the config file, and the one way it is saved.
 
 mod server_names;
 
@@ -836,13 +836,9 @@ fn pin_tool_blocks(config: &mut Config, live: &dyn Live) {
     }
 }
 
-/// Atomically replace `path` with a pretty-printed `Config`.
-///
-/// This is the only persist path for operator mutations. Load goes through
-/// figment into `Config`, then this writes `toml::to_string_pretty` of that
-/// struct. Comments, unknown keys, and original key order cannot survive that
-/// round-trip. `toml_edit` is not a workspace dependency; do not add a second
-/// TOML stack here just to keep comments.
+/// Replace `path` with `config`, all or nothing. Comments, unknown keys and
+/// key order do not survive: the file is written from the struct. Do not add a
+/// second TOML library here just to keep them.
 pub fn persist_config_atomic(path: &Path, config: &Config) -> anyhow::Result<()> {
     let errors = validate_as_written(config, path);
     if !errors.is_empty() {
