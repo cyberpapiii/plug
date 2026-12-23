@@ -122,9 +122,7 @@ impl IntoResponse for HttpError {
                 metadata_url,
                 scope,
             } => {
-                let code = crate::protocol::ProtocolOutcome::PermissionDenied
-                    .encode(crate::protocol::ProtocolEra::Modern)
-                    .code;
+                let code = crate::protocol::ProtocolOutcome::PermissionDenied.code();
                 return json_rpc_refusal(
                     StatusCode::FORBIDDEN,
                     code,
@@ -269,9 +267,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             body["error"]["code"],
-            crate::protocol::ProtocolOutcome::PermissionDenied
-                .encode(crate::protocol::ProtocolEra::Modern)
-                .code
+            crate::protocol::ProtocolOutcome::PermissionDenied.code()
         );
     }
 }

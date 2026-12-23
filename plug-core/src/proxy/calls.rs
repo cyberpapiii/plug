@@ -105,7 +105,6 @@ impl ActiveCalls {
         downstream_progress_token: Option<ProgressToken>,
     ) -> Result<ActiveCallGuard<'_>, McpError> {
         let key = DownstreamCallKey::from(&downstream);
-        let era = downstream.protocol_era;
         self.calls.insert(
             call_id,
             ActiveCall {
@@ -119,7 +118,7 @@ impl ActiveCalls {
         match self.by_downstream.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(_) => {
                 self.calls.remove(&call_id);
-                Err(crate::protocol::ProtocolOutcome::RetryableTransition.into_error(era))
+                Err(ProtocolOutcome::RetryableTransition.into())
             }
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 entry.insert(call_id);
@@ -381,11 +380,7 @@ mod tests {
         let loser_error = lost.into_iter().next().unwrap().unwrap_err();
         assert_eq!(
             loser_error.code,
-            rmcp::model::ErrorCode(
-                crate::protocol::ProtocolOutcome::RetryableTransition
-                    .encode(crate::protocol::ProtocolEra::Modern)
-                    .code
-            )
+            rmcp::model::ErrorCode(ProtocolOutcome::RetryableTransition.code())
         );
 
         // The rejected call took nothing of the winner's.

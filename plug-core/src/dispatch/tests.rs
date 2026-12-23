@@ -784,9 +784,7 @@ async fn modern_task_admission_matrix_is_consistent() {
         admit_modern_task(&router, &denied, &denied.call).expect_err("task scope is mandatory");
     assert_eq!(
         permission.code.0,
-        crate::protocol::ProtocolOutcome::PermissionDenied
-            .encode(ProtocolEra::Modern)
-            .code
+        crate::protocol::ProtocolOutcome::PermissionDenied.code()
     );
 
     let owner =

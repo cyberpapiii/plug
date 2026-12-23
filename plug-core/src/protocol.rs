@@ -215,50 +215,38 @@ pub enum ProtocolOutcome {
 /// missing or rejected credential, or an events client without a grant.
 pub const AUTHORIZATION_REQUIRED_CODE: i32 = -32001;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct OutcomeEncoding {
-    pub code: i32,
-    pub kind: ProtocolOutcome,
-    pub message: &'static str,
-    pub retryable: bool,
-}
-
 impl ProtocolOutcome {
-    pub fn encode(self, era: ProtocolEra) -> OutcomeEncoding {
-        let (legacy_code, modern_code, message, retryable) = match self {
-            Self::AuthorizationRequired => (
-                AUTHORIZATION_REQUIRED_CODE,
-                AUTHORIZATION_REQUIRED_CODE,
-                "authorization required",
-                false,
-            ),
-            Self::UpstreamUnavailable => (-32002, -32002, "upstream unavailable", true),
-            Self::UnsupportedBridge => (-32601, -32601, "unsupported protocol bridge", false),
-            Self::RetryableTransition => (-32003, -32003, "retryable transition", true),
-            Self::Cancelled => (-32800, -32800, "request cancelled", false),
-            Self::ExpiredContinuation => (-32004, -32004, "continuation expired", false),
-            Self::PermissionDenied => (-32005, -32005, "permission denied", false),
-            Self::QuotaExceeded => (-32007, -32007, "quota exceeded", true),
-        };
-        OutcomeEncoding {
-            code: match era {
-                ProtocolEra::Legacy => legacy_code,
-                ProtocolEra::Modern => modern_code,
-            },
-            kind: self,
-            message,
-            retryable,
+    /// The JSON-RPC code, the message, and whether the same request may work
+    /// later.
+    fn encoding(self) -> (i32, &'static str, bool) {
+        match self {
+            Self::AuthorizationRequired => {
+                (AUTHORIZATION_REQUIRED_CODE, "authorization required", false)
+            }
+            Self::UpstreamUnavailable => (-32002, "upstream unavailable", true),
+            Self::UnsupportedBridge => (-32601, "unsupported protocol bridge", false),
+            Self::RetryableTransition => (-32003, "retryable transition", true),
+            Self::Cancelled => (-32800, "request cancelled", false),
+            Self::ExpiredContinuation => (-32004, "continuation expired", false),
+            Self::PermissionDenied => (-32005, "permission denied", false),
+            Self::QuotaExceeded => (-32007, "quota exceeded", true),
         }
     }
 
-    pub fn into_error(self, era: ProtocolEra) -> McpError {
-        let encoded = self.encode(era);
+    pub fn code(self) -> i32 {
+        self.encoding().0
+    }
+}
+
+impl From<ProtocolOutcome> for McpError {
+    fn from(outcome: ProtocolOutcome) -> Self {
+        let (code, message, retryable) = outcome.encoding();
         McpError::new(
-            rmcp::model::ErrorCode(encoded.code),
-            encoded.message,
+            rmcp::model::ErrorCode(code),
+            message,
             Some(serde_json::json!({
-                "kind": encoded.kind,
-                "retryable": encoded.retryable,
+                "kind": outcome,
+                "retryable": retryable,
             })),
         )
     }
@@ -467,7 +455,7 @@ mod tests {
 
     #[test]
     fn outcome_error_preserves_custom_protocol_code() {
-        let error = ProtocolOutcome::QuotaExceeded.into_error(ProtocolEra::Legacy);
+        let error = McpError::from(ProtocolOutcome::QuotaExceeded);
         assert_eq!(error.code, rmcp::model::ErrorCode(-32007));
         assert_eq!(error.data.unwrap()["kind"], "quota_exceeded");
     }

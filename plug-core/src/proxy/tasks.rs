@@ -214,22 +214,20 @@ impl super::ToolRouter {
         // touching the lifecycle ledger, task store, or any upstream.
         let (_queued_task_lease, task_quota_lease) = if let Some(context) = downstream.as_ref() {
             context.authorize(crate::admission::MethodFamily::Tasks)?;
-            let principal = context.principal.as_ref().ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::AuthorizationRequired
-                    .into_error(context.protocol_era)
-            })?;
-            let queued = self
-                .admission_quotas
-                .try_acquire(
-                    principal,
-                    crate::admission::QuotaResource::QueuedTaskCreations,
-                    1,
-                )
-                .map_err(|outcome| outcome.into_error(context.protocol_era))?;
-            let task = self
-                .admission_quotas
-                .try_acquire(principal, crate::admission::QuotaResource::Tasks, 1)
-                .map_err(|outcome| outcome.into_error(context.protocol_era))?;
+            let principal = context
+                .principal
+                .as_ref()
+                .ok_or(ProtocolOutcome::AuthorizationRequired)?;
+            let queued = self.admission_quotas.try_acquire(
+                principal,
+                crate::admission::QuotaResource::QueuedTaskCreations,
+                1,
+            )?;
+            let task = self.admission_quotas.try_acquire(
+                principal,
+                crate::admission::QuotaResource::Tasks,
+                1,
+            )?;
             (Some(queued), Some(task))
         } else {
             // Internal/local legacy callers without a durable downstream

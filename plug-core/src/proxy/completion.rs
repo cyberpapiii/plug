@@ -108,8 +108,7 @@ impl super::ToolRouter {
         let (original_name, upstream) = resolved?;
         if upstream.protocol_era != crate::protocol::ProtocolEra::Modern {
             if params.input_responses.is_some() || params.request_state.is_some() {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
             return serde_json::to_value(self.get_prompt(&name, params.arguments, key).await?)
                 .map_err(|e| McpError::internal_error(e.to_string(), None));
@@ -164,8 +163,7 @@ impl super::ToolRouter {
         context.ensure_principal_lifecycle_active()?;
         let (current, peer) = self.prompt_upstream(&name, key)?;
         if current != lease.route.target.tool || !Arc::ptr_eq(&peer, &upstream) {
-            return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                .into_error(context.protocol_era));
+            return Err(ProtocolOutcome::ExpiredContinuation.into());
         }
         let result = match result {
             ServerResult::InputRequiredResult(mut input) => {

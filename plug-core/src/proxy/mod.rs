@@ -22,6 +22,7 @@ use crate::downstream_identity::DownstreamTransport;
 use crate::error::ProtocolError;
 use crate::health::Recovery;
 use crate::notifications::{ListsChanged, NotificationTarget, ProtocolNotification};
+use crate::protocol::ProtocolOutcome;
 use crate::server::{Fault, ServerManager};
 use crate::tasks::{TaskOwner, TaskStore, TaskUpstreamRef};
 use crate::tool_naming::{ServerTool, ToolSource};
@@ -470,9 +471,7 @@ impl DownstreamCallContext {
     fn admit(&self, decision: crate::admission::PolicyDecision) -> Result<(), rmcp::ErrorData> {
         match decision {
             crate::admission::PolicyDecision::Allow => Ok(()),
-            crate::admission::PolicyDecision::Deny(outcome) => {
-                Err(outcome.into_error(self.protocol_era))
-            }
+            crate::admission::PolicyDecision::Deny(outcome) => Err(outcome.into()),
         }
     }
 
@@ -499,8 +498,7 @@ impl DownstreamCallContext {
             .as_ref()
             .is_some_and(|lifecycle| !lifecycle.is_active())
         {
-            Err(crate::protocol::ProtocolOutcome::AuthorizationRequired
-                .into_error(self.protocol_era))
+            Err(ProtocolOutcome::AuthorizationRequired.into())
         } else {
             Ok(())
         }
@@ -932,14 +930,12 @@ impl ToolRouter {
             && downstream.protocol_era == crate::protocol::ProtocolEra::Legacy
             && has_continuation
         {
-            return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                .into_error(downstream.protocol_era));
+            return Err(ProtocolOutcome::UnsupportedBridge.into());
         }
         self.ensure_client_may_use_tool(Some(downstream), tool_name)?;
         if PlugTool::named(tool_name).is_some() {
             if has_continuation {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(downstream.protocol_era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
             return Ok(());
         }
@@ -965,8 +961,7 @@ impl ToolRouter {
             has_continuation,
             task_requested,
         ) {
-            return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                .into_error(downstream.protocol_era));
+            return Err(ProtocolOutcome::UnsupportedBridge.into());
         }
         Ok(())
     }
@@ -1056,7 +1051,7 @@ impl ToolRouter {
                 crate::admission::QuotaResource::ConcurrentModernRequests,
                 1,
             )
-            .map_err(|outcome| outcome.into_error(context.protocol_era))
+            .map_err(Into::into)
     }
 
     // ── Logging channel ──────────────────────────────────────────────────
@@ -1701,10 +1696,7 @@ impl ToolRouter {
             .await?
         {
             CallToolResponse::Complete(result) => Ok(result),
-            CallToolResponse::InputRequired(_) => {
-                Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(crate::protocol::ProtocolEra::Legacy))
-            }
+            CallToolResponse::InputRequired(_) => Err(ProtocolOutcome::UnsupportedBridge.into()),
             CallToolResponse::Task(_) => Err(McpError::internal_error(
                 "unexpected task response from synchronous tool call".to_string(),
                 None,
@@ -1730,8 +1722,7 @@ impl ToolRouter {
         })?;
         if PlugTool::named(params.name.as_ref()).is_some() {
             if params.input_responses.is_some() || params.request_state.is_some() {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
             return self
                 .call_tool_inner(
@@ -1775,8 +1766,7 @@ impl ToolRouter {
         context.ensure_principal_lifecycle_active()?;
         let current_route = self.tool_route_identity(params.name.as_ref())?;
         if current_route != route {
-            return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                .into_error(context.protocol_era));
+            return Err(ProtocolOutcome::ExpiredContinuation.into());
         }
         self.park_round(&context, lease, &mut input_required)?;
         Ok(CallToolResponse::InputRequired(input_required))
@@ -1808,56 +1798,39 @@ impl ToolRouter {
             && matches!(kind, continuations::ContinuationKind::NativeToolRound);
         if responses.is_some() || state.is_some() {
             if single_round {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
             context.authorize_continuation()?;
             context.ensure_principal_lifecycle_active()?;
-            let binding = binding.as_ref().ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::AuthorizationRequired
-                    .into_error(context.protocol_era)
-            })?;
-            let token = state.as_deref().ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era)
-            })?;
-            let consumed = self
-                .continuation_registry
-                .consume(token, binding)
-                .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?;
+            let binding = binding
+                .as_ref()
+                .ok_or(ProtocolOutcome::AuthorizationRequired)?;
+            let token = state
+                .as_deref()
+                .ok_or(ProtocolOutcome::ExpiredContinuation)?;
+            let consumed = self.continuation_registry.consume(token, binding)?;
             let parked = consumed.value;
             reservation = Some(consumed.reservation);
             if parked.route != route {
-                return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::ExpiredContinuation.into());
             }
             if parked.round >= MRTR_MAX_ROUNDS {
-                return Err(crate::protocol::ProtocolOutcome::QuotaExceeded
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::QuotaExceeded.into());
             }
             if parked.chain_expires_at <= std::time::Instant::now() {
-                return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::ExpiredContinuation.into());
             }
             round = parked.round + 1;
             chain_expires_at = parked.chain_expires_at;
             let current_upstream = self
                 .server_manager
                 .get_upstream(&route.target.server)
-                .ok_or_else(|| {
-                    crate::protocol::ProtocolOutcome::ExpiredContinuation
-                        .into_error(context.protocol_era)
-                })?;
+                .ok_or(ProtocolOutcome::ExpiredContinuation)?;
             if !Arc::ptr_eq(&current_upstream, &parked.upstream) {
-                return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::ExpiredContinuation.into());
             }
-            let responses = responses.ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era)
-            })?;
-            continuations::validate_input_responses(&parked.input_requests, responses)
-                .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?;
+            let responses = responses.ok_or(ProtocolOutcome::ExpiredContinuation)?;
+            continuations::validate_input_responses(&parked.input_requests, responses)?;
             *state = parked.upstream_request_state;
         } else if !single_round
             && self
@@ -1869,15 +1842,15 @@ impl ToolRouter {
         {
             context.authorize_continuation()?;
             context.ensure_principal_lifecycle_active()?;
-            let principal = context.principal.as_ref().ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::AuthorizationRequired
-                    .into_error(context.protocol_era)
-            })?;
-            reservation = Some(
-                self.continuation_registry
-                    .reserve_at(principal, MRTR_MAX_BYTES, route.route_generation)
-                    .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?,
-            );
+            let principal = context
+                .principal
+                .as_ref()
+                .ok_or(ProtocolOutcome::AuthorizationRequired)?;
+            reservation = Some(self.continuation_registry.reserve_at(
+                principal,
+                MRTR_MAX_BYTES,
+                route.route_generation,
+            )?);
         }
 
         Ok(NativeRound {
@@ -1903,9 +1876,7 @@ impl ToolRouter {
             round,
             chain_expires_at,
         } = lease;
-        let binding = binding.ok_or_else(|| {
-            crate::protocol::ProtocolOutcome::AuthorizationRequired.into_error(context.protocol_era)
-        })?;
+        let binding = binding.ok_or(ProtocolOutcome::AuthorizationRequired)?;
         let input_requests = input_required.input_requests.clone().unwrap_or_default();
         if input_requests.is_empty()
             || input_requests.values().any(|request| {
@@ -1917,8 +1888,7 @@ impl ToolRouter {
                 )
             })
         {
-            return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                .into_error(context.protocol_era));
+            return Err(ProtocolOutcome::UnsupportedBridge.into());
         }
         if let Some(caps) = &context.round_capabilities {
             for request in input_requests.values() {
@@ -1948,17 +1918,12 @@ impl ToolRouter {
                 None,
             ));
         }
-        let reservation = reservation.ok_or_else(|| {
-            crate::protocol::ProtocolOutcome::UnsupportedBridge.into_error(context.protocol_era)
-        })?;
+        let reservation = reservation.ok_or(ProtocolOutcome::UnsupportedBridge)?;
         let upstream = self
             .server_manager
             .get_upstream(&route.target.server)
             .filter(|upstream| upstream.generation() == route.upstream_generation)
-            .ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era)
-            })?;
+            .ok_or(ProtocolOutcome::ExpiredContinuation)?;
         #[cfg(test)]
         if let Some(gate) = self
             .continuation_insert_gate
@@ -1969,21 +1934,18 @@ impl ToolRouter {
             gate.entered.wait();
             gate.release.wait();
         }
-        let token = self
-            .continuation_registry
-            .insert_reserved(
-                binding,
-                NativeContinuation {
-                    upstream_request_state: input_required.request_state.take(),
-                    input_requests,
-                    route,
-                    upstream,
-                    round,
-                    chain_expires_at,
-                },
-                reservation,
-            )
-            .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?;
+        let token = self.continuation_registry.insert_reserved(
+            binding,
+            NativeContinuation {
+                upstream_request_state: input_required.request_state.take(),
+                input_requests,
+                route,
+                upstream,
+                round,
+                chain_expires_at,
+            },
+            reservation,
+        )?;
         input_required.request_state = Some(token);
         Ok(())
     }
@@ -2060,18 +2022,13 @@ impl ToolRouter {
                 self.ensure_lazy_tool_loaded_for_direct_call(downstream.as_ref(), tool_name)?;
             }
 
-            let era = downstream
-                .as_ref()
-                .map(|context| context.protocol_era)
-                .unwrap_or(crate::protocol::ProtocolEra::Legacy);
-
             // Health gate — auth failure is actionable and must not be
             // flattened into a generic availability failure. The existing
             // outcome encoding tells clients not to retry until they have
             // re-authorized, without returning any credential material.
             let health = self.server_manager.health(&server_id);
             if let Some(outcome) = health.and_then(health_gate_outcome) {
-                return Err(outcome.into_error(era));
+                return Err(outcome.into());
             }
 
             if let Some(cb) = self.server_manager.circuit_breaker(&server_id) {
@@ -2215,7 +2172,7 @@ impl ToolRouter {
                         // Tokio grants these permits FIFO. Cancellation drops both reservations.
                         tokio::select! {
                             biased;
-                            _ = cancelled.cancelled() => return Err(crate::protocol::ProtocolOutcome::Cancelled.into_error(era)),
+                            _ = cancelled.cancelled() => return Err(ProtocolOutcome::Cancelled.into()),
                             _ = tokio::time::sleep_until(deadline) => return Err(busy()),
                             result = sem.acquire_owned() => result.map_err(|_| unavailable())?,
                         }
@@ -2227,7 +2184,7 @@ impl ToolRouter {
             };
             let queue_ms = queued.elapsed().as_millis() as u64;
             if cancelled.is_cancelled() {
-                return Err(crate::protocol::ProtocolOutcome::Cancelled.into_error(era));
+                return Err(ProtocolOutcome::Cancelled.into());
             }
             if let Some(context) = &downstream {
                 context.ensure_principal_lifecycle_active()?;
@@ -2250,15 +2207,13 @@ impl ToolRouter {
             // The upstream may have reconnected in another era since the task
             // was admitted.
             if matches!(kind, CallKind::Task(_)) && !task_can_carry(Some(upstream.protocol_era)) {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge.into_error(era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
 
             if let Some(expected) = &round.expected_route {
                 let actual = self.tool_route_identity(tool_name)?;
                 if actual != *expected {
-                    return Err(
-                        crate::protocol::ProtocolOutcome::ExpiredContinuation.into_error(era)
-                    );
+                    return Err(ProtocolOutcome::ExpiredContinuation.into());
                 }
             }
 
@@ -2508,9 +2463,7 @@ impl ToolRouter {
                         // Never replay a possibly effectful call or expose an
                         // upstream continuation to a client that cannot resume it.
                         finish(Some(true), Some(false));
-                        return Err(
-                            crate::protocol::ProtocolOutcome::UnsupportedBridge.into_error(era)
-                        );
+                        return Err(ProtocolOutcome::UnsupportedBridge.into());
                     }
                     // A modern upstream completed this round and supplied its
                     // own continuation contract. Do not retain or replay the
@@ -3057,8 +3010,7 @@ impl ToolRouter {
                         // `plug__invoke_tool` returns a legacy-shaped complete
                         // result and has nowhere to carry requestState/inputRequests.
                         // Modern callers must use the direct route for native rounds.
-                        return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                            .into_error(context.protocol_era));
+                        return Err(ProtocolOutcome::UnsupportedBridge.into());
                     }
                 }
             }
@@ -3075,8 +3027,7 @@ impl ToolRouter {
             .and_then(|response| match response {
                 CallToolResponse::Complete(result) => Ok(result),
                 CallToolResponse::InputRequired(_) => {
-                    Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                        .into_error(crate::protocol::ProtocolEra::Legacy))
+                    Err(ProtocolOutcome::UnsupportedBridge.into())
                 }
                 CallToolResponse::Task(_) => Err(McpError::internal_error(
                     "unexpected task response from plug__invoke_tool".to_string(),
@@ -3296,10 +3247,10 @@ async fn cancel_upstream_request(
     }
 }
 
-fn health_gate_outcome(health: ServerHealth) -> Option<crate::protocol::ProtocolOutcome> {
+fn health_gate_outcome(health: ServerHealth) -> Option<ProtocolOutcome> {
     match health {
-        ServerHealth::AuthRequired => Some(crate::protocol::ProtocolOutcome::AuthorizationRequired),
-        ServerHealth::Failed => Some(crate::protocol::ProtocolOutcome::UpstreamUnavailable),
+        ServerHealth::AuthRequired => Some(ProtocolOutcome::AuthorizationRequired),
+        ServerHealth::Failed => Some(ProtocolOutcome::UpstreamUnavailable),
         ServerHealth::Healthy | ServerHealth::Degraded => None,
     }
 }

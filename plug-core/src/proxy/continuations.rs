@@ -224,12 +224,13 @@ pub enum ContinuationError {
     QuotaExceeded,
 }
 
-impl ContinuationError {
-    pub fn protocol_outcome(self) -> ProtocolOutcome {
-        match self {
-            Self::Invalid => ProtocolOutcome::ExpiredContinuation,
-            Self::QuotaExceeded => ProtocolOutcome::QuotaExceeded,
+impl From<ContinuationError> for rmcp::ErrorData {
+    fn from(error: ContinuationError) -> Self {
+        match error {
+            ContinuationError::Invalid => ProtocolOutcome::ExpiredContinuation,
+            ContinuationError::QuotaExceeded => ProtocolOutcome::QuotaExceeded,
         }
+        .into()
     }
 }
 
