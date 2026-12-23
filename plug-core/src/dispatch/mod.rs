@@ -244,23 +244,9 @@ pub async fn handle(
                     .upstream
                     .as_ref()
                     .and_then(|meta| meta.icons.clone());
-                let mut value = if method == "initialize" {
-                    legacy_only(era, method)?;
-                    to_value(initialize_result(caps).with_server_info(identity))?
-                } else {
-                    modern_only(era, method)?;
-                    let mut result = DiscoverResult::new(
-                        crate::protocol::supported_downstream_protocol_versions(true),
-                        caps,
-                    );
-                    result.set_server_info(identity);
-                    to_value(result)?
-                };
+                let mut value = introduce(ctx, era, method, caps, identity)?;
                 if let Some(instructions) = info.as_ref().and_then(|i| i.instructions.as_ref()) {
                     value["instructions"] = Value::String(instructions.clone());
-                }
-                if era == ProtocolEra::Modern && ctx.events_discoverable() {
-                    advertise_events(&mut value);
                 }
                 return Ok(Reply::Json(value));
             }
@@ -331,9 +317,34 @@ pub async fn handle(
     Ok(Reply::Json(result))
 }
 
-fn advertise_events(result: &mut Value) {
-    result["capabilities"]["extensions"]["io.modelcontextprotocol/events"] = serde_json::json!({});
-    result["capabilities"]["events"] = serde_json::json!({});
+/// The answer to `initialize`, or to `server/discover`, which replaced it in
+/// the modern era. `plug connect` accepts a modern `initialize` itself, so a
+/// modern one never reaches here from it.
+fn introduce(
+    ctx: &dyn DownstreamContext,
+    era: ProtocolEra,
+    method: &str,
+    capabilities: ServerCapabilities,
+    identity: rmcp::model::Implementation,
+) -> Result<Value, McpError> {
+    if method == "initialize" {
+        legacy_only(era, method)?;
+        return to_value(initialize_result(capabilities).with_server_info(identity));
+    }
+    modern_only(era, method)?;
+    let mut result = DiscoverResult::new(
+        crate::protocol::supported_downstream_protocol_versions(true),
+        capabilities,
+    );
+    result.set_server_info(identity);
+    let mut result = to_value(result)?;
+    // rmcp's `ServerCapabilities` has no field for MCP Events.
+    if ctx.events_discoverable() {
+        result["capabilities"]["extensions"]["io.modelcontextprotocol/events"] =
+            serde_json::json!({});
+        result["capabilities"]["events"] = serde_json::json!({});
+    }
+    Ok(result)
 }
 
 async fn route(
@@ -347,26 +358,13 @@ async fn route(
     let client_key = call.client_key.clone();
     let client_key = client_key.as_deref();
     match method {
-        // The modern era discovers instead. `plug connect` accepts a modern
-        // `initialize` locally, so a modern one never reaches here from it.
-        "initialize" => {
-            legacy_only(era, method)?;
-            to_value(initialize_result(server_capabilities(router, ctx)))
-        }
-        "server/discover" => {
-            modern_only(era, method)?;
-            let mut result = DiscoverResult::new(
-                crate::protocol::supported_downstream_protocol_versions(true),
-                server_capabilities(router, ctx),
-            );
-            result.set_server_info(plug_implementation());
-            let mut result = to_value(result)?;
-            // rmcp's `ServerCapabilities` has no field for MCP Events.
-            if ctx.events_discoverable() {
-                advertise_events(&mut result);
-            }
-            Ok(result)
-        }
+        "initialize" | "server/discover" => introduce(
+            ctx,
+            era,
+            method,
+            server_capabilities(router, ctx),
+            plug_implementation(),
+        ),
         "ping" => {
             legacy_only(era, method)?;
             Ok(serde_json::json!({}))
