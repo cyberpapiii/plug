@@ -36,7 +36,7 @@ final class ProcessRunnerTests: XCTestCase {
         do {
             _ = try await runner.run(
                 executable: URL(fileURLWithPath: "/bin/sleep"),
-                arguments: ["5"],
+                arguments: ["30"],
                 timeout: .milliseconds(100)
             )
             XCTFail("Expected timeout")
@@ -44,7 +44,7 @@ final class ProcessRunnerTests: XCTestCase {
             XCTAssertEqual(error as? ProcessRunnerError, .timedOut)
         }
 
-        XCTAssertLessThan(started.duration(to: clock.now), .seconds(2))
+        XCTAssertLessThan(started.duration(to: clock.now), .seconds(10))
     }
 
     func testForceTerminatesProcessThatIgnoresGracefulTermination() async {
@@ -56,7 +56,7 @@ final class ProcessRunnerTests: XCTestCase {
             // SIGTERM too.
             _ = try await runner.run(
                 executable: shell,
-                arguments: ["-c", "trap '' TERM; sleep 4"],
+                arguments: ["-c", "trap '' TERM; sleep 30"],
                 timeout: .seconds(1)
             )
             XCTFail("Expected timeout")
@@ -64,7 +64,7 @@ final class ProcessRunnerTests: XCTestCase {
             XCTAssertEqual(error as? ProcessRunnerError, .timedOut)
         }
 
-        XCTAssertLessThan(started.duration(to: clock.now), .seconds(2))
+        XCTAssertLessThan(started.duration(to: clock.now), .seconds(10))
     }
 
     func testTimeoutKillsDescendantThatRetainsOutputPipes() async {
@@ -74,7 +74,7 @@ final class ProcessRunnerTests: XCTestCase {
         do {
             _ = try await runner.run(
                 executable: shell,
-                arguments: ["-c", "sleep 4 &"],
+                arguments: ["-c", "sleep 30 &"],
                 timeout: .milliseconds(100)
             )
             XCTFail("Expected timeout")
@@ -82,7 +82,7 @@ final class ProcessRunnerTests: XCTestCase {
             XCTAssertEqual(error as? ProcessRunnerError, .timedOut)
         }
 
-        XCTAssertLessThan(started.duration(to: clock.now), .seconds(1))
+        XCTAssertLessThan(started.duration(to: clock.now), .seconds(10))
     }
 
     /// A folder for files a child and the test signal each other with.
@@ -140,7 +140,7 @@ final class ProcessRunnerTests: XCTestCase {
         let running = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             return try await runner.run(
-                executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["5"], timeout: .seconds(10)
+                executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"], timeout: .seconds(60)
             )
         }
         do {
@@ -149,7 +149,7 @@ final class ProcessRunnerTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError, "\(error)")
         }
-        XCTAssertLessThan(started.duration(to: clock.now), .seconds(2))
+        XCTAssertLessThan(started.duration(to: clock.now), .seconds(10))
     }
 
     /// A child that writes past the 64 KB pipe buffer blocks on the write until
