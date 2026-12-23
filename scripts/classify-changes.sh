@@ -72,7 +72,7 @@ while IFS= read -r path; do
     docs/guides/agent-setup.md) app=true ;;
     docs/assets/plug-icon.svg) rust=true; e2e=true ;;
     docs/assets/plug-icon-*.png) rust=true ;;
-    scripts/lib/app-build.sh) rust=true; app=true ;;
+    scripts/lib/app-build.sh | scripts/lib/version.sh) rust=true; app=true ;;
     docs/* | *.md) ;;
     # The CLI's service tests read the app's launchd plist.
     PlugApp/PlugApp/Resources/com.plug.daemon.plist)
