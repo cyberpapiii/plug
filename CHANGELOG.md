@@ -58,6 +58,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - **Subscriptions.** Resource subscriptions follow a resource when it moves to another server or its server reconnects. More than 256 of them survive a reconnect, and notifications sent while a client connects are no longer lost.
 
+- **Secrets with `--config`.** `file:` keys and the `.env` variables given to local servers now come from the `.env` beside that config, as `$NAME` already did. Keys saved earlier with `plug secret set --store file --config …` are in the default folder's `.env` and need setting again.
+
 - **Settings.** A reload can't put an older settings file back over a change made at the same moment. A watch says when it can't save its delivery state. `plug clients` shows a tool-loading choice saved under a client's other name.
 
 - **Security.** `plug servers` and `plug server edit` no longer print tokens or environment values in JSON. Plug refuses more reserved address ranges when it fetches a client's metadata document, and never fetches one through a system proxy.
