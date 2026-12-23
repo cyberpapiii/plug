@@ -235,7 +235,18 @@ impl SessionStore {
     /// End `session_id` for `why`. A caller that ends a session releases
     /// what the daemon holds for it itself; only a lapse is reported.
     pub(crate) fn end(&self, session_id: &str, why: SessionEnd) -> bool {
-        let removed = self.sessions.remove(session_id);
+        self.remove_if(session_id, why, |_| true)
+    }
+
+    /// End `session_id` if `gone` still holds under the map's shard lock, so
+    /// a request that touches the session first keeps it.
+    fn remove_if(
+        &self,
+        session_id: &str,
+        why: SessionEnd,
+        gone: impl FnOnce(&SessionState) -> bool,
+    ) -> bool {
+        let removed = self.sessions.remove_if(session_id, |_, state| gone(state));
         let ended = removed.is_some();
         if let Some((_, state)) = removed {
             self.forget(session_id, why, state);
@@ -278,26 +289,11 @@ impl SessionStore {
     fn retire(&self, session_id: &str, why: Liveness) -> bool {
         match why {
             Liveness::Live => false,
-            Liveness::Expired => self.remove_if_expired(session_id),
+            Liveness::Expired => self.remove_if(session_id, SessionEnd::Lapsed, |state| {
+                state.last_activity.elapsed() > self.timeout
+            }),
             Liveness::AccessEnded => self.end(session_id, SessionEnd::Lapsed),
         }
-    }
-
-    /// Remove `session_id` only if it is still expired under the map's shard
-    /// lock. Checking expiry and removing in two steps let a request that
-    /// touched the session in between lose its session anyway: the listener
-    /// tore down its bridge, subscriptions, and tasks while the client was
-    /// still using it.
-    fn remove_if_expired(&self, session_id: &str) -> bool {
-        let timeout = self.timeout;
-        let removed = self.sessions.remove_if(session_id, |_, state| {
-            state.last_activity.elapsed() > timeout
-        });
-        let ended = removed.is_some();
-        if let Some((_, state)) = removed {
-            self.forget(session_id, SessionEnd::Lapsed, state);
-        }
-        ended
     }
 
     /// Remove every session that is no longer live, rechecking expiry at
@@ -341,12 +337,10 @@ impl SessionStore {
         let Some((session_id, seen)) = quietest else {
             return false;
         };
-        if let Some((_, state)) = self
-            .sessions
-            .remove_if(&session_id, |_, state| state.last_activity == seen)
-        {
+        if self.remove_if(&session_id, SessionEnd::Lapsed, |state| {
+            state.last_activity == seen
+        }) {
             tracing::info!(session = %session_id, "dropped the quietest session to make room");
-            self.forget(&session_id, SessionEnd::Lapsed, state);
         }
         self.sessions.len() < self.max_sessions
     }
@@ -699,7 +693,7 @@ mod tests {
         // The sweep saw it expired, then a request refreshed it before the
         // removal ran.
         store.sessions.get_mut(&id).unwrap().last_activity = Instant::now();
-        assert!(!store.remove_if_expired(&id));
+        assert!(!store.retire(&id, Liveness::Expired));
 
         assert!(store.validate(&id).is_ok(), "a live session must survive");
         assert!(
