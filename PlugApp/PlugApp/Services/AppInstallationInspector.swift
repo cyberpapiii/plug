@@ -63,7 +63,7 @@ struct AppInstallationInspector: AppInstallationInspecting {
 
     init() {
         bundleURL = { Bundle.main.bundleURL }
-        signatureReader = Self.readSignature
+        signatureReader = { try Self.readSignature(at: $0) }
         infoReader = Self.readBundleInfo
         embeddedVersionReader = { try await Self.readEmbeddedVersion(at: $0) }
     }
@@ -114,15 +114,20 @@ struct AppInstallationInspector: AppInstallationInspecting {
         )
     }
 
-    static func readSignature(at bundleURL: URL) throws -> AppSignatureEvidence {
+    /// The signature of the code at `url`, valid only when it meets the
+    /// requirement for `identifier`.
+    static func readSignature(
+        at url: URL,
+        identifier: String = bundleIdentifier
+    ) throws -> AppSignatureEvidence {
         var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
               let staticCode
         else {
             throw AppInstallationError.invalidSignature
         }
 
-        let requirementText = signingRequirement(identifier: bundleIdentifier)
+        let requirementText = signingRequirement(identifier: identifier)
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(requirementText as CFString, [], &requirement) == errSecSuccess,
               let requirement
@@ -169,9 +174,7 @@ struct AppInstallationInspector: AppInstallationInspecting {
             // disk and on Gatekeeper for well over three seconds.
             timeout: .seconds(15)
         )
-        let output = String(decoding: result.stdout, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard result.status == 0, let version = output.split(whereSeparator: \.isWhitespace).last else {
+        guard result.status == 0, let version = result.stdoutText.split(whereSeparator: \.isWhitespace).last else {
             let detail = result.stderrText
             throw AppInstallationError.embeddedVersionFailure(detail)
         }

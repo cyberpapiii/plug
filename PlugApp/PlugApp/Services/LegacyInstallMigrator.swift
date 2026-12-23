@@ -1,7 +1,6 @@
 import Darwin
 import Foundation
 import CryptoKit
-import Security
 
 /// A `cargo install` copy of Plug signed by Plug's team, by its contents, so
 /// a file swapped in after inspection is never the one removed.
@@ -277,29 +276,13 @@ struct LegacyInstallMigrator: LegacyInstallMigrating {
     }
 
     private static func readLegacyBinaryIdentity(at url: URL) -> LegacyBinaryIdentity? {
+        let identifier = "plug"
         guard isRegularFileWithoutFollowing(at: url),
-              FileManager.default.isExecutableFile(atPath: url.path)
-        else { return nil }
-
-        var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
-              let staticCode
-        else { return nil }
-
-        let requirementText = AppInstallationInspector.signingRequirement(identifier: "plug")
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(requirementText as CFString, [], &requirement) == errSecSuccess,
-              let requirement,
-              SecStaticCodeCheckValidity(staticCode, [], requirement) == errSecSuccess
-        else { return nil }
-
-        var signingInformation: CFDictionary?
-        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &signingInformation) == errSecSuccess,
-              let information = signingInformation as? [String: Any],
-              let identifier = information[kSecCodeInfoIdentifier as String] as? String,
-              let teamID = information[kSecCodeInfoTeamIdentifier as String] as? String,
-              teamID == AppInstallationInspector.teamID,
-              identifier == "plug",
+              FileManager.default.isExecutableFile(atPath: url.path),
+              let signature = try? AppInstallationInspector.readSignature(at: url, identifier: identifier),
+              signature.valid,
+              signature.bundleIdentifier == identifier,
+              signature.teamID == AppInstallationInspector.teamID,
               let data = try? Data(contentsOf: url)
         else { return nil }
 

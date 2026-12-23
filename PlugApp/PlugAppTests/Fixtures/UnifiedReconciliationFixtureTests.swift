@@ -532,7 +532,7 @@ private struct SignedReconciliationFixture {
         let bundleURL = self.bundleURL
         return AppInstallationInspector(
             bundleURL: { bundleURL },
-            signatureReader: AppInstallationInspector.readSignature,
+            signatureReader: { try AppInstallationInspector.readSignature(at: $0) },
             infoReader: AppInstallationInspector.readBundleInfo,
             embeddedVersionReader: {
                 try await AppInstallationInspector.readEmbeddedVersion(at: $0, runner: DevModeRunner())
@@ -1405,6 +1405,8 @@ private final class FixtureDaemonBackend: DaemonServiceBackend {
         events.append(.resume(pids))
         connector.resume(pids)
     }
+
+    func resumeStrandedConnectors() async {}
 
     func bootOut(_ record: LaunchdJobRecord) async throws {
         guard record.programURL != nil else { throw DaemonServiceError.invalidJobEvidence }

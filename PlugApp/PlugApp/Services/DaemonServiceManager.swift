@@ -556,7 +556,3 @@ private final class SystemDaemonServiceBackend: DaemonServiceBackend {
         return String(decoding: result.stdout, as: UTF8.self)
     }
 }
-
-extension DaemonServiceBackend {
-    func resumeStrandedConnectors() async {}
-}
