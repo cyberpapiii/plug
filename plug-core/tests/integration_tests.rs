@@ -593,6 +593,92 @@ impl Downstream {
     }
 }
 
+/// A running engine whose one server, `mock`, is `server`.
+async fn engine_with_mock(server: ServerConfig) -> Arc<Engine> {
+    let mut config = Config::default();
+    config.servers.insert("mock".to_string(), server);
+    let engine = Engine::new(config);
+    engine.start().await;
+    engine
+}
+
+fn http_app(engine: &Engine) -> axum::Router {
+    build_router(Arc::new(HttpState::new(
+        engine.tool_router().clone(),
+        Arc::new(plug_core::session::SessionStore::new(1800, 100)),
+        CancellationToken::new(),
+    )))
+}
+
+async fn http_post(
+    app: &axum::Router,
+    session: Option<&str>,
+    message: &serde_json::Value,
+) -> Response {
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("content-type", "application/json");
+    if let Some(id) = session {
+        request = request
+            .header(HTTP_SESSION_ID_HEADER, id)
+            .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION);
+    }
+    let request = request.body(Body::from(message.to_string())).unwrap();
+    app.clone().oneshot(request).await.unwrap()
+}
+
+/// Open a session for a client with these capabilities, and return its id.
+async fn http_initialize(app: &axum::Router, capabilities: serde_json::Value) -> String {
+    let message = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": HTTP_PROTOCOL_VERSION,
+            "capabilities": capabilities,
+            "clientInfo": { "name": "http-e2e", "version": "1.0" }
+        }
+    });
+    let response = http_post(app, None, &message).await;
+    response.headers()[HTTP_SESSION_ID_HEADER]
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Ask `method` in the session and return the whole JSON-RPC answer.
+async fn http_rpc(
+    app: &axum::Router,
+    session: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let message = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": method,
+        "params": params
+    });
+    let response = http_post(app, Some(session), &message).await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// The session's SSE stream.
+async fn http_stream(app: &axum::Router, session: &str) -> Body {
+    let request = HttpRequest::builder()
+        .method("GET")
+        .uri("/mcp")
+        .header(HTTP_SESSION_ID_HEADER, session)
+        .header("accept", "text/event-stream")
+        .body(Body::empty())
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap().into_body()
+}
+
 fn lifecycle_server_config(
     fixture_mode: &str,
     configured_mode: UpstreamProtocolMode,
@@ -874,16 +960,13 @@ async fn reserve_unused_local_port() -> u16 {
 
 #[tokio::test]
 async fn test_refresh_tools_skips_upstream_that_stalls_on_resource_listing() {
-    let mut config = Config::default();
     let mut server = mock_server("echo");
     server.args.push("--resources".to_string());
     server.args.push("--fail-mode".to_string());
     server.args.push("timeout".to_string());
     server.call_timeout_secs = 1;
-    config.servers.insert("mock".to_string(), server);
 
-    let engine = Engine::new(config);
-    engine.start().await;
+    let engine = engine_with_mock(server).await;
 
     // Without the per-server timeout this would hang for ever.
     tokio::time::timeout(
@@ -947,7 +1030,6 @@ async fn degraded_listing_carries_last_known_good_and_keeps_subscription() {
     let fail_flag = tmp.join("fail.flag");
     let empty_flag = tmp.join("empty.flag");
 
-    let mut config = Config::default();
     let mut server = mock_server("echo");
     server.args.push("--resources".to_string());
     server.args.push("--list-fail-flag-file".to_string());
@@ -955,10 +1037,8 @@ async fn degraded_listing_carries_last_known_good_and_keeps_subscription() {
     server.args.push("--list-empty-flag-file".to_string());
     server.args.push(empty_flag.to_string_lossy().to_string());
     server.call_timeout_secs = 2;
-    config.servers.insert("mock".to_string(), server);
 
-    let engine = Engine::new(config);
-    engine.start().await;
+    let engine = engine_with_mock(server).await;
     let router = engine.tool_router();
     let uri = "file:///tmp/mock-resource.txt";
 
@@ -1548,13 +1628,7 @@ async fn test_http_upstream_crash_restart_recovers_cleanly() {
 
 #[tokio::test]
 async fn test_end_to_end_proxy_path() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("echo,greet"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
+    let engine = engine_with_mock(mock_server("echo,greet")).await;
 
     let client = Downstream::connect(engine.tool_router().clone());
 
@@ -1611,48 +1685,28 @@ async fn test_end_to_end_proxy_path() {
     engine.shutdown().await;
 }
 
-/// Measure end-to-end dispatch, including admission. No timing assertion:
-/// CI hosts vary, but every caller must receive its own result.
+/// Each agent is a client of its own, through the dispatcher and admission.
+/// Prints latencies without asserting them: CI hosts vary, but every caller
+/// must receive its own result.
 #[tokio::test]
 async fn concurrent_agents_share_a_server_without_crossing_replies() {
-    use plug_core::proxy::DownstreamCallContext;
-    use plug_core::types::ClientType;
     for slots in [1, 4] {
-        let mut config = Config::default();
         let mut server = mock_server("echo");
         server.max_concurrent = slots;
         server.args.extend(["--delay-ms".into(), "20".into()]);
-        config.servers.insert("mock".into(), server);
-        let engine = Engine::new(config);
-        engine.start().await;
+        let engine = engine_with_mock(server).await;
         for clients in [1, 4, 16, 32] {
             let router = engine.tool_router();
             let mut samples = futures::future::join_all((0..clients).map(|id| async move {
-                let ctx = DownstreamCallContext::ipc(
-                    format!("agent-{id}"),
-                    rmcp::model::RequestId::Number(1),
-                    ClientType::Unknown,
-                    None,
-                );
+                let client = Downstream::connect(router.clone());
                 let needle = format!("unique-{id}-reply");
-                let args = serde_json::json!({"message":needle});
+                let args = serde_json::json!({ "message": needle });
+                let call = CallToolRequestParams::new("Mock__echo")
+                    .with_arguments(args.as_object().unwrap().clone());
                 let start = std::time::Instant::now();
-                let response = router
-                    .call_tool_with_context(
-                        "Mock__echo",
-                        args.as_object().cloned(),
-                        None,
-                        Some(ctx),
-                    )
-                    .await
-                    .unwrap();
-                assert!(
-                    response.content[0]
-                        .as_text()
-                        .unwrap()
-                        .text
-                        .contains(&needle)
-                );
+                let response = client.call_tool(call).await.unwrap();
+                let text = &response.content[0].as_text().unwrap().text;
+                assert!(text.contains(&needle), "agent {id} got {text}");
                 start.elapsed().as_micros()
             }))
             .await;
@@ -1745,112 +1799,26 @@ async fn official_mcp_server_suites() {
 
 #[tokio::test]
 async fn test_http_end_to_end_proxy_path_with_sse() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("echo"));
+    let engine = engine_with_mock(mock_server("echo")).await;
+    let app = http_app(&engine);
+    let session_id = http_initialize(&app, serde_json::json!({})).await;
 
-    let engine = Engine::new(config);
-    engine.start().await;
-
-    let state = Arc::new(HttpState::new(
-        engine.tool_router().clone(),
-        Arc::new(plug_core::session::SessionStore::new(1800, 100)),
-        CancellationToken::new(),
-    ));
-    let app = build_router(state.clone());
-
-    let initialize_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": HTTP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "http-e2e", "version": "1.0" }
-        }
-    });
-    let initialize_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&initialize_body).unwrap()))
-        .unwrap();
-    let initialize_resp = app.clone().oneshot(initialize_req).await.unwrap();
-    let session_id = initialize_resp
-        .headers()
-        .get(HTTP_SESSION_ID_HEADER)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-
-    let sse_req = HttpRequest::builder()
-        .method("GET")
-        .uri("/mcp")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header("accept", "text/event-stream")
-        .body(Body::empty())
-        .unwrap();
-    let sse_resp = app.clone().oneshot(sse_req).await.unwrap();
-    let events = collect_sse_events(sse_resp.into_body(), 1).await;
+    let events = collect_sse_events(http_stream(&app, &session_id).await, 1).await;
     assert!(
         events.iter().any(|event| event.contains("id: 0")),
         "expected priming SSE event, got {events:?}"
     );
 
-    let list_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list"
-    });
-    let list_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-        .body(Body::from(serde_json::to_vec(&list_body).unwrap()))
-        .unwrap();
-    let list_resp = app.clone().oneshot(list_req).await.unwrap();
-    let list_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
-    let tool_names = list_json["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap().to_string())
-        .collect::<Vec<_>>();
+    let listed = http_rpc(&app, &session_id, "tools/list", serde_json::json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
     assert!(
-        tool_names.contains(&"Mock__echo".to_string()),
-        "tool names: {tool_names:?}"
+        tools.iter().any(|tool| tool["name"] == "Mock__echo"),
+        "tools: {tools:?}"
     );
 
-    let call_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": "Mock__echo",
-            "arguments": { "input": "http" }
-        }
-    });
-    let call_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-        .body(Body::from(serde_json::to_vec(&call_body).unwrap()))
-        .unwrap();
-    let call_resp = app.oneshot(call_req).await.unwrap();
-    let call_bytes = axum::body::to_bytes(call_resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let call_json: serde_json::Value = serde_json::from_slice(&call_bytes).unwrap();
-    let response_text = call_json["result"]["content"][0]["text"].as_str().unwrap();
+    let params = serde_json::json!({ "name": "Mock__echo", "arguments": { "input": "http" } });
+    let called = http_rpc(&app, &session_id, "tools/call", params).await;
+    let response_text = called["result"]["content"][0]["text"].as_str().unwrap();
     assert!(response_text.contains("Called echo with {\"input\":\"http\"}"));
 
     engine.shutdown().await;
@@ -1862,13 +1830,10 @@ async fn test_http_end_to_end_proxy_path_with_sse() {
 /// resource, and the resource's security metadata through untouched.
 #[tokio::test]
 async fn an_mcp_app_reaches_the_client_whole() {
-    let mut config = Config::default();
     let mut mock = mock_server("widget");
     mock.args.push("--resources".to_string());
-    config.servers.insert("mock".to_string(), mock);
 
-    let engine = Engine::new(config);
-    engine.start().await;
+    let engine = engine_with_mock(mock).await;
 
     let client = Downstream::connect(engine.tool_router().clone());
 
@@ -1956,13 +1921,7 @@ async fn a_tool_turned_off_for_everyone_is_neither_listed_nor_callable() {
 
 #[tokio::test]
 async fn test_structured_content_passes_through_end_to_end() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("structured"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
+    let engine = engine_with_mock(mock_server("structured")).await;
 
     let client = Downstream::connect(engine.tool_router().clone());
 
@@ -1984,13 +1943,7 @@ async fn test_structured_content_passes_through_end_to_end() {
 
 #[tokio::test]
 async fn test_resource_link_passes_through_end_to_end() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("resource_link"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
+    let engine = engine_with_mock(mock_server("resource_link")).await;
 
     let client = Downstream::connect(engine.tool_router().clone());
 
@@ -2011,126 +1964,50 @@ async fn test_resource_link_passes_through_end_to_end() {
 }
 
 #[tokio::test]
-async fn test_oversized_tool_result_spills_to_artifact_link() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("artifact_text"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
-
+async fn an_oversized_result_becomes_an_artifact_the_client_can_read() {
+    let engine = engine_with_mock(mock_server("artifact_text")).await;
     let client = Downstream::connect(engine.tool_router().clone());
 
     let result = client
         .call_tool(CallToolRequestParams::new("Mock__artifact_text"))
         .await
         .expect("call oversized tool");
-
-    let resource = result
+    assert_eq!(result.is_error, Some(false));
+    let manifest_uri = result
         .content
         .iter()
         .find_map(|content| content.as_resource_link())
+        .map(|resource| resource.uri.clone())
         .expect("artifact resource_link content");
     assert!(
-        resource.uri.starts_with("plug://artifact/"),
-        "expected plug artifact URI, got {}",
-        resource.uri
+        manifest_uri.starts_with("plug://artifact/"),
+        "expected plug artifact URI, got {manifest_uri}"
     );
-    assert_eq!(result.is_error, Some(false));
 
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn test_artifact_manifest_is_readable() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("artifact_text"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
-
-    let client = Downstream::connect(engine.tool_router().clone());
-
-    let result = client
-        .call_tool(CallToolRequestParams::new("Mock__artifact_text"))
-        .await
-        .expect("call oversized tool");
-    let manifest_uri = result
-        .content
-        .iter()
-        .find_map(|content| content.as_resource_link())
-        .map(|resource| resource.uri.clone())
-        .expect("artifact resource_link content");
-
-    let manifest = client
-        .read_resource(ReadResourceRequestParams::new(manifest_uri))
-        .await
-        .expect("read artifact manifest");
-    let first = manifest.contents.first().expect("manifest contents");
-    match first {
-        ResourceContents::TextResourceContents { text, .. } => {
-            assert!(
-                text.contains("artifact_text"),
-                "expected manifest to mention source tool, got: {text}"
-            );
+    let read = async |uri: String| {
+        let resource = client
+            .read_resource(ReadResourceRequestParams::new(uri))
+            .await
+            .expect("read artifact resource");
+        match resource.contents.into_iter().next() {
+            Some(ResourceContents::TextResourceContents { text, .. }) => text,
+            other => panic!("expected text contents, got {other:?}"),
         }
-        other => panic!("expected text manifest contents, got {other:?}"),
-    }
-
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn test_artifact_chunk_is_readable() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("artifact_text"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
-
-    let client = Downstream::connect(engine.tool_router().clone());
-
-    let result = client
-        .call_tool(CallToolRequestParams::new("Mock__artifact_text"))
-        .await
-        .expect("call oversized tool");
-    let manifest_uri = result
-        .content
-        .iter()
-        .find_map(|content| content.as_resource_link())
-        .map(|resource| resource.uri.clone())
-        .expect("artifact resource_link content");
+    };
     let chunk_uri = manifest_uri.replace("/manifest", "/chunk/0");
-
-    let chunk = client
-        .read_resource(ReadResourceRequestParams::new(chunk_uri))
-        .await
-        .expect("read artifact chunk");
-    let first = chunk.contents.first().expect("chunk contents");
-    match first {
-        ResourceContents::TextResourceContents { text, .. } => {
-            assert!(!text.is_empty(), "expected non-empty chunk text");
-        }
-        other => panic!("expected text chunk contents, got {other:?}"),
-    }
+    let manifest = read(manifest_uri).await;
+    assert!(
+        manifest.contains("artifact_text"),
+        "expected manifest to mention source tool, got: {manifest}"
+    );
+    assert!(!read(chunk_uri).await.is_empty());
 
     engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_attachment_like_tool_result_spills_to_artifact_link() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("attachment_blob"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
+    let engine = engine_with_mock(mock_server("attachment_blob")).await;
 
     let client = Downstream::connect(engine.tool_router().clone());
 
@@ -2151,70 +2028,18 @@ async fn test_attachment_like_tool_result_spills_to_artifact_link() {
 }
 
 #[tokio::test]
-async fn test_http_structured_content_passes_through_end_to_end() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("structured"));
+async fn http_answers_carry_structured_content_links_and_artifacts() {
+    let engine = engine_with_mock(mock_server("structured,resource_link,artifact_text")).await;
+    let app = http_app(&engine);
+    let session_id = http_initialize(&app, serde_json::json!({})).await;
+    let call = async |tool: &str| {
+        let params = serde_json::json!({ "name": tool });
+        http_rpc(&app, &session_id, "tools/call", params).await["result"].take()
+    };
 
-    let engine = Engine::new(config);
-    engine.start().await;
-
-    let state = Arc::new(HttpState::new(
-        engine.tool_router().clone(),
-        Arc::new(plug_core::session::SessionStore::new(1800, 100)),
-        CancellationToken::new(),
-    ));
-    let app = build_router(state.clone());
-
-    let initialize_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": HTTP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "http-structured", "version": "1.0" }
-        }
-    });
-    let initialize_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&initialize_body).unwrap()))
-        .unwrap();
-    let initialize_resp = app.clone().oneshot(initialize_req).await.unwrap();
-    let session_id = initialize_resp
-        .headers()
-        .get(HTTP_SESSION_ID_HEADER)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-
-    let call_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "Mock__structured"
-        }
-    });
-    let call_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-        .body(Body::from(serde_json::to_vec(&call_body).unwrap()))
-        .unwrap();
-    let call_resp = app.oneshot(call_req).await.unwrap();
-    let call_bytes = axum::body::to_bytes(call_resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let call_json: serde_json::Value = serde_json::from_slice(&call_bytes).unwrap();
+    let structured = call("Mock__structured").await;
     assert_eq!(
-        call_json["result"]["structuredContent"],
+        structured["structuredContent"],
         serde_json::json!({
             "tool": "structured",
             "ok": true,
@@ -2222,211 +2047,19 @@ async fn test_http_structured_content_passes_through_end_to_end() {
         })
     );
 
-    engine.shutdown().await;
-}
+    let link = call("Mock__resource_link").await["content"][0].take();
+    assert_eq!(link["type"], "resource_link");
+    assert_eq!(link["uri"], "file:///tmp/mock-resource.txt");
+    assert_eq!(link["name"], "mock-resource.txt");
 
-#[tokio::test]
-async fn test_http_resource_link_passes_through_end_to_end() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("resource_link"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
-
-    let state = Arc::new(HttpState::new(
-        engine.tool_router().clone(),
-        Arc::new(plug_core::session::SessionStore::new(1800, 100)),
-        CancellationToken::new(),
-    ));
-    let app = build_router(state.clone());
-
-    let initialize_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": HTTP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "http-resource-link", "version": "1.0" }
-        }
-    });
-    let initialize_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&initialize_body).unwrap()))
-        .unwrap();
-    let initialize_resp = app.clone().oneshot(initialize_req).await.unwrap();
-    let session_id = initialize_resp
-        .headers()
-        .get(HTTP_SESSION_ID_HEADER)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-
-    let call_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "Mock__resource_link"
-        }
-    });
-    let call_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-        .body(Body::from(serde_json::to_vec(&call_body).unwrap()))
-        .unwrap();
-    let call_resp = app.oneshot(call_req).await.unwrap();
-    let call_bytes = axum::body::to_bytes(call_resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let call_json: serde_json::Value = serde_json::from_slice(&call_bytes).unwrap();
-    assert_eq!(call_json["result"]["content"][0]["type"], "resource_link");
-    assert_eq!(
-        call_json["result"]["content"][0]["uri"],
-        "file:///tmp/mock-resource.txt"
-    );
-    assert_eq!(
-        call_json["result"]["content"][0]["name"],
-        "mock-resource.txt"
-    );
-
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn test_http_oversized_tool_result_spills_to_artifact_link() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("artifact_text"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
-
-    let state = Arc::new(HttpState::new(
-        engine.tool_router().clone(),
-        Arc::new(plug_core::session::SessionStore::new(1800, 100)),
-        CancellationToken::new(),
-    ));
-    let app = build_router(state.clone());
-
-    let initialize_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": HTTP_PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "http-artifact", "version": "1.0" }
-        }
-    });
-    let initialize_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&initialize_body).unwrap()))
-        .unwrap();
-    let initialize_resp = app.clone().oneshot(initialize_req).await.unwrap();
-    let session_id = initialize_resp
-        .headers()
-        .get(HTTP_SESSION_ID_HEADER)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-
-    let call_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "Mock__artifact_text"
-        }
-    });
-    let call_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-        .body(Body::from(serde_json::to_vec(&call_body).unwrap()))
-        .unwrap();
-    let call_resp = app.oneshot(call_req).await.unwrap();
-    let call_bytes = axum::body::to_bytes(call_resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let call_json: serde_json::Value = serde_json::from_slice(&call_bytes).unwrap();
-    assert_eq!(call_json["result"]["isError"], false);
-    assert_eq!(call_json["result"]["content"][1]["type"], "resource_link");
+    let artifact = call("Mock__artifact_text").await;
+    assert_eq!(artifact["isError"], false);
+    assert_eq!(artifact["content"][1]["type"], "resource_link");
     assert!(
-        call_json["result"]["content"][1]["uri"]
+        artifact["content"][1]["uri"]
             .as_str()
             .expect("artifact uri")
             .starts_with("plug://artifact/")
-    );
-
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn test_multi_client_shared_engine_isolation() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("echo"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
-
-    let client_a = Downstream::connect(engine.tool_router().clone());
-    let client_b = Downstream::connect(engine.tool_router().clone());
-
-    let call_a = tokio::spawn(async move {
-        client_a
-            .call_tool(
-                CallToolRequestParams::new("Mock__echo").with_arguments(
-                    serde_json::json!({"input": "from-a"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
-            )
-            .await
-            .expect("client a call")
-    });
-    let call_b = tokio::spawn(async move {
-        client_b
-            .call_tool(
-                CallToolRequestParams::new("Mock__echo").with_arguments(
-                    serde_json::json!({"input": "from-b"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
-            )
-            .await
-            .expect("client b call")
-    });
-
-    let result_a = call_a.await.unwrap();
-    let result_b = call_b.await.unwrap();
-    let text_a = format!("{result_a:?}");
-    let text_b = format!("{result_b:?}");
-    assert!(
-        text_a.contains("from-a"),
-        "client a got wrong result: {text_a}"
-    );
-    assert!(
-        text_b.contains("from-b"),
-        "client b got wrong result: {text_b}"
     );
 
     engine.shutdown().await;
@@ -3177,13 +2810,7 @@ async fn test_oauth_server_does_not_start_when_initialized_notification_returns_
 #[tokio::test]
 
 async fn test_downstream_oauth_protected_discovery_card_end_to_end() {
-    let mut config = Config::default();
-    config
-        .servers
-        .insert("mock".to_string(), mock_server("echo"));
-
-    let engine = Engine::new(config);
-    engine.start().await;
+    let engine = engine_with_mock(mock_server("echo")).await;
 
     let oauth_config = plug_core::downstream_oauth::DownstreamOauthConfig {
         public_base_url: "https://plug.example.com".to_string(),
@@ -3394,89 +3021,95 @@ fn mock_server_config_with_reverse_request(tools: &str, reverse_request: &str) -
     config
 }
 
-#[tokio::test]
-async fn test_elicitation_reverse_request_round_trip() {
-    let mut config = Config::default();
-    config.servers.insert(
-        "mock".to_string(),
-        mock_server_config_with_reverse_request("echo", "elicitation"),
-    );
-
-    let engine = Engine::new(config);
-    engine.start().await;
-
+/// The mock asks its client for `kind` while its tool runs, and puts the
+/// client's answer in the result.
+async fn reverse_request_round_trip(kind: &str, answered: &str) {
+    let engine = engine_with_mock(mock_server_config_with_reverse_request("echo", kind)).await;
     let client = Downstream::connect_with_bridge(
         engine.tool_router().clone(),
         Arc::new(ReverseRequestTestClient),
     );
 
-    let tools = client.list_all_tools().await.expect("list tools");
-    let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
-    assert!(
-        names.contains(&"Mock__echo".to_string()),
-        "tools: {names:?}"
-    );
-
-    // The mock sends an elicitation request during the call.
     let result = client
-        .call_tool(
-            CallToolRequestParams::new("Mock__echo").with_arguments(
-                serde_json::json!({"input": "test"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
+        .call_tool(CallToolRequestParams::new("Mock__echo"))
         .await
-        .expect("call tool with elicitation reverse request");
-
+        .expect("call tool with a reverse request");
     let rendered = format!("{result:?}");
     assert!(
-        rendered.contains("reverse=elicitation:Accept"),
-        "expected elicitation:Accept in result, got: {rendered}"
+        rendered.contains(answered),
+        "expected {answered} in result, got: {rendered}"
     );
 
     engine.shutdown().await;
 }
 
 #[tokio::test]
+async fn test_elicitation_reverse_request_round_trip() {
+    reverse_request_round_trip("elicitation", "reverse=elicitation:Accept").await;
+}
+
+#[tokio::test]
 async fn test_sampling_reverse_request_round_trip() {
-    let mut config = Config::default();
-    config.servers.insert(
-        "mock".to_string(),
-        mock_server_config_with_reverse_request("echo", "sampling"),
-    );
+    reverse_request_round_trip("sampling", "reverse=sampling:model=mock-model").await;
+}
 
-    let engine = Engine::new(config);
-    engine.start().await;
+/// As [`reverse_request_round_trip`], with the request on the client's SSE
+/// stream and its `answer` in a POST.
+async fn http_reverse_request_round_trip(
+    kind: &str,
+    method: &str,
+    answer: serde_json::Value,
+    answered: &str,
+) {
+    use futures::StreamExt;
 
-    let client = Downstream::connect_with_bridge(
-        engine.tool_router().clone(),
-        Arc::new(ReverseRequestTestClient),
-    );
+    let engine = engine_with_mock(mock_server_config_with_reverse_request("echo", kind)).await;
+    let app = http_app(&engine);
+    let capabilities = serde_json::json!({
+        "sampling": {},
+        "elicitation": { "form": {}, "url": {} }
+    });
+    let session_id = http_initialize(&app, capabilities).await;
+    let initialized =
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    http_post(&app, Some(&session_id), &initialized).await;
+    let mut stream = http_stream(&app, &session_id).await.into_data_stream();
 
-    let tools = client.list_all_tools().await.expect("list tools");
-    assert!(
-        tools.iter().any(|t| t.name == "Mock__echo"),
-        "mock tool not found"
-    );
+    let call = {
+        let (app, session_id) = (app.clone(), session_id.clone());
+        tokio::spawn(async move {
+            let params = serde_json::json!({ "name": "Mock__echo", "arguments": {} });
+            http_rpc(&app, &session_id, "tools/call", params).await
+        })
+    };
 
-    let result = client
-        .call_tool(
-            CallToolRequestParams::new("Mock__echo").with_arguments(
-                serde_json::json!({"input": "test"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        )
+    let request_id = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            for line in String::from_utf8_lossy(&chunk).lines() {
+                if let Some(data) = line.strip_prefix("data: ")
+                    && let Ok(json) = serde_json::from_str::<serde_json::Value>(data)
+                    && json["method"] == method
+                {
+                    return json["id"].clone();
+                }
+            }
+        }
+        panic!("the stream ended without {method}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {method} on the SSE stream"));
+
+    let answer = serde_json::json!({ "jsonrpc": "2.0", "id": request_id, "result": answer });
+    http_post(&app, Some(&session_id), &answer).await;
+
+    let called = tokio::time::timeout(Duration::from_secs(30), call)
         .await
-        .expect("call tool with sampling reverse request");
-
-    let rendered = format!("{result:?}");
+        .expect("tools/call timed out")
+        .expect("tools/call task panicked");
+    let text = called["result"]["content"][0]["text"].as_str();
     assert!(
-        rendered.contains("reverse=sampling:model=mock-model"),
-        "expected sampling:model=mock-model in result, got: {rendered}"
+        text.is_some_and(|text| text.contains(answered)),
+        "expected {answered} in HTTP response, got: {called}"
     );
 
     engine.shutdown().await;
@@ -3484,321 +3117,33 @@ async fn test_sampling_reverse_request_round_trip() {
 
 #[tokio::test]
 async fn test_http_elicitation_reverse_request_round_trip() {
-    let mut config = Config::default();
-    config.servers.insert(
-        "mock".to_string(),
-        mock_server_config_with_reverse_request("echo", "elicitation"),
-    );
-
-    let engine = Engine::new(config);
-    engine.start().await;
-
-    let state = Arc::new(HttpState::new(
-        engine.tool_router().clone(),
-        Arc::new(plug_core::session::SessionStore::new(1800, 100)),
-        CancellationToken::new(),
-    ));
-    let app = build_router(state.clone());
-
-    let initialize_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": HTTP_PROTOCOL_VERSION,
-            "capabilities": {
-                "sampling": {},
-                "elicitation": {
-                    "form": {},
-                    "url": {}
-                }
-            },
-            "clientInfo": { "name": "reverse-test-http", "version": "1.0" }
-        }
+    let answer = serde_json::json!({
+        "action": "accept",
+        "content": { "answer": "test-http-elicitation-response" }
     });
-    let initialize_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&initialize_body).unwrap()))
-        .unwrap();
-    let initialize_resp = app.clone().oneshot(initialize_req).await.unwrap();
-    let session_id = initialize_resp
-        .headers()
-        .get(HTTP_SESSION_ID_HEADER)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-
-    let initialized_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    let initialized_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-        .body(Body::from(serde_json::to_vec(&initialized_body).unwrap()))
-        .unwrap();
-    let _ = app.clone().oneshot(initialized_req).await.unwrap();
-
-    let sse_req = HttpRequest::builder()
-        .method("GET")
-        .uri("/mcp")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header("accept", "text/event-stream")
-        .body(Body::empty())
-        .unwrap();
-    let sse_resp = app.clone().oneshot(sse_req).await.unwrap();
-
-    let app_clone = app.clone();
-    let session_id_clone = session_id.clone();
-    let call_handle = tokio::spawn(async move {
-        let call_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "Mock__echo",
-                "arguments": { "input": "http-elicitation-test" }
-            }
-        });
-        let call_req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(HTTP_SESSION_ID_HEADER, &session_id_clone)
-            .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&call_body).unwrap()))
-            .unwrap();
-        let call_resp = app_clone.oneshot(call_req).await.unwrap();
-        let call_bytes = axum::body::to_bytes(call_resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&call_bytes).unwrap()
-    });
-
-    let mut stream = sse_resp.into_body().into_data_stream();
-    use futures::StreamExt;
-
-    let mut elicitation_request_id: Option<serde_json::Value> = None;
-    let sse_timeout = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(Ok(chunk)) = stream.next().await {
-            let text = String::from_utf8_lossy(&chunk).to_string();
-            for line in text.lines() {
-                if let Some(data) = line.strip_prefix("data: ")
-                    && let Ok(json) = serde_json::from_str::<serde_json::Value>(data)
-                    && json.get("method").and_then(|m| m.as_str()) == Some("elicitation/create")
-                {
-                    elicitation_request_id = json.get("id").cloned();
-                    return;
-                }
-            }
-        }
-    })
+    http_reverse_request_round_trip(
+        "elicitation",
+        "elicitation/create",
+        answer,
+        "reverse=elicitation:Accept",
+    )
     .await;
-    assert!(
-        sse_timeout.is_ok(),
-        "timed out waiting for elicitation request on SSE stream"
-    );
-    let request_id = elicitation_request_id.expect("elicitation request id should be captured");
-
-    let elicitation_response = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "result": {
-            "action": "accept",
-            "content": {"answer": "test-http-elicitation-response"}
-        }
-    });
-    let resp_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-        .body(Body::from(
-            serde_json::to_vec(&elicitation_response).unwrap(),
-        ))
-        .unwrap();
-    let _ = app.clone().oneshot(resp_req).await.unwrap();
-
-    let call_result = tokio::time::timeout(Duration::from_secs(30), call_handle)
-        .await
-        .expect("tools/call timed out")
-        .expect("tools/call task panicked");
-
-    let response_text = call_result["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or("");
-    assert!(
-        response_text.contains("reverse=elicitation:Accept"),
-        "expected elicitation:Accept in HTTP response, got: {response_text}"
-    );
-
-    engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_http_sampling_reverse_request_round_trip() {
-    let mut config = Config::default();
-    config.servers.insert(
-        "mock".to_string(),
-        mock_server_config_with_reverse_request("echo", "sampling"),
-    );
-
-    let engine = Engine::new(config);
-    engine.start().await;
-
-    let state = Arc::new(HttpState::new(
-        engine.tool_router().clone(),
-        Arc::new(plug_core::session::SessionStore::new(1800, 100)),
-        CancellationToken::new(),
-    ));
-    let app = build_router(state.clone());
-
-    let initialize_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": HTTP_PROTOCOL_VERSION,
-            "capabilities": {
-                "sampling": {},
-                "elicitation": {
-                    "form": {},
-                    "url": {}
-                }
-            },
-            "clientInfo": { "name": "reverse-test-http-sampling", "version": "1.0" }
-        }
+    let answer = serde_json::json!({
+        "role": "assistant",
+        "content": { "type": "text", "text": "test-http-sampling-response" },
+        "model": "mock-model"
     });
-    let initialize_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&initialize_body).unwrap()))
-        .unwrap();
-    let initialize_resp = app.clone().oneshot(initialize_req).await.unwrap();
-    let session_id = initialize_resp
-        .headers()
-        .get(HTTP_SESSION_ID_HEADER)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-
-    let initialized_body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    let initialized_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-        .body(Body::from(serde_json::to_vec(&initialized_body).unwrap()))
-        .unwrap();
-    let _ = app.clone().oneshot(initialized_req).await.unwrap();
-
-    let sse_req = HttpRequest::builder()
-        .method("GET")
-        .uri("/mcp")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header("accept", "text/event-stream")
-        .body(Body::empty())
-        .unwrap();
-    let sse_resp = app.clone().oneshot(sse_req).await.unwrap();
-
-    let app_clone = app.clone();
-    let session_id_clone = session_id.clone();
-    let call_handle = tokio::spawn(async move {
-        let call_body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "Mock__echo",
-                "arguments": { "input": "http-sampling-test" }
-            }
-        });
-        let call_req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(HTTP_SESSION_ID_HEADER, &session_id_clone)
-            .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&call_body).unwrap()))
-            .unwrap();
-        let call_resp = app_clone.oneshot(call_req).await.unwrap();
-        let call_bytes = axum::body::to_bytes(call_resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&call_bytes).unwrap()
-    });
-
-    let mut stream = sse_resp.into_body().into_data_stream();
-    use futures::StreamExt;
-
-    let mut sampling_request_id: Option<serde_json::Value> = None;
-    let sse_timeout = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(Ok(chunk)) = stream.next().await {
-            let text = String::from_utf8_lossy(&chunk).to_string();
-            for line in text.lines() {
-                if let Some(data) = line.strip_prefix("data: ")
-                    && let Ok(json) = serde_json::from_str::<serde_json::Value>(data)
-                    && json.get("method").and_then(|m| m.as_str()) == Some("sampling/createMessage")
-                {
-                    sampling_request_id = json.get("id").cloned();
-                    return;
-                }
-            }
-        }
-    })
+    http_reverse_request_round_trip(
+        "sampling",
+        "sampling/createMessage",
+        answer,
+        "reverse=sampling:model=mock-model",
+    )
     .await;
-    assert!(
-        sse_timeout.is_ok(),
-        "timed out waiting for sampling request on SSE stream"
-    );
-    let request_id = sampling_request_id.expect("sampling request id should be captured");
-
-    let sampling_response = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "result": {
-            "role": "assistant",
-            "content": { "type": "text", "text": "test-http-sampling-response" },
-            "model": "mock-model"
-        }
-    });
-    let resp_req = HttpRequest::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header("content-type", "application/json")
-        .header(HTTP_SESSION_ID_HEADER, &session_id)
-        .header(HTTP_PROTOCOL_VERSION_HEADER, HTTP_PROTOCOL_VERSION)
-        .body(Body::from(serde_json::to_vec(&sampling_response).unwrap()))
-        .unwrap();
-    let _ = app.clone().oneshot(resp_req).await.unwrap();
-
-    let call_result = tokio::time::timeout(Duration::from_secs(30), call_handle)
-        .await
-        .expect("tools/call timed out")
-        .expect("tools/call task panicked");
-
-    let response_text = call_result["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or("");
-    assert!(
-        response_text.contains("reverse=sampling:model=mock-model"),
-        "expected sampling:model=mock-model in HTTP response, got: {response_text}"
-    );
-
-    engine.shutdown().await;
 }
 
 // The refresh loop polls every 30 seconds, so the test runs on a paused Tokio
