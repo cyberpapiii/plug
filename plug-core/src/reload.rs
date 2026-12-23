@@ -452,25 +452,47 @@ mod tests {
         assert!(changed(&unrelated).is_empty());
     }
 
-    #[test]
-    fn diff_detects_bind_address_change() {
-        let old = Config::default();
-        let mut new = Config::default();
-        new.http.bind_address = "0.0.0.0".into();
-
-        let diff = diff_configs(&old, &new);
-        assert!(diff.settings_changed);
-        assert!(!diff.restart_required.is_empty());
-    }
-
     /// Each setting read only when Plug starts is reported by its own name,
     /// and a setting the engine applies live is not.
     #[test]
     fn startup_only_settings_say_a_restart_is_needed() {
         type Edit = fn(&mut Config);
-        let restart_only: [(&str, Edit); 9] = [
+        let restart_only: [(&str, Edit); 21] = [
             ("enable_prefix", |c| c.enable_prefix = false),
             ("log_level", |c| c.log_level = "debug".into()),
+            ("prefix_delimiter", |c| c.prefix_delimiter = ".".into()),
+            ("tool_filter_enabled", |c| {
+                c.tool_filter_enabled = !c.tool_filter_enabled
+            }),
+            ("tool_description_max_chars", |c| {
+                c.tool_description_max_chars = Some(7)
+            }),
+            ("tool_search_threshold", |c| c.tool_search_threshold = 7),
+            ("meta_tool_mode", |c| c.meta_tool_mode = !c.meta_tool_mode),
+            ("lazy_tools", |c| {
+                c.lazy_tools.mode = crate::types::LazyToolSetting::Bridge
+            }),
+            ("http.bind_address", |c| {
+                c.http.bind_address = "0.0.0.0".into()
+            }),
+            ("http.port", |c| c.http.port = 4321),
+            ("http.allowed_origins", |c| {
+                c.http.allowed_origins = vec!["https://claude.ai".into()]
+            }),
+            ("http.slack_events", |c| {
+                c.http.slack_events = Some(crate::config::SlackEventsConfig {
+                    team_id: "T1".into(),
+                    app_id: "A1".into(),
+                    owner_user_id: "U1".into(),
+                    dot_user_id: "U2".into(),
+                    subscriber_client_id: "client".into(),
+                    owner_proof_until: None,
+                })
+            }),
+            ("http.max_sessions", |c| c.http.max_sessions = 7),
+            ("http.sse_channel_capacity", |c| {
+                c.http.sse_channel_capacity = 7
+            }),
             ("http.auth_mode", |c| {
                 c.http.auth_mode = crate::config::DownstreamAuthMode::Bearer
             }),

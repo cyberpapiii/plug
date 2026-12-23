@@ -1282,7 +1282,8 @@ mod tests {
 
     /// Each healthy server's health task first waits a random 0-10 s so
     /// checks do not fire together. Three servers make it near-certain one of
-    /// those waits outlasts the budget, so a wait that ignores shutdown shows.
+    /// those waits outlasts the 2 s shutdown gives them, so a wait that ignores
+    /// shutdown leaves its task running.
     #[tokio::test]
     async fn shutdown_right_after_start_does_not_wait_for_health_checks() {
         let mut config = Config::default();
@@ -1295,13 +1296,8 @@ mod tests {
         engine.start().await;
         assert!(engine.server_manager().get_upstream("a").is_some());
 
-        let started = Instant::now();
         engine.shutdown().await;
-        assert!(
-            started.elapsed() < Duration::from_millis(1500),
-            "shutdown took {:?}",
-            started.elapsed()
-        );
+        assert!(engine.tracker.is_empty(), "a task outlived the shutdown");
     }
 
     #[tokio::test]
@@ -1508,8 +1504,7 @@ mod tests {
     // `Engine::commit_replacement` keeps a reconnect or restart from
     // bringing back a server that a concurrent reload removed or changed.
 
-    #[tokio::test]
-    async fn commit_installs_when_config_unchanged() {
+    async fn started_but_not_committed() -> (Arc<Engine>, ServerConfig, UpstreamServer) {
         let engine = Engine::new(mock_stdio_config("foo", "echo"));
         let snapshot = engine
             .config()
@@ -1523,6 +1518,12 @@ mod tests {
             .start_server("foo", &snapshot)
             .await
             .expect("mock upstream connects");
+        (engine, snapshot, upstream)
+    }
+
+    #[tokio::test]
+    async fn commit_installs_when_config_unchanged() {
+        let (engine, snapshot, upstream) = started_but_not_committed().await;
 
         let outcome = engine.commit_replacement("foo", &snapshot, upstream).await;
         assert!(matches!(outcome, Reconnect::Reconnected));
@@ -1582,19 +1583,7 @@ mod tests {
     /// it back.
     #[tokio::test]
     async fn commit_discards_when_server_removed() {
-        let engine = Engine::new(mock_stdio_config("foo", "echo"));
-        let snapshot = engine
-            .config()
-            .servers
-            .get("foo")
-            .expect("foo configured")
-            .clone();
-
-        let upstream = engine
-            .server_manager()
-            .start_server("foo", &snapshot)
-            .await
-            .expect("mock upstream connects");
+        let (engine, snapshot, upstream) = started_but_not_committed().await;
 
         engine.reload_config(Config::default()).await;
 
@@ -1612,19 +1601,7 @@ mod tests {
     /// and leaves the reload's instance alone.
     #[tokio::test]
     async fn commit_discards_on_material_change() {
-        let engine = Engine::new(mock_stdio_config("foo", "echo"));
-        let snapshot = engine
-            .config()
-            .servers
-            .get("foo")
-            .expect("foo configured")
-            .clone();
-
-        let upstream = engine
-            .server_manager()
-            .start_server("foo", &snapshot)
-            .await
-            .expect("mock upstream connects");
+        let (engine, snapshot, upstream) = started_but_not_committed().await;
 
         let mut changed_config = Config::default();
         changed_config
@@ -1663,19 +1640,7 @@ mod tests {
     /// throw away a working reconnection and leave the server down.
     #[tokio::test]
     async fn commit_installs_on_non_material_change() {
-        let engine = Engine::new(mock_stdio_config("foo", "echo"));
-        let snapshot = engine
-            .config()
-            .servers
-            .get("foo")
-            .expect("foo configured")
-            .clone();
-
-        let upstream = engine
-            .server_manager()
-            .start_server("foo", &snapshot)
-            .await
-            .expect("mock upstream connects");
+        let (engine, snapshot, upstream) = started_but_not_committed().await;
 
         let mut unchanged_config = Config::default();
         unchanged_config
@@ -2141,12 +2106,20 @@ auth_token = "keychain:lent.token"
 
     #[tokio::test]
     async fn a_start_that_fails_after_its_server_is_removed_leaves_no_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let removed = dir.path().join("removed");
         let mut config = Config::default();
         config.servers.insert(
             "leaving".into(),
             ServerConfig {
                 command: Some("sh".into()),
-                args: vec!["-c".into(), "sleep 1; exit 1".into()],
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "until [ -e '{}' ]; do sleep 0.05; done; exit 1",
+                        removed.display()
+                    ),
+                ],
                 ..Default::default()
             },
         );
@@ -2159,6 +2132,7 @@ auth_token = "keychain:lent.token"
             tokio::task::yield_now().await;
         }
         engine.reload_config(Config::default()).await;
+        std::fs::write(&removed, "").unwrap();
         assert!(!matches!(
             starting.await.unwrap(),
             Ok(Reconnect::Reconnected)
