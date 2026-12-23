@@ -50,8 +50,10 @@ impl ResourceOwners for PublishedOwners {
     }
 
     fn connection(&self, server_id: &str) -> Option<Arc<dyn UpstreamResourceOps>> {
-        let upstream = self.server_manager.get_upstream(server_id)?;
-        Some(upstream)
+        Some(Arc::new(Connection {
+            upstream: self.server_manager.get_upstream(server_id)?,
+            call_timeout: self.server_manager.call_timeout(server_id),
+        }))
     }
 }
 
@@ -111,9 +113,14 @@ pub(super) trait UpstreamResourceOps: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>>;
 }
 
-impl UpstreamResourceOps for crate::server::UpstreamServer {
+struct Connection {
+    upstream: Arc<crate::server::UpstreamServer>,
+    call_timeout: Duration,
+}
+
+impl UpstreamResourceOps for Connection {
     fn connection_generation(&self) -> u64 {
-        self.generation()
+        self.upstream.generation()
     }
 
     fn subscribe_resource<'a>(
@@ -121,20 +128,23 @@ impl UpstreamResourceOps for crate::server::UpstreamServer {
         uri: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>> {
         Box::pin(async move {
-            if !offers_subscriptions(&self.capabilities) {
+            if !offers_subscriptions(&self.upstream.capabilities) {
                 return Err(McpError::invalid_request(
                     format!(
                         "server {} does not support resource subscriptions",
-                        self.name
+                        self.upstream.name
                     ),
                     None,
                 ));
             }
             answer_within(
-                upstream_call_timeout(self),
-                self.client.peer().subscribe(SubscribeRequestParams::new(
-                    skills::inward(&self.name, uri).into_owned(),
-                )),
+                self.call_timeout,
+                self.upstream
+                    .client
+                    .peer()
+                    .subscribe(SubscribeRequestParams::new(
+                        skills::inward(&self.upstream.name, uri).into_owned(),
+                    )),
             )
             .await
         })
@@ -145,11 +155,12 @@ impl UpstreamResourceOps for crate::server::UpstreamServer {
         uri: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>> {
         Box::pin(answer_within(
-            upstream_call_timeout(self),
-            self.client
+            self.call_timeout,
+            self.upstream
+                .client
                 .peer()
                 .unsubscribe(UnsubscribeRequestParams::new(
-                    skills::inward(&self.name, uri).into_owned(),
+                    skills::inward(&self.upstream.name, uri).into_owned(),
                 )),
         ))
     }

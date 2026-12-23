@@ -25,8 +25,8 @@ pub(crate) async fn add_servers(
         },
     )
     .await?;
-    let (_, config) = crate::commands::config::load_editable_config(config_path)?;
-    let stores = plug_core::secrets::Stores::from_config(&config.secrets);
+    let (path, config) = crate::commands::config::load_editable_config(config_path)?;
+    let stores = plug_core::secrets::Stores::from_config(&config.secrets, &path);
     let typed: Vec<String> = result
         .imported
         .unwrap_or_default()

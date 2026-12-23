@@ -16,6 +16,7 @@ pub mod file;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -316,11 +317,9 @@ pub struct Stores {
 }
 
 impl Stores {
-    /// The stores every Plug has.
-    pub fn builtin() -> Self {
-        let file = file::File::new(crate::config::env::env_file_path(
-            &crate::paths::default_config_path(),
-        ));
+    /// The stores every Plug has, for a config at `config_path`.
+    pub fn builtin(config_path: &Path) -> Self {
+        let file = file::File::new(crate::config::env::env_file_path(config_path));
         Self::default()
             .with_made_from(KEYCHAIN, Arc::new(Keychain), MadeFrom::Builtin)
             .with_made_from(FILE, Arc::new(file), MadeFrom::Builtin)
@@ -331,12 +330,13 @@ impl Stores {
             )
     }
 
-    /// The built-in stores and the ones `config` adds.
-    pub fn from_config(config: &SecretsConfig) -> Self {
+    /// The built-in stores and the ones `config`, read from `config_path`,
+    /// adds.
+    pub fn from_config(config: &SecretsConfig, config_path: &Path) -> Self {
         config
             .stores
             .iter()
-            .fold(Self::builtin(), |stores, (id, store)| {
+            .fold(Self::builtin(config_path), |stores, (id, store)| {
                 stores.with_made_from(
                     id,
                     Arc::new(command::Command::new(
@@ -826,6 +826,7 @@ LEVEL = "debug:verbose"
     async fn only_a_store_made_as_before_gives_the_value_it_gave() {
         let dir = tempfile::tempdir().unwrap();
         let held = dir.path().join("held");
+        let config_path = dir.path().join("config.toml");
         std::fs::write(&held, "old-value\n").unwrap();
         let reading = |path: &std::path::Path| -> SecretsConfig {
             toml::from_str(&format!(
@@ -846,14 +847,17 @@ LEVEL = "debug:verbose"
             }
         };
 
-        servers.set_secret_stores(Stores::from_config(&reading(&held)));
+        servers.set_secret_stores(Stores::from_config(&reading(&held), &config_path));
         assert_eq!(token(servers.secret_stores()).await.unwrap(), "old-value");
         std::fs::remove_file(&held).unwrap();
 
-        servers.set_secret_stores(Stores::from_config(&reading(&held)));
+        servers.set_secret_stores(Stores::from_config(&reading(&held), &config_path));
         assert_eq!(token(servers.secret_stores()).await.unwrap(), "old-value");
 
-        servers.set_secret_stores(Stores::from_config(&reading(&dir.path().join("moved"))));
+        servers.set_secret_stores(Stores::from_config(
+            &reading(&dir.path().join("moved")),
+            &config_path,
+        ));
         let error = token(servers.secret_stores()).await.unwrap_err();
         assert!(
             matches!(error, SecretError::Unavailable { ref store, .. } if store == "vault"),
@@ -868,7 +872,7 @@ LEVEL = "debug:verbose"
                 .unwrap();
         assert!(config.validate().is_empty());
         assert_eq!(config.stores["bw"].timeout_secs, 15);
-        let stores = Stores::from_config(&config);
+        let stores = Stores::from_config(&config, Path::new("config.toml"));
         assert_eq!(stores.parse("bw:github"), Some(("bw", "github")));
         assert_eq!(stores.parse("file:API_KEY"), Some(("file", "API_KEY")));
         assert_eq!(

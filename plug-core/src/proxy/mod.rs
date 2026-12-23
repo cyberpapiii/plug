@@ -515,12 +515,9 @@ fn next_call_id() -> u64 {
     NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
-
-/// A W3C trace id: 16 random bytes as 32 lowercase hex digits.
+/// A W3C trace id: a random UUID's 32 lowercase hex digits.
 pub fn new_trace_id() -> String {
-    let id = NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed);
-    format!("0000000000000000{id:016x}")
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// Who waits for a tool call's answer.
@@ -1431,7 +1428,7 @@ impl ToolRouter {
             }
             answer
         };
-        answer_within(upstream_call_timeout(upstream), request).await
+        answer_within(self.server_manager.call_timeout(&upstream.name), request).await
     }
 
     /// Rebuild the catalog from every upstream server and publish it whole.
@@ -1966,13 +1963,10 @@ impl ToolRouter {
             }
 
             let unavailable = || server_unavailable(&server_id);
-            let slot_wait = Duration::from_secs(
-                self.server_manager
-                    .get_upstream(&server_id)
-                    .ok_or_else(unavailable)?
-                    .config
-                    .call_timeout_secs,
-            );
+            if self.server_manager.get_upstream(&server_id).is_none() {
+                return Err(unavailable());
+            }
+            let slot_wait = self.server_manager.call_timeout(&server_id);
 
             let deadline = retry_deadline
                 .or_else(|| started.checked_add(slot_wait))
@@ -2143,7 +2137,7 @@ impl ToolRouter {
                 }
             }
 
-            let timeout_duration = Duration::from_secs(upstream.config.call_timeout_secs);
+            let timeout_duration = self.server_manager.call_timeout(&server_id);
 
             // No `options.timeout`: rmcp's timeout path cancels through an
             // unbounded `send_notification`, so a wedged sink would hang the
@@ -2444,7 +2438,7 @@ impl ToolRouter {
                     );
                     finish(None, false);
 
-                    if upstream.config.transport == crate::config::TransportType::Stdio {
+                    if upstream.transport == crate::config::TransportType::Stdio {
                         self.reconnect_server_in_background(server_id.clone());
                     }
 
@@ -2949,7 +2943,8 @@ impl ToolRouter {
     pub(crate) fn linked(config: RouterConfig) -> Arc<Self> {
         Arc::new_cyclic(|router: &Weak<Self>| {
             let events: Weak<dyn crate::server::UpstreamEvents> = router.clone();
-            Self::new(Arc::new(ServerManager::reporting_to(events)), config)
+            let servers = ServerManager::reporting_to(events, crate::paths::default_config_path());
+            Self::new(Arc::new(servers), config)
         })
     }
 }
@@ -3074,10 +3069,6 @@ fn map_service_error(error: rmcp::service::ServiceError) -> McpError {
         }
         other => McpError::internal_error(other.to_string(), None),
     }
-}
-
-fn upstream_call_timeout(upstream: &crate::server::UpstreamServer) -> Duration {
-    Duration::from_secs(upstream.config.call_timeout_secs)
 }
 
 /// Wait at most `timeout` for an upstream's answer. rmcp waits for one
@@ -3271,7 +3262,7 @@ mod call_metadata_regression_tests {
 }
 
 mod access;
-pub(crate) mod calls;
+mod calls;
 mod catalog;
 mod completion;
 pub mod continuations;

@@ -2,7 +2,7 @@
 //! health.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -116,14 +116,14 @@ impl Engine {
             let tool_router = Arc::new_cyclic(|router: &Weak<ToolRouter>| {
                 let events: Weak<dyn UpstreamEvents> = router.clone();
                 ToolRouter::with_runtime(
-                    Arc::new(ServerManager::reporting_to(events)),
+                    Arc::new(ServerManager::reporting_to(events, config_path.clone())),
                     router_config,
                     tracker.clone(),
                     recovery.clone(),
                 )
             });
             let server_manager = Arc::clone(tool_router.server_manager());
-            apply_start_settings(&server_manager, &config);
+            apply_start_settings(&server_manager, &config, &config_path);
             let started_with = Arc::new(config.clone());
             tool_router.apply_config(&config);
             let config = Arc::new(ArcSwap::from_pointee(config));
@@ -364,7 +364,7 @@ impl Engine {
         &self,
         server_id: &str,
         connected_with: &ServerConfig,
-        mut upstream: UpstreamServer,
+        upstream: UpstreamServer,
     ) -> Reconnect {
         let _guard = self.reload_lock.lock().await;
         let current = self.config.load();
@@ -373,10 +373,10 @@ impl Engine {
             || upstream.protocol_gate == self.server_manager.protocol_gate();
         match current.servers.get(server_id) {
             Some(cfg) if self.still_starts_as(server_id, connected_with) && gate_is_current => {
-                // Settings a reload applies live may have moved meanwhile.
-                upstream.config = cfg.clone();
+                // `cfg` and not `connected_with`: settings a reload applies
+                // live may have moved meanwhile.
                 self.server_manager
-                    .replace_server(server_id, upstream)
+                    .replace_server(server_id, cfg, upstream)
                     .await;
                 self.supervision.reconnected(server_id);
                 Reconnect::Reconnected
@@ -836,7 +836,7 @@ impl Engine {
 
         // Replacements start under the new gate and secret stores. Running
         // connections stay until their own restart below.
-        apply_start_settings(&self.server_manager, &new_config);
+        apply_start_settings(&self.server_manager, &new_config, &self.config_path);
 
         for name in &diff.removed {
             tracing::info!(server = %name, "stopping removed server");
@@ -1085,8 +1085,11 @@ async fn require_sign_in(engine: &Engine, server_name: &str, generation: u64) {
 }
 
 /// The settings a server start reads that apply without a restart.
-fn apply_start_settings(servers: &ServerManager, config: &Config) {
-    servers.set_secret_stores(crate::secrets::Stores::from_config(&config.secrets));
+fn apply_start_settings(servers: &ServerManager, config: &Config, config_path: &Path) {
+    servers.set_secret_stores(crate::secrets::Stores::from_config(
+        &config.secrets,
+        config_path,
+    ));
     servers.set_modern_upstream_enabled(config.modern_upstream_enabled);
     servers.set_own_http(config.http.clone());
 }
@@ -1661,6 +1664,43 @@ mod tests {
         );
         assert!(engine.server_manager().get_upstream("foo").is_some());
 
+        engine.shutdown().await;
+    }
+
+    /// `$NAME`, `file:NAME` and what a server inherits all read one `.env`:
+    /// the one beside the config the engine runs, before and after a reload.
+    #[tokio::test]
+    async fn a_server_reads_the_dotenv_beside_the_config_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            "PLUG_TEST_KEY=a-key\nPLUG_TEST_INHERITED=beside-the-config\n",
+        )
+        .unwrap();
+        let mut server = mock_stdio_server_config("echo", 1);
+        server.command = Some("/bin/sh".to_string());
+        server.args = vec![
+            "-c".to_string(),
+            "echo \"ran with $PLUG_TEST_INHERITED\" >&2; exit 1".to_string(),
+        ];
+        server
+            .env
+            .insert("TOKEN".to_string(), "file:PLUG_TEST_KEY".to_string());
+
+        let engine = Engine::for_file(Config::default(), dir.path().join("config.toml"));
+        for _ in 0..2 {
+            let error = engine
+                .server_manager()
+                .start_server("foo", &server)
+                .await
+                .err()
+                .expect("the server exits at once");
+            assert!(
+                format!("{error:#}").contains("ran with beside-the-config"),
+                "{error:#}"
+            );
+            engine.reload_config(Config::default()).await;
+        }
         engine.shutdown().await;
     }
 

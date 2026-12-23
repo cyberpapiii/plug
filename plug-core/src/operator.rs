@@ -225,6 +225,9 @@ impl OperatorMutationResult {
     }
 }
 
+/// Make one change to the config file at `path` with no server running, and
+/// save it. A running Plug changes its config through
+/// [`crate::engine::Engine::apply_operator_mutation`].
 pub fn apply_operator_mutation(
     path: &Path,
     mutation: OperatorMutation,
@@ -290,7 +293,7 @@ pub trait Live {
 }
 
 /// No server is running.
-pub struct Offline;
+struct Offline;
 
 impl Live for Offline {
     fn tool_behind(&self, _listed: &str) -> Option<(String, String)> {
@@ -301,11 +304,11 @@ impl Live for Offline {
     }
 }
 
-/// [`apply_operator_mutation`] by a caller that knows the servers: a tool
+/// [`apply_operator_mutation`] for a caller that knows the servers: a tool
 /// block is stored by server and tool, blocks written by listed name before
 /// that was possible are stored that way too, and a second account of a
 /// server gets the tool groups the server is known by.
-pub fn apply_operator_mutation_knowing(
+fn apply_operator_mutation_knowing(
     path: &Path,
     mutation: OperatorMutation,
     live: &dyn Live,

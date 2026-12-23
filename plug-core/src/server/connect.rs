@@ -15,6 +15,7 @@ use super::*;
 pub(super) struct Connecting<'a> {
     name: &'a str,
     config: &'a ServerConfig,
+    config_path: &'a Path,
     reporting: Reporting,
     protocol_gate: ProtocolGate,
     /// Created before the transport, which is the only thing that sees the
@@ -34,12 +35,14 @@ impl<'a> Connecting<'a> {
     pub(super) fn new(
         name: &'a str,
         config: &'a ServerConfig,
+        config_path: &'a Path,
         reporting: Reporting,
         protocol_gate: ProtocolGate,
     ) -> Self {
         Self {
             name,
             config,
+            config_path,
             reporting,
             protocol_gate,
             connection: ConnectionGeneration::new(),
@@ -107,7 +110,13 @@ impl<'a> Connecting<'a> {
             .ok_or_else(|| anyhow::anyhow!("stdio transport requires a command"))?;
 
         let (login_path, path_source) = stdio_path().await;
-        let mut cmd = build_stdio_command(command, &self.config.args, self.config, login_path)?;
+        let mut cmd = build_stdio_command(
+            command,
+            &self.config.args,
+            self.config,
+            self.config_path,
+            login_path,
+        )?;
         cmd.envs(&self.config.env);
 
         // Args are not logged: some servers take their API token as a
@@ -332,7 +341,7 @@ impl<'a> Connecting<'a> {
         let child = self.child.get();
         Ok(UpstreamServer {
             name: name.to_string(),
-            config: config.clone(),
+            transport: config.transport.clone(),
             client,
             tools,
             capabilities,
