@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use rmcp::ErrorData as McpError;
@@ -33,6 +33,11 @@ fn ensure_dir(path: &std::path::Path) -> anyhow::Result<()> {
 
 mod runtime_files;
 pub(crate) use runtime_files::{Endpoint, RuntimeLock};
+
+mod shutdown;
+#[cfg(test)]
+pub(crate) use shutdown::CALL_DRAIN_TIMEOUT;
+pub(crate) use shutdown::{CLOSE_GRACE, SHUTDOWN_LIMIT, shutdown_on, termination_signal};
 
 mod registry;
 use registry::ClientRegistry;
@@ -77,6 +82,7 @@ pub async fn run_daemon(engine: Arc<Engine>, config_path: PathBuf) -> anyhow::Re
         config_path,
         http,
         ipc::DaemonOwnershipMode::Unknown,
+        CancellationToken::new(),
     )
     .await;
     Ok(())
@@ -84,13 +90,15 @@ pub async fn run_daemon(engine: Arc<Engine>, config_path: PathBuf) -> anyhow::Re
 
 /// Serve local connectors on the daemon socket until the engine is cancelled.
 /// `http` is the downstream HTTP state the same process serves, whose sessions
-/// the daemon lists and whose clients it revokes.
+/// the daemon lists and whose clients it revokes. An operator's `Shutdown`
+/// triggers `stop`.
 pub(crate) async fn serve(
     endpoint: Endpoint,
     engine: Arc<Engine>,
     config_path: PathBuf,
     http: Arc<HttpState>,
     ownership: ipc::DaemonOwnershipMode,
+    stop: CancellationToken,
 ) {
     let cancel = engine.cancel_token().clone();
     let daemon = Arc::new(Daemon {
@@ -101,6 +109,7 @@ pub(crate) async fn serve(
         http,
         ownership,
         started_id: uuid::Uuid::new_v4().as_u64_pair().0,
+        stop,
     });
 
     #[cfg(target_os = "macos")]
@@ -242,6 +251,8 @@ struct Daemon {
     ownership: ipc::DaemonOwnershipMode,
     /// [`ipc::OperatorSnapshot::started_id`].
     started_id: u64,
+    /// Triggered to stop the daemon once running calls finish.
+    stop: CancellationToken,
 }
 
 /// One IPC connection. Only `Register` changes it.
@@ -773,8 +784,8 @@ async fn handle_ipc_loop(
                 ..
             }
         ) {
-            cancel.cancel();
-            break;
+            // This connection stays up, like every other, while calls drain.
+            daemon.stop.cancel();
         }
 
         // Send what queued while the request dispatched.
@@ -1349,51 +1360,6 @@ fn protocol_parse_error_response(frame: &[u8]) -> Option<IpcResponse> {
     }
 }
 
-// ──────────────────────── Unix signal handling ───────────────────────────────
-
-/// How long a signalled daemon lets running tool calls finish before it tears
-/// down. It has to fit inside the plists' `ExitTimeOut`, which a service test
-/// checks.
-pub(crate) const CALL_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
-
-/// When `stop` resolves, let running tool calls finish, then cancel. Clients
-/// and transports stay up while the calls drain, so an update or a stop does
-/// not fail a call an agent is waiting on. Returns at once when something else
-/// cancels first.
-pub(crate) async fn shutdown_on(
-    stop: impl Future<Output = ()>,
-    cancel: CancellationToken,
-    router: Arc<ToolRouter>,
-) {
-    tokio::select! {
-        () = stop => drain_calls(&router).await,
-        () = cancel.cancelled() => {}
-    }
-    cancel.cancel();
-}
-
-/// SIGTERM, which launchd sends to stop the daemon, or SIGINT.
-pub(crate) async fn termination_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-    let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
-    tokio::select! {
-        _ = sigterm.recv() => tracing::info!("received SIGTERM"),
-        _ = sigint.recv() => tracing::info!("received SIGINT"),
-    }
-}
-
-async fn drain_calls(router: &ToolRouter) {
-    let started = Instant::now();
-    let remaining = router.drain_calls(CALL_DRAIN_TIMEOUT).await;
-    let waited_ms = started.elapsed().as_millis() as u64;
-    if remaining == 0 {
-        tracing::info!(waited_ms, "tool calls drained");
-    } else {
-        tracing::warn!(waited_ms, remaining, "tool calls still running at shutdown");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1537,6 +1503,7 @@ mod tests {
             client_registry: Arc::new(ClientRegistry::new()),
             ownership: ipc::DaemonOwnershipMode::Unknown,
             started_id: 1,
+            stop: CancellationToken::new(),
             http: Arc::new(HttpState::new(
                 Arc::clone(engine.tool_router()),
                 Arc::new(plug_core::session::SessionStore::new(1800, 100)),
@@ -1916,14 +1883,6 @@ allowed_servers = ["slack"]
         }
 
         async fn start_with_servers(servers: Vec<(&str, plug_core::config::ServerConfig)>) -> Self {
-            Self::start_registered(servers, plug_core::ipc::IPC_PROTOCOL_VERSION).await
-        }
-
-        /// Register at `protocol_version`, as a proxy of that version would.
-        async fn start_registered(
-            servers: Vec<(&str, plug_core::config::ServerConfig)>,
-            protocol_version: u16,
-        ) -> Self {
             let mut config = plug_core::config::Config::default();
             for (name, server) in servers {
                 config.servers.insert(name.to_string(), server);
@@ -1944,33 +1903,7 @@ allowed_servers = ["slack"]
                 }
             });
 
-            // Client side: connect and register to obtain a session id.
-            let mut stream = tokio::net::UnixStream::connect(&socket_path)
-                .await
-                .expect("client connect");
-            write_ipc(
-                &mut stream,
-                &IpcRequest::Register {
-                    protocol_version,
-                    client_id: uuid::Uuid::new_v4().to_string(),
-                    client_info: Some("plug-test".to_string()),
-                    adapter_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    host: None,
-                    link_target: None,
-                },
-            )
-            .await;
-            let session_id = match read_ipc_response(&mut stream).await {
-                IpcResponse::Registered {
-                    session_id,
-                    protocol_version: registered,
-                    ..
-                } => {
-                    assert_eq!(registered, protocol_version, "daemon echoes the version");
-                    session_id
-                }
-                other => panic!("expected Registered, got {other:?}"),
-            };
+            let (stream, session_id) = register_client(&socket_path).await;
 
             Self {
                 engine,
@@ -2044,6 +1977,36 @@ allowed_servers = ["slack"]
             if let Some(task) = self.server_task.take() {
                 task.abort();
             }
+        }
+    }
+
+    /// Connect to `socket` and register, as a proxy does.
+    async fn register_client(socket: &std::path::Path) -> (tokio::net::UnixStream, String) {
+        let mut stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .expect("client connect");
+        write_ipc(
+            &mut stream,
+            &IpcRequest::Register {
+                protocol_version: ipc::IPC_PROTOCOL_VERSION,
+                client_id: uuid::Uuid::new_v4().to_string(),
+                client_info: Some("plug-test".to_string()),
+                adapter_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                host: None,
+                link_target: None,
+            },
+        )
+        .await;
+        match read_ipc_response(&mut stream).await {
+            IpcResponse::Registered {
+                session_id,
+                protocol_version,
+                ..
+            } => {
+                assert_eq!(protocol_version, ipc::IPC_PROTOCOL_VERSION);
+                (stream, session_id)
+            }
+            other => panic!("expected Registered, got {other:?}"),
         }
     }
 
@@ -2991,6 +2954,52 @@ allowed_servers = ["slack"]
             "{response:?}"
         );
         harness.shutdown().await;
+    }
+
+    /// `plug stop` must not fail a call an agent is waiting on, any more than
+    /// a signal from launchd may.
+    #[tokio::test]
+    async fn an_operator_shutdown_lets_running_calls_finish() {
+        let mut config = plug_core::config::Config::default();
+        for (name, server) in slow_and_fast_servers() {
+            config.servers.insert(name.to_string(), server);
+        }
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve HTTP port");
+        config.http.port = probe.local_addr().expect("HTTP address").port();
+        drop(probe);
+        let config_path = temp_config_path("operator-shutdown");
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        let mut daemon = tokio::spawn(async move {
+            crate::runtime::serve_until(
+                Some(&config_path),
+                std::future::pending(),
+                ipc::DaemonOwnershipMode::Unknown,
+            )
+            .await
+        });
+        crate::ipc_client::wait_for_daemon(&mut daemon).await;
+
+        let (mut stream, session_id) = register_client(&plug_core::paths::socket_path()).await;
+        // The slow call is under way once the fast one behind it answers.
+        for (ipc_id, tool) in [(1, "Slow__echo"), (2, "Fast__echo")] {
+            let request = tool_call_request(&session_id, tool);
+            write_tagged_ipc(&mut stream, ipc_id, &request).await;
+        }
+        assert_eq!(read_tagged_reply(&mut stream).await.0, 2);
+
+        let response = crate::ipc_client::operator(OperatorRequest::Shutdown)
+            .await
+            .expect("send Shutdown");
+        assert!(matches!(response, IpcResponse::Ok), "{response:?}");
+
+        let (ipc_id, response) = read_tagged_reply(&mut stream).await;
+        assert_eq!(ipc_id, 1);
+        let IpcResponse::McpResponse { payload } = response else {
+            panic!("{response:?}");
+        };
+        let text = payload["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("\"Slow__echo\""), "{payload}");
+        daemon.await.expect("join").expect("clean stop");
     }
 
     /// Plug.app stops every connector with SIGSTOP while it swaps the

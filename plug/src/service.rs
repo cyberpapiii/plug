@@ -949,7 +949,8 @@ arguments = {
         assert!(app.contains(FILE_LIMIT), "app plist lost its file limit");
 
         // launchd kills the daemon `ExitTimeOut` seconds after SIGTERM, so
-        // the call drain and the HTTP grace that follows it must fit inside.
+        // all of a shutdown must fit inside, with time left in it to retire
+        // upstreams after the calls drain and the connections close.
         let exit_timeout = |plist: &str| -> Duration {
             let value = plist
                 .split("<key>ExitTimeOut</key><integer>")
@@ -960,10 +961,10 @@ arguments = {
             Duration::from_secs(value)
         };
         assert_eq!(exit_timeout(&cli), exit_timeout(&app));
-        let shutdown = crate::daemon::CALL_DRAIN_TIMEOUT + crate::runtime::HTTP_SHUTDOWN_GRACE;
+        assert!(crate::daemon::SHUTDOWN_LIMIT < exit_timeout(&app));
         assert!(
-            shutdown < exit_timeout(&app),
-            "shutdown takes up to {shutdown:?}, past launchd's ExitTimeOut"
+            crate::daemon::CALL_DRAIN_TIMEOUT + crate::daemon::CLOSE_GRACE
+                < crate::daemon::SHUTDOWN_LIMIT
         );
     }
 
