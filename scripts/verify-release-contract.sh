@@ -33,8 +33,9 @@ EMBEDDED_PLUG="$APP/Contents/Resources/plug"
 [[ -f "$APPCAST" ]] || { echo "release contract: appcast not found: $APPCAST" >&2; exit 1; }
 [[ -f "$CASK" ]] || { echo "release contract: Cask not found: $CASK" >&2; exit 1; }
 
-WORKSPACE_VERSION="$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --no-deps --format-version 1 \
-  | python3 -c 'import json,sys; data=json.load(sys.stdin); print(next(p["version"] for p in data["packages"] if p["name"] == "plug-mcp"))')"
+# shellcheck source=scripts/lib/version.sh
+source "$ROOT/scripts/lib/version.sh"
+WORKSPACE_VERSION="$(cd "$ROOT" && workspace_version)"
 TAG_VERSION="${TAG#v}"
 if [[ "$TAG" != v* || "$TAG_VERSION" != "$WORKSPACE_VERSION" ]]; then
   echo "release contract: tag version '$TAG_VERSION' does not match workspace version '$WORKSPACE_VERSION'" >&2

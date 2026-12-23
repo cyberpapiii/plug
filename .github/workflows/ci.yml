@@ -158,8 +158,6 @@ jobs:
       # which needs a Developer ID host bundle that an ephemeral runner cannot
       # provide; that class runs only through scripts/dev.sh on a signed host.
       - run: ./scripts/test-app.sh --unsigned
-        env:
-          PLUG_APP_BUILD_NUMBER: ${{ github.run_number }}
 
   warm-release-cache:
     # Tag builds can restore main's caches, but cannot share their own.

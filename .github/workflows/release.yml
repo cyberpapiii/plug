@@ -65,16 +65,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          workspace_version="$(cargo metadata --no-deps --format-version 1 | \
-            python3 -c 'import json,sys; data=json.load(sys.stdin); print(next(p["version"] for p in data["packages"] if p["name"] == "plug-mcp"))')"
-          echo "version=${workspace_version}" >> "$GITHUB_OUTPUT"
+          source scripts/lib/version.sh
+          version="$(workspace_version)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Install build tools
         run: brew install xcodegen
 
-      # The app's build script embeds PLUG_RELEASE_BINARY only when it is
-      # executable, and otherwise builds a host-only daemon, so the placeholder
-      # is executable. It fails if it is ever run.
+      # The app's build script embeds PLUG_RELEASE_BINARY and refuses one that
+      # is not executable. The placeholder fails if it is ever run.
       - name: Build app archive
         env:
           WORKSPACE_VERSION: ${{ steps.version.outputs.version }}
@@ -197,9 +196,12 @@ jobs:
             echo "HAS_PUBLISHED_PREDECESSOR=false" >> "$GITHUB_ENV"
           fi
           cp "$RUNNER_TEMP"/Plug-*.dmg "$RUNNER_TEMP/appcast-source/"
-          gh release download 2.9.2 --repo sparkle-project/Sparkle \
-            --pattern Sparkle-2.9.2.tar.xz --dir "$RUNNER_TEMP/sparkle-tools"
-          tar -xJf "$RUNNER_TEMP/sparkle-tools/Sparkle-2.9.2.tar.xz" \
+          # The appcast tool ships with the Sparkle the app embeds.
+          sparkle_version="$(sed -n '/url:.*sparkle-project\/Sparkle/{n;s/.*exactVersion: *//p;}' PlugApp/project.yml)"
+          test -n "$sparkle_version"
+          gh release download "$sparkle_version" --repo sparkle-project/Sparkle \
+            --pattern "Sparkle-${sparkle_version}.tar.xz" --dir "$RUNNER_TEMP/sparkle-tools"
+          tar -xJf "$RUNNER_TEMP/sparkle-tools/Sparkle-${sparkle_version}.tar.xz" \
             -C "$RUNNER_TEMP/sparkle-tools"
           printf '%s' "$SPARKLE_PRIVATE_KEY" | \
             "$RUNNER_TEMP/sparkle-tools/bin/generate_appcast" \

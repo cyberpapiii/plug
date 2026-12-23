@@ -17,9 +17,6 @@
 # Developer ID host bundle and an embedded SMAppService, which an ephemeral
 # runner cannot provide, so signing and those fixtures are one condition rather
 # than two flags that can be set inconsistently.
-#
-# The build number defaults to 1 and comes from PLUG_APP_BUILD_NUMBER when set;
-# CI passes the run number so its bundles are ordered.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,7 +27,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --unsigned) unsigned=true ;;
     -h | --help)
-      sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -50,9 +47,8 @@ fi
 source "$repo_root/scripts/lib/app-build.sh"
 lock_app_build
 prepare_app_build dev
-build_number="${PLUG_APP_BUILD_NUMBER:-1}"
 
-test_settings=(MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$build_number" PLUG_RELEASE_BINARY="$daemon")
+test_settings=(MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION=1 PLUG_RELEASE_BINARY="$daemon")
 skip=()
 if [[ "$unsigned" == true ]]; then
   test_settings+=(CODE_SIGNING_ALLOWED=NO)
