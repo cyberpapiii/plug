@@ -391,7 +391,7 @@ async fn answers() -> Vec<(&'static str, String)> {
         ("an internal error", HttpError::Internal("a secret".into())),
         (
             "an event scope is missing",
-            HttpError::InsufficientScopeWithMetadata {
+            HttpError::InsufficientScope {
                 metadata_url: "https://plug.example.com/m".into(),
                 scope: "events:read".into(),
             },

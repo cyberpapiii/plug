@@ -200,7 +200,7 @@ pub(super) async fn event_request(
             missing_scope = EVENT_SCOPE,
             "MCP Events subscription refused"
         );
-        return Err(HttpError::InsufficientScopeWithMetadata {
+        return Err(HttpError::InsufficientScope {
             metadata_url: manager.metadata_url(&view.claims.audience),
             scope: EVENT_SCOPE.to_string(),
         });

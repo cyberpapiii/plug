@@ -5,8 +5,8 @@ use super::identity::{
     Caller, HttpDownstreamContext, HttpRequestCancellationGuard, grant_task_owner,
 };
 use super::response::{
-    LONG_CALL_AFTER, answer_or_keep_open, header_mismatch_response, json_response_for_era,
-    json_response_with_session, mark_private, request_stream_response,
+    LONG_CALL_AFTER, answer_or_keep_open, finish, header_mismatch_response, json_response_for_era,
+    json_response_with_session, request_stream_response,
 };
 use super::reverse::{handle_client_response, maybe_request_http_roots};
 use super::session_binding::{
@@ -601,9 +601,11 @@ pub(super) async fn get_mcp(
     let sse = sse_stream_with_heartbeat(rx, seen_through, state.cancel.clone(), move || {
         let _ = session_store.validate(&keepalive_session_id);
     });
-    let mut response = sse.into_response();
-    mark_private(&mut response, true);
-    Ok(response)
+    Ok(finish(
+        sse.into_response(),
+        crate::protocol::ProtocolEra::Legacy,
+        true,
+    ))
 }
 
 pub(super) async fn delete_mcp(
@@ -692,15 +694,10 @@ fn listen_response(
             "jsonrpc":"2.0", "id":id,"result":{"resultType":"complete","_meta":meta}
         }));
     };
-    let mut response = Sse::new(stream)
+    let response = Sse::new(stream)
         .keep_alive(KeepAlive::new())
         .into_response();
-    mark_private(&mut response, true);
-    response.headers_mut().insert(
-        PROTOCOL_VERSION_HEADER,
-        axum::http::HeaderValue::from_static(crate::protocol::MODERN_PROTOCOL_VERSION),
-    );
-    Ok(response)
+    Ok(finish(response, crate::protocol::ProtocolEra::Modern, true))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -2,7 +2,7 @@ use super::error::HttpError;
 use super::server::{PROTOCOL_VERSION_HEADER, SESSION_ID_HEADER};
 use crate::mcp_http_headers::{HEADER_MISMATCH_CODE, HeaderMismatch};
 use crate::notifications::{NotificationTarget, ProtocolNotification};
-use crate::protocol::SUPPORTED_PROTOCOL_VERSION;
+use crate::protocol::ProtocolEra;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -15,7 +15,7 @@ use std::time::Duration;
 pub(super) fn header_mismatch_response(
     message: &ClientJsonRpcMessage,
     err: HeaderMismatch,
-    era: crate::protocol::ProtocolEra,
+    era: ProtocolEra,
 ) -> Response {
     let id = match message {
         JsonRpcMessage::Request(request) => serde_json::to_value(&request.id).unwrap_or_default(),
@@ -30,18 +30,26 @@ pub(super) fn header_mismatch_response(
         }
     });
     let mut response = (StatusCode::BAD_REQUEST, Json(body)).into_response();
-    if era == crate::protocol::ProtocolEra::Modern {
-        response.headers_mut().insert(
-            PROTOCOL_VERSION_HEADER,
-            HeaderValue::from_static(crate::protocol::MODERN_PROTOCOL_VERSION),
-        );
+    if era == ProtocolEra::Modern {
+        name_version(&mut response, era);
     }
     response
 }
 
-/// An `/mcp` answer is the caller's alone: never cached or sniffed. A
-/// stream also asks proxies not to buffer it.
-pub(super) fn mark_private(response: &mut Response, stream: bool) {
+fn name_version(response: &mut Response, era: ProtocolEra) {
+    response.headers_mut().insert(
+        PROTOCOL_VERSION_HEADER,
+        HeaderValue::from_static(era.version_str()),
+    );
+}
+
+/// What every `/mcp` answer ends with. It is the caller's alone: never cached
+/// or sniffed. A stream also asks proxies not to buffer it. A modern answer
+/// names its version; a legacy session settled on one at `initialize`.
+pub(super) fn finish(mut response: Response, era: ProtocolEra, stream: bool) -> Response {
+    if era == ProtocolEra::Modern {
+        name_version(&mut response, era);
+    }
     let headers = response.headers_mut();
     headers.insert(
         "X-Content-Type-Options",
@@ -51,13 +59,14 @@ pub(super) fn mark_private(response: &mut Response, stream: bool) {
     if stream {
         headers.insert("X-Accel-Buffering", HeaderValue::from_static("no"));
     }
+    response
 }
 
 pub(super) fn json_response_for_era(
     msg: &ServerJsonRpcMessage,
-    era: crate::protocol::ProtocolEra,
+    era: ProtocolEra,
 ) -> Result<Response, HttpError> {
-    let status = if era == crate::protocol::ProtocolEra::Modern {
+    let status = if era == ProtocolEra::Modern {
         match msg {
             JsonRpcMessage::Error(error) if error.error.code == ErrorCode::METHOD_NOT_FOUND => {
                 StatusCode::NOT_FOUND
@@ -86,15 +95,7 @@ pub(super) fn json_response_for_era(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    mark_private(&mut response, false);
-    if era == crate::protocol::ProtocolEra::Modern {
-        response.headers_mut().insert(
-            PROTOCOL_VERSION_HEADER,
-            HeaderValue::from_static(crate::protocol::MODERN_PROTOCOL_VERSION),
-        );
-    }
-
-    Ok(response)
+    Ok(finish(response, era, false))
 }
 
 /// How long a legacy tool call may run before its reply becomes an event
@@ -117,7 +118,7 @@ pub(super) async fn answer_or_keep_open(
 
     let mut call = Box::pin(call);
     tokio::select! {
-        message = &mut call => return json_response_for_era(&message, crate::protocol::ProtocolEra::Legacy),
+        message = &mut call => return json_response_for_era(&message, ProtocolEra::Legacy),
         _ = tokio::time::sleep(patience) => {}
     }
     let stream = futures::stream::once(async move {
@@ -125,11 +126,10 @@ pub(super) async fn answer_or_keep_open(
         let data = serde_json::to_string(&message).unwrap_or_else(|_| "null".to_string());
         Ok::<Event, Infallible>(Event::default().data(data))
     });
-    let mut response = Sse::new(stream)
+    let response = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(LONG_CALL_KEEP_ALIVE))
         .into_response();
-    mark_private(&mut response, true);
-    Ok(response)
+    Ok(finish(response, ProtocolEra::Legacy, true))
 }
 
 /// Return modern server notifications and the final JSON-RPC response on one
@@ -139,7 +139,7 @@ pub(super) async fn request_stream_response(
     call: impl Future<Output = ServerJsonRpcMessage> + Send + 'static,
     mut notifications: tokio::sync::broadcast::Receiver<ProtocolNotification>,
     target: NotificationTarget,
-    era: crate::protocol::ProtocolEra,
+    era: ProtocolEra,
 ) -> Result<Response, HttpError> {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures::StreamExt;
@@ -194,29 +194,21 @@ pub(super) async fn request_stream_response(
     let mut response = Sse::new(events)
         .keep_alive(KeepAlive::new().interval(LONG_CALL_KEEP_ALIVE))
         .into_response();
-    mark_private(&mut response, true);
-    response.headers_mut().insert(
-        PROTOCOL_VERSION_HEADER,
-        HeaderValue::from_static(era.version_str()),
-    );
-    Ok(response)
+    name_version(&mut response, era);
+    Ok(finish(response, era, true))
 }
 
 pub(super) fn json_response_with_session(
     session_id: &str,
     msg: &ServerJsonRpcMessage,
 ) -> Result<Response, HttpError> {
-    let mut response = json_response_for_era(msg, crate::protocol::ProtocolEra::Legacy)?;
+    let mut response = json_response_for_era(msg, ProtocolEra::Legacy)?;
     response.headers_mut().insert(
         SESSION_ID_HEADER,
         HeaderValue::from_str(session_id)
             .map_err(|_| HttpError::Internal("invalid session ID".into()))?,
     );
-    response.headers_mut().insert(
-        PROTOCOL_VERSION_HEADER,
-        HeaderValue::from_static(SUPPORTED_PROTOCOL_VERSION),
-    );
-
+    name_version(&mut response, ProtocolEra::Legacy);
     Ok(response)
 }
 

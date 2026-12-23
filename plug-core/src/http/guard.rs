@@ -1,4 +1,4 @@
-use super::error::HttpError;
+use super::error::{Challenge, HttpError};
 use super::identity::Caller;
 use super::server::{HttpAuth, HttpState};
 use super::session_binding::{extract_session_id, session_is_the_callers};
@@ -35,7 +35,7 @@ pub(super) async fn validate_bearer_auth(
         HttpAuth::Bearer(expected) => {
             if !check_bearer_token(req.headers(), expected) {
                 tracing::warn!("bearer auth failed from downstream client");
-                return Err(HttpError::Unauthorized);
+                return Err(HttpError::Unauthorized { challenge: None });
             }
             Caller::SharedBearer
         }
@@ -49,9 +49,12 @@ pub(super) async fn validate_bearer_auth(
             };
             let Some(claims) = claims else {
                 let advertised_scopes = manager.resource_scopes();
-                return Err(HttpError::UnauthorizedWithMetadata {
+                let challenge = Challenge {
                     metadata_url: manager.metadata_url(&resource),
                     scope: (!advertised_scopes.is_empty()).then(|| advertised_scopes.join(" ")),
+                };
+                return Err(HttpError::Unauthorized {
+                    challenge: Some(challenge),
                 });
             };
             Caller::grant(manager, claims)
