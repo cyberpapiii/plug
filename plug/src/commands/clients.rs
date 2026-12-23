@@ -1,9 +1,12 @@
 use dialoguer::console::style;
-use plug_core::clients::{ClientTarget, LinkTransport, Scope, ServerEntry};
+use plug_core::clients::{ClientTarget, LinkTransport, Scope};
 use plug_core::config::HttpConfig;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::OutputFormat;
+use crate::commands::links::{
+    LinkChange, edit_file, link_transport, linked, linked_clients, remove_link, write_link,
+};
 use crate::ui::{
     can_prompt_interactively, cli_prompt_theme, print_banner, print_info_line, print_success_line,
     print_warning_line,
@@ -320,28 +323,6 @@ async fn cmd_client_only(
     Ok(())
 }
 
-/// Plug's entry in `target`'s user settings file, if it has one.
-pub(crate) fn linked(target: ClientTarget, plug: &HttpConfig) -> Option<ServerEntry> {
-    let path = target.config_path(Scope::User)?;
-    let content = std::fs::read_to_string(path).ok()?;
-    target.layout().read_plug(&content, plug)
-}
-
-pub(crate) fn link_transport(entry: &ServerEntry) -> LinkTransport {
-    if entry.url.is_some() {
-        LinkTransport::Http
-    } else {
-        LinkTransport::Stdio
-    }
-}
-
-/// The listed clients that have a link to Plug, each with its link.
-pub(crate) fn linked_clients(plug: &HttpConfig) -> Vec<(ClientTarget, ServerEntry)> {
-    ClientTarget::listed()
-        .filter_map(|target| Some((target, linked(target, plug)?)))
-        .collect()
-}
-
 fn lazy_tool_policy_summary(config: &plug_core::config::Config, target: ClientTarget) -> String {
     let policy = plug_core::clients::lazy_tool_policy(
         config.meta_tool_mode,
@@ -485,16 +466,6 @@ fn prompt_link_transport(http_url: &str, prompt_label: &str) -> anyhow::Result<L
     } else {
         LinkTransport::Stdio
     })
-}
-
-/// What `plug link` and `plug unlink` did to one client's settings file.
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct LinkChange {
-    pub(crate) target: &'static str,
-    pub(crate) name: &'static str,
-    pub(crate) path: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) transport: Option<LinkTransport>,
 }
 
 fn print_link_changes(
@@ -732,81 +703,6 @@ fn link_custom_client(transport: LinkTransport, plug: &HttpConfig) -> anyhow::Re
         LinkTransport::Http => plug_core::clients::PlugLink::Http { url: &http_url },
     });
     edit_file(&path, |existing| layout.link(existing, &entry, plug))
-}
-
-/// Write `edit` of the file's contents back, whole or not at all. A missing
-/// file is empty.
-fn edit_file(path: &Path, edit: impl FnOnce(&str) -> anyhow::Result<String>) -> anyhow::Result<()> {
-    let existing = match std::fs::read_to_string(path) {
-        Ok(existing) => existing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
-    plug_core::fs_perm::write_atomic_keeping_mode(path, edit(&existing)?.as_bytes())?;
-    Ok(())
-}
-
-fn write_link(
-    target: ClientTarget,
-    transport: LinkTransport,
-    plug: &HttpConfig,
-    servers: &[String],
-) -> anyhow::Result<LinkChange> {
-    let command = match transport {
-        LinkTransport::Stdio => crate::install::canonical_client_command()?
-            .to_string_lossy()
-            .into_owned(),
-        LinkTransport::Http => String::new(),
-    };
-    let entry = target.plug_entry(transport, &command, &plug.mcp_url());
-    let path = target
-        .config_path(Scope::User)
-        .ok_or_else(|| anyhow::anyhow!("cannot find your home folder"))?;
-    edit_file(&path, |existing| {
-        if servers.is_empty() {
-            return target.layout().link(existing, &entry, plug);
-        }
-        use plug_core::clients::PlugLink;
-        let mut entries = Vec::new();
-        for server in servers {
-            let segment = plug_core::config::server_segment(server)
-                .ok_or_else(|| anyhow::anyhow!("invalid server name"))?;
-            let url = format!("{}/{segment}", plug.mcp_url().trim_end_matches('/'));
-            let args = ["connect", "--client", target.slug(), "--server", server];
-            let link = match transport {
-                LinkTransport::Stdio => PlugLink::Stdio {
-                    command: &command,
-                    args: &args,
-                },
-                LinkTransport::Http => PlugLink::Http { url: &url },
-            };
-            entries.push((server.clone(), target.layout().entry(&link)));
-        }
-        target.layout().link_servers(existing, &entries, plug)
-    })?;
-    Ok(LinkChange {
-        target: target.slug(),
-        name: target.display_name(),
-        path,
-        transport: Some(transport),
-    })
-}
-
-/// Take Plug out of `target`'s settings file. `None` when there is no file.
-fn remove_link(target: ClientTarget, plug: &HttpConfig) -> anyhow::Result<Option<LinkChange>> {
-    let Some(path) = target.config_path(Scope::User) else {
-        return Ok(None);
-    };
-    if !path.exists() {
-        return Ok(None);
-    }
-    edit_file(&path, |existing| target.layout().unlink(existing, plug))?;
-    Ok(Some(LinkChange {
-        target: target.slug(),
-        name: target.display_name(),
-        path,
-        transport: None,
-    }))
 }
 
 pub(crate) fn cmd_unlink(

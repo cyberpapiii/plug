@@ -517,8 +517,11 @@ impl ClientTarget {
     /// The arguments a stdio link runs Plug with. `--client` names the
     /// target the link was written for, so the daemon knows which client a
     /// connector serves without trusting the name the client reports.
-    pub fn connect_args(self) -> [&'static str; 3] {
-        ["connect", "--client", self.slug()]
+    /// `--server` narrows the link to one server.
+    pub fn connect_args(self, server: Option<&str>) -> Vec<&str> {
+        let mut args = vec!["connect", "--client", self.slug()];
+        args.extend(server.into_iter().flat_map(|server| ["--server", server]));
+        args
     }
 
     /// Plug's entry for this client: `command` running `plug connect`, or
@@ -529,7 +532,7 @@ impl ClientTarget {
         command: &str,
         url: &str,
     ) -> serde_json::Value {
-        let args = self.connect_args();
+        let args = self.connect_args(None);
         self.layout().entry(&match transport {
             LinkTransport::Stdio => PlugLink::Stdio {
                 command,
@@ -582,20 +585,34 @@ impl ClientTarget {
     }
 }
 
-/// Whether `args` is how a link runs the connector: `connect`, alone as
-/// older links wrote it or followed by `--client <target>`.
-pub fn is_connect_args<S: AsRef<str>>(args: &[S]) -> bool {
-    match args {
-        [connect] => connect.as_ref() == "connect",
-        [connect, flag, _target] => {
-            connect.as_ref() == "connect" && matches!(flag.as_ref(), "--client" | "--server")
+/// What a link's arguments ask the connector for.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ConnectArgs<'a> {
+    pub client: Option<&'a str>,
+    pub server: Option<&'a str>,
+}
+
+impl<'a> ConnectArgs<'a> {
+    /// Read [`ClientTarget::connect_args`] back. `connect` alone is how older
+    /// links wrote it; `None` for anything a link would not run.
+    pub fn parse<S: AsRef<str>>(args: &'a [S]) -> Option<Self> {
+        let (connect, mut flags) = args.split_first()?;
+        if connect.as_ref() != "connect" {
+            return None;
         }
-        [connect, client, _, server, _] => {
-            connect.as_ref() == "connect"
-                && client.as_ref() == "--client"
-                && server.as_ref() == "--server"
+        let mut parsed = Self::default();
+        while let [flag, value, rest @ ..] = flags {
+            let slot = match flag.as_ref() {
+                "--client" => &mut parsed.client,
+                "--server" => &mut parsed.server,
+                _ => return None,
+            };
+            if slot.replace(value.as_ref()).is_some() {
+                return None;
+            }
+            flags = rest;
         }
-        _ => false,
+        flags.is_empty().then_some(parsed)
     }
 }
 
@@ -699,12 +716,26 @@ mod tests {
 
     #[test]
     fn connect_args_are_recognised_with_and_without_a_target() {
-        assert!(is_connect_args(&ClientTarget::Cursor.connect_args()));
-        assert!(is_connect_args(&["connect"]));
-        assert!(!is_connect_args(&["serve"]));
-        assert!(!is_connect_args(&["connect", "--client"]));
-        assert!(!is_connect_args(&["connect", "--config", "/tmp/x.toml"]));
-        assert!(!is_connect_args::<&str>(&[]));
+        for server in [None, Some("slack")] {
+            assert_eq!(
+                ConnectArgs::parse(&ClientTarget::Cursor.connect_args(server)),
+                Some(ConnectArgs {
+                    client: Some("cursor"),
+                    server,
+                })
+            );
+        }
+        assert_eq!(
+            ConnectArgs::parse(&["connect"]),
+            Some(ConnectArgs::default())
+        );
+        assert_eq!(ConnectArgs::parse(&["serve"]), None);
+        assert_eq!(ConnectArgs::parse(&["connect", "--client"]), None);
+        assert_eq!(
+            ConnectArgs::parse(&["connect", "--config", "/tmp/x.toml"]),
+            None
+        );
+        assert_eq!(ConnectArgs::parse::<&str>(&[]), None);
     }
 
     #[test]

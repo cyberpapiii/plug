@@ -4,7 +4,7 @@ use dialoguer::console::style;
 use plug_core::clients::ClientTarget;
 
 use crate::OutputFormat;
-use crate::commands::doctor::{
+use crate::commands::links::{
     ClientRepairItem, ClientRepairReport, PlugLinkDisposition, inspect_link,
 };
 use crate::ui::print_warning_line;
@@ -32,7 +32,7 @@ fn repair_attention_messages(report: &ClientRepairReport) -> Vec<String> {
     report
         .items
         .iter()
-        .filter(|item| !item.changed && item.disposition.needs_repair())
+        .filter(|item| item.needs_repair())
         .map(|item| format!("{}: {}", item.target, item.message))
         .collect()
 }
@@ -87,31 +87,30 @@ pub(crate) fn cmd_repair(
         );
     }
 
-    let items =
-        targets
-            .into_iter()
-            .map(|target| {
-                let item = inspect_link(target, &canonical_command, !dry_run, &plug)
-                    .unwrap_or_else(|| ClientRepairItem {
-                        target: target.slug().to_string(),
-                        path: target
-                            .config_path(plug_core::clients::Scope::User)
-                            .unwrap_or_default(),
-                        disposition: PlugLinkDisposition::Missing,
-                        changed: false,
-                        message: "Client config file does not exist.".to_string(),
-                    });
-                if item.changed && matches!(output, OutputFormat::Text) {
-                    println!(
-                        "  {} Refreshing {}... {}",
-                        style("›").cyan().bold(),
-                        item.target,
-                        style("done").green()
-                    );
-                }
-                item
-            })
-            .collect();
+    let mut items = Vec::new();
+    for target in targets {
+        let found = inspect_link(target, &canonical_command, !dry_run, &plug);
+        if found.is_empty() {
+            items.push(ClientRepairItem {
+                target: target.slug().to_string(),
+                path: target
+                    .config_path(plug_core::clients::Scope::User)
+                    .unwrap_or_default(),
+                disposition: PlugLinkDisposition::Missing,
+                changed: false,
+                message: "Client config file does not exist.".to_string(),
+            });
+        }
+        if found.iter().any(|item| item.changed) && matches!(output, OutputFormat::Text) {
+            println!(
+                "  {} Refreshing {}... {}",
+                style("›").cyan().bold(),
+                target.slug(),
+                style("done").green()
+            );
+        }
+        items.extend(found);
+    }
     let report = ClientRepairReport::new(canonical_command, items);
 
     match output {
