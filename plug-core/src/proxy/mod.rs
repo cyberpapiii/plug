@@ -158,14 +158,11 @@ pub struct ToolRouter {
     client_log_levels: DashMap<Arc<str>, LoggingLevel>,
     /// The effective (most permissive) log level across all connected clients.
     effective_log_level: ArcSwap<LoggingLevel>,
-    active_calls: DashMap<u64, ActiveCallRecord>,
-    active_call_lookup: DashMap<DownstreamCallKey, u64>,
+    active_calls: calls::ActiveCalls,
     /// Tool calls running right now, from any transport. Shutdown waits on
     /// this so a daemon swap lets running calls finish instead of failing them.
     calls_in_flight: AtomicUsize,
     calls_settled: tokio::sync::Notify,
-    upstream_request_lookup: DashMap<UpstreamRequestKey, u64>,
-    upstream_progress_lookup: DashMap<UpstreamProgressKey, u64>,
     notification_refresh_in_progress: AtomicBool,
     notification_refresh_pending: AtomicBool,
     /// Reconnects a server whose session failed under a call. Weak: the
@@ -544,47 +541,6 @@ pub fn new_trace_id() -> String {
     format!("0000000000000000{id:016x}")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DownstreamCallKey {
-    transport: DownstreamTransport,
-    client_id: Arc<str>,
-    request_id: RequestId,
-    exchange: Option<u64>,
-}
-
-impl From<&DownstreamCallContext> for DownstreamCallKey {
-    fn from(value: &DownstreamCallContext) -> Self {
-        Self {
-            transport: value.transport,
-            client_id: Arc::clone(&value.client_id),
-            request_id: value.request_id.clone(),
-            exchange: value.exchange,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct UpstreamRequestKey {
-    server_id: String,
-    request_id: RequestId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct UpstreamProgressKey {
-    server_id: String,
-    progress_token: ProgressToken,
-}
-
-#[derive(Clone, Debug)]
-struct ActiveCallRecord {
-    downstream: DownstreamCallContext,
-    upstream_server_id: String,
-    upstream_request_id: Option<RequestId>,
-    downstream_progress_token: Option<ProgressToken>,
-    upstream_progress_token: Option<ProgressToken>,
-    pending_cancel_reason: Option<Option<String>>,
-}
-
 /// Who waits for a tool call's answer.
 #[derive(Clone, Debug)]
 enum CallKind {
@@ -871,12 +827,9 @@ impl ToolRouter {
             logging_tx,
             client_log_levels: DashMap::new(),
             effective_log_level: ArcSwap::from_pointee(LoggingLevel::Warning),
-            active_calls: DashMap::new(),
-            active_call_lookup: DashMap::new(),
+            active_calls: Default::default(),
             calls_in_flight: AtomicUsize::new(0),
             calls_settled: tokio::sync::Notify::new(),
-            upstream_request_lookup: DashMap::new(),
-            upstream_progress_lookup: DashMap::new(),
             notification_refresh_in_progress: AtomicBool::new(false),
             notification_refresh_pending: AtomicBool::new(false),
             recovery,
@@ -1355,61 +1308,6 @@ impl ToolRouter {
         self.downstream_bridges.remove(target);
     }
 
-    fn active_call_for_upstream_request(
-        &self,
-        server_id: &str,
-        request_id: &RequestId,
-    ) -> Result<ActiveCallRecord, McpError> {
-        let key = UpstreamRequestKey {
-            server_id: server_id.to_string(),
-            request_id: request_id.clone(),
-        };
-        let Some(call_id) = self.upstream_request_lookup.get(&key).map(|entry| *entry) else {
-            return Err(McpError::internal_error(
-                format!(
-                    "no active downstream call for upstream request {server_id}:{request_id:?}"
-                ),
-                None,
-            ));
-        };
-
-        self.active_calls
-            .get(&call_id)
-            .map(|entry| entry.clone())
-            .ok_or_else(|| {
-                McpError::internal_error(
-                    format!(
-                        "active call record missing for upstream request {server_id}:{request_id:?}"
-                    ),
-                    None,
-                )
-            })
-    }
-
-    fn resolve_unique_downstream_target_for_upstream(
-        &self,
-        server_id: &str,
-    ) -> Result<NotificationTarget, McpError> {
-        let targets: HashSet<NotificationTarget> = self
-            .active_calls
-            .iter()
-            .filter(|entry| entry.upstream_server_id == server_id)
-            .map(|entry| entry.downstream.notification_target())
-            .collect();
-
-        match targets.len() {
-            0 => Err(McpError::internal_error(
-                format!("no active downstream call for upstream server {server_id}"),
-                None,
-            )),
-            1 => Ok(targets.into_iter().next().unwrap()),
-            _ => Err(McpError::internal_error(
-                format!("ambiguous downstream ownership for upstream server {server_id}"),
-                None,
-            )),
-        }
-    }
-
     /// The bridge to the downstream client whose tool call made `server_id`
     /// send `upstream_request_id`: where an elicitation or sampling request
     /// from that server goes.
@@ -1418,9 +1316,28 @@ impl ToolRouter {
         server_id: &str,
         upstream_request_id: &RequestId,
     ) -> Result<Arc<dyn DownstreamBridge>, McpError> {
-        let target = match self.active_call_for_upstream_request(server_id, upstream_request_id) {
-            Ok(record) => record.downstream.notification_target(),
-            Err(_) => self.resolve_unique_downstream_target_for_upstream(server_id)?,
+        let target = match self.active_calls.by_request(server_id, upstream_request_id) {
+            Some(call) => call.downstream.notification_target(),
+            None => {
+                let mut waiting = self.active_calls.waiting_on(server_id).into_iter();
+                match (waiting.next(), waiting.next()) {
+                    (Some(only), None) => only,
+                    (None, _) => {
+                        return Err(McpError::internal_error(
+                            format!("no active downstream call for upstream server {server_id}"),
+                            None,
+                        ));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(McpError::internal_error(
+                            format!(
+                                "ambiguous downstream ownership for upstream server {server_id}"
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
         };
         self.downstream_bridges
             .get(&target)
@@ -1563,169 +1480,16 @@ impl ToolRouter {
         self.publish_route_snapshot(Arc::new(snapshot));
     }
 
-    fn register_active_call(&self, call_id: u64, record: ActiveCallRecord) -> Result<(), McpError> {
-        let downstream_key = DownstreamCallKey::from(&record.downstream);
-        self.active_calls.insert(call_id, record.clone());
-        match self.active_call_lookup.entry(downstream_key) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                self.active_calls.remove(&call_id);
-                return Err(crate::protocol::ProtocolOutcome::RetryableTransition
-                    .into_error(record.downstream.protocol_era));
-            }
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(call_id);
-            }
-        }
-        if let Some(request_id) = record.upstream_request_id.clone() {
-            self.upstream_request_lookup.insert(
-                UpstreamRequestKey {
-                    server_id: record.upstream_server_id.clone(),
-                    request_id,
-                },
-                call_id,
-            );
-        }
-        if let Some(progress_token) = record.upstream_progress_token.clone() {
-            self.upstream_progress_lookup.insert(
-                UpstreamProgressKey {
-                    server_id: record.upstream_server_id.clone(),
-                    progress_token,
-                },
-                call_id,
-            );
-        }
-        Ok(())
-    }
-
-    fn attach_upstream_request_id(
-        &self,
-        call_id: u64,
-        server_id: &str,
-        request_id: RequestId,
-        progress_token: Option<ProgressToken>,
-    ) {
-        let mut pending_cancel = None;
-        if let Some(mut entry) = self.active_calls.get_mut(&call_id) {
-            entry.upstream_request_id = Some(request_id.clone());
-            entry.upstream_progress_token = progress_token.clone();
-            pending_cancel = entry.pending_cancel_reason.take();
-        }
-        self.upstream_request_lookup.insert(
-            UpstreamRequestKey {
-                server_id: server_id.to_string(),
-                request_id: request_id.clone(),
-            },
-            call_id,
-        );
-        if let Some(progress_token) = progress_token {
-            self.upstream_progress_lookup.insert(
-                UpstreamProgressKey {
-                    server_id: server_id.to_string(),
-                    progress_token,
-                },
-                call_id,
-            );
-        }
-        if let Some(reason) = pending_cancel
-            && let Some(upstream) = self.server_manager.get_upstream(server_id)
-        {
-            let peer = upstream.client.peer().clone();
-            let request_id = request_id.clone();
-            tokio::spawn(async move {
-                if let Err(error) = peer
-                    .notify_cancelled(CancelledNotificationParam::new(Some(request_id), reason))
-                    .await
-                {
-                    tracing::warn!(error = %error, "failed to forward pending downstream cancellation upstream");
-                }
-            });
-        }
-    }
-
-    fn remove_active_call(&self, call_id: u64) {
-        if let Some((_, record)) = self.active_calls.remove(&call_id) {
-            self.active_call_lookup.remove_if(
-                &DownstreamCallKey::from(&record.downstream),
-                |_, registered| *registered == call_id,
-            );
-            if let Some(request_id) = record.upstream_request_id {
-                self.upstream_request_lookup.remove_if(
-                    &UpstreamRequestKey {
-                        server_id: record.upstream_server_id.clone(),
-                        request_id,
-                    },
-                    |_, registered| *registered == call_id,
-                );
-            }
-            if let Some(progress_token) = record.upstream_progress_token {
-                self.upstream_progress_lookup.remove_if(
-                    &UpstreamProgressKey {
-                        server_id: record.upstream_server_id,
-                        progress_token,
-                    },
-                    |_, registered| *registered == call_id,
-                );
-            }
-        }
-    }
-
-    /// Cancel every active call owned by `session_id` and forward each
-    /// cancellation to the upstream server running it.
-    pub fn cancel_calls_for_session(&self, session_id: &str, reason: Option<String>) {
-        let contexts: Vec<DownstreamCallContext> = self
-            .active_calls
-            .iter()
-            .filter(|entry| {
-                let downstream = &entry.value().downstream;
-                downstream.transport == DownstreamTransport::Ipc
-                    && downstream.client_id.as_ref() == session_id
-            })
-            .map(|entry| entry.value().downstream.clone())
-            .collect();
-        for context in contexts {
-            self.cancel_downstream_request(&context, reason.clone());
-        }
-    }
-
-    /// Cancel the active call `context` names, and pass the cancel on to the
-    /// server running it.
-    pub fn cancel_downstream_request(
-        &self,
-        context: &DownstreamCallContext,
-        reason: Option<String>,
-    ) {
-        let Some(call_id) = self.active_call_for(context) else {
-            tracing::debug!(
-                transport = ?context.transport,
-                request_id = ?context.request_id,
-                "no active call found for downstream cancellation"
-            );
-            return;
-        };
-
-        let Some(mut record) = self.active_calls.get_mut(&call_id) else {
-            return;
-        };
-        record.downstream.cancellation.cancel();
-
-        let Some(upstream) = self.server_manager.get_upstream(&record.upstream_server_id) else {
+    /// Tell `server_id` to cancel `request_id`, without waiting for it.
+    fn forward_cancel(&self, server_id: &str, request_id: RequestId, reason: Option<String>) {
+        let Some(upstream) = self.server_manager.get_upstream(server_id) else {
             tracing::warn!(
-                server = %record.upstream_server_id,
-                request_id = ?record.upstream_request_id,
+                server = %server_id,
+                request_id = ?request_id,
                 "upstream missing during cancellation forward"
             );
             return;
         };
-
-        let Some(request_id) = record.upstream_request_id.clone() else {
-            tracing::debug!(
-                server = %record.upstream_server_id,
-                "upstream request id not attached yet for downstream cancellation"
-            );
-            record.pending_cancel_reason = Some(reason);
-            return;
-        };
-
         let peer = upstream.client.peer().clone();
         tokio::spawn(async move {
             if let Err(error) = peer
@@ -1737,33 +1501,24 @@ impl ToolRouter {
         });
     }
 
-    /// The active call `context` names. A cancel sent in an exchange of its
-    /// own names a stateless call by its request id alone, which finds it
-    /// only when no other caller under the same principal used that id.
-    fn active_call_for(&self, context: &DownstreamCallContext) -> Option<u64> {
-        let key = DownstreamCallKey::from(context);
-        if let Some(call_id) = self.active_call_lookup.get(&key) {
-            return Some(*call_id);
+    /// Cancel every active call owned by `session_id` and forward each
+    /// cancellation to the upstream server running it.
+    pub fn cancel_calls_for_session(&self, session_id: &str, reason: Option<String>) {
+        for context in self.active_calls.of_session(session_id) {
+            self.cancel_downstream_request(&context, reason.clone());
         }
-        if key.exchange.is_some() {
-            return None;
+    }
+
+    /// Cancel the active call `context` names, and pass the cancel on to the
+    /// server running it.
+    pub fn cancel_downstream_request(
+        &self,
+        context: &DownstreamCallContext,
+        reason: Option<String>,
+    ) {
+        if let Some((server_id, request_id)) = self.active_calls.cancel(context, reason.clone()) {
+            self.forward_cancel(&server_id, request_id, reason);
         }
-        let mut matching = self.active_call_lookup.iter().filter(|entry| {
-            let candidate = entry.key();
-            candidate.exchange.is_some()
-                && candidate.transport == key.transport
-                && candidate.client_id == key.client_id
-                && candidate.request_id == key.request_id
-        });
-        let call_id = *matching.next()?.value();
-        if matching.next().is_some() {
-            tracing::debug!(
-                request_id = ?context.request_id,
-                "a cancel names a request id two callers are using; cancelling neither"
-            );
-            return None;
-        }
-        Some(call_id)
     }
 
     pub(crate) fn route_upstream_progress(
@@ -1771,11 +1526,10 @@ impl ToolRouter {
         server_id: &str,
         params: ProgressNotificationParam,
     ) {
-        let key = UpstreamProgressKey {
-            server_id: server_id.to_string(),
-            progress_token: params.progress_token.clone(),
-        };
-        let Some(call_id) = self.upstream_progress_lookup.get(&key).map(|entry| *entry) else {
+        let Some(call) = self
+            .active_calls
+            .by_progress(server_id, &params.progress_token)
+        else {
             tracing::debug!(
                 server = %server_id,
                 progress_token = ?params.progress_token,
@@ -1784,17 +1538,13 @@ impl ToolRouter {
             return;
         };
 
-        let Some(record) = self.active_calls.get(&call_id).map(|entry| entry.clone()) else {
-            return;
-        };
-
         let mut downstream_params = params;
-        if let Some(token) = record.downstream_progress_token.clone() {
+        if let Some(token) = call.downstream_progress_token {
             downstream_params.progress_token = token;
         }
 
         self.publish_protocol_notification(ProtocolNotification::Progress {
-            target: record.downstream.progress_target(),
+            target: call.downstream.progress_target(),
             params: downstream_params,
         });
     }
@@ -1804,7 +1554,7 @@ impl ToolRouter {
         server_id: &str,
         params: CancelledNotificationParam,
     ) {
-        let Some(request_id) = params.request_id.clone() else {
+        let Some(request_id) = &params.request_id else {
             tracing::debug!(
                 server = %server_id,
                 reason = ?params.reason,
@@ -1812,11 +1562,7 @@ impl ToolRouter {
             );
             return;
         };
-        let key = UpstreamRequestKey {
-            server_id: server_id.to_string(),
-            request_id,
-        };
-        let Some(call_id) = self.upstream_request_lookup.get(&key).map(|entry| *entry) else {
+        let Some(call) = self.active_calls.by_request(server_id, request_id) else {
             tracing::debug!(
                 server = %server_id,
                 request_id = ?params.request_id,
@@ -1825,12 +1571,8 @@ impl ToolRouter {
             return;
         };
 
-        let Some(record) = self.active_calls.get(&call_id).map(|entry| entry.clone()) else {
-            return;
-        };
-
         self.publish_protocol_notification(ProtocolNotification::Cancelled {
-            target: record.downstream.notification_target(),
+            target: call.downstream.notification_target(),
             params,
         });
     }
@@ -2731,7 +2473,6 @@ impl ToolRouter {
             }
             upstream_params.input_responses = round.input_responses.clone();
             upstream_params.request_state = round.request_state.clone();
-            let downstream_progress_token = progress_token.clone();
             if let Some(meta) = extension_meta.clone() {
                 merge_call_extension_meta(&mut upstream_params, meta);
             }
@@ -2756,45 +2497,14 @@ impl ToolRouter {
                 ClientRequest::CallToolRequest(CallToolRequest::new(upstream_params))
             };
 
-            struct ActiveCallGuard<'a> {
-                router: &'a ToolRouter,
-                call_id: u64,
-                armed: bool,
-            }
-            impl<'a> ActiveCallGuard<'a> {
-                fn disarm(&mut self) {
-                    self.armed = false;
-                }
-            }
-            impl Drop for ActiveCallGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.router.remove_active_call(self.call_id);
-                    }
-                }
-            }
-            let mut active_call_guard = None;
-            if let Some(call_context) = downstream.clone().filter(|_| kind.downstream_cancels()) {
-                self.register_active_call(
-                    call_id,
-                    ActiveCallRecord {
-                        downstream: call_context,
-                        upstream_server_id: server_id.clone(),
-                        upstream_request_id: None,
-                        downstream_progress_token: downstream_progress_token.clone(),
-                        // RMCP owns the outgoing token provider and replaces
-                        // any token on the request. Record the actual token
-                        // from `RequestHandle` immediately after send.
-                        upstream_progress_token: None,
-                        pending_cancel_reason: None,
-                    },
-                )?;
-                active_call_guard = Some(ActiveCallGuard {
-                    router: self,
-                    call_id,
-                    armed: true,
-                });
-            }
+            let mut active_call = downstream
+                .clone()
+                .filter(|_| kind.downstream_cancels())
+                .map(|context| {
+                    self.active_calls
+                        .register(call_id, context, &server_id, progress_token.clone())
+                })
+                .transpose()?;
 
             // A server whose connection already ended (its process exited
             // between calls) is reconnected before the call is sent. Nothing
@@ -2960,13 +2670,7 @@ impl ToolRouter {
                 deadline - sending,
                 peer.send_cancellable_request(request, options),
             )
-            .await
-            .inspect_err(|_| {
-                if let Some(ref mut guard) = active_call_guard {
-                    guard.disarm();
-                }
-                self.remove_active_call(call_id);
-            })?;
+            .await?;
 
             match &kind {
                 CallKind::Task(task_id) => {
@@ -2981,14 +2685,15 @@ impl ToolRouter {
                 }
                 CallKind::CreateTask => {}
                 CallKind::Direct | CallKind::Invoked => {
-                    self.attach_upstream_request_id(
-                        call_id,
-                        &server_id,
-                        upstream_request_id.clone(),
-                        downstream_progress_token
-                            .as_ref()
-                            .map(|_| request_progress_token),
-                    );
+                    // rmcp put its own token on the request; that is the one
+                    // to map back, when the client asked for progress.
+                    let asked = progress_token.as_ref().map(|_| request_progress_token);
+                    if let Some(reason) = active_call
+                        .as_ref()
+                        .and_then(|call| call.sent(upstream_request_id.clone(), asked))
+                    {
+                        self.forward_cancel(&server_id, upstream_request_id.clone(), reason);
+                    }
                 }
             }
             tracing::info!(
@@ -3101,10 +2806,7 @@ impl ToolRouter {
                 if let Some(ok) = metrics_ok {
                     metrics_guard.settle(ok);
                 }
-                if let Some(guard) = active_call_guard.as_mut() {
-                    guard.disarm();
-                }
-                self.remove_active_call(call_id);
+                active_call = None;
             };
 
             let lost = result.as_ref().err().and_then(LostSession::of);
@@ -4020,110 +3722,6 @@ mod lifecycle_regression_tests {
     }
 
     #[test]
-    fn concurrent_duplicate_downstream_key_never_evicts_the_winner() {
-        let router = Arc::new(ToolRouter::new(
-            Arc::new(ServerManager::new()),
-            RouterConfig::default(),
-        ));
-        let mut notifications = router.subscribe_notifications();
-        let context = DownstreamCallContext::ipc(
-            "same-principal",
-            RequestId::from(NumberOrString::Number(77)),
-            crate::types::ClientType::Unknown,
-            None,
-        )
-        .with_protocol(
-            crate::protocol::ProtocolEra::Modern,
-            crate::protocol::SUPPORTED_PROTOCOL_VERSION,
-        );
-        let start = Arc::new(std::sync::Barrier::new(3));
-        let (send, receive) = std::sync::mpsc::channel();
-
-        std::thread::scope(|scope| {
-            for call_id in [41_u64, 42_u64] {
-                let router = Arc::clone(&router);
-                let context = context.clone();
-                let start = Arc::clone(&start);
-                let send = send.clone();
-                scope.spawn(move || {
-                    start.wait();
-                    let result = router.register_active_call(
-                        call_id,
-                        ActiveCallRecord {
-                            downstream: context,
-                            upstream_server_id: "upstream".to_string(),
-                            upstream_request_id: Some(RequestId::from(NumberOrString::Number(
-                                call_id as i64,
-                            ))),
-                            downstream_progress_token: None,
-                            upstream_progress_token: None,
-                            pending_cancel_reason: None,
-                        },
-                    );
-                    send.send((call_id, result))
-                        .expect("send registration result");
-                });
-            }
-            start.wait();
-        });
-
-        let results = [receive.recv().unwrap(), receive.recv().unwrap()];
-        let winner = results
-            .iter()
-            .find_map(|(call_id, result)| result.is_ok().then_some(*call_id))
-            .expect("exactly one registration wins");
-        let loser = results
-            .iter()
-            .find_map(|(call_id, result)| result.is_err().then_some(*call_id))
-            .expect("duplicate registration is rejected");
-        assert_ne!(winner, loser);
-        let loser_error = results
-            .iter()
-            .find(|(call_id, _)| *call_id == loser)
-            .unwrap()
-            .1
-            .as_ref()
-            .unwrap_err();
-        assert_eq!(
-            loser_error.code,
-            rmcp::model::ErrorCode(
-                crate::protocol::ProtocolOutcome::RetryableTransition
-                    .encode(crate::protocol::ProtocolEra::Modern)
-                    .code
-            )
-        );
-
-        // A losing guard/drop must not remove the winning key or record.
-        router.remove_active_call(loser);
-        let key = DownstreamCallKey::from(&context);
-        assert_eq!(
-            router.active_call_lookup.get(&key).map(|entry| *entry),
-            Some(winner)
-        );
-        assert!(router.active_calls.contains_key(&winner));
-        assert!(!router.active_calls.contains_key(&loser));
-
-        // A cancellation carrying the rejected call's would-be upstream id
-        // must not resolve to or notify the winning downstream call.
-        router.route_upstream_cancelled(
-            "upstream",
-            CancelledNotificationParam::new(
-                Some(RequestId::from(NumberOrString::Number(loser as i64))),
-                Some("loser cancelled".to_string()),
-            ),
-        );
-        assert!(matches!(
-            notifications.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
-        assert!(router.active_calls.contains_key(&winner));
-
-        router.remove_active_call(winner);
-        assert!(!router.active_call_lookup.contains_key(&key));
-        assert!(router.active_calls.is_empty());
-    }
-
-    #[test]
     fn cancel_calls_for_session_cancels_only_that_sessions_calls() {
         let router = ToolRouter::new(Arc::new(ServerManager::new()), RouterConfig::default());
         let make = |session_id: &str, id: i64| {
@@ -4133,23 +3731,23 @@ mod lifecycle_regression_tests {
                 crate::types::ClientType::ClaudeCode,
                 None,
             );
-            let token = downstream.cancellation.clone();
-            let record = ActiveCallRecord {
-                downstream,
-                upstream_server_id: "upstream".to_string(),
-                upstream_request_id: None,
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: None,
-            };
-            (token, record)
+            (downstream.cancellation.clone(), downstream)
         };
         let (a1, rec_a1) = make("session-a", 1);
         let (a2, rec_a2) = make("session-a", 2);
         let (b1, rec_b1) = make("session-b", 1);
-        router.register_active_call(1, rec_a1).unwrap();
-        router.register_active_call(2, rec_a2).unwrap();
-        router.register_active_call(3, rec_b1).unwrap();
+        let _rec_a1 = router
+            .active_calls
+            .register(1, rec_a1, "upstream", None)
+            .unwrap();
+        let _rec_a2 = router
+            .active_calls
+            .register(2, rec_a2, "upstream", None)
+            .unwrap();
+        let _rec_b1 = router
+            .active_calls
+            .register(3, rec_b1, "upstream", None)
+            .unwrap();
 
         router.cancel_calls_for_session("session-a", Some("client dropped".to_string()));
 
@@ -4178,42 +3776,32 @@ mod lifecycle_regression_tests {
                 None => context,
             }
         };
-        let record = |downstream: DownstreamCallContext| ActiveCallRecord {
-            downstream,
-            upstream_server_id: "upstream".to_string(),
-            upstream_request_id: None,
-            downstream_progress_token: None,
-            upstream_progress_token: None,
-            pending_cancel_reason: None,
-        };
         let (first, second) = (call(Some(1)), call(Some(2)));
-        router
-            .register_active_call(1, record(first.clone()))
-            .unwrap();
-        router
-            .register_active_call(2, record(second.clone()))
-            .expect("the same id from another exchange is another call");
-        assert_ne!(first.notification_target(), second.notification_target());
-        let cancelled = |call_id: u64| {
+        let register = |id, context: &DownstreamCallContext| {
             router
                 .active_calls
-                .get(&call_id)
-                .unwrap()
-                .downstream
-                .cancellation
-                .is_cancelled()
+                .register(id, context.clone(), "upstream", None)
+        };
+        let _first = register(1, &first).unwrap();
+        let ends = register(2, &second).expect("the same id from another exchange is another call");
+        assert_ne!(first.notification_target(), second.notification_target());
+        let cancelled = || {
+            (
+                first.cancellation.is_cancelled(),
+                second.cancellation.is_cancelled(),
+            )
         };
 
         // A cancel by request id alone cannot tell the two apart.
         router.cancel_downstream_request(&call(None), None);
-        assert!(!cancelled(1) && !cancelled(2));
+        assert_eq!(cancelled(), (false, false));
         // An exchange that ends cancels only the call it carried.
         router.cancel_downstream_request(&second, None);
-        assert!(!cancelled(1) && cancelled(2));
-        router.remove_active_call(2);
+        assert_eq!(cancelled(), (false, true));
+        drop(ends);
         // With one call left under that id, the cancel finds it.
         router.cancel_downstream_request(&call(None), None);
-        assert!(cancelled(1));
+        assert_eq!(cancelled(), (true, true));
     }
 }
 
@@ -4243,6 +3831,7 @@ mod call_metadata_regression_tests {
 }
 
 mod access;
+pub(crate) mod calls;
 mod catalog;
 mod completion;
 pub mod continuations;

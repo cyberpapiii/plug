@@ -1718,24 +1718,27 @@ async fn route_upstream_progress_publishes_targeted_notification() {
     let mut rx = router.subscribe_notifications();
     let progress_token = ProgressToken(NumberOrString::String(Arc::from("progress-1")));
 
-    router
-        .register_active_call(
+    let call = router
+        .active_calls
+        .register(
             42,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-1"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "upstream".to_string(),
-                upstream_request_id: None,
-                downstream_progress_token: Some(progress_token.clone()),
-                upstream_progress_token: Some(progress_token.clone()),
-                pending_cancel_reason: None,
-            },
+            DownstreamCallContext::ipc(
+                Arc::from("client-1"),
+                RequestId::from(NumberOrString::Number(1)),
+                crate::types::ClientType::Unknown,
+                None,
+            ),
+            "upstream",
+            Some(progress_token.clone()),
         )
         .expect("register active call");
+    assert_eq!(
+        call.sent(
+            RequestId::from(NumberOrString::Number(101)),
+            Some(progress_token.clone())
+        ),
+        None
+    );
 
     router.route_upstream_progress(
         "upstream",
@@ -2108,103 +2111,36 @@ fn clear_roots_removes_from_union() {
 // ── Upstream request ownership tests ───────────────────────────────
 
 #[test]
-fn test_upstream_request_lookup_requires_active_call() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let result = router.active_call_for_upstream_request(
-        "unknown-server",
-        &RequestId::from(NumberOrString::Number(1)),
-    );
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.message.contains("no active downstream call"),
-        "expected 'no active downstream call' in error message, got: {}",
-        err.message,
-    );
-}
-
-#[test]
-fn test_upstream_request_lookup_uses_request_id_not_server_uniqueness() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    router
-        .register_active_call(
-            1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(101))),
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: None,
-            },
-        )
-        .expect("register first active call");
-    router
-        .register_active_call(
-            2,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::http(
-                    Arc::from("session-b"),
-                    RequestId::from(NumberOrString::Number(2)),
-                    crate::types::ClientType::Unknown,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(202))),
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: None,
-            },
-        )
-        .expect("register second active call");
-
-    let result = router
-        .active_call_for_upstream_request("s1", &RequestId::from(NumberOrString::Number(202)));
-    assert!(result.is_ok(), "expected Ok, got: {result:?}");
-    assert_eq!(
-        result.unwrap().downstream.notification_target(),
-        NotificationTarget::Http {
-            session_id: Arc::from("session-b"),
-        },
-    );
-}
-
-#[test]
 fn test_route_upstream_progress_restores_downstream_token() {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(sm, RouterConfig::default()));
     let mut rx = router.subscribe_notifications();
 
-    router
-        .register_active_call(
+    let call = router
+        .active_calls
+        .register(
             1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(101))),
-                downstream_progress_token: Some(ProgressToken(NumberOrString::String(Arc::from(
-                    "downstream-token",
-                )))),
-                upstream_progress_token: Some(ProgressToken(NumberOrString::String(Arc::from(
-                    "upstream-token",
-                )))),
-                pending_cancel_reason: None,
-            },
+            DownstreamCallContext::ipc(
+                Arc::from("client-a"),
+                RequestId::from(NumberOrString::Number(1)),
+                crate::types::ClientType::Unknown,
+                None,
+            ),
+            "s1",
+            Some(ProgressToken(NumberOrString::String(Arc::from(
+                "downstream-token",
+            )))),
         )
         .expect("register active call");
+    assert_eq!(
+        call.sent(
+            RequestId::from(NumberOrString::Number(101)),
+            Some(ProgressToken(NumberOrString::String(Arc::from(
+                "upstream-token",
+            ))))
+        ),
+        None
+    );
 
     router.route_upstream_progress(
         "s1",
@@ -2238,24 +2174,24 @@ fn test_anonymous_upstream_cancellation_preserves_active_call() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
 
-    router
-        .register_active_call(
+    let call = router
+        .active_calls
+        .register(
             1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(101))),
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: None,
-            },
+            DownstreamCallContext::ipc(
+                Arc::from("client-a"),
+                RequestId::from(NumberOrString::Number(1)),
+                crate::types::ClientType::Unknown,
+                None,
+            ),
+            "s1",
+            None,
         )
         .expect("register active call");
+    assert_eq!(
+        call.sent(RequestId::from(NumberOrString::Number(101)), None),
+        None
+    );
 
     router.route_upstream_cancelled(
         "s1",
@@ -2263,108 +2199,6 @@ fn test_anonymous_upstream_cancellation_preserves_active_call() {
     );
 
     assert_eq!(router.active_call_count(), 1);
-    assert!(router.active_calls.contains_key(&1));
-}
-
-#[test]
-fn test_attach_upstream_request_id_preserves_pending_cancel_reason() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    router
-        .register_active_call(
-            1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: None,
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: Some(Some("cancelled".to_string())),
-            },
-        )
-        .expect("register active call");
-
-    let progress_token = ProgressToken(NumberOrString::Number(43));
-    router.attach_upstream_request_id(
-        1,
-        "s1",
-        RequestId::from(NumberOrString::Number(42)),
-        Some(progress_token.clone()),
-    );
-    let record = router.active_calls.get(&1).expect("active call").clone();
-    assert_eq!(
-        record.upstream_request_id,
-        Some(RequestId::from(NumberOrString::Number(42)))
-    );
-    assert!(record.pending_cancel_reason.is_none());
-    assert_eq!(record.upstream_progress_token, Some(progress_token.clone()));
-    assert_eq!(
-        router
-            .upstream_progress_lookup
-            .get(&UpstreamProgressKey {
-                server_id: "s1".to_string(),
-                progress_token,
-            })
-            .map(|entry| *entry),
-        Some(1)
-    );
-}
-
-#[test]
-fn test_register_active_call_uses_upstream_progress_token_for_lookup() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    router
-        .register_active_call(
-            1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(42))),
-                downstream_progress_token: Some(ProgressToken(NumberOrString::String(Arc::from(
-                    "downstream-token",
-                )))),
-                upstream_progress_token: Some(ProgressToken(NumberOrString::String(Arc::from(
-                    "upstream-token",
-                )))),
-                pending_cancel_reason: None,
-            },
-        )
-        .expect("register active call");
-
-    assert_eq!(
-        router
-            .upstream_progress_lookup
-            .get(&UpstreamProgressKey {
-                server_id: "s1".to_string(),
-                progress_token: ProgressToken(NumberOrString::String(Arc::from("upstream-token",))),
-            })
-            .map(|entry| *entry),
-        Some(1)
-    );
-    assert!(
-        router
-            .upstream_progress_lookup
-            .get(&UpstreamProgressKey {
-                server_id: "s1".to_string(),
-                progress_token: ProgressToken(NumberOrString::String(Arc::from(
-                    "downstream-token",
-                ))),
-            })
-            .is_none()
-    );
 }
 
 #[test]

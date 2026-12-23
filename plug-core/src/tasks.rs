@@ -10,6 +10,7 @@ use tokio::time::Instant;
 
 use crate::admission::QuotaLease;
 use crate::legacy_tasks::{GetTaskPayloadResult, GetTaskResult, Task, TaskStatus};
+use crate::proxy::calls::UpstreamRequestSlot;
 use crate::tool_naming::ToolSource;
 
 pub const DEFAULT_TASK_TTL_MS: u64 = 60 * 60 * 1000;
@@ -66,16 +67,9 @@ struct TaskRecord {
     source: ToolSource,
     result: Option<Value>,
     abort_handle: Option<JoinHandle<()>>,
-    upstream: Option<TaskUpstreamRef>,
+    /// What runs the task on its server. A cancel can come before it is known.
+    upstream: UpstreamRequestSlot<TaskUpstreamRef>,
     last_touched: Instant,
-    /// Set by `mark_cancelled` when a cancellation arrives before the
-    /// dispatching task has recorded an upstream request/task ref (i.e.
-    /// there's nothing yet to forward a cancel notification to). Consumed by
-    /// `set_upstream_request` once the ref lands, so the cancel is replayed
-    /// upstream instead of silently dropped. Mirrors the foreground
-    /// `pending_cancel_reason` guard in `proxy/mod.rs`'s
-    /// `attach_upstream_request_id`.
-    pending_cancel_reason: Option<String>,
     /// Capacity remains reserved for the full lifetime of the durable record.
     _quota_lease: Option<QuotaLease>,
 }
@@ -333,9 +327,8 @@ impl TaskStore {
                 source,
                 result: None,
                 abort_handle: None,
-                upstream,
+                upstream: upstream.map_or(UpstreamRequestSlot::Unset, UpstreamRequestSlot::Set),
                 last_touched: Instant::now(),
-                pending_cancel_reason: None,
                 _quota_lease: quota_lease,
             },
         );
@@ -368,10 +361,9 @@ impl TaskStore {
         upstream: TaskUpstreamRef,
     ) -> UpstreamRecordOutcome {
         if let Some(record) = self.tasks.get_mut(task_id) {
-            record.upstream = Some(upstream);
             record.last_touched = Instant::now();
             return UpstreamRecordOutcome::Recorded {
-                pending_cancel: record.pending_cancel_reason.take(),
+                pending_cancel: record.upstream.set(upstream).flatten(),
             };
         }
         UpstreamRecordOutcome::Missing
@@ -393,7 +385,7 @@ impl TaskStore {
             record.task.last_updated_at = rmcp::task_manager::current_timestamp();
             record.result = Some(result);
             record.abort_handle = None;
-            record.upstream = None;
+            record.upstream = UpstreamRequestSlot::Unset;
             record.last_touched = Instant::now();
         }
         self.enforce_owner_completed_retention();
@@ -409,7 +401,7 @@ impl TaskStore {
             record.task.status_message = Some(message);
             record.task.last_updated_at = rmcp::task_manager::current_timestamp();
             record.abort_handle = None;
-            record.upstream = None;
+            record.upstream = UpstreamRequestSlot::Unset;
             record.last_touched = Instant::now();
         }
         self.enforce_owner_completed_retention();
@@ -446,14 +438,12 @@ impl TaskStore {
             record.result = None;
             record.last_touched = Instant::now();
 
-            let upstream = record.upstream.take();
-            if upstream.is_none() {
-                // Dispatch hasn't recorded an upstream request/task ref yet —
-                // there's nothing to send `notify_cancelled` to right now.
-                // Stash the reason so `set_upstream_request` can replay it
-                // once the ref lands, instead of the upstream call running to
-                // completion for a result nobody wants.
-                record.pending_cancel_reason = Some("task cancelled".to_string());
+            let upstream = record
+                .upstream
+                .cancel(Some("task cancelled".to_string()))
+                .cloned();
+            if upstream.is_some() {
+                record.upstream = UpstreamRequestSlot::Unset;
             }
 
             (record.task.clone(), upstream, record.abort_handle.take())
@@ -474,7 +464,7 @@ impl TaskStore {
         record.task.status = TaskStatus::Completed;
         record.task.status_message = Some("Completed".to_string());
         record.task.last_updated_at = rmcp::task_manager::current_timestamp();
-        record.upstream = None;
+        record.upstream = UpstreamRequestSlot::Unset;
         record.abort_handle = None;
         record.last_touched = Instant::now();
 
@@ -514,7 +504,7 @@ impl TaskStore {
         owned_ids
             .into_iter()
             .filter_map(|task_id| self.tasks.remove(&task_id))
-            .map(|record| (record.upstream, record.abort_handle))
+            .map(|mut record| (record.upstream.take(), record.abort_handle))
             .collect()
     }
 
@@ -629,7 +619,7 @@ impl TaskStore {
         task_id: &str,
     ) -> Result<Option<TaskUpstreamRef>, McpError> {
         let record = self.owned(owner, task_id)?;
-        Ok(record.upstream.clone())
+        Ok(record.upstream.get().cloned())
     }
 
     pub fn get_result_for_owner(
