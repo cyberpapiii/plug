@@ -244,7 +244,7 @@ fn http_client() -> anyhow::Result<crate::upstream_http::Client> {
 /// address. `url_override` replaces the address the document gives.
 /// `selected` narrows the operations; each entry is a tool name, an
 /// `operationId`, or either with `*` wildcards.
-pub fn parse_document(
+fn parse_document(
     text: &str,
     spec: &str,
     url_override: Option<&str>,

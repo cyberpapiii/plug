@@ -196,10 +196,8 @@ impl<'a> Connecting<'a> {
     async fn legacy_sse(&self) -> anyhow::Result<UpstreamServer> {
         let url = self.url("SSE")?;
         let limit = Duration::from_secs(self.config.timeout_secs);
-        let mut transport_config = LegacySseTransportConfig::with_uri(url)
-            .endpoint_wait_timeout(limit)
-            .post_timeout(limit)
-            .session_observer({
+        let mut transport_config =
+            LegacySseTransportConfig::with_uri(url, limit).session_observer({
                 let connection = self.connection.clone();
                 let events = self.reporting.events.clone();
                 Arc::new(move || on_upstream_session_replaced(&connection, &events))

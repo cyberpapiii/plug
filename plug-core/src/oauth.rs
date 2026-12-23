@@ -24,10 +24,10 @@ use tracing::{debug, warn};
 use crate::{config, keychain};
 
 /// Assumed when `expires_in` is missing or invalid.
-pub const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 3600;
+const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 3600;
 
 /// How long before expiry a token is refreshed.
-pub const TOKEN_REFRESH_WINDOW_SECS: u64 = 300;
+const TOKEN_REFRESH_WINDOW_SECS: u64 = 300;
 
 /// `expires_in` is clamped into `MIN_EXPIRES_IN..=MAX_EXPIRES_IN`.
 const MIN_EXPIRES_IN: u64 = 60;
@@ -343,9 +343,9 @@ fn has_refresh_token(credentials: &StoredCredentials) -> bool {
 const CREDENTIAL_ENVELOPE_VERSION: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CredentialBinding {
-    pub issuer: String,
-    pub resource: String,
+struct CredentialBinding {
+    issuer: String,
+    resource: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -549,10 +549,6 @@ impl CompositeCredentialStore {
         }
         self.binding.store(Arc::new(Some(binding)));
         Ok(())
-    }
-
-    pub fn credential_binding(&self) -> Option<CredentialBinding> {
-        self.binding.load().as_ref().clone()
     }
 
     fn decode_credentials(&self, json: &str, source: &str) -> Option<StoredCredentials> {
@@ -2037,7 +2033,12 @@ mod tests {
             "a pair bound to a different resource must not be reused"
         );
         assert_eq!(
-            store.credential_binding().map(|binding| binding.resource),
+            store
+                .binding
+                .load()
+                .as_ref()
+                .as_ref()
+                .map(|binding| binding.resource.clone()),
             Some(canonical_secure_url(&resource_url, "OAuth resource").unwrap()),
             "live discovery must bind the configured resource, not keep the stored one"
         );

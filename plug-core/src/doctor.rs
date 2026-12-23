@@ -466,7 +466,7 @@ async fn check_env_vars(config: &Config, config_path: &Path) -> CheckResult {
 
 /// Whether each stdio server's command is found in PATH.
 async fn check_server_binaries(config: &Config) -> CheckResult {
-    let login_path = crate::server::path::stdio_login_path().await;
+    let (login_path, _) = crate::server::path::stdio_path().await;
     server_binaries_result(
         config,
         |command| {
