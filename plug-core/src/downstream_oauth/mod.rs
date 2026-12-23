@@ -1745,8 +1745,8 @@ fn forbidden_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Drop a consent that outlived its window, with any approval ceremony tied
-/// to it, and return the error that sends the user back to the client.
+/// Issue an access and a refresh token to `client_id` in one family. A client
+/// at its limit loses its oldest access tokens.
 fn issue_token_pair(
     state: &mut DownstreamOauthState,
     client_id: &str,
