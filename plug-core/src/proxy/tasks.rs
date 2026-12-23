@@ -341,12 +341,7 @@ impl super::ToolRouter {
                 let answer = router
                     .call_tool_inner(
                         &tool_name,
-                        ToolRoundInput {
-                            arguments,
-                            input_responses: None,
-                            request_state: None,
-                            expected_route: None,
-                        },
+                        ToolRoundInput::of(arguments),
                         progress_token,
                         downstream,
                         CallKind::CreateTask,
@@ -744,12 +739,7 @@ impl super::ToolRouter {
         let outcome = self
             .call_tool_inner(
                 &tool_name,
-                ToolRoundInput {
-                    arguments,
-                    input_responses: None,
-                    request_state: None,
-                    expected_route: None,
-                },
+                ToolRoundInput::of(arguments),
                 progress_token,
                 downstream,
                 CallKind::Task(task_id.clone()),

@@ -234,6 +234,10 @@ pub fn legacy_tasks_capability(capabilities: &rmcp::model::ServerCapabilities) -
         .is_some_and(|value| value.contains_key(LEGACY_TASKS_CAPABILITY_KEY))
 }
 
+/// What [`rewrite_legacy_request`] puts before the method of a SEP-1686 task
+/// request so RMCP 3.x can parse it. The dispatcher takes it off again.
+pub const LEGACY_METHOD_PREFIX: &str = "plug/legacy/";
+
 /// Rewrite removed SEP-1686 task syntax into private extension syntax before
 /// RMCP 3.x performs typed deserialization. Adapter output performs the inverse.
 pub fn rewrite_legacy_request(value: &mut serde_json::Value) {
@@ -251,7 +255,7 @@ pub fn rewrite_legacy_request(value: &mut serde_json::Value) {
         ) {
             object.insert(
                 "method".into(),
-                serde_json::Value::String(format!("plug/legacy/{method}")),
+                serde_json::Value::String(format!("{LEGACY_METHOD_PREFIX}{method}")),
             );
         }
         if method == "tools/call"

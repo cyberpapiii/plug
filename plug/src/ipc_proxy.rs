@@ -1530,7 +1530,7 @@ impl ServerHandler for IpcProxyHandler {
         async move {
             let method = request
                 .method
-                .strip_prefix(plug_core::dispatch::LEGACY_METHOD_PREFIX)
+                .strip_prefix(plug_core::protocol::LEGACY_METHOD_PREFIX)
                 .ok_or_else(|| {
                     McpError::new(ErrorCode::METHOD_NOT_FOUND, request.method.clone(), None)
                 })?

@@ -23,7 +23,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::admission::MethodFamily;
-use crate::protocol::ProtocolEra;
+use crate::protocol::{LEGACY_METHOD_PREFIX, ProtocolEra};
 use crate::proxy::continuations::exceeds_continuation_limits;
 use crate::proxy::{DownstreamCallContext, ToolRouter};
 use crate::tasks::{OwnerLivenessProbe, TaskOwner};
@@ -128,10 +128,6 @@ impl DownstreamContext for IpcContext {
         self.owner_liveness.clone()
     }
 }
-
-/// Strip from a legacy method the private prefix HTTP gives the SEP-1686 task
-/// methods so RMCP 3.x can parse them; see [`crate::protocol::rewrite_legacy_request`].
-pub const LEGACY_METHOD_PREFIX: &str = "plug/legacy/";
 
 /// Answer one MCP request. The result is in the vocabulary of the caller's era.
 pub async fn handle(
@@ -648,9 +644,9 @@ async fn tools_call(
         latency_ms,
         "tool dispatch completed"
     );
-    router.record_activity(crate::activity::ActivityEvent {
-        sequence: 0,
-        occurred_at_ms: 0,
+    router.record_activity(|sequence, occurred_at_ms| crate::activity::ActivityEvent {
+        sequence,
+        occurred_at_ms,
         client: Some(client),
         server,
         method: "tools/call".to_string(),

@@ -97,14 +97,17 @@ impl Default for ActivityStore {
 }
 
 impl ActivityStore {
-    pub fn record(&self, mut event: ActivityEvent) {
-        event.sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
-        event.occurred_at_ms = SystemTime::now()
+    /// Keep the event `event` makes of its sequence number and of the time in
+    /// milliseconds since 1970.
+    pub fn record(&self, event: impl FnOnce(u64, u64) -> ActivityEvent) {
+        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+        let occurred_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
+        let event = event(sequence, occurred_at_ms);
         let mut events = self
             .events
             .lock()
@@ -141,10 +144,10 @@ impl ActivityStore {
 mod tests {
     use super::*;
 
-    fn event(index: usize) -> ActivityEvent {
-        ActivityEvent {
-            sequence: 0,
-            occurred_at_ms: 0,
+    fn event(index: usize) -> impl FnOnce(u64, u64) -> ActivityEvent {
+        move |sequence, occurred_at_ms| ActivityEvent {
+            sequence,
+            occurred_at_ms,
             client: Some("codex".into()),
             server: Some("fixture".into()),
             method: "tools/call".to_string(),
@@ -186,12 +189,12 @@ mod tests {
     #[test]
     fn non_tool_events_omit_tool_attribution_from_the_wire() {
         let store = ActivityStore::default();
-        store.record(ActivityEvent {
+        store.record(|sequence, at| ActivityEvent {
             method: "resources/list".to_string(),
             tool: None,
             client_type: None,
             client_label: None,
-            ..event(0)
+            ..event(0)(sequence, at)
         });
         let json = serde_json::to_string(&store.snapshot(&ActivityFilter::default())).unwrap();
         assert!(!json.contains("\"tool\""), "{json}");

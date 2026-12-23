@@ -200,8 +200,7 @@ pub struct ToolRouter {
     admission_quotas: crate::admission::AdmissionQuotas,
     /// Process-wide, reloadable gate for the modern downstream lifecycle.
     /// It defaults off and is captured into each downstream call context.
-    modern_downstream_enabled: AtomicBool,
-    /// Change feed for `modern_downstream_enabled`, so long-lived IPC
+    /// Whether modern clients are served. Watched, so long-lived IPC
     /// connections can push gate changes without polling.
     modern_downstream_watch: tokio::sync::watch::Sender<bool>,
     /// Coalesces overlapping full-catalog refresh requests. One pass runs at
@@ -295,6 +294,11 @@ pub struct DownstreamCallContext {
 }
 
 impl DownstreamCallContext {
+    /// The key this client's working set of lazily loaded tools is kept by.
+    fn lazy_session_key(&self) -> String {
+        self.transport.lazy_session_key(&self.client_id)
+    }
+
     fn new(
         transport: DownstreamTransport,
         client_id: Arc<str>,
@@ -625,6 +629,18 @@ struct ToolRoundInput {
     expected_route: Option<RouteIdentity>,
 }
 
+impl ToolRoundInput {
+    /// A plain call: no earlier round, wherever the tool is now.
+    fn of(arguments: Option<serde_json::Map<String, serde_json::Value>>) -> Self {
+        Self {
+            arguments,
+            input_responses: None,
+            request_state: None,
+            expected_route: None,
+        }
+    }
+}
+
 /// Where one round goes. For a prompt, `target` names the prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RouteIdentity {
@@ -874,7 +890,6 @@ impl ToolRouter {
             disabled_tools: ArcSwap::from_pointee(Vec::new()),
             task_store: Mutex::new(TaskStore::new()),
             admission_quotas,
-            modern_downstream_enabled: AtomicBool::new(false),
             modern_downstream_watch: tokio::sync::watch::Sender::new(false),
             refresh_coordinator: RefreshCoordinator::default(),
             #[cfg(test)]
@@ -887,7 +902,8 @@ impl ToolRouter {
         }
     }
 
-    pub fn record_activity(&self, event: crate::activity::ActivityEvent) {
+    /// Record what `event` makes of its place in the log and the time.
+    pub fn record_activity(&self, event: impl FnOnce(u64, u64) -> crate::activity::ActivityEvent) {
         self.activity_store.record(event);
     }
 
@@ -958,8 +974,6 @@ impl ToolRouter {
     }
 
     pub fn set_modern_downstream_enabled(&self, enabled: bool) {
-        self.modern_downstream_enabled
-            .store(enabled, Ordering::Release);
         self.modern_downstream_watch.send_if_modified(|current| {
             let changed = *current != enabled;
             *current = enabled;
@@ -971,7 +985,7 @@ impl ToolRouter {
     }
 
     pub fn modern_downstream_enabled(&self) -> bool {
-        self.modern_downstream_enabled.load(Ordering::Acquire)
+        *self.modern_downstream_watch.borrow()
     }
 
     /// Subscribe to changes of the modern downstream gate.
@@ -2289,12 +2303,7 @@ impl ToolRouter {
         match self
             .call_tool_inner(
                 tool_name,
-                ToolRoundInput {
-                    arguments,
-                    input_responses: None,
-                    request_state: None,
-                    expected_route: None,
-                },
+                ToolRoundInput::of(arguments),
                 progress_token,
                 downstream,
                 CallKind::Direct,
@@ -2338,12 +2347,7 @@ impl ToolRouter {
             return self
                 .call_tool_inner(
                     params.name.as_ref(),
-                    ToolRoundInput {
-                        arguments: params.arguments,
-                        input_responses: None,
-                        request_state: None,
-                        expected_route: None,
-                    },
+                    ToolRoundInput::of(params.arguments),
                     progress_token,
                     downstream,
                     CallKind::Direct,
@@ -3625,8 +3629,10 @@ impl ToolRouter {
             )
             && !available_tools.is_empty()
         {
-            let session_key = self.lazy_session_key_from_context(Some(downstream))?;
-            let mut loaded = self.lazy_working_sets.entry(session_key).or_default();
+            let mut loaded = self
+                .lazy_working_sets
+                .entry(downstream.lazy_session_key())
+                .or_default();
 
             for tool_name in &available_tools {
                 if let Some(position) = loaded.iter().position(|name| name == tool_name) {
@@ -3724,12 +3730,7 @@ impl ToolRouter {
 
             self.call_tool_inner(
                 target,
-                ToolRoundInput {
-                    arguments: forwarded_arguments,
-                    input_responses: None,
-                    request_state: None,
-                    expected_route: None,
-                },
+                ToolRoundInput::of(forwarded_arguments),
                 progress_token,
                 downstream,
                 CallKind::Invoked,
@@ -3754,20 +3755,6 @@ impl ToolRouter {
         })
     }
 
-    fn lazy_session_key_from_context(
-        &self,
-        downstream: Option<&DownstreamCallContext>,
-    ) -> Result<String, McpError> {
-        let Some(downstream) = downstream else {
-            return Err(McpError::from(ProtocolError::InvalidRequest {
-                detail: "lazy tool working-set actions require a downstream session".to_string(),
-            }));
-        };
-        Ok(downstream
-            .transport
-            .lazy_session_key(downstream.client_id.as_ref()))
-    }
-
     fn json_tool_result(&self, value: serde_json::Value) -> Result<CallToolResult, McpError> {
         let text = serde_json::to_string(&value)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
@@ -3788,30 +3775,27 @@ impl ToolRouter {
         ) {
             return Ok(());
         }
-        let session_key = downstream
-            .transport
-            .lazy_session_key(downstream.client_id.as_ref());
-        let Some(mut loaded) = self.lazy_working_sets.get_mut(&session_key) else {
+        let mut loaded = self
+            .lazy_working_sets
+            .get_mut(&downstream.lazy_session_key());
+        let found = loaded.as_mut().and_then(|loaded| {
+            let at = loaded
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(tool_name))?;
+            Some((at, loaded))
+        });
+        let Some((at, loaded)) = found else {
             return Err(McpError::from(ProtocolError::InvalidRequest {
                 detail: format!(
                     "{tool_name} is hidden in this lazy tool session; call plug__search_tools first"
                 ),
             }));
         };
-        if let Some(position) = loaded
-            .iter()
-            .position(|loaded_name| loaded_name.eq_ignore_ascii_case(tool_name))
-        {
-            if let Some(loaded_name) = loaded.remove(position) {
-                loaded.push_back(loaded_name);
-            }
-            return Ok(());
+        // Used now, so the last to be put away.
+        if let Some(name) = loaded.remove(at) {
+            loaded.push_back(name);
         }
-        Err(McpError::from(ProtocolError::InvalidRequest {
-            detail: format!(
-                "{tool_name} is hidden in this lazy tool session; call plug__search_tools first"
-            ),
-        }))
+        Ok(())
     }
 
     pub fn server_manager(&self) -> &Arc<ServerManager> {
