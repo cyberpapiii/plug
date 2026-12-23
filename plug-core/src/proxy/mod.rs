@@ -515,12 +515,9 @@ fn next_call_id() -> u64 {
     NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
-
-/// A W3C trace id: 16 random bytes as 32 lowercase hex digits.
+/// A W3C trace id: a random UUID's 32 lowercase hex digits.
 pub fn new_trace_id() -> String {
-    let id = NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed);
-    format!("0000000000000000{id:016x}")
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// Who waits for a tool call's answer.

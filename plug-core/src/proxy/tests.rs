@@ -5080,3 +5080,12 @@ fn bridge_preview_bounds_unicode_and_preserves_full_definition() {
     assert!(size < original / 5);
     eprintln!("long description compact={size}, full={original}");
 }
+
+#[test]
+fn a_new_trace_id_is_valid_and_random_throughout() {
+    let ids = [new_trace_id(), new_trace_id()];
+    for id in &ids {
+        assert!(crate::extension_envelope::valid_trace_id(id), "{id}");
+    }
+    assert_ne!(ids[0][..16], ids[1][..16]);
+}
