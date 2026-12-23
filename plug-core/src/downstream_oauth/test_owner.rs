@@ -62,7 +62,7 @@ const FLAG_AT: u8 = 1 << 6;
 /// ceremonies the way WebAuthn does.
 pub struct BrowserAuthenticator {
     signing_key: SigningKey,
-    pub(crate) credential_id: Vec<u8>,
+    pub credential_id: Vec<u8>,
     counter: u32,
 }
 

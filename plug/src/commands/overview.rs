@@ -3,7 +3,7 @@
 use plug_core::clients::LinkTransport;
 
 use crate::OutputFormat;
-use crate::commands::clients::{link_transport, linked_clients};
+use crate::commands::links::{link_transport, linked_clients};
 use crate::ipc_client;
 use crate::views::live;
 use crate::views::overview::{

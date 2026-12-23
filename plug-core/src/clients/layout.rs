@@ -185,9 +185,7 @@ impl Layout {
                     return crate::config::server_from_segment(url.rsplit_once("/mcp/")?.1);
                 }
                 let args = entry.args?;
-                args.windows(2)
-                    .find(|w| w[0] == "--server")
-                    .map(|w| w[1].clone())
+                Some(super::ConnectArgs::parse(&args)?.server?.to_owned())
             })
             .collect();
         names.sort();
@@ -300,21 +298,20 @@ impl Layout {
     /// Plug's entry, if the file has one: the one named as Plug's entry is,
     /// else the first that is Plug itself under another name.
     pub fn read_plug(&self, content: &str, plug: &HttpConfig) -> Option<ServerEntry> {
-        self.find_plug(content, plug).map(|(_, entry)| entry)
-    }
-
-    /// [`Self::read_plug`], with the entry's name.
-    fn find_plug(&self, content: &str, plug: &HttpConfig) -> Option<(String, ServerEntry)> {
         self.plug_entries(content, plug)
             .into_iter()
-            .find_map(|(name, entry)| Some((name, entry?)))
+            .find_map(|(_, entry)| entry)
     }
 
     /// Every entry in the file that is Plug: those named as Plug's entry is,
     /// in file order, then those [`is_plug_itself`] under another name. A
     /// named entry Plug cannot read is listed with no entry. Reading,
     /// counting, linking, unlinking and repairing all go by this list.
-    fn plug_entries(&self, content: &str, plug: &HttpConfig) -> Vec<(String, Option<ServerEntry>)> {
+    pub fn plug_entries(
+        &self,
+        content: &str,
+        plug: &HttpConfig,
+    ) -> Vec<(String, Option<ServerEntry>)> {
         let mut found = self.named_plug_entries(content);
         found.extend(
             self.entries(content)
@@ -458,18 +455,15 @@ impl Layout {
         }
     }
 
-    /// `content` with the entry [`Self::read_plug`] reads running `command`
-    /// with `args`, and every other field and line left as it was.
+    /// `content` with the entry called `entry_name` running `command` with
+    /// `args`, and every other field and line left as it was.
     pub fn set_plug_command(
         &self,
         content: &str,
-        plug: &HttpConfig,
+        entry_name: &str,
         command: &str,
         args: &[&str],
     ) -> anyhow::Result<String> {
-        let (entry_name, _) = self
-            .find_plug(content, plug)
-            .ok_or_else(|| anyhow::anyhow!("missing Plug entry"))?;
         let is_entry = |name: &str| name == entry_name;
         match self.format {
             FileFormat::Json => {
@@ -991,10 +985,16 @@ fn yaml_value_end(lines: &[String], start: usize, end: usize, separator_index: u
         return start + 1;
     }
     let assignment_indent = indentation(&lines[start]);
+    // A list may sit no deeper than its key.
+    let list_item = |line: &str| {
+        let item = line.trim();
+        indentation(line) == assignment_indent && (item == "-" || item.starts_with("- "))
+    };
     let mut value_end = start + 1;
     while value_end < end
         && (lines[value_end].trim().is_empty()
-            || indentation(&lines[value_end]) > assignment_indent)
+            || indentation(&lines[value_end]) > assignment_indent
+            || list_item(&lines[value_end]))
     {
         value_end += 1;
     }
@@ -1105,7 +1105,13 @@ mod tests {
                         assert_eq!(plug.command.as_deref(), Some("/usr/local/bin/plug"));
                         assert_eq!(
                             plug.args.as_deref(),
-                            Some(&target.connect_args().map(String::from)[..]),
+                            Some(
+                                &target
+                                    .connect_args(None)
+                                    .into_iter()
+                                    .map(String::from)
+                                    .collect::<Vec<_>>()[..]
+                            ),
                             "{target:?}"
                         );
                     }
@@ -1389,7 +1395,7 @@ mod tests {
                 continue;
             }
             let repaired = layout
-                .set_plug_command(&content, &plug, "/new/plug", &target.connect_args())
+                .set_plug_command(&content, &layout.plug_entries(&content, &plug)[0].0, "/new/plug", &target.connect_args(None))
                 .unwrap();
             assert_eq!(
                 layout.read_plug(&repaired, &plug).unwrap().command.as_deref(),
@@ -1424,7 +1430,7 @@ mod tests {
                 .collect();
             assert_eq!(others, ["other"], "{target:?}");
             let repaired = layout
-                .set_plug_command(content, &plug, "/new/plug", &target.connect_args())
+                .set_plug_command(content, "plug", "/new/plug", &target.connect_args(None))
                 .unwrap();
             assert!(repaired.contains("/new/plug"), "{target:?}: {repaired}");
             let linked = layout
@@ -1492,12 +1498,7 @@ mod tests {
         for (target, content) in fixtures {
             let layout = target.layout();
             let updated = layout
-                .set_plug_command(
-                    content,
-                    &HttpConfig::default(),
-                    "/new/plug",
-                    &target.connect_args(),
-                )
+                .set_plug_command(content, "plug", "/new/plug", &target.connect_args(None))
                 .unwrap();
             for kept in [
                 "# doc",
@@ -1510,7 +1511,7 @@ mod tests {
             }
             let plug = layout.read_plug(&updated, &HttpConfig::default()).unwrap();
             assert_eq!(plug.command.as_deref(), Some("/new/plug"));
-            assert_eq!(plug.args.unwrap(), target.connect_args());
+            assert_eq!(plug.args.unwrap(), target.connect_args(None));
             assert_eq!(
                 layout
                     .read_servers(&updated, &HttpConfig::default())
@@ -1530,12 +1531,7 @@ mod tests {
             .unwrap();
         let moved = opencode
             .layout()
-            .set_plug_command(
-                &linked,
-                &HttpConfig::default(),
-                "/new/plug",
-                &opencode.connect_args(),
-            )
+            .set_plug_command(&linked, "plug", "/new/plug", &opencode.connect_args(None))
             .unwrap();
         let value: Value = serde_json::from_str(&moved).unwrap();
         assert_eq!(value["mcp"]["plug"]["command"][0], "/new/plug");
