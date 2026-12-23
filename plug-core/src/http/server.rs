@@ -1,5 +1,5 @@
 use super::discovery::discovery_router;
-use super::events::{event_request, events_discoverable, ingest_router};
+use super::events::{EventMethod, event_request, events_discoverable, ingest_router};
 use super::guard::{validate_bearer_auth, validate_modern_request, validate_origin};
 use super::identity::{
     Caller, HttpDownstreamContext, HttpRequestCancellationGuard, grant_task_owner,
@@ -734,9 +734,9 @@ pub(super) async fn handle_request(
     let discovery_method = match &req.request {
         ClientRequest::InitializeRequest(_) => Some("initialize"),
         ClientRequest::DiscoverRequest(_) => Some("server/discover"),
-        ClientRequest::CustomRequest(custom) if custom.method == "events/list" => {
-            Some("events/list")
-        }
+        ClientRequest::CustomRequest(custom) => EventMethod::parse(&custom.method)
+            .filter(|method| *method == EventMethod::List)
+            .map(EventMethod::name),
         _ => None,
     };
     if let Some(method) = discovery_method {
@@ -751,10 +751,7 @@ pub(super) async fn handle_request(
 
     if let ClientRequest::CustomRequest(custom) = &req.request
         && modern
-        && matches!(
-            custom.method.as_str(),
-            "events/list" | "events/subscribe" | "events/unsubscribe"
-        )
+        && let Some(method) = EventMethod::parse(&custom.method)
     {
         let policy_context = HttpDownstreamContext::new(
             state,
@@ -775,7 +772,7 @@ pub(super) async fn handle_request(
                 );
             }
         };
-        return event_request(state, &caller, custom, request_id).await;
+        return event_request(state, &caller, method, custom.params.as_ref(), request_id).await;
     }
 
     // A legacy request belongs to a session, which only `initialize` opens.
