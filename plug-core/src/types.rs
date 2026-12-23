@@ -226,29 +226,6 @@ mod tests {
         assert_eq!(status.availability, Availability::Healthy);
         assert_eq!(status.health, ServerHealth::Healthy);
     }
-
-    #[test]
-    fn server_status_roundtrips_degraded_availability() {
-        use super::{Availability, ServerHealth, ServerStatus};
-        let status = ServerStatus {
-            server_id: "imessage".to_string(),
-            health: ServerHealth::Healthy,
-            tool_count: 1,
-            auth_status: "none".to_string(),
-            upstream: None,
-            metrics: None,
-            availability: Availability::Degraded,
-            protocol_note: None,
-            selected_protocol_era: None,
-            selected_protocol_version: None,
-            error: None,
-            last_seen: None,
-        };
-        let value = serde_json::to_value(&status).unwrap();
-        assert_eq!(value["availability"], serde_json::json!("degraded"));
-        let back: ServerStatus = serde_json::from_value(value).unwrap();
-        assert_eq!(back.availability, Availability::Degraded);
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

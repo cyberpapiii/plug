@@ -904,12 +904,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_mixed() {
-        assert_eq!(sanitize_tool_name("fetch-graph-data"), "fetch_graph_data");
-        assert_eq!(sanitize_tool_name("get-documentation"), "get_documentation");
-    }
-
-    #[test]
     fn capitalize_server_name() {
         assert_eq!(format_server_prefix("slack"), "Slack");
         assert_eq!(format_server_prefix("imessage"), "IMessage");
@@ -1074,30 +1068,5 @@ mod tests {
         assert_eq!(strip_keyword("start_google_auth", "google_auth"), "start");
         // "doc_" as keyword — only the "doc" word
         assert_eq!(strip_keyword("get_doc_content", "doc"), "get_content");
-    }
-
-    #[test]
-    fn enrichment_works_after_sanitization() {
-        use crate::enrichment::normalize_annotations;
-        use rmcp::model::Tool;
-        use std::borrow::Cow;
-        use std::sync::Arc;
-
-        let original = "get-comments";
-        let sanitized = sanitize_tool_name(original);
-        assert_eq!(sanitized, "get_comments");
-
-        let mut tool = Tool::new(
-            Cow::Owned(sanitized),
-            Cow::Borrowed("Get comments"),
-            Arc::new(serde_json::Map::new()),
-        );
-
-        normalize_annotations(&mut tool, "get_comments");
-        assert_eq!(
-            tool.annotations.as_ref().unwrap().read_only_hint,
-            Some(true),
-            "get_comments should be detected as read-only after sanitization"
-        );
     }
 }

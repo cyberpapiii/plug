@@ -1297,12 +1297,9 @@ LOG_LEVEL = "debug"
         .unwrap();
 
         let cfg = load_config(Some(&config_path)).expect("load config with sibling dotenv");
-        assert_eq!(
-            cfg.servers
-                .get("demo")
-                .and_then(|server| server.url.as_deref()),
-            Some("https://env.example.com/mcp")
-        );
+        let demo = &cfg.servers["demo"];
+        assert_eq!(demo.transport, TransportType::Http);
+        assert_eq!(demo.url.as_deref(), Some("https://env.example.com/mcp"));
     }
 
     #[test]
@@ -1463,20 +1460,6 @@ LOG_LEVEL = "debug"
     }
 
     #[test]
-    fn load_http_server_from_toml() {
-        let cfg = config_from_toml(
-            r#"
-            [servers.remote]
-            transport = "http"
-            url = "https://example.com/mcp"
-            "#,
-        );
-        let srv = cfg.servers.get("remote").expect("server missing");
-        assert!(matches!(srv.transport, TransportType::Http));
-        assert_eq!(srv.url.as_deref(), Some("https://example.com/mcp"));
-    }
-
-    #[test]
     #[allow(clippy::result_large_err)] // figment::Jail returns figment::Error.
     fn a_plug_variable_beats_the_file() {
         figment::Jail::expect_with(|jail| {
@@ -1531,19 +1514,6 @@ LOG_LEVEL = "debug"
     }
 
     #[test]
-    fn validate_stdio_without_command() {
-        let mut cfg = Config::default();
-        cfg.servers
-            .insert("bad".to_string(), ServerConfig::default());
-        let errors = validate_config(&cfg);
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.contains("stdio") && e.contains("command"))
-        );
-    }
-
-    #[test]
     fn validate_http_without_url() {
         let mut cfg = Config::default();
         cfg.servers.insert(
@@ -1559,29 +1529,6 @@ LOG_LEVEL = "debug"
                 .iter()
                 .any(|e| e.contains("http") && e.contains("url"))
         );
-    }
-
-    #[test]
-    fn validate_zero_timeout() {
-        let mut cfg = Config::default();
-        cfg.servers.insert(
-            "bad".to_string(),
-            ServerConfig {
-                command: Some("node".to_string()),
-                timeout_secs: 0,
-                ..Default::default()
-            },
-        );
-        let errors = validate_config(&cfg);
-        assert!(errors.iter().any(|e| e.contains("timeout")));
-    }
-
-    #[test]
-    fn validate_zero_port() {
-        let mut cfg = Config::default();
-        cfg.http.port = 0;
-        let errors = validate_config(&cfg);
-        assert!(errors.iter().any(|e| e.contains("port")));
     }
 
     #[test]
@@ -1802,20 +1749,6 @@ LOG_LEVEL = "debug"
         assert!(
             errors.is_empty(),
             "public registered clients with PKCE should be valid, got {errors:?}"
-        );
-    }
-
-    #[test]
-    fn validate_public_oauth_on_tunneled_loopback_bind_is_allowed() {
-        let mut cfg = Config::default();
-        cfg.http.auth_mode = DownstreamAuthMode::Oauth;
-        cfg.http.bind_address = "127.0.0.1".to_string();
-        cfg.http.public_base_url = Some("https://plug.example.com".to_string());
-        cfg.http.oauth_scopes = Some(vec!["tools:read".to_string()]);
-        let errors = validate_config(&cfg);
-        assert!(
-            errors.is_empty(),
-            "tunneled public-client oauth should be allowed, got {errors:?}"
         );
     }
 

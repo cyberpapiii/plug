@@ -205,14 +205,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_basic() {
-        let content = "FOO=bar\nBAZ=qux\n";
-        let vars = parse_dotenv(content);
-        assert_eq!(vars.get("FOO").unwrap(), "bar");
-        assert_eq!(vars.get("BAZ").unwrap(), "qux");
-    }
-
-    #[test]
     fn parse_quoted_values() {
         let content = "FOO=\"hello world\"\nBAR='single quoted'\n";
         let vars = parse_dotenv(content);
@@ -226,6 +218,7 @@ mod tests {
         let vars = parse_dotenv(content);
         assert_eq!(vars.len(), 2);
         assert_eq!(vars.get("FOO").unwrap(), "bar");
+        assert_eq!(vars.get("BAZ").unwrap(), "qux");
     }
 
     #[test]

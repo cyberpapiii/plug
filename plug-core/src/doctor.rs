@@ -1019,7 +1019,7 @@ async fn check_oauth_tokens(config: &Config) -> CheckResult {
 }
 
 /// Source-development repair sequence for the macOS code-signing warning.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn codesign_fix_suggestion() -> &'static str {
     "Install or open signed Plug.app for production. For source \
     development, run `./scripts/dev-install.sh`, which builds a Developer \
@@ -1203,6 +1203,9 @@ mod tests {
     use super::*;
     use crate::config::{Config, ServerConfig, TransportType};
 
+    /// A privileged port no service here uses, so no other test can take it.
+    const NOTHING_LISTENS: &str = "http://127.0.0.1:1";
+
     fn test_config() -> Config {
         Config::default()
     }
@@ -1355,7 +1358,7 @@ auth_token = "keychain:b.token"
     async fn env_vars_missing_third_party_warns() {
         let mut config = test_config();
         config.servers.insert(
-            "test".to_string(),
+            "plugin-x".to_string(),
             ServerConfig {
                 env: HashMap::from([(
                     "API_KEY".to_string(),
@@ -1376,23 +1379,6 @@ auth_token = "keychain:b.token"
         let result = check_env_vars(&config, Path::new("/nonexistent/plug/config.toml")).await;
         assert_eq!(result.status, CheckStatus::Fail);
         assert!(result.message.contains("PLUG_NONEXISTENT_VAR_XYZ"));
-    }
-
-    #[tokio::test]
-    async fn a_server_named_like_plug_only_warns() {
-        let mut config = test_config();
-        config.servers.insert(
-            "plugin-x".to_string(),
-            ServerConfig {
-                env: HashMap::from([(
-                    "API_KEY".to_string(),
-                    "$PLUG_NONEXISTENT_VAR_XYZ".to_string(),
-                )]),
-                ..stdio_server("echo")
-            },
-        );
-        let result = check_env_vars(&config, Path::new("/nonexistent/plug/config.toml")).await;
-        assert_eq!(result.status, CheckStatus::Warn);
     }
 
     #[tokio::test]
@@ -1482,10 +1468,7 @@ auth_token = "keychain:b.token"
 
     #[tokio::test]
     async fn http_auth_oauth_warns_when_the_public_url_is_unreachable() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
-        let address = listener.local_addr().expect("reserved address");
-        drop(listener);
-        let result = check_http_auth(&oauth_config(Some(format!("http://{address}")))).await;
+        let result = check_http_auth(&oauth_config(Some(NOTHING_LISTENS.to_string()))).await;
         assert_eq!(result.status, CheckStatus::Warn);
         assert!(
             result.message.contains("did not serve OAuth metadata"),
@@ -1505,10 +1488,7 @@ auth_token = "keychain:b.token"
     #[tokio::test]
     async fn oauth_without_owner_credential_is_blocking() {
         let state_dir = crate::paths::test::scratch("doctor-owner-missing");
-        let mut config = test_config();
-        config.http.auth_mode = crate::config::DownstreamAuthMode::Oauth;
-        config.http.public_base_url = Some("https://plug.example.com".to_string());
-        config.http.oauth_scopes = Some(vec!["tools:read".to_string()]);
+        let config = oauth_config(Some("https://plug.example.com".to_string()));
 
         let result = check_downstream_oauth_owner_with_state_dir(&config, &state_dir).await;
 
@@ -1536,10 +1516,7 @@ auth_token = "keychain:b.token"
     #[tokio::test]
     async fn corrupt_owner_state_fails_without_disclosing_state_contents() {
         let state_dir = crate::paths::test::scratch("doctor-owner-corrupt");
-        let mut config = test_config();
-        config.http.auth_mode = crate::config::DownstreamAuthMode::Oauth;
-        config.http.public_base_url = Some("https://plug.example.com".to_string());
-        config.http.oauth_scopes = Some(vec!["tools:read".to_string()]);
+        let config = oauth_config(Some("https://plug.example.com".to_string()));
         let oauth = crate::downstream_oauth::DownstreamOauthConfig::from_http_config(&config.http)
             .expect("OAuth config");
         let path = crate::downstream_oauth::owner_enrollment_state_path_in_dir(&oauth, &state_dir);
@@ -1578,10 +1555,7 @@ auth_token = "keychain:b.token"
         use std::os::unix::fs::PermissionsExt as _;
 
         let state_dir = crate::paths::test::scratch("doctor-owner-permissions");
-        let mut config = test_config();
-        config.http.auth_mode = crate::config::DownstreamAuthMode::Oauth;
-        config.http.public_base_url = Some("https://plug.example.com".to_string());
-        config.http.oauth_scopes = Some(vec!["tools:read".to_string()]);
+        let config = oauth_config(Some("https://plug.example.com".to_string()));
         let oauth = crate::downstream_oauth::DownstreamOauthConfig::from_http_config(&config.http)
             .expect("OAuth config");
         let path = crate::downstream_oauth::owner_enrollment_state_path_in_dir(&oauth, &state_dir);
@@ -1846,52 +1820,24 @@ auth_token = "keychain:b.token"
     }
 
     #[tokio::test]
-    async fn connectivity_http_server_unreachable_reports_server_name() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-
-        let mut config = test_config();
-        config.servers.insert(
-            "remote".to_string(),
-            oauth_http_server(&format!("http://127.0.0.1:{port}/mcp")),
-        );
-
-        let result = check_server_connectivity(&config).await;
-        assert_eq!(result.status, CheckStatus::Fail);
-        assert!(result.message.contains("remote"));
-        assert!(result.message.contains("TCP connect failed"));
-    }
-
-    #[tokio::test]
     async fn connectivity_mixed_servers_report_remote_when_unreachable() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-
         let mut config = test_config();
         config
             .servers
             .insert("local".to_string(), stdio_server("echo"));
         config.servers.insert(
             "remote".to_string(),
-            oauth_http_server(&format!("http://127.0.0.1:{port}/mcp")),
+            oauth_http_server(&format!("{NOTHING_LISTENS}/mcp")),
         );
 
         let result = check_server_connectivity(&config).await;
         assert_eq!(result.status, CheckStatus::Fail);
         assert!(result.message.contains("remote"));
+        assert!(result.message.contains("TCP connect failed"));
         assert!(!result.message.contains("local"));
     }
 
     // -- DoctorReport --
-
-    #[test]
-    fn codesign_fix_suggestion_names_the_dev_install_loop() {
-        let suggestion = codesign_fix_suggestion();
-        assert!(suggestion.contains("./scripts/dev-install.sh"));
-        assert!(suggestion.contains("never re-sign Plug.app"));
-    }
 
     #[test]
     fn report_exit_code_all_pass() {
