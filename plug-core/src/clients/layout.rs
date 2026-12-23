@@ -370,9 +370,18 @@ impl Layout {
     }
 
     /// How many entries for Plug, which serves at `plug`, the file has.
-    /// More than one is a mistake to clean up.
     pub fn plug_entry_count(&self, content: &str, plug: &HttpConfig) -> usize {
         self.plug_entries(content, plug).len()
+    }
+
+    /// Whether the file reaches one server through more than one of its
+    /// entries for Plug. An entry each for different servers is what
+    /// [`Self::link_servers`] writes.
+    pub fn has_duplicate_links(&self, content: &str, plug: &HttpConfig) -> bool {
+        let mut servers = self.selected_servers(content, plug);
+        servers.dedup();
+        let links = self.plug_entry_count(content, plug);
+        links > 1 && servers.len() < links
     }
 
     /// The entries named as Plug's entry is, each read on its own: a file

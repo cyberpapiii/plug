@@ -830,7 +830,8 @@ async fn check_client_configs(plug: &crate::config::HttpConfig) -> CheckResult {
 /// One thing wrong with a client's settings file.
 #[derive(Debug, PartialEq, Eq)]
 enum ClientFileIssue {
-    /// More than one Plug entry, which `plug link` leaves as one.
+    /// More than one Plug entry for the same tools, which `plug link` leaves
+    /// as one.
     Duplicates(String),
     /// A file that does not parse, which only a person can fix.
     Unreadable(String),
@@ -871,9 +872,9 @@ fn client_configs_result(issues: &[ClientFileIssue]) -> CheckResult {
     }
 }
 
-/// What is wrong with one of `target`'s settings files: more than one Plug
-/// entry in the user file, the only one `plug link` rewrites, or a file that
-/// does not parse.
+/// What is wrong with one of `target`'s settings files: duplicate Plug
+/// entries in the user file, the only one `plug link` rewrites, or a file
+/// that does not parse.
 fn client_file_issues(
     target: crate::clients::ClientTarget,
     scope: crate::clients::Scope,
@@ -884,7 +885,7 @@ fn client_file_issues(
     let layout = target.layout();
     let mut issues = Vec::new();
     let duplicates =
-        scope == crate::clients::Scope::User && layout.plug_entry_count(content, plug) > 1;
+        scope == crate::clients::Scope::User && layout.has_duplicate_links(content, plug);
     if duplicates {
         issues.push(ClientFileIssue::Duplicates(format!(
             "{} (duplicate entries in {})",
@@ -1270,6 +1271,32 @@ mod tests {
             )]
         );
         assert!(issues(Scope::Project).is_empty());
+    }
+
+    #[test]
+    fn links_to_different_servers_are_not_duplicates() {
+        use crate::clients::{ClientTarget, Scope};
+        let plug = crate::config::HttpConfig::default();
+        let issues = |servers: &str| {
+            let content = format!(r#"{{"mcpServers":{{{servers}}}}}"#);
+            super::client_file_issues(
+                ClientTarget::Cursor,
+                Scope::User,
+                std::path::Path::new("mcp.json"),
+                &content,
+                &plug,
+            )
+        };
+        let link = |name: &str, server: &str| {
+            format!(r#""{name}":{{"command":"plug","args":["connect","--server","{server}"]}}"#)
+        };
+        let (slack, github) = (link("slack", "slack"), link("github", "github"));
+        assert!(issues(&format!("{slack},{github}")).is_empty());
+        // One server twice, and a server beside all of Plug, are.
+        let again = link("slack-2", "slack");
+        assert_eq!(issues(&format!("{slack},{again}")).len(), 1);
+        let whole = r#""plug":{"command":"plug","args":["connect"]}"#;
+        assert_eq!(issues(&format!("{slack},{whole}")).len(), 1);
     }
 
     /// A TOML or YAML file linked twice does not parse, but `plug link`
