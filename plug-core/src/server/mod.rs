@@ -964,10 +964,9 @@ pub struct ServerManager {
     /// Never hold a guard across an `await`.
     states: DashMap<String, ServerState>,
     events: Weak<dyn UpstreamEvents>,
-    /// Retirements waiting out `replacement_grace` for calls on a replaced
+    /// Retirements waiting out [`REPLACEMENT_GRACE`] for calls on a replaced
     /// upstream. `shutdown_all` ends them early.
     retire_tasks: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
-    replacement_grace: Duration,
     /// Set by `shutdown_all`: retire replaced upstreams now.
     shutdown_signal: tokio::sync::watch::Sender<bool>,
     /// The modern-upstream gate, a [`ProtocolGate`] stored as its bits.
@@ -1001,7 +1000,6 @@ impl ServerManager {
             states: DashMap::new(),
             events,
             retire_tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
-            replacement_grace: REPLACEMENT_GRACE,
             shutdown_signal,
             check_now: Arc::new(tokio::sync::Notify::new()),
             modern_upstream_gate: AtomicU64::new(ProtocolGate::default().0),
@@ -1697,11 +1695,10 @@ impl ServerManager {
             if Arc::strong_count(&old_upstream) > 1 {
                 let name = name.to_string();
                 let mut shutdown_rx = self.shutdown_signal.subscribe();
-                let grace = self.replacement_grace;
                 let mut retire_tasks = self.retire_tasks.lock().await;
                 retire_tasks.spawn(async move {
                     tokio::select! {
-                        _ = tokio::time::sleep(grace) => {}
+                        _ = tokio::time::sleep(REPLACEMENT_GRACE) => {}
                         _ = shutdown_rx.wait_for(|v| *v) => {}
                     }
                     retire_upstream_owned(name, old_upstream, "replace_after_grace").await;
@@ -3020,27 +3017,25 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_insert_upstream_preserves_all_servers() {
-        let mgr = Arc::new(ServerManager::new());
-        let upstream_a = make_connected_test_upstream("alpha").await;
-        let upstream_b = make_connected_test_upstream("beta").await;
+        const THREADS: usize = 8;
+        const SERVERS_EACH: usize = 100;
+        let mgr = ServerManager::new();
+        let upstream = Arc::new(make_connected_test_upstream("shared").await);
+        let start = std::sync::Barrier::new(THREADS);
 
-        let mgr_a = Arc::clone(&mgr);
-        let mgr_b = Arc::clone(&mgr);
-
-        let task_a = tokio::spawn(async move {
-            mgr_a.insert_upstream("alpha".to_string(), Arc::new(upstream_a));
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (mgr, upstream, start) = (&mgr, &upstream, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for index in 0..SERVERS_EACH {
+                        mgr.insert_upstream(format!("{thread}-{index}"), Arc::clone(upstream));
+                    }
+                });
+            }
         });
-        let task_b = tokio::spawn(async move {
-            mgr_b.insert_upstream("beta".to_string(), Arc::new(upstream_b));
-        });
 
-        task_a.await.expect("alpha insert task");
-        task_b.await.expect("beta insert task");
-
-        let servers = mgr.servers.load();
-        assert!(servers.contains_key("alpha"));
-        assert!(servers.contains_key("beta"));
-        assert_eq!(servers.len(), 2);
+        assert_eq!(mgr.servers.load().len(), THREADS * SERVERS_EACH);
     }
 
     #[tokio::test]
@@ -3126,49 +3121,9 @@ mod tests {
         assert!(!servers.contains_key("pre-shutdown"));
     }
 
-    #[tokio::test]
-    async fn replace_server_cancels_replaced_upstream_when_old_arc_is_still_held() {
-        let mgr = ServerManager {
-            replacement_grace: Duration::from_millis(50),
-            ..ServerManager::new()
-        };
-
-        let (upstream_a, _upstream_server_a) =
-            connect_mutable_tool_upstream("replace-test", vec![make_tool("echo")], no_events())
-                .await;
-
-        mgr.replace_server("replace-test", upstream_a).await;
-
-        let old_upstream = mgr.get_upstream("replace-test").expect("old upstream");
-        assert!(
-            !old_upstream.client.is_closed(),
-            "old upstream should start open"
-        );
-
-        let (upstream_b, _upstream_server_b) =
-            connect_mutable_tool_upstream("replace-test", vec![make_tool("echo")], no_events())
-                .await;
-
-        mgr.replace_server("replace-test", upstream_b).await;
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if old_upstream.client.is_closed() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("replaced upstream should be cancelled even with lingering Arc");
-    }
-
-    #[tokio::test]
-    async fn replace_grace_still_waits_in_normal_operation() {
-        let mgr = ServerManager {
-            replacement_grace: Duration::from_millis(50),
-            ..ServerManager::new()
-        };
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_upstream_still_in_use_retires_after_the_grace() {
+        let mgr = ServerManager::new();
         let upstream = make_connected_test_upstream("grace-normal").await;
         mgr.insert_upstream("grace-normal".to_string(), Arc::new(upstream));
 
@@ -3178,54 +3133,20 @@ mod tests {
         let replacement = make_connected_test_upstream("grace-normal").await;
         mgr.replace_server("grace-normal", replacement).await;
 
+        tokio::time::sleep(REPLACEMENT_GRACE - Duration::from_secs(1)).await;
         assert!(
             !old_upstream.client.is_closed(),
             "old upstream must not be retired before the grace period elapses"
         );
 
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if old_upstream.client.is_closed() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("old upstream should be retired after the grace period elapses");
-    }
-
-    #[tokio::test]
-    async fn shutdown_all_retires_pending_grace_immediately() {
-        let mgr = ServerManager::new();
-        let upstream = make_connected_test_upstream("grace-shutdown").await;
-        mgr.insert_upstream("grace-shutdown".to_string(), Arc::new(upstream));
-
-        // A second holder makes `replace_server` wait out the grace.
-        let old_upstream = mgr
-            .get_upstream("grace-shutdown")
-            .expect("initial upstream");
-
-        let replacement = make_connected_test_upstream("grace-shutdown").await;
-        mgr.replace_server("grace-shutdown", replacement).await;
-        assert!(
-            !old_upstream.client.is_closed(),
-            "grace task should still be pending immediately after replace_server"
-        );
-
-        // Far shorter than the grace, so the retirement cannot have waited it
-        // out.
-        tokio::time::timeout(Duration::from_millis(30), mgr.shutdown_all())
-            .await
-            .expect("shutdown_all must not wait out the grace period for pending retirements");
-
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(
             old_upstream.client.is_closed(),
-            "old upstream must be retired by the time shutdown_all returns"
+            "old upstream should be retired after the grace period elapses"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stacked_replacements_all_retire_on_shutdown() {
         let mgr = ServerManager::new();
         let upstream = make_connected_test_upstream("stacked").await;
@@ -3248,9 +3169,12 @@ mod tests {
             "gen2 grace task should be pending"
         );
 
-        tokio::time::timeout(Duration::from_millis(30), mgr.shutdown_all())
-            .await
-            .expect("shutdown_all must not wait out the grace period for stacked retirements");
+        let started = tokio::time::Instant::now();
+        mgr.shutdown_all().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown_all must not wait out the grace period for stacked retirements"
+        );
 
         assert!(
             gen1.client.is_closed(),
@@ -3277,19 +3201,21 @@ mod tests {
             .expect("shutdown_all must return once its 5s bound elapses, not hang forever");
     }
 
-    #[tokio::test]
-    async fn shutdown_signal_latches_even_with_no_pending_retirements() {
+    /// No retirement was waiting when shutdown ran, so nothing was listening
+    /// for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_that_lands_after_shutdown_skips_the_grace() {
         let mgr = ServerManager::new();
-
-        // With no grace task pending the watch has no receivers, and its plain
-        // `send` would drop the value.
         mgr.shutdown_all().await;
 
-        assert!(
-            *mgr.shutdown_signal.subscribe().borrow(),
-            "shutdown latch must read true for late subscribers even when no \
-             receivers existed at shutdown time"
-        );
+        let late = make_connected_test_upstream("late").await;
+        mgr.insert_upstream("late".to_string(), Arc::new(late));
+        let old_upstream = mgr.get_upstream("late").expect("late upstream");
+        let replacement = make_connected_test_upstream("late").await;
+        mgr.replace_server("late", replacement).await;
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(old_upstream.client.is_closed());
     }
 
     #[test]
