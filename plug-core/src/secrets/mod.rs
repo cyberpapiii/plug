@@ -19,9 +19,8 @@ use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::platform_keyring;
-
 use crate::config::{CredentialField, ServerConfig};
+use crate::keychain;
 use crate::types::SecretString;
 
 pub use crate::config::{CommandStoreConfig, FILE, KEYCHAIN, OP, SecretsConfig};
@@ -230,43 +229,29 @@ fn is_literal(value: &str) -> bool {
 pub struct Keychain;
 
 impl Keychain {
-    fn entry(name: &str) -> Result<platform_keyring::Entry, SecretError> {
-        crate::keychain::entry(&format!("secret:{name}")).map_err(|reason| {
-            SecretError::Unavailable {
-                store: KEYCHAIN.to_string(),
-                reason,
-            }
-        })
+    fn account(name: &str) -> String {
+        format!("secret:{name}")
     }
 
-    fn unavailable(error: platform_keyring::Error) -> SecretError {
+    fn unavailable(reason: String) -> SecretError {
         SecretError::Unavailable {
             store: KEYCHAIN.to_string(),
-            reason: error.to_string(),
+            reason,
         }
     }
 }
 
 impl SecretStore for Keychain {
     fn get(&self, name: &str) -> Result<Option<SecretString>, SecretError> {
-        match Self::entry(name)?.get_password() {
-            Ok(value) => Ok(Some(value.into())),
-            Err(platform_keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(Self::unavailable(error)),
-        }
+        keychain::get(&Self::account(name)).map_err(Self::unavailable)
     }
 
     fn set(&self, name: &str, value: &SecretString) -> Result<(), SecretError> {
-        Self::entry(name)?
-            .set_password(value.as_str())
-            .map_err(Self::unavailable)
+        keychain::set(&Self::account(name), value.as_str()).map_err(Self::unavailable)
     }
 
     fn remove(&self, name: &str) -> Result<(), SecretError> {
-        match Self::entry(name)?.delete_credential() {
-            Ok(()) | Err(platform_keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(Self::unavailable(error)),
-        }
+        keychain::remove(&Self::account(name)).map_err(Self::unavailable)
     }
 }
 
@@ -314,24 +299,12 @@ pub struct Stores {
 
 impl Stores {
     /// The stores every Plug has.
-    ///
-    /// Where the isolated test credential backend is installed, the Keychain
-    /// is a map in memory, so no test reads or writes the Keychain of the
-    /// person running it. A test build's config folder is already temporary.
     pub fn builtin() -> Self {
         let file = file::File::new(crate::config::env::env_file_path(
             &crate::paths::default_config_path(),
         ));
-        #[cfg(any(test, feature = "test-helpers"))]
-        if crate::oauth::uses_test_credentials() {
-            return Self::with_keychain_and_file(memory::keychain(), file);
-        }
-        Self::with_keychain_and_file(Arc::new(Keychain), file)
-    }
-
-    fn with_keychain_and_file(keychain: Arc<dyn SecretStore>, file: file::File) -> Self {
         Self::default()
-            .with_made_from(KEYCHAIN, keychain, MadeFrom::Builtin)
+            .with_made_from(KEYCHAIN, Arc::new(Keychain), MadeFrom::Builtin)
             .with_made_from(FILE, Arc::new(file), MadeFrom::Builtin)
             .with_made_from(
                 OP,
@@ -633,31 +606,23 @@ impl Stores {
     }
 }
 
-/// The stand-in for the Keychain under test.
-#[cfg(any(test, feature = "test-helpers"))]
-pub(crate) mod memory {
+#[cfg(test)]
+mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
 
+    /// A store of its own for one test.
     #[derive(Default)]
-    pub(crate) struct Memory(Mutex<HashMap<String, String>>);
+    struct Memory(Mutex<HashMap<String, SecretString>>);
 
     impl SecretStore for Memory {
         fn get(&self, name: &str) -> Result<Option<SecretString>, SecretError> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .get(name)
-                .cloned()
-                .map(SecretString::from))
+            Ok(self.0.lock().unwrap().get(name).cloned())
         }
         fn set(&self, name: &str, value: &SecretString) -> Result<(), SecretError> {
             self.0
                 .lock()
                 .unwrap()
-                .insert(name.to_string(), value.as_str().to_string());
+                .insert(name.to_string(), value.clone());
             Ok(())
         }
         fn remove(&self, name: &str) -> Result<(), SecretError> {
@@ -665,18 +630,6 @@ pub(crate) mod memory {
             Ok(())
         }
     }
-
-    /// The one store every `Stores::builtin` shares under test.
-    pub(crate) fn keychain() -> Arc<Memory> {
-        static KEYCHAIN: OnceLock<Arc<Memory>> = OnceLock::new();
-        Arc::clone(KEYCHAIN.get_or_init(Arc::default))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::memory::Memory;
-    use super::*;
 
     struct Locked;
 

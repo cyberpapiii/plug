@@ -2041,7 +2041,7 @@ mod tests {
             "keychain:keeper.API_TOKEN"
         );
         assert_eq!(saved.servers["keeper"].env["MODE"], "fast");
-        let keychain = crate::secrets::memory::keychain();
+        let keychain = crate::secrets::Keychain;
         assert_eq!(
             keychain.get("keeper.API_TOKEN").unwrap().unwrap().as_str(),
             "typed-engine-value"
@@ -2104,7 +2104,7 @@ FROM_ENV = "$HOME"
         assert_eq!(saved.servers["older"].env["FROM_ENV"], "$HOME");
         assert_eq!(saved.servers["older"].args, ["hello"]);
         assert_eq!(
-            crate::secrets::memory::keychain()
+            crate::secrets::Keychain
                 .get("older.API_TOKEN")
                 .unwrap()
                 .unwrap()
@@ -2159,7 +2159,7 @@ FROM_ENV = "$HOME"
             "keychain:github-cursor.GITHUB_TOKEN"
         );
         assert_eq!(
-            crate::secrets::memory::keychain()
+            crate::secrets::Keychain
                 .get("github-cursor.GITHUB_TOKEN")
                 .unwrap()
                 .unwrap()

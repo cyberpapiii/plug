@@ -190,7 +190,7 @@ fn require_interactive_signing_secret_entry(
 }
 
 fn cmd_slack_event_credential(command: crate::SlackEventCredentialCommands) -> anyhow::Result<()> {
-    use plug_core::slack_events::credentials::{KeychainSigningSecrets, SigningCredential};
+    use plug_core::slack_events::credentials::SigningCredential;
     use std::io::IsTerminal;
     match command {
         crate::SlackEventCredentialCommands::Set { team_id, app_id } => {
@@ -203,13 +203,13 @@ fn cmd_slack_event_credential(command: crate::SlackEventCredentialCommands) -> a
                 .with_prompt("Slack MCP signing secret (input hidden)")
                 .with_confirmation("Confirm signing secret", "Inputs do not match")
                 .interact()?;
-            credential.save(&KeychainSigningSecrets, &secret.into())?;
+            credential.save(&secret.into())?;
             ui::print_success_line(
                 "Stored Slack Events signing secret in the OS Keychain. Enable configuration and restart only through Plug.app when ready.",
             );
         }
         crate::SlackEventCredentialCommands::Remove { team_id, app_id } => {
-            SigningCredential::new(&team_id, &app_id)?.remove(&KeychainSigningSecrets)?;
+            SigningCredential::new(&team_id, &app_id)?.remove()?;
             ui::print_success_line(
                 "Removed stored Slack Events signing secret. A running receiver keeps its loaded secret until the managed restart.",
             );

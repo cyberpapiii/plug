@@ -6,8 +6,6 @@
 //! `CredentialStore` and `StateStore` traits.
 
 use std::path::PathBuf;
-#[cfg(any(test, feature = "test-helpers"))]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -23,9 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::platform_keyring;
-
-use crate::config;
+use crate::{config, keychain};
 
 /// Assumed when `expires_in` is missing or invalid.
 pub const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 3600;
@@ -84,54 +80,16 @@ pub fn reset_test_clock() {
 static STORES: LazyLock<DashMap<String, Arc<CompositeCredentialStore>>> =
     LazyLock::new(DashMap::new);
 
-/// Process-local credential backend used by tests.
-///
-/// OAuth tests must never touch the operator's login Keychain. Any build with
-/// `cfg(test)` or the dev-only `test-helpers` feature installs it on first
-/// credential access, so no test has to remember to. Token files need no
-/// stand-in: a test build's `paths::tokens_dir()` is under the thread's own
-/// temporary root.
-#[cfg(any(test, feature = "test-helpers"))]
-struct TestCredentialEnvironment {
-    keyring: std::sync::Mutex<std::collections::HashMap<String, String>>,
-    keyring_reads: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    failing_keyring_writes: std::sync::Mutex<std::collections::HashSet<String>>,
+/// The Keychain account a server's sign-in is stored under.
+fn keychain_account(server_name: &str) -> String {
+    format!("oauth:{server_name}")
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
-static TEST_CREDENTIAL_ENVIRONMENT: OnceLock<TestCredentialEnvironment> = OnceLock::new();
-
-/// The isolated test backend, installed on first use. Always `Some`; the
-/// `Option` lets callers fall through to the real stores without the
-/// fall-through becoming unreachable code in test builds.
-#[cfg(any(test, feature = "test-helpers"))]
-fn test_credential_environment() -> Option<&'static TestCredentialEnvironment> {
-    Some(
-        TEST_CREDENTIAL_ENVIRONMENT.get_or_init(|| TestCredentialEnvironment {
-            keyring: std::sync::Mutex::new(std::collections::HashMap::new()),
-            keyring_reads: std::sync::Mutex::new(std::collections::HashMap::new()),
-            failing_keyring_writes: std::sync::Mutex::new(std::collections::HashSet::new()),
-        }),
-    )
-}
-
-/// Seed only the isolated test keyring, without creating a token-file mirror.
+/// Seed only the test build's Keychain, without creating a token-file mirror.
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn seed_test_keyring_credentials(server_name: &str, credentials: &StoredCredentials) {
-    let environment = test_credential_environment().expect("test credential environment");
     let json = serde_json::to_string(credentials).expect("serialize test credentials");
-    environment
-        .keyring
-        .lock()
-        .expect("test keyring mutex poisoned")
-        .insert(server_name.to_string(), json);
-}
-
-/// Whether credentials go to the isolated test backend instead of the
-/// operator's Keychain.
-#[cfg(any(test, feature = "test-helpers"))]
-pub(crate) fn uses_test_credentials() -> bool {
-    test_credential_environment().is_some()
+    keychain::set(&keychain_account(server_name), &json).expect("seed the test Keychain");
 }
 
 /// Get or create a per-server [`CompositeCredentialStore`].
@@ -588,26 +546,10 @@ impl CompositeCredentialStore {
     }
 
     fn raw_keyring_json(&self) -> Option<String> {
-        #[cfg(any(test, feature = "test-helpers"))]
-        if let Some(environment) = test_credential_environment() {
-            *environment
-                .keyring_reads
-                .lock()
-                .expect("test keyring read-count mutex poisoned")
-                .entry(self.server_name.clone())
-                .or_default() += 1;
-            return environment
-                .keyring
-                .lock()
-                .expect("test keyring mutex poisoned")
-                .get(&self.server_name)
-                .cloned();
-        }
-        match self.keyring_entry()?.get_password() {
-            Ok(json) => Some(json),
-            Err(platform_keyring::Error::NoEntry) => None,
-            Err(e) => {
-                debug!(server = %self.server_name, error = %e, "keyring: load failed");
+        match keychain::get(&keychain_account(&self.server_name)) {
+            Ok(json) => json.map(|json| json.as_str().to_string()),
+            Err(error) => {
+                debug!(server = %self.server_name, %error, "keyring: load failed");
                 None
             }
         }
@@ -785,22 +727,6 @@ impl CompositeCredentialStore {
         Ok(())
     }
 
-    fn keyring_entry(&self) -> Option<platform_keyring::Entry> {
-        if let Err(error) = crate::keychain::initialize() {
-            debug!(server = %self.server_name, %error, "keyring initialization failed");
-            return None;
-        }
-
-        let user = format!("oauth:{}", self.server_name);
-        match platform_keyring::Entry::new(crate::paths::KEYCHAIN_SERVICE, &user) {
-            Ok(entry) => Some(entry),
-            Err(e) => {
-                debug!(server = %self.server_name, error = %e, "keyring entry creation failed");
-                None
-            }
-        }
-    }
-
     fn keyring_load(&self) -> Option<StoredCredentials> {
         let json = self.raw_keyring_json()?;
         self.decode_credentials(&json, "keyring")
@@ -811,63 +737,20 @@ impl CompositeCredentialStore {
         creds: &StoredCredentials,
         shape: &WriteShape,
     ) -> Result<(), AuthError> {
-        #[cfg(any(test, feature = "test-helpers"))]
-        if let Some(environment) = test_credential_environment() {
-            if environment
-                .failing_keyring_writes
-                .lock()
-                .expect("test keyring failure mutex poisoned")
-                .contains(&self.server_name)
-            {
-                return Err(AuthError::InternalError(
-                    "injected test keyring write failure".to_string(),
-                ));
-            }
-            let json = shape.encode(creds)?.to_string();
-            environment
-                .keyring
-                .lock()
-                .expect("test keyring mutex poisoned")
-                .insert(self.server_name.clone(), json);
-            return Ok(());
-        }
-
-        let entry = self
-            .keyring_entry()
-            .ok_or_else(|| AuthError::InternalError("keyring entry is unavailable".to_string()))?;
         let json = shape.encode(creds)?.to_string();
-        match entry.set_password(&json) {
-            Ok(()) => {
-                debug!(server = %self.server_name, "keyring: credentials saved");
-                Ok(())
-            }
-            Err(e) => {
-                debug!(server = %self.server_name, error = %e, "keyring: save failed");
-                Err(AuthError::InternalError(format!(
-                    "keyring credential save failed: {e}"
-                )))
-            }
-        }
+        keychain::set(&keychain_account(&self.server_name), &json).map_err(|error| {
+            debug!(server = %self.server_name, %error, "keyring: save failed");
+            AuthError::InternalError(format!("keyring credential save failed: {error}"))
+        })?;
+        debug!(server = %self.server_name, "keyring: credentials saved");
+        Ok(())
     }
 
     fn keyring_clear(&self) {
-        #[cfg(any(test, feature = "test-helpers"))]
-        if let Some(environment) = test_credential_environment() {
-            environment
-                .keyring
-                .lock()
-                .expect("test keyring mutex poisoned")
-                .remove(&self.server_name);
-            return;
-        }
-
-        if let Some(entry) = self.keyring_entry() {
-            match entry.delete_credential() {
-                Ok(()) => debug!(server = %self.server_name, "keyring: credential deleted"),
-                Err(platform_keyring::Error::NoEntry) => {}
-                Err(e) => {
-                    debug!(server = %self.server_name, error = %e, "keyring: delete failed");
-                }
+        match keychain::remove(&keychain_account(&self.server_name)) {
+            Ok(()) => debug!(server = %self.server_name, "keyring: credential cleared"),
+            Err(error) => {
+                debug!(server = %self.server_name, %error, "keyring: delete failed");
             }
         }
     }
@@ -1671,31 +1554,6 @@ pub async fn refresh_access_token(
 mod tests {
     use super::*;
 
-    /// Two servers starting together used to race the keyring crate's lazy
-    /// store setup: the loser got `NoDefaultStore`, read as an empty Keychain.
-    /// Run alone, so this process has not touched the keyring yet.
-    #[test]
-    fn concurrent_first_keyring_entries_all_see_the_store() {
-        const THREADS: usize = 16;
-        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
-        let stores: Vec<_> = (0..THREADS)
-            .map(|index| get_or_create_store(&format!("keyring-race-{index}")))
-            .collect();
-        let handles: Vec<_> = stores
-            .into_iter()
-            .map(|store| {
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    store.keyring_entry().is_some()
-                })
-            })
-            .collect();
-        for handle in handles {
-            assert!(handle.join().expect("keyring thread panicked"));
-        }
-    }
-
     #[test]
     fn refresh_window_boundaries() {
         for (lifetime, due) in [
@@ -2116,14 +1974,7 @@ mod tests {
             "unbound legacy token must require reauthorization"
         );
         assert_eq!(
-            test_credential_environment()
-                .expect("test credential environment")
-                .keyring_reads
-                .lock()
-                .unwrap()
-                .get(&name)
-                .copied()
-                .unwrap_or_default(),
+            keychain::memory::reads(&keychain_account(&name)),
             0,
             "legacy file state must fail closed before touching Keychain"
         );
@@ -2244,22 +2095,13 @@ mod tests {
         let authority = test_authority();
         let store = CompositeCredentialStore::new(name.clone());
         store.bind_verified_authority(&authority).unwrap();
-        let environment = test_credential_environment().expect("test credential environment");
-        environment
-            .failing_keyring_writes
-            .lock()
-            .unwrap()
-            .insert(name.clone());
+        keychain::memory::lock(&keychain_account(&name), true);
         let result = CredentialStore::save(
             &store,
             make_test_token("must-not-load", Some("refresh"), Some(3600)),
         )
         .await;
-        environment
-            .failing_keyring_writes
-            .lock()
-            .unwrap()
-            .remove(&name);
+        keychain::memory::lock(&keychain_account(&name), false);
         assert!(result.is_err());
 
         let reloaded = CompositeCredentialStore::new(name);
