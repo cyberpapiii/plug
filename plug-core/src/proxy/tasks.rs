@@ -7,14 +7,15 @@ use crate::legacy_tasks::{
 };
 use crate::tasks::{OwnerLivenessProbe, UpstreamRecordOutcome, owner_closed_during_create_error};
 
-/// Ask a task-native upstream about one of its tasks.
+/// Ask a task-native upstream about one of its tasks, waiting at most `bound`.
 async fn ask_task_upstream(
     server: &crate::server::UpstreamServer,
+    bound: Duration,
     method: &str,
     params: serde_json::Value,
 ) -> Result<rmcp::model::ServerResult, McpError> {
     answer_within(
-        upstream_call_timeout(server),
+        bound,
         server
             .client
             .peer()
@@ -31,7 +32,10 @@ fn cancel_route(
     upstream: &TaskUpstreamRef,
 ) -> Option<(Peer<RoleClient>, Duration)> {
     let server = server_manager.get_upstream(upstream.server_id())?;
-    Some((server.client.peer().clone(), upstream_call_timeout(&server)))
+    Some((
+        server.client.peer().clone(),
+        server_manager.call_timeout(upstream.server_id()),
+    ))
 }
 
 /// Stop a task's upstream half: the task its server runs itself, by id, or
@@ -419,7 +423,8 @@ impl super::ToolRouter {
             let params =
                 serde_json::to_value(crate::legacy_tasks::GetTaskParams::new(upstream_task_id))
                     .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-            let response = ask_task_upstream(&server, "tasks/get", params).await?;
+            let bound = self.server_manager.call_timeout(&server_id);
+            let response = ask_task_upstream(&server, bound, "tasks/get", params).await?;
             if let Ok(result) = crate::legacy_tasks::parse_get_result(response) {
                 let synced = self
                     .with_task_store(|store| {
@@ -481,7 +486,8 @@ impl super::ToolRouter {
                 upstream_task_id,
             ))
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-            let response = ask_task_upstream(&server, "tasks/result", params).await?;
+            let bound = self.server_manager.call_timeout(&server_id);
+            let response = ask_task_upstream(&server, bound, "tasks/result", params).await?;
             let mut payload = crate::legacy_tasks::parse_payload_result(response)
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?
                 .0;
@@ -1064,7 +1070,6 @@ mod tests {
     async fn connect_gated_task_upstream(
         name: &str,
         state: Arc<GatedTaskUpstreamState>,
-        call_timeout_secs: u64,
     ) -> UpstreamServer {
         let (server_transport, client_transport) = tokio::io::duplex(4096);
         tokio::spawn(async move {
@@ -1085,7 +1090,6 @@ mod tests {
         let capabilities = gated_legacy_task_capabilities();
 
         UpstreamServer {
-            config: gated_task_server_config(call_timeout_secs),
             capabilities,
             ..UpstreamServer::for_tests(name.to_string(), client, tools)
         }
@@ -1125,7 +1129,8 @@ mod tests {
         let sm = Arc::new(ServerManager::new());
         sm.replace_server(
             server,
-            connect_gated_task_upstream(server, Arc::clone(state), call_timeout_secs).await,
+            &gated_task_server_config(call_timeout_secs),
+            connect_gated_task_upstream(server, Arc::clone(state)).await,
         )
         .await;
         Arc::new(ToolRouter::new(sm, RouterConfig::default()))
@@ -1137,7 +1142,6 @@ mod tests {
     fn connect_frozen_task_upstream(
         name: &str,
         state: Arc<GatedTaskUpstreamState>,
-        call_timeout_secs: u64,
     ) -> (UpstreamServer, FrozenUpstreamRuntime) {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (thaw_tx, thaw_rx) = std::sync::mpsc::channel();
@@ -1148,8 +1152,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("build frozen upstream runtime");
-            let upstream =
-                runtime.block_on(connect_gated_task_upstream(&name, state, call_timeout_secs));
+            let upstream = runtime.block_on(connect_gated_task_upstream(&name, state));
             ready_tx.send(upstream).expect("publish frozen upstream");
             if thaw_rx.recv().is_ok() {
                 let _ = runtime.block_on(stop_rx);
@@ -1449,10 +1452,10 @@ mod tests {
         let state = GatedTaskUpstreamState::new(false, true);
         let sm = Arc::new(ServerManager::new());
         let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        let (upstream, _frozen_runtime) =
-            connect_frozen_task_upstream("mock", Arc::clone(&state), 2);
+        let (upstream, _frozen_runtime) = connect_frozen_task_upstream("mock", Arc::clone(&state));
         let peer = upstream.client.peer().clone();
-        sm.replace_server("mock", upstream).await;
+        sm.replace_server("mock", &gated_task_server_config(2), upstream)
+            .await;
 
         fill_peer_queue(&peer).await;
 
@@ -1520,10 +1523,10 @@ mod tests {
         let state = GatedTaskUpstreamState::new(false, false);
         let sm = Arc::new(ServerManager::new());
         let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
-        let (upstream, frozen_runtime) =
-            connect_frozen_task_upstream("mock", Arc::clone(&state), 30);
+        let (upstream, frozen_runtime) = connect_frozen_task_upstream("mock", Arc::clone(&state));
         fill_peer_queue(upstream.client.peer()).await;
-        sm.replace_server("mock", upstream).await;
+        sm.replace_server("mock", &gated_task_server_config(30), upstream)
+            .await;
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
         let context =
@@ -1830,7 +1833,8 @@ mod tests {
         let sm = Arc::new(ServerManager::new());
         sm.replace_server(
             "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 5).await,
+            &gated_task_server_config(5),
+            connect_gated_task_upstream("mock", Arc::clone(&state)).await,
         )
         .await;
 
@@ -1972,9 +1976,8 @@ mod tests {
     async fn connect_gated_call_upstream(
         name: &str,
         state: Arc<GatedCallUpstreamState>,
-        call_timeout_secs: u64,
     ) -> UpstreamServer {
-        connect_call_upstream(name, GatedCallUpstreamHandler { state }, call_timeout_secs).await
+        connect_call_upstream(name, GatedCallUpstreamHandler { state }).await
     }
 
     /// A router with `mock` connected to a gated call upstream.
@@ -1982,17 +1985,14 @@ mod tests {
         let sm = Arc::new(ServerManager::new());
         sm.replace_server(
             "mock",
-            connect_gated_call_upstream("mock", Arc::clone(state), 5).await,
+            &gated_task_server_config(5),
+            connect_gated_call_upstream("mock", Arc::clone(state)).await,
         )
         .await;
         Arc::new(ToolRouter::new(sm, RouterConfig::default()))
     }
 
-    async fn connect_call_upstream(
-        name: &str,
-        upstream: impl ServerHandler,
-        call_timeout_secs: u64,
-    ) -> UpstreamServer {
+    async fn connect_call_upstream(name: &str, upstream: impl ServerHandler) -> UpstreamServer {
         let (server_transport, client_transport) = tokio::io::duplex(4096);
         tokio::spawn(async move {
             let server = upstream
@@ -2014,7 +2014,6 @@ mod tests {
             .expect("connect gated call upstream test client");
 
         UpstreamServer {
-            config: gated_task_server_config(call_timeout_secs),
             ..UpstreamServer::for_tests(name.to_string(), client, tools)
         }
     }
@@ -2200,8 +2199,12 @@ mod tests {
         let connect = |state: Arc<GatedTaskUpstreamState>| async move {
             let sm = Arc::new(ServerManager::new());
             let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-            sm.replace_server("mock", connect_gated_task_upstream("mock", state, 5).await)
-                .await;
+            sm.replace_server(
+                "mock",
+                &gated_task_server_config(5),
+                connect_gated_task_upstream("mock", state).await,
+            )
+            .await;
             install_single_route(&router, "Mock__echo", "mock", "echo");
             (sm, router)
         };
@@ -2254,7 +2257,8 @@ mod tests {
         let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
         sm.replace_server(
             "mock",
-            connect_call_upstream("mock", SkillLinkUpstream, 5).await,
+            &gated_task_server_config(5),
+            connect_call_upstream("mock", SkillLinkUpstream).await,
         )
         .await;
         install_single_route(&router, "Mock__skill", "mock", "skill");

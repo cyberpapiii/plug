@@ -537,7 +537,7 @@ async fn a_call_the_client_cancels_while_it_runs_is_recorded_as_cancelled() {
     .expect("connect hanging upstream");
     router
         .server_manager()
-        .replace_server(
+        .replace_server_for_tests(
             "mock-server",
             crate::server::UpstreamServer::for_tests("mock-server".to_string(), client, tools),
         )
@@ -657,7 +657,7 @@ async fn a_task_capable_client_calls_a_modern_upstream_as_a_plain_call() {
         .tool_requires_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
+    sm.replace_server_for_tests("modern", upstream).await;
     publish_tool_route_snapshot_with_metadata(&router, "Modern__tool", "modern", "Tool");
     assert!(router.supports_tasks_for_client(ClientType::Unknown));
 
@@ -890,7 +890,7 @@ async fn a_task_admitted_while_its_upstream_is_down_refuses_a_modern_reconnect()
         .tool_requires_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
+    sm.replace_server_for_tests("modern", upstream).await;
     assert!(!router.task_can_carry_tool("Modern__tool"));
 
     let owner = crate::downstream_identity::principal_task_owner(&principal);

@@ -364,7 +364,7 @@ impl Engine {
         &self,
         server_id: &str,
         connected_with: &ServerConfig,
-        mut upstream: UpstreamServer,
+        upstream: UpstreamServer,
     ) -> Reconnect {
         let _guard = self.reload_lock.lock().await;
         let current = self.config.load();
@@ -373,10 +373,10 @@ impl Engine {
             || upstream.protocol_gate == self.server_manager.protocol_gate();
         match current.servers.get(server_id) {
             Some(cfg) if self.still_starts_as(server_id, connected_with) && gate_is_current => {
-                // Settings a reload applies live may have moved meanwhile.
-                upstream.config = cfg.clone();
+                // `cfg` and not `connected_with`: settings a reload applies
+                // live may have moved meanwhile.
                 self.server_manager
-                    .replace_server(server_id, upstream)
+                    .replace_server(server_id, cfg, upstream)
                     .await;
                 self.supervision.reconnected(server_id);
                 Reconnect::Reconnected

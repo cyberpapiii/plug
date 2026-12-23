@@ -18,8 +18,8 @@ use crate::types::{
 /// replaces what it names and keeps the rest.
 #[derive(Default)]
 pub(super) struct ServerState {
-    /// The settings it runs with, or was last started with. Unlike the config
-    /// an `UpstreamServer` connected with, this follows a reload.
+    /// The settings it runs with, or was last started with. Follows a
+    /// reload.
     pub(super) config: Option<Arc<ServerConfig>>,
     pub(super) health: HealthState,
     /// Why it last failed to start or reconnect, already redacted.
@@ -72,13 +72,12 @@ impl ServerState {
         upstream: Option<&Arc<UpstreamServer>>,
     ) -> ServerStatus {
         let health = self.health.health;
-        let config = upstream
-            .map(|upstream| &upstream.config)
-            .or(self.config.as_deref());
         let auth_status = if health == ServerHealth::AuthRequired {
             "auth-required"
         } else {
-            config.map_or("none", ServerConfig::auth_label)
+            self.config
+                .as_deref()
+                .map_or("none", ServerConfig::auth_label)
         };
         ServerStatus {
             server_id: name.to_string(),

@@ -218,7 +218,7 @@ async fn router_with_resource_server(
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(resources);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "mock",
         connect_subscribable_upstream("mock", Arc::clone(&state)).await,
     )
@@ -1476,7 +1476,9 @@ async fn call_tool_times_out_waiting_for_semaphore() {
 
     let upstream =
         connect_subscribable_upstream("busy-server", SubscribableUpstreamState::new(&[])).await;
-    server_manager.replace_server("busy-server", upstream).await;
+    server_manager
+        .replace_server_for_tests("busy-server", upstream)
+        .await;
 
     server_manager.apply_live_settings(
         "busy-server",
@@ -1512,7 +1514,7 @@ async fn cancellation_while_queued_releases_the_call_without_sending_it() {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(sm.clone(), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(&[]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "busy",
         connect_subscribable_upstream("busy", state.clone()).await,
     )
@@ -1548,7 +1550,7 @@ async fn queued_tool_call_resolves_reconnected_upstream_after_permit() {
     let old_state = SubscribableUpstreamState::new(&[]);
     let old_upstream = connect_subscribable_upstream("queued-server", Arc::clone(&old_state)).await;
     server_manager
-        .replace_server("queued-server", old_upstream)
+        .replace_server_for_tests("queued-server", old_upstream)
         .await;
 
     server_manager.apply_live_settings(
@@ -1587,7 +1589,7 @@ async fn queued_tool_call_resolves_reconnected_upstream_after_permit() {
     let replacement =
         connect_subscribable_upstream("queued-server", Arc::clone(&replacement_state)).await;
     server_manager
-        .replace_server("queued-server", replacement)
+        .replace_server_for_tests("queued-server", replacement)
         .await;
     semaphore.add_permits(1);
 
@@ -2500,7 +2502,7 @@ async fn overlapping_refreshes_share_one_trailing_pass_and_publish_fresh_catalog
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(&["memory://old"]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "mock",
         connect_subscribable_upstream("mock", Arc::clone(&state)).await,
     )
@@ -2544,7 +2546,7 @@ async fn cancelled_refresh_leader_does_not_wedge_waiting_refresh() {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(&["memory://old"]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "mock",
         connect_subscribable_upstream("mock", Arc::clone(&state)).await,
     )
@@ -2604,7 +2606,7 @@ async fn serve_modern_tool(router: &ToolRouter, state: &Arc<SubscribableUpstream
     let upstream = connect_modern_tool_upstream("modern", Arc::clone(state)).await;
     router
         .server_manager()
-        .replace_server("modern", upstream)
+        .replace_server_for_tests("modern", upstream)
         .await;
     publish_tool_route_snapshot(router, "Modern__tool", "modern");
 }
@@ -2694,7 +2696,7 @@ async fn native_continuation_rejects_route_replacement_before_second_invocation(
     let state = SubscribableUpstreamState::new(&[]);
     let mut first = connect_subscribable_upstream("modern", Arc::clone(&state)).await;
     first.protocol_era = crate::protocol::ProtocolEra::Modern;
-    sm.replace_server("modern", first).await;
+    sm.replace_server_for_tests("modern", first).await;
     publish_tool_route_snapshot(&router, "Modern__tool", "modern");
 
     let principal = crate::types::PrincipalId::daemon_ipc(uuid::Uuid::from_u128(99));
@@ -2743,7 +2745,7 @@ async fn native_continuation_rejects_route_replacement_before_second_invocation(
 
     let mut replacement = connect_subscribable_upstream("modern", state).await;
     replacement.protocol_era = crate::protocol::ProtocolEra::Modern;
-    sm.replace_server("modern", replacement).await;
+    sm.replace_server_for_tests("modern", replacement).await;
 
     let context = modern_ipc_context(principal, 2);
     let error = router
@@ -3201,7 +3203,7 @@ async fn legacy_task_to_modern_upstream_is_rejected_before_task_or_tool_effect()
     let state = SubscribableUpstreamState::new(&[]);
     let mut upstream = connect_subscribable_upstream("modern", Arc::clone(&state)).await;
     upstream.protocol_era = crate::protocol::ProtocolEra::Modern;
-    sm.replace_server("modern", upstream).await;
+    sm.replace_server_for_tests("modern", upstream).await;
     publish_tool_route_snapshot(&router, "Modern__tool", "modern");
     let downstream = DownstreamCallContext::ipc(
         "test-client",
@@ -3255,7 +3257,7 @@ async fn legacy_client_on_modern_upstream_never_parks_or_replays_input() {
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(&[]);
     let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
+    sm.replace_server_for_tests("modern", upstream).await;
     let tool = "Modern__tool";
     publish_tool_route_snapshot(&router, tool, "modern");
     let context =
@@ -3334,7 +3336,7 @@ async fn templated_and_skill_uris_subscribe_and_complete_where_they_read() {
         .lock()
         .unwrap()
         .push("memory://notes/{id}".to_string());
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "notes",
         connect_subscribable_upstream("notes", Arc::clone(&state)).await,
     )
@@ -3394,12 +3396,12 @@ async fn refresh_rebind_with_racing_last_unsubscribe_leaves_no_orphan() {
 
     let old_state = SubscribableUpstreamState::new(&["memory://x", "memory://y"]);
     let new_state = SubscribableUpstreamState::new(&[]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "old",
         connect_subscribable_upstream("old", Arc::clone(&old_state)).await,
     )
     .await;
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "new",
         connect_subscribable_upstream("new", Arc::clone(&new_state)).await,
     )
@@ -3482,7 +3484,7 @@ async fn setup_subscribe_racing_prune() -> (
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
 
     let old_state = SubscribableUpstreamState::new(&["memory://x"]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "old",
         connect_subscribable_upstream("old", Arc::clone(&old_state)).await,
     )
@@ -3596,12 +3598,12 @@ async fn setup_refresh_parked_pre_publish() -> (
 
     let old_state = SubscribableUpstreamState::new(&["memory://x", "memory://y"]);
     let new_state = SubscribableUpstreamState::new(&[]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "old",
         connect_subscribable_upstream("old", Arc::clone(&old_state)).await,
     )
     .await;
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "new",
         connect_subscribable_upstream("new", Arc::clone(&new_state)).await,
     )
@@ -3757,7 +3759,7 @@ async fn routeless_entry_gaining_route_elsewhere_is_rebound() {
     let (sm, router, old_state) = setup_subscribe_racing_prune().await;
 
     let c_state = SubscribableUpstreamState::new(&["memory://x"]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "c",
         connect_subscribable_upstream("c", Arc::clone(&c_state)).await,
     )
@@ -3802,12 +3804,12 @@ async fn setup_two_owner_router() -> (
 
     let old_state = SubscribableUpstreamState::new(&["memory://x"]);
     let new_state = SubscribableUpstreamState::new(&[]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "old",
         connect_subscribable_upstream("old", Arc::clone(&old_state)).await,
     )
     .await;
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "new",
         connect_subscribable_upstream("new", Arc::clone(&new_state)).await,
     )
@@ -4951,7 +4953,7 @@ async fn connect_silent_upstream(name: &str) -> UpstreamServer {
 async fn waiting_for_capacity_spends_the_same_deadline_as_the_reply() {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(sm.clone(), RouterConfig::default()));
-    sm.replace_server("silent", connect_silent_upstream("silent").await)
+    sm.replace_server_for_tests("silent", connect_silent_upstream("silent").await)
         .await;
     publish_tool_route_snapshot(&router, "Silent__tool", "silent");
     let slots = sm.call_slots("silent").unwrap();
@@ -4977,7 +4979,7 @@ async fn waiting_for_capacity_spends_the_same_deadline_as_the_reply() {
 async fn requests_to_an_upstream_that_never_answers_end_at_its_call_timeout() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
-    sm.replace_server("silent", connect_silent_upstream("silent").await)
+    sm.replace_server_for_tests("silent", connect_silent_upstream("silent").await)
         .await;
     let mut snapshot = (*router.cache.load_full()).clone();
     snapshot.prompt_routes.insert(
@@ -5005,8 +5007,12 @@ async fn requests_to_an_upstream_that_never_answers_end_at_its_call_timeout() {
     router.forward_set_level_to_upstreams().await;
     assert_eq!(started.elapsed(), call_timeout);
 
-    use subscriptions::UpstreamResourceOps as _;
-    let upstream = sm.get_upstream("silent").expect("silent upstream");
+    use subscriptions::ResourceOwners as _;
+    let owners = subscriptions::PublishedOwners {
+        server_manager: Arc::clone(&sm),
+        cache: Arc::clone(&router.cache),
+    };
+    let upstream = owners.connection("silent").expect("silent upstream");
     for answer in [
         upstream.subscribe_resource("file:///notes").await,
         upstream.unsubscribe_resource("file:///notes").await,

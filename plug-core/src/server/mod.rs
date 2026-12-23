@@ -798,10 +798,12 @@ impl ClientHandler for UpstreamClientHandler {
     }
 }
 
-/// A connected upstream MCP server with its client handle and discovered tools.
+/// A connection to an upstream MCP server, with its client handle and
+/// discovered tools. The server's settings are not here: they can change while
+/// it stays connected, so read them with [`ServerManager::settings`].
 pub struct UpstreamServer {
     pub name: String,
-    pub config: ServerConfig,
+    pub(crate) transport: TransportType,
     pub(crate) client: McpClient,
     pub(crate) tools: Arc<ArcSwap<Vec<rmcp::model::Tool>>>,
     pub capabilities: ServerCapabilities,
@@ -844,8 +846,18 @@ impl ProtocolGate {
 
 #[cfg(test)]
 impl UpstreamServer {
-    /// A connected upstream with the test defaults: a placeholder stdio
-    /// config, no capabilities, the legacy protocol and a fresh connection.
+    /// The settings [`ServerManager::replace_server_for_tests`] gives a server.
+    pub(crate) fn test_settings() -> ServerConfig {
+        ServerConfig {
+            command: Some("fake".to_string()),
+            call_timeout_secs: 30,
+            circuit_breaker_enabled: false,
+            ..Default::default()
+        }
+    }
+
+    /// A connected upstream with the test defaults: stdio, no capabilities,
+    /// the legacy protocol and a fresh connection.
     /// Tests set other fields with struct update syntax.
     pub(crate) fn for_tests(
         name: String,
@@ -854,12 +866,7 @@ impl UpstreamServer {
     ) -> Self {
         Self {
             name,
-            config: ServerConfig {
-                command: Some("fake".to_string()),
-                call_timeout_secs: 30,
-                circuit_breaker_enabled: false,
-                ..Default::default()
-            },
+            transport: TransportType::Stdio,
             client,
             tools,
             capabilities: ServerCapabilities::default(),
@@ -1222,7 +1229,7 @@ impl ServerManager {
                         tools = upstream.tools.load().len(),
                         "server started"
                     );
-                    self.register_started(&name, upstream);
+                    self.register_started(&name, &config, upstream);
                     started += 1;
                     Ok(())
                 }
@@ -1299,15 +1306,8 @@ impl ServerManager {
         )
         .run()
         .await;
-        if matches!(resolved, std::borrow::Cow::Borrowed(_)) {
-            return result;
-        }
         match result {
-            Ok(mut upstream) => {
-                upstream.config = config.clone();
-                Ok(upstream)
-            }
-            Err(error) => {
+            Err(error) if matches!(resolved, std::borrow::Cow::Owned(_)) => {
                 let secrets = failure::config_secrets(&resolved);
                 let text = format!("{error:#}");
                 if secrets.iter().any(|secret| text.contains(secret.as_str())) {
@@ -1321,6 +1321,7 @@ impl ServerManager {
                     Err(error)
                 }
             }
+            result => result,
         }
     }
 
@@ -1400,7 +1401,7 @@ impl ServerManager {
             .filter(|(_, upstream)| offers(&upstream.capabilities))
             .collect();
         let results = join_all(targets.into_iter().map(|(server_name, upstream)| {
-            let timeout_secs = upstream.config.call_timeout_secs;
+            let timeout_secs = self.call_timeout(&server_name).as_secs();
             let listing = list(upstream);
             async move {
                 let outcome =
@@ -1585,25 +1586,30 @@ impl ServerManager {
         config: &ServerConfig,
     ) -> Result<(), anyhow::Error> {
         let upstream = self.start_server(name, config).await?;
-        self.register_started(name, upstream);
+        self.register_started(name, config, upstream);
         Ok(())
     }
 
     /// Register a freshly started upstream, and give it the effective log
     /// level.
-    fn register_started(&self, name: &str, upstream: UpstreamServer) {
+    fn register_started(&self, name: &str, config: &ServerConfig, upstream: UpstreamServer) {
         let upstream = Arc::new(upstream);
-        self.install(name, Arc::clone(&upstream));
+        self.install(name, config, Arc::clone(&upstream));
         self.connected(name);
         self.spawn_initial_log_level(name, &upstream);
     }
 
     /// Put a connection in the map, beside the call guards its calls go
     /// through. Returns the connection it replaced.
-    fn install(&self, name: &str, upstream: Arc<UpstreamServer>) -> Option<Arc<UpstreamServer>> {
+    fn install(
+        &self,
+        name: &str,
+        config: &ServerConfig,
+        upstream: Arc<UpstreamServer>,
+    ) -> Option<Arc<UpstreamServer>> {
         {
             let mut state = self.states.entry(name.to_string()).or_default();
-            state.configure(&upstream.config);
+            state.configure(config);
             if let Some(breaker) = &state.breaker {
                 breaker.reset();
             }
@@ -1640,10 +1646,19 @@ impl ServerManager {
         self.states.get(name)?.slots.clone()
     }
 
-    /// `name`'s current settings. Unlike the config an `UpstreamServer`
-    /// connected with, these follow a reload.
+    /// `name`'s current settings, which follow a reload.
     pub(crate) fn settings(&self, name: &str) -> Option<Arc<ServerConfig>> {
         self.states.get(name)?.config.clone()
+    }
+
+    /// How long `name` may take to answer a request. A server being stopped
+    /// gets the usual time.
+    pub(crate) fn call_timeout(&self, name: &str) -> Duration {
+        let secs = self.settings(name).map_or_else(
+            || ServerConfig::default().call_timeout_secs,
+            |settings| settings.call_timeout_secs,
+        );
+        Duration::from_secs(secs)
     }
 
     /// Give a newly connected upstream the router's log level, in the
@@ -1684,7 +1699,8 @@ impl ServerManager {
         }
     }
 
-    /// Swap in a reconnected upstream and reset its health and breaker.
+    /// Swap in a reconnected upstream, whose settings are `config` now, and
+    /// reset its health and breaker.
     ///
     /// Only for an upstream connected against the live config: use
     /// `Engine::commit_replacement`, which checks that, or a removed server
@@ -1694,10 +1710,21 @@ impl ServerManager {
     /// the same logical upstream is reconnecting, so the permits held by its
     /// running calls stay accounted for, and its last-known-good listings keep
     /// subscriptions and routes stable until the first listing succeeds.
-    pub(crate) async fn replace_server(&self, name: &str, upstream: UpstreamServer) {
+    pub(crate) async fn replace_server(
+        &self,
+        name: &str,
+        config: &ServerConfig,
+        upstream: UpstreamServer,
+    ) {
         self.spawn_initial_log_level(name, &upstream);
-        let old_upstream = self.install(name, Arc::new(upstream));
+        let old_upstream = self.install(name, config, Arc::new(upstream));
         self.finish_replacement(name, old_upstream).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn replace_server_for_tests(&self, name: &str, upstream: UpstreamServer) {
+        self.replace_server(name, &UpstreamServer::test_settings(), upstream)
+            .await;
     }
 
     async fn finish_replacement(&self, name: &str, old_upstream: Option<Arc<UpstreamServer>>) {
@@ -3059,7 +3086,7 @@ mod tests {
         let mgr = ServerManager::new();
         let first = make_connected_test_upstream("generation-test").await;
         let first_generation = first.generation();
-        mgr.replace_server("generation-test", first).await;
+        mgr.replace_server_for_tests("generation-test", first).await;
         assert_eq!(
             mgr.get_upstream("generation-test").unwrap().generation(),
             first_generation
@@ -3068,7 +3095,8 @@ mod tests {
         let replacement = make_connected_test_upstream("generation-test").await;
         let replacement_generation = replacement.generation();
         assert!(replacement_generation > first_generation);
-        mgr.replace_server("generation-test", replacement).await;
+        mgr.replace_server_for_tests("generation-test", replacement)
+            .await;
         assert_eq!(
             mgr.get_upstream("generation-test").unwrap().generation(),
             replacement_generation
@@ -3147,7 +3175,8 @@ mod tests {
         let old_upstream = mgr.get_upstream("grace-normal").expect("initial upstream");
 
         let replacement = make_connected_test_upstream("grace-normal").await;
-        mgr.replace_server("grace-normal", replacement).await;
+        mgr.replace_server_for_tests("grace-normal", replacement)
+            .await;
 
         tokio::time::sleep(REPLACEMENT_GRACE - Duration::from_secs(1)).await;
         assert!(
@@ -3170,11 +3199,11 @@ mod tests {
 
         let gen1 = mgr.get_upstream("stacked").expect("gen1");
         let replacement2 = make_connected_test_upstream("stacked").await;
-        mgr.replace_server("stacked", replacement2).await;
+        mgr.replace_server_for_tests("stacked", replacement2).await;
 
         let gen2 = mgr.get_upstream("stacked").expect("gen2");
         let replacement3 = make_connected_test_upstream("stacked").await;
-        mgr.replace_server("stacked", replacement3).await;
+        mgr.replace_server_for_tests("stacked", replacement3).await;
 
         assert!(
             !gen1.client.is_closed(),
@@ -3228,7 +3257,7 @@ mod tests {
         mgr.insert_upstream("late".to_string(), Arc::new(late));
         let old_upstream = mgr.get_upstream("late").expect("late upstream");
         let replacement = make_connected_test_upstream("late").await;
-        mgr.replace_server("late", replacement).await;
+        mgr.replace_server_for_tests("late", replacement).await;
 
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(old_upstream.client.is_closed());
@@ -3315,7 +3344,7 @@ mod tests {
         let (upstream, _server) = connect_mutable_tool_upstream("big", tools, no_events()).await;
         router
             .server_manager()
-            .replace_server("big", upstream)
+            .replace_server_for_tests("big", upstream)
             .await;
         router.refresh_tools().await;
 
@@ -3347,7 +3376,9 @@ mod tests {
         )
         .await;
 
-        server_manager.replace_server("upstream", upstream).await;
+        server_manager
+            .replace_server_for_tests("upstream", upstream)
+            .await;
         router.refresh_tools().await;
         assert_eq!(router.list_all_tools_with_risk().len(), 1);
 
@@ -3415,7 +3446,9 @@ mod tests {
         )
         .await;
 
-        server_manager.replace_server("upstream", upstream).await;
+        server_manager
+            .replace_server_for_tests("upstream", upstream)
+            .await;
         router.refresh_tools().await;
         assert_eq!(router.list_all_tools_with_risk().len(), 1);
 
@@ -3449,7 +3482,9 @@ mod tests {
         )
         .await
         .expect("connect task-native upstream");
-        server_manager.replace_server("upstream", upstream).await;
+        server_manager
+            .replace_server_for_tests("upstream", upstream)
+            .await;
         tokio::time::timeout(Duration::from_secs(5), router.refresh_tools())
             .await
             .expect("refresh routed tools");
@@ -3579,7 +3614,9 @@ mod tests {
         )
         .await
         .expect("connect task-native upstream");
-        server_manager.replace_server("upstream", upstream).await;
+        server_manager
+            .replace_server_for_tests("upstream", upstream)
+            .await;
         tokio::time::timeout(Duration::from_secs(5), router.refresh_tools())
             .await
             .expect("refresh routed tools");
@@ -3668,7 +3705,9 @@ mod tests {
         )
         .await;
 
-        server_manager.replace_server("upstream", upstream).await;
+        server_manager
+            .replace_server_for_tests("upstream", upstream)
+            .await;
         router.refresh_tools().await;
 
         let visible_tools = dispatch_tools_list(&router).await;
@@ -3750,7 +3789,7 @@ mod tests {
         tools.store(Arc::new(initial_tools));
 
         server_manager
-            .replace_server(
+            .replace_server_for_tests(
                 "upstream",
                 UpstreamServer::for_tests("upstream".to_string(), client, tools),
             )
@@ -3836,7 +3875,7 @@ mod tests {
         tools.store(Arc::new(initial_tools));
 
         server_manager
-            .replace_server(
+            .replace_server_for_tests(
                 "catalog",
                 UpstreamServer {
                     capabilities,
@@ -4239,10 +4278,13 @@ mod tests {
         assert!(mgr.call_slots("recovered").is_none());
         assert!(mgr.circuit_breaker("recovered").is_none());
 
-        let mut upstream = make_connected_test_upstream("recovered").await;
-        upstream.config.max_concurrent = 3;
-        upstream.config.circuit_breaker_enabled = true;
-        mgr.replace_server("recovered", upstream).await;
+        let config = ServerConfig {
+            max_concurrent: 3,
+            circuit_breaker_enabled: true,
+            ..UpstreamServer::test_settings()
+        };
+        let upstream = make_connected_test_upstream("recovered").await;
+        mgr.replace_server("recovered", &config, upstream).await;
 
         let semaphore = mgr
             .call_slots("recovered")
@@ -4254,10 +4296,8 @@ mod tests {
         );
 
         // The permits of running calls must stay counted.
-        let mut again = make_connected_test_upstream("recovered").await;
-        again.config.max_concurrent = 3;
-        again.config.circuit_breaker_enabled = true;
-        mgr.replace_server("recovered", again).await;
+        let again = make_connected_test_upstream("recovered").await;
+        mgr.replace_server("recovered", &config, again).await;
         let after = mgr
             .call_slots("recovered")
             .expect("semaphore survives reconnect");
@@ -4328,7 +4368,7 @@ mod tests {
 
         let notified = signal.notified();
         server_manager
-            .replace_server(
+            .replace_server_for_tests(
                 "logging",
                 UpstreamServer {
                     capabilities,
@@ -4543,7 +4583,7 @@ mod tests {
         mgr.start_failed("flaky", &config, &error);
         assert!(mgr.server_statuses()[0].error.is_some());
 
-        mgr.replace_server("flaky", make_connected_test_upstream("flaky").await)
+        mgr.replace_server_for_tests("flaky", make_connected_test_upstream("flaky").await)
             .await;
 
         let statuses = mgr.server_statuses();

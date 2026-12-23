@@ -341,7 +341,7 @@ impl<'a> Connecting<'a> {
         let child = self.child.get();
         Ok(UpstreamServer {
             name: name.to_string(),
-            config: config.clone(),
+            transport: config.transport.clone(),
             client,
             tools,
             capabilities,
