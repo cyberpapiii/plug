@@ -68,8 +68,10 @@ struct SessionState {
     last_activity: Instant,
     created_at: Instant,
     sse_sender: Option<mpsc::Sender<SseEvent>>,
-    pending_notifications: VecDeque<SseEvent>,
-    replay_events: VecDeque<SseEvent>,
+    /// The newest events, oldest first, whether or not they were sent.
+    events: VecDeque<SseEvent>,
+    /// The id of the last event a stream took. Everything after it waits.
+    sent_through: u64,
     next_event_id: u64,
     server: Option<String>,
     client_type: crate::types::ClientType,
@@ -101,6 +103,54 @@ impl SessionState {
         } else {
             Liveness::Live
         }
+    }
+
+    /// Give `message` the next id and keep it for a client that reconnects.
+    fn record(&mut self, message: SseMessage) -> SseEvent {
+        const EVENTS_KEPT: usize = 128;
+        let event = SseEvent {
+            id: self.next_event_id,
+            message,
+        };
+        self.next_event_id = self.next_event_id.saturating_add(1);
+        if self.events.len() >= EVENTS_KEPT {
+            self.events.pop_front();
+        }
+        self.events.push_back(event.clone());
+        event
+    }
+
+    fn events_after(&self, id: u64) -> impl Iterator<Item = &SseEvent> {
+        self.events
+            .range(self.events.partition_point(|event| event.id <= id)..)
+    }
+
+    /// The events no stream took, as far back as a client that does not say
+    /// what it has seen is sent them.
+    fn waiting(&self) -> impl Iterator<Item = &SseEvent> {
+        const WAITING_LIMIT: usize = 32;
+        let waiting = self.events_after(self.sent_through).count();
+        self.events_after(self.sent_through)
+            .skip(waiting.saturating_sub(WAITING_LIMIT))
+    }
+
+    /// Send `event` down the open stream. One that is gone or not keeping up
+    /// is dropped, and the event waits for the next. Returns whether it went.
+    fn send(&mut self, session_id: &str, event: SseEvent) -> bool {
+        let Some(sender) = &self.sse_sender else {
+            return false;
+        };
+        let id = event.id;
+        if sender.try_send(event).is_err() {
+            if !sender.is_closed() {
+                tracing::warn!(session_id = %session_id, "dropping an SSE stream that is not keeping up");
+            }
+            self.sse_sender = None;
+            return false;
+        }
+        self.sent_through = id;
+        self.last_activity = Instant::now();
+        true
     }
 }
 
@@ -155,8 +205,8 @@ impl SessionStore {
                 last_activity: now,
                 created_at: now,
                 sse_sender: None,
-                pending_notifications: VecDeque::new(),
-                replay_events: VecDeque::new(),
+                events: VecDeque::new(),
+                sent_through: 0,
                 next_event_id: 1,
                 server: session.server,
                 client_type: session.client_type,
@@ -301,49 +351,6 @@ impl SessionStore {
         self.sessions.len() < self.max_sessions
     }
 
-    fn enqueue_pending(entry: &mut SessionState, event: SseEvent) {
-        const PENDING_LIMIT: usize = 32;
-        if entry.pending_notifications.len() >= PENDING_LIMIT {
-            entry.pending_notifications.pop_front();
-        }
-        entry.pending_notifications.push_back(event);
-    }
-
-    /// Put previously-drained events back at the FRONT of the pending queue,
-    /// in order, ahead of anything already sitting in `pending_notifications`.
-    /// Pairs with `send_replay_events`'s no-`Last-Event-Id` drain: a send
-    /// failure partway through drained-but-unsent events must not silently
-    /// discard the untried tail.
-    ///
-    /// Every caller of this function holds the session's `DashMap` `RefMut`
-    /// for the entire drain-and-send loop (no `.await` in between), so
-    /// nothing else can enqueue into `pending_notifications` concurrently --
-    /// the events passed in are always a subset of what was already bounded
-    /// by `PENDING_LIMIT`, so this never needs to evict.
-    fn requeue_front(entry: &mut SessionState, events: impl IntoIterator<Item = SseEvent>) {
-        let mut requeued: VecDeque<SseEvent> = events.into_iter().collect();
-        requeued.append(&mut entry.pending_notifications);
-        entry.pending_notifications = requeued;
-    }
-
-    fn enqueue_replay(entry: &mut SessionState, event: SseEvent) {
-        const REPLAY_LIMIT: usize = 128;
-        if entry.replay_events.len() >= REPLAY_LIMIT {
-            entry.replay_events.pop_front();
-        }
-        entry.replay_events.push_back(event);
-    }
-
-    fn next_event(entry: &mut SessionState, message: SseMessage) -> SseEvent {
-        let event = SseEvent {
-            id: entry.next_event_id,
-            message,
-        };
-        entry.next_event_id = entry.next_event_id.saturating_add(1);
-        Self::enqueue_replay(entry, event.clone());
-        event
-    }
-
     fn with_live_session_mut<T>(
         &self,
         session_id: &str,
@@ -368,89 +375,10 @@ impl SessionStore {
     /// stream. Returns whether the session was there to take it.
     pub fn send_to_live_session(&self, session_id: &str, message: SseMessage) -> bool {
         self.with_live_session_mut(session_id, |entry| {
-            Self::deliver(session_id, entry, message.clone());
+            let event = entry.record(message.clone());
+            entry.send(session_id, event);
         })
         .is_ok()
-    }
-
-    /// Give `message` an id and send it down the session's stream. One that
-    /// is gone or not keeping up is dropped, and the message waits for the
-    /// next. The caller holds the entry throughout, so a client that
-    /// reconnects meanwhile finds the message sent or waiting.
-    fn deliver(session_id: &str, entry: &mut SessionState, message: SseMessage) {
-        let event = Self::next_event(entry, message);
-        let Some(sender) = &entry.sse_sender else {
-            return Self::enqueue_pending(entry, event);
-        };
-        let (mpsc::error::TrySendError::Closed(event) | mpsc::error::TrySendError::Full(event)) =
-            match sender.try_send(event) {
-                Ok(()) => {
-                    entry.last_activity = Instant::now();
-                    return;
-                }
-                Err(error) => error,
-            };
-        if !sender.is_closed() {
-            tracing::warn!(session_id = %session_id, "dropping an SSE stream that is not keeping up");
-        }
-        entry.sse_sender = None;
-        Self::enqueue_pending(entry, event);
-    }
-
-    fn send_replay_events(
-        entry: &mut SessionState,
-        sender: &mpsc::Sender<SseEvent>,
-        last_event_id: Option<u64>,
-    ) {
-        let events: Vec<SseEvent> = match last_event_id {
-            Some(last_id) => entry
-                .replay_events
-                .iter()
-                .filter(|event| event.id > last_id)
-                .cloned()
-                .collect(),
-            None => entry.pending_notifications.drain(..).collect(),
-        };
-
-        let mut sent_through = last_event_id;
-        let mut iter = events.into_iter();
-        while let Some(event) = iter.next() {
-            match sender.try_send(event.clone()) {
-                Ok(()) => {
-                    sent_through = Some(event.id);
-                    entry.last_activity = Instant::now();
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(event))
-                | Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
-                    if last_event_id.is_none() {
-                        // The source was `pending_notifications`, drained up
-                        // front: the failed event plus everything not yet
-                        // attempted (already drained, not yet sent) must go
-                        // back at the front of the queue, in order, or the
-                        // untried tail is silently lost. No concurrent
-                        // enqueue race is possible here -- the caller holds
-                        // the session's `DashMap` `RefMut` for this entire
-                        // synchronous call.
-                        Self::requeue_front(entry, std::iter::once(event).chain(iter));
-                    } else {
-                        // The source was `replay_events`, which is filtered
-                        // (not drained): untried events remain there for the
-                        // next `Last-Event-Id` reconnect. Only the failed
-                        // event needs a pending-queue fallback so an id-less
-                        // reconnect can still see it.
-                        Self::enqueue_pending(entry, event);
-                    }
-                    entry.sse_sender = None;
-                    break;
-                }
-            }
-        }
-
-        if let Some(sent_id) = sent_through {
-            entry
-                .pending_notifications
-                .retain(|event| event.id > sent_id);
-        }
     }
 }
 
@@ -569,8 +497,6 @@ impl SessionStore {
             .ok_or(SessionError::NotFound)?;
         entry.last_activity = Instant::now();
         entry.sse_sender = Some(sender);
-        // Clone before mut borrow: send_replay_events may clear sse_sender on fail.
-        let active_sender = entry.sse_sender.clone().expect("sse sender just installed");
         // An id this session never issued says nothing about what the client
         // has seen. Honouring it would hold back everything queued for it.
         let last_event_id = if std::mem::take(&mut entry.reopened) {
@@ -582,12 +508,18 @@ impl SessionStore {
         // everything before that.
         let seen_through = last_event_id.unwrap_or_else(|| {
             entry
-                .pending_notifications
-                .front()
+                .waiting()
+                .next()
                 .map_or(entry.next_event_id, |event| event.id)
                 - 1
         });
-        Self::send_replay_events(&mut entry, &active_sender, last_event_id);
+        entry.sent_through = seen_through;
+        let unseen: Vec<SseEvent> = entry.events_after(seen_through).cloned().collect();
+        for event in unseen {
+            if !entry.send(session_id, event) {
+                break;
+            }
+        }
         Ok(seen_through)
     }
 
@@ -654,7 +586,8 @@ impl SessionStore {
             if !entry.broadcast_audience.admits(kind) || !allowed(entry.grant.as_deref()) {
                 continue;
             }
-            Self::deliver(&session_id, &mut entry, message.clone());
+            let event = entry.record(message.clone());
+            entry.send(&session_id, event);
         }
         for (session_id, why) in retired {
             self.retire(&session_id, why);
@@ -664,10 +597,7 @@ impl SessionStore {
     pub fn remove_replay_events_by_key(&self, session_id: &str, key: &SseReplayKey) {
         if let Some(mut entry) = self.sessions.get_mut(session_id) {
             entry
-                .replay_events
-                .retain(|event| event.message.replay_key() != Some(key));
-            entry
-                .pending_notifications
+                .events
                 .retain(|event| event.message.replay_key() != Some(key));
         }
     }
@@ -1591,8 +1521,7 @@ mod tests {
             .sessions
             .get(&id)
             .unwrap()
-            .pending_notifications
-            .iter()
+            .waiting()
             .map(|event| event.id)
             .collect();
         assert_eq!(
@@ -1604,6 +1533,29 @@ mod tests {
             !store.has_live_sse_sender(&id).unwrap(),
             "the failed sender must still be cleared"
         );
+    }
+
+    #[test]
+    fn a_replay_cut_short_leaves_the_rest_for_a_client_that_names_no_event() {
+        let store = SessionStore::new(1800, 100);
+        let id = store.open(OpenSession::default()).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        store.set_sse_sender(&id, tx, None).unwrap();
+        for seq in 1..=5u64 {
+            let message = SseMessage::from_json_value(serde_json::json!({"seq": seq})).unwrap();
+            store.send_to_live_session(&id, message);
+        }
+
+        let (tx, _rx) = mpsc::channel(2);
+        assert_eq!(store.set_sse_sender(&id, tx, Some(1)), Ok(1));
+        assert!(!store.has_live_sse_sender(&id).unwrap());
+
+        let (tx, mut rx) = mpsc::channel(8);
+        assert_eq!(store.set_sse_sender(&id, tx, None), Ok(3));
+        let sent: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(sent, [4, 5]);
     }
 
     // There is no test of an enqueue during replay: `send_replay_events` is
