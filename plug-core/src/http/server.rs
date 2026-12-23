@@ -10,7 +10,7 @@ use super::response::{
 };
 use super::reverse::{handle_client_response, maybe_request_http_roots};
 use super::session_binding::{
-    bind_session_to_caller, extract_session_id, reopen_lost_session, session_is_the_callers,
+    extract_session_id, reopen_lost_session, session_caller, session_is_the_callers,
     validate_session_header, wire_session,
 };
 use std::sync::Arc;
@@ -40,7 +40,7 @@ use crate::mcp_http_headers::{
     validate_required_mirrored_headers,
 };
 use crate::proxy::ToolRouter;
-use crate::session::{SessionEnd, SessionStore};
+use crate::session::{OpenSession, SessionEnd, SessionStore};
 
 pub(super) const SESSION_ID_HEADER: &str = "Mcp-Session-Id";
 
@@ -78,9 +78,6 @@ pub struct HttpState {
     /// Reverse requests waiting for the client's answer, by session and id.
     pub(crate) pending_client_requests: Arc<PendingClientRequests>,
     pub(crate) reverse_request_counter: AtomicU64,
-    /// What each session's client declared at `initialize`.
-    pub(crate) client_capabilities: Arc<DashMap<String, ClientCapabilities>>,
-    pub(crate) lapsed_capabilities: Arc<LapsedCapabilities>,
     /// Held while a lapsed session's teardown runs and while a session is
     /// reopened, so the one never undoes the other.
     pub(super) session_turnover: Arc<tokio::sync::Mutex<()>>,
@@ -88,50 +85,15 @@ pub struct HttpState {
 
 pub(super) type PendingClientRequests = DashMap<(String, i64), oneshot::Sender<ClientResult>>;
 
-/// The capabilities of sessions that timed out, newest last, for clients
-/// that go on using their session. A client that never returns is forgotten
-/// once this many others have lapsed after it.
-#[derive(Default)]
-pub(crate) struct LapsedCapabilities(
-    std::sync::Mutex<std::collections::VecDeque<(String, ClientCapabilities)>>,
-);
-
-impl LapsedCapabilities {
-    const KEPT: usize = 256;
-
-    fn keep(&self, session_id: &str, capabilities: ClientCapabilities) {
-        let mut kept = self.0.lock().expect("lapsed capabilities mutex poisoned");
-        if kept.len() == Self::KEPT {
-            kept.pop_front();
-        }
-        kept.push_back((session_id.to_string(), capabilities));
-    }
-
-    pub(super) fn take(&self, session_id: &str) -> Option<ClientCapabilities> {
-        let mut kept = self.0.lock().expect("lapsed capabilities mutex poisoned");
-        let index = kept.iter().position(|(id, _)| id == session_id)?;
-        kept.remove(index).map(|(_, capabilities)| capabilities)
-    }
-}
-
 /// What HTTP holds for its sessions outside the session store.
 pub(super) struct HeldForSessions {
     router: Arc<ToolRouter>,
     pending_client_requests: Arc<PendingClientRequests>,
-    client_capabilities: Arc<DashMap<String, ClientCapabilities>>,
-    lapsed_capabilities: Arc<LapsedCapabilities>,
 }
 
 impl HeldForSessions {
-    /// Release what is held for a session that has left the store. What the
-    /// client of a session that timed out said at `initialize` is kept, so
-    /// the session works as before if the client comes back to it.
-    async fn release(&self, session_id: &str, lapsed: bool) {
-        if let Some((_, capabilities)) = self.client_capabilities.remove(session_id)
-            && lapsed
-        {
-            self.lapsed_capabilities.keep(session_id, capabilities);
-        }
+    /// Release what is held for a session that has left the store.
+    async fn release(&self, session_id: &str) {
         // Dropping pending reverse-request senders wakes their receivers with
         // RecvError instead of leaving them to time out.
         self.pending_client_requests
@@ -178,8 +140,6 @@ impl HttpState {
             notification_task_started: AtomicBool::new(false),
             pending_client_requests: Arc::default(),
             reverse_request_counter: AtomicU64::new(1),
-            client_capabilities: Arc::default(),
-            lapsed_capabilities: Arc::default(),
             session_turnover: Arc::default(),
         };
         let (lapsed_tx, mut lapsed_rx) = mpsc::unbounded_channel::<String>();
@@ -198,7 +158,7 @@ impl HttpState {
                 if sessions.is_open(&session_id) {
                     continue;
                 }
-                held.release(&session_id, true).await;
+                held.release(&session_id).await;
             }
         });
         state
@@ -208,8 +168,6 @@ impl HttpState {
         HeldForSessions {
             router: Arc::clone(&self.router),
             pending_client_requests: Arc::clone(&self.pending_client_requests),
-            client_capabilities: Arc::clone(&self.client_capabilities),
-            lapsed_capabilities: Arc::clone(&self.lapsed_capabilities),
         }
     }
 
@@ -259,7 +217,7 @@ impl HttpState {
         if !self.sessions.end(session_id, why) {
             return false;
         }
-        self.held_for_sessions().release(session_id, false).await;
+        self.held_for_sessions().release(session_id).await;
         true
     }
 
@@ -433,7 +391,7 @@ pub(super) async fn post_mcp(
         crate::protocol::rewrite_legacy_request(&mut raw_message);
         // `initialize` opens a session of its own.
         if raw_message.get("method").and_then(|method| method.as_str()) != Some("initialize") {
-            reopen_lost_session(&state, &headers, &auth_status).await?;
+            reopen_lost_session(&state, &headers, resource.server(), &auth_status).await?;
         }
     }
     let method = raw_message
@@ -630,13 +588,14 @@ pub(super) fn extract_trace_id(headers: &HeaderMap) -> String {
 }
 
 pub(super) async fn get_mcp(
+    axum::Extension(resource): axum::Extension<Resource>,
     State(state): State<Arc<HttpState>>,
     axum::Extension(auth_status): axum::Extension<AuthStatus>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     validate_routing_headers(&headers)?;
     let session_id = extract_session_id(&headers)?;
-    reopen_lost_session(&state, &headers, &auth_status).await?;
+    reopen_lost_session(&state, &headers, resource.server(), &auth_status).await?;
     state.sessions.validate(&session_id)?;
 
     let accept = headers
@@ -843,12 +802,14 @@ pub(super) async fn handle_request(
             {
                 return Err(HttpError::SessionNotFound);
             }
-            let session_id = state.sessions.create_session()?;
-            if let Some(name) = &server {
-                state.sessions.select_server(&session_id, name)?;
-            }
             let client_name = &init_req.params.client_info.name;
             let client_type = crate::client_detect::detect_client(client_name);
+            let session_id = state.sessions.open(OpenSession {
+                server: server.clone(),
+                client_type,
+                capabilities: init_req.params.capabilities.clone(),
+                caller: session_caller(state, server.as_deref(), &auth_status),
+            })?;
             tracing::info!(
                 client = %client_name,
                 detected = %client_type,
@@ -858,11 +819,6 @@ pub(super) async fn handle_request(
                 selected_protocol = crate::protocol::SUPPORTED_PROTOCOL_VERSION,
                 "HTTP client connected"
             );
-            state.sessions.set_client_type(&session_id, client_type)?;
-            bind_session_to_caller(state, &session_id, &auth_status)?;
-            state
-                .client_capabilities
-                .insert(session_id.clone(), init_req.params.capabilities.clone());
             Some(session_id)
         }
         _ => {
@@ -1997,7 +1953,7 @@ mod tests {
     #[tokio::test]
     async fn delete_with_valid_session_returns_200() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let app = build_router(state);
 
         let req = HttpRequest::builder()
@@ -2017,7 +1973,7 @@ mod tests {
     #[tokio::test]
     async fn the_task_owner_probe_sees_a_deleted_session_closed() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let context = HttpDownstreamContext::new(
             &state,
             AuthStatus::Authenticated(None),
@@ -2048,7 +2004,7 @@ mod tests {
     #[tokio::test]
     async fn delete_mcp_cleans_up_session_tasks() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
 
         // Give the router a routable tool so `enqueue_tool_task` can create a
         // task record for this session without needing a live upstream.
@@ -2095,7 +2051,7 @@ mod tests {
             Arc::new(crate::session::SessionStore::new(60, 100)),
             CancellationToken::new(),
         );
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         router.set_client_log_level(&session_id, LoggingLevel::Debug);
         let owner = crate::downstream_identity::http_session_task_owner(&session_id);
         router
@@ -2129,9 +2085,8 @@ mod tests {
                 CancellationToken::new(),
             )
             .with_auth(crate::http::server::HttpAuth::Oauth(manager.clone()));
-            let theirs = state.sessions.create_session().unwrap();
-            bind_for_tests(&state.sessions, &theirs, Some(&client_id));
-            let other = state.sessions.create_session().unwrap();
+            let theirs = open_for_tests(&state.sessions, Some(&client_id));
+            let other = open_for_tests(&state.sessions, None);
             let owner = grant_task_owner(&manager, &client_id, &manager.resource());
             router
                 .enqueue_tool_task("Mock__echo", None, None, owner.clone(), None, None)
@@ -2199,7 +2154,7 @@ mod tests {
     #[tokio::test]
     async fn delete_mcp_aborts_still_running_session_task() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let owner = crate::downstream_identity::http_session_task_owner(&session_id);
 
         let dropped = Arc::new(AtomicBool::new(false));
@@ -2255,7 +2210,7 @@ mod tests {
     #[tokio::test]
     async fn get_without_accept_header_returns_406() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let app = build_router(state);
 
         let req = HttpRequest::builder()
@@ -2374,7 +2329,7 @@ mod tests {
     #[tokio::test]
     async fn routed_http_error_preserves_request_id() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let app = build_router(state);
 
         let body = serde_json::json!({
@@ -2433,7 +2388,7 @@ mod tests {
         });
 
         let app = build_router(state.clone());
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -2491,7 +2446,7 @@ mod tests {
     #[tokio::test]
     async fn notification_with_valid_session_returns_202() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let app = build_router(state);
 
         let body = serde_json::json!({

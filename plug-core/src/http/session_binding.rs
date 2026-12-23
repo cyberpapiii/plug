@@ -4,22 +4,25 @@ use super::identity::{AuthStatus, apply_http_auth};
 use super::reverse::{HttpBridge, maybe_request_http_roots};
 use super::server::{HttpState, SESSION_ID_HEADER};
 use crate::notifications::{ListsChanged, NotificationTarget};
-use crate::session::{BroadcastAudience, GrantBinding, SessionBinding, SessionError, SessionStore};
+use crate::session::{
+    BroadcastAudience, BroadcastKind, GrantBinding, SessionCaller, SessionError, SessionStore,
+};
 use axum::http::HeaderMap;
 use std::sync::Arc;
 
-/// Which broadcast notifications this caller may observe on a legacy
-/// session: what the caller's own requests on it would be allowed to list.
+/// Which broadcast notifications this caller may observe on a legacy session
+/// for `server`: what the caller's own requests on it would be allowed to
+/// list.
 pub(super) fn broadcast_audience_for(
     state: &HttpState,
-    session_id: &str,
+    server: Option<&str>,
     auth_status: &AuthStatus,
 ) -> BroadcastAudience {
     use crate::admission::MethodFamily;
     let issuer = state.downstream_oauth().map(|manager| manager.base_url());
     let context = apply_http_auth(
         crate::proxy::DownstreamCallContext::http(
-            session_id,
+            "",
             rmcp::model::RequestId::Number(0),
             crate::types::ClientType::Unknown,
         ),
@@ -27,7 +30,7 @@ pub(super) fn broadcast_audience_for(
         issuer,
     );
     let allows = |family| context.policy_decision(family).is_allowed();
-    let combined = state.sessions.matches_server(session_id, None);
+    let combined = server.is_none();
     BroadcastAudience {
         tools: allows(MethodFamily::ToolsList),
         resources: combined && allows(MethodFamily::ResourcesList),
@@ -64,14 +67,14 @@ pub(super) fn session_is_the_callers(
     }
 }
 
-/// Tie a session to the caller that proved who it is. The grant is what
-/// Plug verified; the name a client gives is only what it said, so settings
-/// for a remote client hang on the grant.
-pub(super) fn bind_session_to_caller(
+/// Who a session opened by this request answers to. The grant is what Plug
+/// verified; the name a client gives is only what it said, so settings for a
+/// remote client hang on the grant.
+pub(super) fn session_caller(
     state: &HttpState,
-    session_id: &str,
+    server: Option<&str>,
     auth_status: &AuthStatus,
-) -> Result<(), HttpError> {
+) -> SessionCaller {
     let grant = match auth_status {
         AuthStatus::Authenticated(Some(claims)) => {
             let lifecycle = claims.principal_lifecycle.clone();
@@ -82,22 +85,17 @@ pub(super) fn bind_session_to_caller(
         }
         AuthStatus::Authenticated(None) | AuthStatus::NoAuthRequired => None,
     };
-    let binding = SessionBinding {
+    SessionCaller {
         grant,
-        broadcast_audience: broadcast_audience_for(state, session_id, auth_status),
-    };
-    Ok(state.sessions.bind(session_id, binding)?)
+        broadcast_audience: broadcast_audience_for(state, server, auth_status),
+    }
 }
 
 /// Let upstream servers reach the session's client: register its bridge for
 /// reverse requests, with what the client declared at `initialize`, and ask
 /// for its roots.
 pub(super) fn wire_session(state: &Arc<HttpState>, session_id: &str) {
-    let capabilities = state
-        .client_capabilities
-        .get(session_id)
-        .map(|entry| entry.clone())
-        .unwrap_or_default();
+    let capabilities = state.sessions.capabilities(session_id).unwrap_or_default();
     let session_arc = Arc::<str>::from(session_id);
     state.router.register_downstream_bridge(
         NotificationTarget::Http {
@@ -122,37 +120,36 @@ pub(super) fn wire_session(state: &Arc<HttpState>, session_id: &str) {
 pub(super) async fn reopen_lost_session(
     state: &Arc<HttpState>,
     headers: &HeaderMap,
+    server: Option<&str>,
     auth_status: &AuthStatus,
 ) -> Result<(), HttpError> {
     session_is_the_callers(headers, state.sessions.as_ref(), auth_status)?;
     let Ok(session_id) = extract_session_id(headers) else {
         return Ok(());
     };
-    let grant = match auth_status {
-        AuthStatus::Authenticated(Some(claims)) => Some(claims.client_id.as_str()),
-        AuthStatus::Authenticated(None) | AuthStatus::NoAuthRequired => None,
-    };
+    // Plug may have restarted without the server the session was for.
+    if server.is_some_and(|server| {
+        let known = state.router.server_manager().server_statuses();
+        !known.iter().any(|status| status.server_id == server)
+    }) {
+        return Ok(());
+    }
+    let caller = session_caller(state, server, auth_status);
+    let audience = caller.broadcast_audience;
     let _turn = state.session_turnover.lock().await;
-    match state.sessions.reopen_session(&session_id, grant) {
+    match state.sessions.reopen(&session_id, server, caller) {
         Ok(true) => {}
         Ok(false) | Err(SessionError::NotFound) => return Ok(()),
         Err(error @ SessionError::TooMany) => return Err(error.into()),
     }
-    bind_session_to_caller(state, &session_id, auth_status)?;
     // The client will not say `initialized` again, so the session is wired
-    // here, and told its lists may have changed while it was gone: what it
-    // holds was read from a Plug that no longer exists. What it declared at
-    // `initialize` is still known when the session only timed out; after Plug
-    // restarts it is not, until the client initializes again. A session
-    // whose teardown has not run yet still has them in place.
-    if let Some(capabilities) = state.lapsed_capabilities.take(&session_id) {
-        state
-            .client_capabilities
-            .insert(session_id.clone(), capabilities);
-    }
+    // here, and told the lists it may read may have changed while it was
+    // gone: what it holds was read from a Plug that no longer exists.
     wire_session(state, &session_id);
     for notification in ListsChanged::ALL.notifications() {
-        if let Some(message) = notification_to_sse_message(&notification) {
+        if BroadcastKind::of(&notification).is_some_and(|kind| audience.admits(kind))
+            && let Some(message) = notification_to_sse_message(&notification)
+        {
             state.sessions.send_to_live_session(&session_id, message);
         }
     }
@@ -190,11 +187,9 @@ mod tests {
             .await
             .expect("issued token must validate");
         let sessions = crate::session::SessionStore::new(60, 10);
-        let theirs = sessions.create_session().unwrap();
-        let someone_elses = sessions.create_session().unwrap();
-        let unowned = sessions.create_session().unwrap();
-        bind_for_tests(&sessions, &theirs, Some(&claims.client_id));
-        bind_for_tests(&sessions, &someone_elses, Some("another-client"));
+        let theirs = open_for_tests(&sessions, Some(&claims.client_id));
+        let someone_elses = open_for_tests(&sessions, Some("another-client"));
+        let unowned = open_for_tests(&sessions, None);
         let with = |session_id: &str| {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -227,7 +222,7 @@ mod tests {
             .await
             .expect("issued token must validate");
         let state = test_state();
-        let scoped = broadcast_audience_for(&state, "s", &AuthStatus::Authenticated(Some(claims)));
+        let scoped = broadcast_audience_for(&state, None, &AuthStatus::Authenticated(Some(claims)));
 
         assert!(scoped.tools, "tools:read admits tool list notifications");
         assert!(
@@ -254,7 +249,7 @@ mod tests {
                 .await
                 .expect("issued token must validate");
             let audience =
-                broadcast_audience_for(&state, "s", &AuthStatus::Authenticated(Some(claims)));
+                broadcast_audience_for(&state, None, &AuthStatus::Authenticated(Some(claims)));
             assert_eq!(
                 audience.logging,
                 expected,
@@ -265,7 +260,7 @@ mod tests {
 
         // A loopback listener that requires no auth keeps the full audience,
         // so turning auth off does not silence notifications.
-        let loopback = broadcast_audience_for(&state, "s", &AuthStatus::NoAuthRequired);
+        let loopback = broadcast_audience_for(&state, None, &AuthStatus::NoAuthRequired);
         assert_eq!(
             loopback,
             crate::session::BroadcastAudience::unrestricted(),
@@ -401,7 +396,7 @@ mod tests {
                     "params": {
                         "protocolVersion": SUPPORTED_PROTOCOL_VERSION,
                         "capabilities": capabilities,
-                        "clientInfo": {"name": "returning-client", "version": "1"}
+                        "clientInfo": {"name": "claude-code", "version": "1"}
                     }
                 }))
                 .unwrap(),
@@ -436,18 +431,43 @@ mod tests {
     /// Wait until the teardowns queued so far have run. They run in order, so
     /// once a session lapsed now is released, every earlier one has been.
     async fn teardowns_ran(state: &HttpState) {
-        let marker = state.sessions.create_session().unwrap();
+        let marker = open_for_tests(&state.sessions, None);
+        let pending = (marker.clone(), 0);
         state
-            .client_capabilities
-            .insert(marker.clone(), ClientCapabilities::default());
+            .pending_client_requests
+            .insert(pending.clone(), oneshot::channel().0);
         lapse(state, &marker);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while state.client_capabilities.contains_key(&marker) {
+            while state.pending_client_requests.contains_key(&pending) {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("queued teardowns run");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_timed_out_keeps_its_client_type() {
+        let state = test_state();
+        let session_id = initialized_session(&state, serde_json::json!({})).await;
+        lapse(&state, &session_id);
+
+        let ping = HttpRequest::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header(SESSION_ID_HEADER, &session_id)
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#))
+            .unwrap();
+        let response = build_router(Arc::clone(&state))
+            .oneshot(ping)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            state.sessions.get_client_type(&session_id).unwrap(),
+            crate::types::ClientType::ClaudeCode
+        );
     }
 
     #[tokio::test]
@@ -457,15 +477,19 @@ mod tests {
             initialized_session(&state, serde_json::json!({"roots": {}, "elicitation": {}})).await;
         lapse(&state, &session_id);
         teardowns_ran(&state).await;
-        assert!(!state.client_capabilities.contains_key(&session_id));
+        assert!(!state.sessions.is_open(&session_id));
 
-        reopen_lost_session(&state, &holding(&session_id), &AuthStatus::NoAuthRequired)
-            .await
-            .unwrap();
+        reopen_lost_session(
+            &state,
+            &holding(&session_id),
+            None,
+            &AuthStatus::NoAuthRequired,
+        )
+        .await
+        .unwrap();
         let capabilities = state
-            .client_capabilities
-            .get(&session_id)
-            .map(|entry| entry.clone())
+            .sessions
+            .capabilities(&session_id)
             .expect("the reopened session has its capabilities");
         assert!(capabilities.roots.is_some());
         assert!(capabilities.elicitation.is_some());
@@ -482,15 +506,19 @@ mod tests {
         // is what finds it expired.
         state.sessions.backdate_for_tests(&session_id);
 
-        reopen_lost_session(&state, &holding(&session_id), &AuthStatus::NoAuthRequired)
-            .await
-            .unwrap();
+        reopen_lost_session(
+            &state,
+            &holding(&session_id),
+            None,
+            &AuthStatus::NoAuthRequired,
+        )
+        .await
+        .unwrap();
         teardowns_ran(&state).await;
 
         let capabilities = state
-            .client_capabilities
-            .get(&session_id)
-            .map(|entry| entry.clone())
+            .sessions
+            .capabilities(&session_id)
             .expect("the reopened session keeps its capabilities");
         assert!(capabilities.roots.is_some());
     }
@@ -549,11 +577,11 @@ mod tests {
             Arc::new(crate::session::SessionStore::new(1800, 1)),
             CancellationToken::new(),
         ));
-        state.sessions.create_session().unwrap();
+        open_for_tests(&state.sessions, None);
         let lost = uuid::Uuid::new_v4().to_string();
 
         assert!(matches!(
-            reopen_lost_session(&state, &holding(&lost), &AuthStatus::NoAuthRequired).await,
+            reopen_lost_session(&state, &holding(&lost), None, &AuthStatus::NoAuthRequired).await,
             Err(HttpError::TooManySessions)
         ));
     }

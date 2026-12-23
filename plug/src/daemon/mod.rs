@@ -1818,11 +1818,13 @@ allowed_servers = ["slack"]
         let config_path = temp.join("config.toml");
         std::fs::write(&config_path, "").expect("write config");
         let mut ctx = auth_status_test_context(config_path);
-        let session_id = ctx.http.sessions.create_session().expect("session");
         ctx.http
             .sessions
-            .set_client_type(&session_id, plug_core::types::ClientType::ClaudeDesktop)
-            .expect("set client type");
+            .open(plug_core::session::OpenSession {
+                client_type: plug_core::types::ClientType::ClaudeDesktop,
+                ..Default::default()
+            })
+            .expect("session");
 
         let response = dispatch_request(&IpcRequest::ListLiveSessions, &mut ctx).await;
         let IpcResponse::LiveSessions { sessions } = response else {
@@ -1887,20 +1889,20 @@ allowed_servers = ["slack"]
             )
             .with_auth(plug_core::http::server::HttpAuth::Oauth(manager.clone())),
         );
-        let session_id = ctx.http.sessions.create_session().expect("session");
-        ctx.http
+        let session_id = ctx
+            .http
             .sessions
-            .bind(
-                &session_id,
-                plug_core::session::SessionBinding {
+            .open(plug_core::session::OpenSession {
+                caller: plug_core::session::SessionCaller {
                     grant: Some(plug_core::session::GrantBinding {
                         client_id: client.client_id.clone(),
                         still_allowed: Arc::new(|| true),
                     }),
                     broadcast_audience: plug_core::session::BroadcastAudience::unrestricted(),
                 },
-            )
-            .expect("bind session");
+                ..Default::default()
+            })
+            .expect("session");
         let resource = manager.resource();
         let owner = plug_core::downstream_identity::HttpCredential::Grant {
             issuer: manager.base_url(),

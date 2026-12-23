@@ -4339,6 +4339,58 @@ async fn an_openapi_document_becomes_a_server() {
     fixture.abort();
 }
 
+/// Whether the session timed out or Plug restarted, a client connected to one
+/// server's address goes on using that address and no other.
+#[tokio::test]
+async fn a_lost_session_for_one_server_is_taken_back_at_its_own_address() {
+    let mut config = Config::default();
+    config.servers.insert("mail".into(), mock_server("echo"));
+    let engine = Engine::new(config);
+    engine.start().await;
+    let plug = |timeout_secs| {
+        build_router(Arc::new(HttpState::new(
+            engine.tool_router().clone(),
+            Arc::new(plug_core::session::SessionStore::new(timeout_secs, 100)),
+            CancellationToken::new(),
+        )))
+    };
+    let send = async |app: &axum::Router, path: &str, session: Option<&str>, method: &str| {
+        let mut request = HttpRequest::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json");
+        if let Some(id) = session {
+            request = request.header(HTTP_SESSION_ID_HEADER, id);
+        }
+        let params = serde_json::json!({
+            "protocolVersion": HTTP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}
+        });
+        let body =
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    };
+
+    let app = plug(1);
+    let opened = send(&app, "/mcp/mail", None, "initialize").await;
+    let session = opened.headers()[HTTP_SESSION_ID_HEADER].to_str().unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let restarted = plug(1800);
+    let elsewhere = send(&app, "/mcp", Some(session), "ping").await;
+    assert_eq!(elsewhere.status().as_u16(), 404);
+    for app in [&app, &restarted] {
+        for (path, status) in [("/mcp/mail", 200), ("/mcp/mail", 200), ("/mcp", 404)] {
+            let response = send(app, path, Some(session), "ping").await;
+            assert_eq!(response.status().as_u16(), status, "{path}");
+        }
+    }
+    let gone = send(&plug(1800), "/mcp/gone", Some(session), "ping").await;
+    assert_eq!(gone.status().as_u16(), 404);
+}
+
 #[tokio::test]
 async fn picked_server_http_preserves_one_connection_and_isolates_the_session() {
     let mut config = Config::default();
