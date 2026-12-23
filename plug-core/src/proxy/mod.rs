@@ -1684,7 +1684,7 @@ impl ToolRouter {
         progress_token: Option<ProgressToken>,
         downstream: Option<DownstreamCallContext>,
     ) -> Result<CallToolResult, McpError> {
-        match self
+        let answer = self
             .call_tool_inner(
                 tool_name,
                 ToolRoundInput::of(arguments),
@@ -1693,19 +1693,8 @@ impl ToolRouter {
                 CallKind::Direct,
                 None,
             )
-            .await?
-        {
-            CallToolResponse::Complete(result) => Ok(result),
-            CallToolResponse::InputRequired(_) => Err(ProtocolOutcome::UnsupportedBridge.into()),
-            CallToolResponse::Task(_) => Err(McpError::internal_error(
-                "unexpected task response from synchronous tool call".to_string(),
-                None,
-            )),
-            _ => Err(McpError::internal_error(
-                "unsupported response from synchronous tool call".to_string(),
-                None,
-            )),
-        }
+            .await?;
+        completed(answer)
     }
 
     /// Execute one MCP 2026 tools/call round without automatically fulfilling
@@ -2200,6 +2189,9 @@ impl ToolRouter {
             // Watched from before the lookup, so a server being handed to a new process
             // knows of this call; see `ServerManager::begin_call`.
             let mut watch = self.server_manager.begin_call(&server_id);
+            // `upstream` stays held until the call is answered: a server replaced
+            // meanwhile, as a token refresh does, closes its old connection at
+            // once when nothing holds it.
             let upstream = self
                 .server_manager
                 .get_upstream(&server_id)
@@ -2218,12 +2210,6 @@ impl ToolRouter {
             }
 
             let timeout_duration = Duration::from_secs(upstream.config.call_timeout_secs);
-            let transport_type = upstream.config.transport.clone();
-            let peer = upstream.client.peer().clone();
-            // Held until the call is answered. A server replaced meanwhile,
-            // as a token refresh does, retires its old connection at once
-            // when nothing else holds it, which cut this call off.
-            let _held_through_the_call = upstream;
 
             // No `options.timeout`: rmcp's timeout path cancels through an
             // unbounded `send_notification`, so a wedged sink would hang the
@@ -2236,7 +2222,7 @@ impl ToolRouter {
             let single_round = downstream
                 .as_ref()
                 .is_none_or(DownstreamCallContext::single_round_tools);
-            if _held_through_the_call.protocol_era == crate::protocol::ProtocolEra::Modern {
+            if upstream.protocol_era == crate::protocol::ProtocolEra::Modern {
                 // rmcp otherwise sends Plug's own interactive capabilities.
                 let caps = if single_round {
                     Some(ClientCapabilities::default())
@@ -2268,7 +2254,10 @@ impl ToolRouter {
                 ..
             } = answer_within(
                 deadline - sending,
-                peer.send_cancellable_request(request, options),
+                upstream
+                    .client
+                    .peer()
+                    .send_cancellable_request(request, options),
             )
             .await?;
 
@@ -2346,54 +2335,19 @@ impl ToolRouter {
 
             drop(permit);
 
-            // Metrics RAII: any early exit / panic after await still records a
-            // failure unless a terminal arm settles the guard first.
-            struct MetricsCallGuard<'a> {
-                server_manager: &'a ServerManager,
-                server_id: String,
-                start: std::time::Instant,
-                settled: bool,
-            }
-            impl MetricsCallGuard<'_> {
-                fn settle(&mut self, ok: bool) {
-                    if self.settled {
-                        return;
-                    }
-                    let duration_ms = self.start.elapsed().as_millis() as u64;
-                    self.server_manager
-                        .record_call(&self.server_id, ok, duration_ms);
-                    self.settled = true;
-                }
-            }
-            impl Drop for MetricsCallGuard<'_> {
-                fn drop(&mut self) {
-                    self.settle(false);
-                }
-            }
-            let mut metrics_guard = MetricsCallGuard {
-                server_manager: &self.server_manager,
-                server_id: server_id.clone(),
-                start: call_start,
-                settled: false,
-            };
             let duration_ms = call_start.elapsed().as_millis() as u64;
 
             let cb = self.server_manager.circuit_breaker(&server_id);
 
-            // Close out this attempt's ledgers: record the circuit breaker
-            // outcome and call metrics when given, then drop the active-call
-            // registration. `None` leaves that ledger untouched.
-            let mut finish = |breaker_ok: Option<bool>, metrics_ok: Option<bool>| {
-                if let (Some(ok), Some(cb)) = (breaker_ok, &cb) {
-                    if ok {
-                        cb.on_success();
-                    } else {
-                        cb.on_failure();
-                    }
+            // Close out this attempt: count it, and tell the breaker how it
+            // went when it says something about the server.
+            let mut finish = |breaker_ok: Option<bool>, ok: bool| {
+                match (breaker_ok, &cb) {
+                    (Some(true), Some(cb)) => cb.on_success(),
+                    (Some(false), Some(cb)) => cb.on_failure(),
+                    _ => {}
                 }
-                if let Some(ok) = metrics_ok {
-                    metrics_guard.settle(ok);
-                }
+                self.server_manager.record_call(&server_id, ok, duration_ms);
                 active_call = None;
             };
 
@@ -2402,7 +2356,7 @@ impl ToolRouter {
                 Ok(answer) if matches!(kind, CallKind::CreateTask) => {
                     match crate::legacy_tasks::parse_create_result(answer) {
                         Ok(created) => {
-                            finish(Some(true), Some(true));
+                            finish(Some(true), true);
                             tracing::info!(
                                 call_id,
                                 trace_id = %trace_id,
@@ -2417,7 +2371,7 @@ impl ToolRouter {
                             )))
                         }
                         Err(error) => {
-                            finish(None, Some(false));
+                            finish(None, false);
                             tracing::warn!(
                                 call_id,
                                 trace_id = %trace_id,
@@ -2437,7 +2391,7 @@ impl ToolRouter {
                     // Sanitize before artifact serialization, cache/buffer
                     // decisions, IPC conversion, or downstream encoding.
                     outward_tool_result(&server_id, &mut response);
-                    finish(Some(true), Some(true));
+                    finish(Some(true), true);
                     tracing::info!(
                         call_id,
                         trace_id = %trace_id,
@@ -2462,13 +2416,13 @@ impl ToolRouter {
                     if single_round {
                         // Never replay a possibly effectful call or expose an
                         // upstream continuation to a client that cannot resume it.
-                        finish(Some(true), Some(false));
+                        finish(Some(true), false);
                         return Err(ProtocolOutcome::UnsupportedBridge.into());
                     }
                     // A modern upstream completed this round and supplied its
                     // own continuation contract. Do not retain or replay the
                     // old request handle; the downstream retry is a new round.
-                    finish(Some(true), Some(true));
+                    finish(Some(true), true);
                     tracing::info!(
                         call_id,
                         trace_id = %trace_id,
@@ -2491,7 +2445,7 @@ impl ToolRouter {
                         trace_id = %trace_id,
                         "server connection dropped mid-call; not sending the call again"
                     );
-                    finish(None, Some(false));
+                    finish(None, false);
                     self.reconnect_server_in_background(server_id.clone());
                     Err(McpError::internal_error(
                         format!(
@@ -2514,7 +2468,9 @@ impl ToolRouter {
                         trace_id = %trace_id,
                         "session error detected, attempting reconnect"
                     );
-                    finish(None, None);
+                    // Counted, so the blip that caused the reconnect shows. The
+                    // retry counts its own outcome.
+                    finish(None, false);
 
                     match tokio::time::timeout_at(deadline, self.reconnect_server_now(&server_id))
                         .await
@@ -2527,10 +2483,6 @@ impl ToolRouter {
                                 trace_id = %trace_id,
                                 "reconnected, retrying tool call"
                             );
-                            // Count the transient failure that triggered the
-                            // reconnect so the degradation blip is visible; the
-                            // retry below records its own (terminal) outcome.
-                            metrics_guard.settle(false);
                         }
                         Err(_) => {
                             tracing::error!(
@@ -2542,7 +2494,6 @@ impl ToolRouter {
                             if let Some(cb) = &cb {
                                 cb.on_failure();
                             }
-                            metrics_guard.settle(false);
                             return Err(map_service_error(e));
                         }
                     }
@@ -2566,9 +2517,9 @@ impl ToolRouter {
                         timeout_secs = timeout.as_secs(),
                         "upstream tool call timed out"
                     );
-                    finish(None, Some(false));
+                    finish(None, false);
 
-                    if matches!(transport_type, crate::config::TransportType::Stdio) {
+                    if upstream.config.transport == crate::config::TransportType::Stdio {
                         self.reconnect_server_in_background(server_id.clone());
                     }
 
@@ -2584,13 +2535,13 @@ impl ToolRouter {
                         code = error.code.0,
                         "upstream tool call failed"
                     );
-                    finish(Some(false), Some(false));
+                    finish(Some(false), false);
                     Err(error)
                 }
                 Ok(_) => {
                     // An unexpected upstream response is a terminal failure —
                     // record it like the other terminal branches.
-                    finish(None, Some(false));
+                    finish(None, false);
                     Err(McpError::internal_error(
                         "unexpected response type from upstream tool call",
                         None,
@@ -2910,11 +2861,7 @@ impl ToolRouter {
         let mut newly_loaded_tools = Vec::new();
         let mut evicted_tools = Vec::new();
         let mut visible_set_changed = false;
-        if let Some(downstream) = downstream
-            && matches!(
-                self.config.lazy_surface_for_client(downstream.client_type),
-                LazyToolSurface::Bridge
-            )
+        if let Some(downstream) = downstream.filter(|_| bridge)
             && !available_tools.is_empty()
         {
             let mut loaded = self
@@ -3024,20 +2971,7 @@ impl ToolRouter {
                 None,
             )
             .await
-            .and_then(|response| match response {
-                CallToolResponse::Complete(result) => Ok(result),
-                CallToolResponse::InputRequired(_) => {
-                    Err(ProtocolOutcome::UnsupportedBridge.into())
-                }
-                CallToolResponse::Task(_) => Err(McpError::internal_error(
-                    "unexpected task response from plug__invoke_tool".to_string(),
-                    None,
-                )),
-                _ => Err(McpError::internal_error(
-                    "unsupported response from plug__invoke_tool".to_string(),
-                    None,
-                )),
-            })
+            .and_then(completed)
         })
     }
 
@@ -3147,7 +3081,7 @@ impl crate::server::UpstreamEvents for ToolRouter {
     }
 
     fn resource_updated(&self, server: &str, mut params: ResourceUpdatedNotificationParam) {
-        self.name_skill_server(server, &mut params.uri);
+        skills::name_server_in(server, &mut params.uri);
         self.route_upstream_resource_updated(server, params);
     }
 
@@ -3180,6 +3114,19 @@ impl LostSession {
             Fault::Broke => Some(Self::MayHaveArrived),
             Fault::Refused { .. } => None,
         }
+    }
+}
+
+/// The result of a call whose caller has nowhere to carry a question back or
+/// a task.
+fn completed(answer: CallToolResponse) -> Result<CallToolResult, McpError> {
+    match answer {
+        CallToolResponse::Complete(result) => Ok(result),
+        CallToolResponse::InputRequired(_) => Err(ProtocolOutcome::UnsupportedBridge.into()),
+        _ => Err(McpError::internal_error(
+            "unexpected response from a direct tool call",
+            None,
+        )),
     }
 }
 

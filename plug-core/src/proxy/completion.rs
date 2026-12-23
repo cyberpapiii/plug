@@ -3,11 +3,9 @@ use crate::server::UpstreamServer;
 
 impl super::ToolRouter {
     fn catalog_upstream(&self, server_id: &str) -> Result<Arc<UpstreamServer>, McpError> {
-        self.server_manager.get_upstream(server_id).ok_or_else(|| {
-            McpError::from(ProtocolError::ServerUnavailable {
-                server_id: server_id.to_owned(),
-            })
-        })
+        self.server_manager
+            .get_upstream(server_id)
+            .ok_or_else(|| server_unavailable(server_id))
     }
 
     // A restricted client must not be able to distinguish a forbidden
@@ -171,10 +169,7 @@ impl super::ToolRouter {
                 serde_json::to_value(input)
             }
             ServerResult::GetPromptResult(mut prompt) => {
-                admit_catalog_meta(&mut prompt.meta, "prompt-result");
-                for message in &mut prompt.messages {
-                    admit_content_block_meta(&mut message.content);
-                }
+                admit_prompt_result_meta(&mut prompt);
                 serde_json::to_value(prompt)
             }
             _ => {
@@ -202,10 +197,7 @@ impl super::ToolRouter {
         let mut result = self
             .bounded_request(&upstream, upstream.client.peer().get_prompt(request))
             .await?;
-        admit_catalog_meta(&mut result.meta, "prompt-result");
-        for message in &mut result.messages {
-            admit_content_block_meta(&mut message.content);
-        }
+        admit_prompt_result_meta(&mut result);
         Ok(result)
     }
 

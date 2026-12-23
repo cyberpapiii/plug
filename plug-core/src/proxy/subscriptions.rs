@@ -723,13 +723,6 @@ impl super::ToolRouter {
         self.subscriber_client_keys.remove(target);
     }
 
-    /// Write `uri`, as `server` sent it, the way clients know it.
-    pub(crate) fn name_skill_server(&self, server: &str, uri: &mut String) {
-        if let std::borrow::Cow::Owned(named) = skills::outward(server, uri) {
-            *uri = named;
-        }
-    }
-
     /// Route `server`'s resource-updated notification to the clients
     /// subscribed to that resource. Only the server that holds the resource
     /// may say it changed; a notice about anyone else's is dropped.

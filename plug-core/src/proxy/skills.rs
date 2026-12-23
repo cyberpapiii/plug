@@ -53,7 +53,8 @@ pub(crate) fn only_server(routes: &HashMap<String, String>, uri: &str) -> Option
     servers.all(|server| server == first).then(|| first.clone())
 }
 
-fn rewrite(server: &str, uri: &mut String) {
+/// Write `uri`, as `server` sent it, the way clients know it.
+pub(crate) fn name_server_in(server: &str, uri: &mut String) {
     if let Cow::Owned(named) = outward(server, uri) {
         *uri = named;
     }
@@ -62,7 +63,7 @@ fn rewrite(server: &str, uri: &mut String) {
 pub(crate) fn outward_contents(server: &str, contents: &mut ResourceContents) {
     match contents {
         ResourceContents::TextResourceContents { uri, .. }
-        | ResourceContents::BlobResourceContents { uri, .. } => rewrite(server, uri),
+        | ResourceContents::BlobResourceContents { uri, .. } => name_server_in(server, uri),
         _ => {}
     }
 }
@@ -72,7 +73,7 @@ pub(crate) fn outward_tool_result(server: &str, result: &mut CallToolResult) {
     for block in &mut result.content {
         match block {
             ContentBlock::Resource(embedded) => outward_contents(server, &mut embedded.resource),
-            ContentBlock::ResourceLink(link) => rewrite(server, &mut link.uri),
+            ContentBlock::ResourceLink(link) => name_server_in(server, &mut link.uri),
             _ => {}
         }
     }

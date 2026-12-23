@@ -25,23 +25,8 @@ impl CatalogMetadataBudget {
             return;
         }
 
-        let envelope = match crate::types::ExtensionEnvelope::from_peer_catalog_meta(meta.as_ref())
-        {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                *meta = None;
-                tracing::warn!(
-                    surface,
-                    reason = %error,
-                    "discarded unsafe peer extension metadata"
-                );
-                return;
-            }
-        };
-        let encoded_bytes = envelope.encoded_bytes();
-        let admitted = envelope.into_meta();
-        if admitted.is_none() {
-            *meta = None;
+        let encoded_bytes = admit_catalog_meta(meta, surface);
+        if meta.is_none() {
             return;
         }
 
@@ -62,19 +47,24 @@ impl CatalogMetadataBudget {
         }
 
         *retained += encoded_bytes;
-        *meta = admitted;
     }
 }
 
 /// Apply the shared peer-extension policy before a catalog descriptor is
 /// cloned into Plug's cache. Invalid peer metadata is dropped as one unit;
-/// neither keys nor values are included in diagnostics.
-pub(crate) fn admit_catalog_meta(meta: &mut Option<MetaObject>, surface: &'static str) {
+/// neither keys nor values are included in diagnostics. Returns the encoded
+/// size of what was admitted.
+pub(crate) fn admit_catalog_meta(meta: &mut Option<MetaObject>, surface: &'static str) -> usize {
     match crate::types::ExtensionEnvelope::from_peer_catalog_meta(meta.as_ref()) {
-        Ok(envelope) => *meta = envelope.into_meta(),
+        Ok(envelope) => {
+            let encoded_bytes = envelope.encoded_bytes();
+            *meta = envelope.into_meta();
+            encoded_bytes
+        }
         Err(error) => {
             *meta = None;
             tracing::warn!(surface, reason = %error, "discarded unsafe peer extension metadata");
+            0
         }
     }
 }
@@ -93,9 +83,15 @@ pub(crate) fn admit_resource_contents_meta(contents: &mut ResourceContents) {
 
 pub(crate) fn admit_content_block_meta(content: &mut ContentBlock) {
     match content {
-        ContentBlock::Text(content) => admit_catalog_meta(&mut content.meta, "text-content"),
-        ContentBlock::Image(content) => admit_catalog_meta(&mut content.meta, "image-content"),
-        ContentBlock::Audio(content) => admit_catalog_meta(&mut content.meta, "audio-content"),
+        ContentBlock::Text(content) => {
+            admit_catalog_meta(&mut content.meta, "text-content");
+        }
+        ContentBlock::Image(content) => {
+            admit_catalog_meta(&mut content.meta, "image-content");
+        }
+        ContentBlock::Audio(content) => {
+            admit_catalog_meta(&mut content.meta, "audio-content");
+        }
         ContentBlock::Resource(content) => {
             admit_catalog_meta(&mut content.meta, "embedded-resource");
             admit_resource_contents_meta(&mut content.resource);
@@ -113,6 +109,13 @@ pub(crate) fn admit_tool_result_meta(result: &mut CallToolResult) {
     admit_catalog_meta(&mut result.meta, "tool-result");
     for content in &mut result.content {
         admit_content_block_meta(content);
+    }
+}
+
+pub(crate) fn admit_prompt_result_meta(result: &mut GetPromptResult) {
+    admit_catalog_meta(&mut result.meta, "prompt-result");
+    for message in &mut result.messages {
+        admit_content_block_meta(&mut message.content);
     }
 }
 

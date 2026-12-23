@@ -308,9 +308,7 @@ pub(super) fn build_snapshot(
     let mut resources_all = Vec::new();
     for (server, mut resource) in resources {
         budget.admit(&server, &mut resource.meta, "resource");
-        if let Cow::Owned(named) = skills::outward(&server, &resource.uri) {
-            resource.uri = named;
-        }
+        skills::name_server_in(&server, &mut resource.uri);
         present(
             &server,
             config.enable_prefix,
@@ -336,9 +334,7 @@ pub(super) fn build_snapshot(
     let mut resource_templates_all = Vec::new();
     for (server, mut template) in resource_templates {
         budget.admit(&server, &mut template.meta, "resource-template");
-        if let Cow::Owned(named) = skills::outward(&server, &template.uri_template) {
-            template.uri_template = named;
-        }
+        skills::name_server_in(&server, &mut template.uri_template);
         present(
             &server,
             config.enable_prefix,
