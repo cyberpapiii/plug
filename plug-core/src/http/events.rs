@@ -3,7 +3,6 @@ use super::identity::AuthStatus;
 use super::response::json_response_for_era;
 use super::server::HttpState;
 use crate::downstream_oauth::AccessTokenClaims;
-use crate::downstream_oauth::paths;
 use crate::events::{EVENT_SCOPE, EventSource};
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
@@ -45,14 +44,6 @@ pub(super) fn ingest_router(sources: &[Arc<dyn EventSource>]) -> Router {
     router
 }
 
-fn audience_server(state: &HttpState, claims: &AccessTokenClaims) -> Option<String> {
-    let base = state.downstream_oauth()?.resource();
-    claims
-        .resource
-        .strip_prefix(&format!("{base}/"))
-        .and_then(crate::config::server_from_segment)
-}
-
 /// The asking client and the event sources it can see, when there are any.
 pub(super) fn event_sources_for<'a>(
     state: &'a HttpState,
@@ -64,13 +55,13 @@ pub(super) fn event_sources_for<'a>(
     if !claims.principal_lifecycle.is_active() {
         return None;
     }
-    let server = audience_server(state, claims);
+    let server = claims.audience.server();
     let sources: Vec<_> = state
         .event_sources
         .iter()
         .filter(|source| {
             source.discoverable_to(&claims.client_id)
-                && server.as_deref().is_none_or(|server| {
+                && server.is_none_or(|server| {
                     source.catalog(&claims.client_id).iter().any(|item| {
                         item["name"]
                             .as_str()
@@ -105,7 +96,7 @@ pub(super) async fn event_request(
     let sources = event_sources_for(state, auth_status);
     let server = sources
         .as_ref()
-        .and_then(|(claims, _)| audience_server(state, claims));
+        .and_then(|(claims, _)| claims.audience.server());
     let has_scope = sources
         .as_ref()
         .is_some_and(|(claims, _)| claims.scopes.iter().any(|s| s == EVENT_SCOPE));
@@ -113,8 +104,8 @@ pub(super) async fn event_request(
     // events. This is incremental consent, never a grant or an event
     // subscription.
     if let Some(method) = subscription_method
-        && sources.is_some()
         && !has_scope
+        && let Some((claims, _)) = &sources
         && let Some(manager) = state.downstream_oauth()
     {
         tracing::debug!(
@@ -123,16 +114,7 @@ pub(super) async fn event_request(
             "MCP Events subscription refused"
         );
         return Err(HttpError::InsufficientScopeWithMetadata {
-            metadata_url: server
-                .as_deref()
-                .and_then(crate::config::server_segment)
-                .map(|part| {
-                    format!(
-                        "{}/{part}",
-                        manager.url(paths::PROTECTED_RESOURCE_METADATA_FOR_MCP)
-                    )
-                })
-                .unwrap_or_else(|| manager.url(paths::PROTECTED_RESOURCE_METADATA)),
+            metadata_url: manager.metadata_url(&claims.audience),
             scope: EVENT_SCOPE.to_string(),
         });
     }
@@ -156,7 +138,7 @@ pub(super) async fn event_request(
                                 .catalog(&claims.client_id)
                                 .into_iter()
                                 .filter(|item| {
-                                    server.as_deref().is_none_or(|s| {
+                                    server.is_none_or(|s| {
                                         item["name"]
                                             .as_str()
                                             .is_some_and(|name| source.belongs_to(name, s))
@@ -169,8 +151,7 @@ pub(super) async fn event_request(
             }
             method => match params["name"].as_str().and_then(|name| {
                 sources.iter().find(|source| {
-                    source.owns(name)
-                        && server.as_deref().is_none_or(|s| source.belongs_to(name, s))
+                    source.owns(name) && server.is_none_or(|s| source.belongs_to(name, s))
                 })
             }) {
                 None => Err(crate::events::invalid("unsupported event")),

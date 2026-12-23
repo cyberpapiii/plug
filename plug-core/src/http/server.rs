@@ -33,6 +33,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use super::error::HttpError;
 use super::sse::sse_stream_with_heartbeat;
+use crate::downstream_oauth::Resource;
 use crate::events::EventSource;
 use crate::mcp_http_headers::{
     TRACEPARENT_HEADER, inject_trace_context, validate_mirrored_headers,
@@ -268,6 +269,9 @@ impl HttpState {
         let Some(manager) = self.downstream_oauth() else {
             return ClientRevocation::OauthDisabled;
         };
+        // Read first: a revoked client holds none.
+        let mut resources = manager.resources_held_by(client_id).await;
+        resources.insert(manager.resource());
         let revoked = manager.revoke_client(client_id).await;
         if matches!(revoked, Ok(false)) {
             return ClientRevocation::UnknownClient;
@@ -278,18 +282,17 @@ impl HttpState {
         for session_id in self.sessions.sessions_of(client_id) {
             self.end_session(&session_id, SessionEnd::Revoked).await;
         }
-        self.router
-            .cleanup_tasks_for_owner(&grant_task_owner(manager, client_id))
-            .await;
+        for resource in &resources {
+            self.router
+                .cleanup_tasks_for_owner(&grant_task_owner(manager, client_id, resource))
+                .await;
+        }
         match revoked {
             Ok(_) => ClientRevocation::Revoked,
             Err(error) => ClientRevocation::SaveFailed(error),
         }
     }
 }
-
-#[derive(Clone)]
-pub(super) struct SelectedServer(pub(super) Option<String>);
 
 pub fn build_router(state: Arc<HttpState>) -> Router {
     state.spawn_notification_fanout();
@@ -343,12 +346,13 @@ fn validate_routing_headers(headers: &HeaderMap) -> Result<(), HttpError> {
 }
 
 pub(super) async fn post_mcp(
-    axum::Extension(SelectedServer(server)): axum::Extension<SelectedServer>,
+    axum::Extension(resource): axum::Extension<Resource>,
     State(state): State<Arc<HttpState>>,
     axum::Extension(auth_status): axum::Extension<AuthStatus>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, HttpError> {
+    let server = resource.server().map(str::to_owned);
     validate_routing_headers(&headers)?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -2128,7 +2132,7 @@ mod tests {
             let theirs = state.sessions.create_session().unwrap();
             bind_for_tests(&state.sessions, &theirs, Some(&client_id));
             let other = state.sessions.create_session().unwrap();
-            let owner = grant_task_owner(&manager, &client_id);
+            let owner = grant_task_owner(&manager, &client_id, &manager.resource());
             router
                 .enqueue_tool_task("Mock__echo", None, None, owner.clone(), None, None)
                 .await
@@ -2153,6 +2157,30 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn revoking_a_client_signed_in_to_one_server_ends_its_tasks() {
+        let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
+        let resource = format!("{}/mail", manager.resource());
+        let (client_id, _tokens) = issue_grant_for(&manager, "tools:read", &resource).await;
+        let owner = HttpCredential::Grant {
+            issuer: manager.base_url(),
+            client_id: &client_id,
+            resource: &resource,
+        }
+        .task_owner(None);
+        let state = oauth_test_state_with_manager(manager);
+        enable_test_task_surface(&state.router);
+        state
+            .router
+            .enqueue_tool_task("Mock__echo", None, None, owner.clone(), None, None)
+            .await
+            .expect("enqueue a task for the client");
+
+        let revocation = state.revoke_downstream_client(&client_id).await;
+        assert!(matches!(revocation, ClientRevocation::Revoked));
+        assert_eq!(state.router.task_count_for_owner(&owner).await, 0);
     }
 
     /// Drop guard that flips a flag when the future holding it stops

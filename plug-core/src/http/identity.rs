@@ -131,16 +131,16 @@ pub(super) fn http_credential<'a>(
     }
 }
 
-/// Who owns the tasks `client_id`'s grant creates.
+/// Who owns the tasks `client_id`'s grant for `resource` creates.
 pub(super) fn grant_task_owner(
     manager: &crate::downstream_oauth::DownstreamOauthManager,
     client_id: &str,
+    resource: &str,
 ) -> crate::tasks::TaskOwner {
-    let resource = manager.resource();
     HttpCredential::Grant {
         issuer: manager.base_url(),
         client_id,
-        resource: &resource,
+        resource,
     }
     .task_owner(None)
 }

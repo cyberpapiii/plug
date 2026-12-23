@@ -7,6 +7,7 @@
 mod ceremonies;
 pub mod owner;
 pub mod paths;
+mod resource;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_owner;
 
@@ -16,6 +17,8 @@ use owner::{
     OwnerAuthenticationCeremony, OwnerBootstrap, OwnerCredential, OwnerRegistrationCeremony,
     OwnerSecurity,
 };
+pub use resource::Resource;
+pub(crate) use resource::described_at;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -227,6 +230,8 @@ pub struct ConsentRequest {
     pub redirect_host: String,
     pub scopes: Vec<String>,
     pub resource: String,
+    /// The one server asked for, or `None` for all of them.
+    pub server: Option<String>,
     pub csrf_token: String,
     pub expires_at: u64,
 }
@@ -361,7 +366,10 @@ impl Eq for PrincipalLifecycleLease {}
 pub struct AccessTokenClaims {
     pub client_id: String,
     pub scopes: Vec<String>,
+    /// The resource exactly as the token was issued for it: principals and
+    /// task owners are derived from this string.
     pub resource: String,
+    pub audience: Resource,
     pub principal_lifecycle: PrincipalLifecycleLease,
 }
 
@@ -822,20 +830,6 @@ impl DownstreamOauthManager {
         format!("{}{path}", self.base_url())
     }
 
-    /// The protected resource tokens from this issuer are bound to.
-    pub fn resource(&self) -> String {
-        self.url(paths::MCP)
-    }
-
-    fn accepts_resource(&self, resource: &str) -> bool {
-        let base = self.resource();
-        resource == base
-            || resource
-                .strip_prefix(&format!("{base}/"))
-                .and_then(crate::config::server_from_segment)
-                .is_some()
-    }
-
     pub(crate) async fn refresh_resource(&self, client: &str, token: &str) -> Option<String> {
         let state = self.state.lock().await;
         let grant = state.refresh_tokens.get(token).or_else(|| {
@@ -956,10 +950,7 @@ impl DownstreamOauthManager {
                 summary.signed_in = !resources.is_empty();
                 let servers: Vec<_> = resources
                     .iter()
-                    .filter_map(|url| {
-                        url.rsplit_once("/mcp/")
-                            .and_then(|(_, name)| crate::config::server_from_segment(name))
-                    })
+                    .filter_map(|url| Some(self.parse_resource(url)?.server()?.to_owned()))
                     .collect();
                 if !servers.is_empty() && servers.len() == resources.len() {
                     summary.client_name =
@@ -994,13 +985,13 @@ impl DownstreamOauthManager {
         }
         let guard = self.state.lock().await;
         let now = epoch_secs();
-        let resource = self.resource();
+        let combined = self.resource();
         let named = server
-            .and_then(crate::config::server_segment)
-            .map(|s| format!("{resource}/{s}"));
+            .and_then(Resource::for_server)
+            .map(|resource| self.resource_url(&resource));
         guard.grants().any(|grant| {
             grant.client_id == client_id
-                && (grant.resource == resource || named.as_deref() == Some(grant.resource))
+                && (grant.resource == combined || named.as_deref() == Some(grant.resource))
                 && grant.scopes.iter().any(|s| s == scope)
                 && self.grant_is_live(&guard, &grant, now)
         })
@@ -1026,6 +1017,17 @@ impl DownstreamOauthManager {
                 .family_ended
                 .get(grant.family_id)
                 .is_some_and(|sign_in| sign_in.is_over())
+    }
+
+    /// The resources `client_id` holds tokens for.
+    pub(crate) async fn resources_held_by(&self, client_id: &str) -> HashSet<String> {
+        self.state
+            .lock()
+            .await
+            .grants()
+            .filter(|grant| grant.client_id == client_id)
+            .map(|grant| grant.resource.to_owned())
+            .collect()
     }
 
     /// Revoke `client_id`'s grant. `Ok(false)` when there is no such client.
@@ -1073,9 +1075,9 @@ impl DownstreamOauthManager {
         if !client.allows_redirect(request.redirect_uri) {
             return Err(DownstreamOauthError::InvalidRedirectUri);
         }
-        if !self.accepts_resource(request.resource) {
-            return Err(DownstreamOauthError::InvalidResource);
-        }
+        let audience = self
+            .parse_resource(request.resource)
+            .ok_or(DownstreamOauthError::InvalidResource)?;
         let scopes = self.validate_scopes(request.scope)?;
         if next
             .pending_consents
@@ -1129,6 +1131,7 @@ impl DownstreamOauthManager {
             redirect_host,
             scopes,
             resource: request.resource.to_string(),
+            server: audience.server().map(str::to_owned),
             csrf_token,
             expires_at,
         })
@@ -1144,7 +1147,7 @@ impl DownstreamOauthManager {
     ) -> Result<TokenResponsePayload, DownstreamOauthError> {
         self.ensure_durable()?;
         self.validate_public_client(client_id).await?;
-        if !self.accepts_resource(resource) {
+        if self.parse_resource(resource).is_none() {
             return Err(DownstreamOauthError::InvalidResource);
         }
         let mut guard = self.state.lock().await;
@@ -1187,7 +1190,7 @@ impl DownstreamOauthManager {
     ) -> Result<TokenResponsePayload, DownstreamOauthError> {
         self.ensure_durable()?;
         self.validate_public_client(client_id).await?;
-        if !self.accepts_resource(resource) {
+        if self.parse_resource(resource).is_none() {
             return Err(DownstreamOauthError::InvalidResource);
         }
         let mut guard = self.state.lock().await;
@@ -1303,6 +1306,7 @@ impl DownstreamOauthManager {
             client_id: record.client_id.clone(),
             scopes: record.scopes.clone(),
             resource: record.resource.clone(),
+            audience: self.parse_resource(&record.resource)?,
             principal_lifecycle: {
                 let lifecycle = self.principal_lifecycles.get(&record.client_id)?;
                 let generation = lifecycle.generation.load(Ordering::SeqCst);
@@ -1873,14 +1877,6 @@ fn opaque_value() -> String {
     let mut bytes = [0_u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-pub fn resource_scopes(scopes: &[String]) -> Vec<String> {
-    scopes
-        .iter()
-        .filter(|scope| scope.as_str() != "offline_access")
-        .cloned()
-        .collect()
 }
 
 fn state_file_path_in_dir(

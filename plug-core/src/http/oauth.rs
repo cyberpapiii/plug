@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::downstream_oauth::{
     AuthorizationRequest, ClientRegistrationRequest, DownstreamOauthError, DownstreamOauthManager,
-    paths, resource_scopes,
+    Resource, described_at, paths,
 };
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -82,20 +82,13 @@ async fn get_oauth_protected_resource_metadata(
     uri: axum::http::Uri,
     State(manager): State<DownstreamOauthManager>,
 ) -> impl IntoResponse {
-    let resource = match uri
-        .path()
-        .strip_prefix(&format!("{}/", paths::PROTECTED_RESOURCE_METADATA_FOR_MCP))
-    {
-        Some(part) if crate::config::server_from_segment(part).is_some() => {
-            format!("{}/{part}", manager.resource())
-        }
-        Some(_) => return StatusCode::NOT_FOUND.into_response(),
-        None => manager.resource(),
+    let Some(resource) = described_at(uri.path()) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     let response = Json(json!({
-        "resource": resource,
+        "resource": manager.resource_url(&resource),
         "authorization_servers": [manager.base_url()],
-        "scopes_supported": resource_scopes(manager.scopes()),
+        "scopes_supported": manager.resource_scopes(),
         "bearer_methods_supported": ["header"],
     }));
     (StatusCode::OK, response).into_response()
@@ -138,36 +131,34 @@ async fn oauth_authorize(
             return oauth_error_response(&DownstreamOauthError::InvalidAuthorizationRequest);
         }
     };
-    if let Some(segment) = params
-        .resource
-        .strip_prefix(&format!("{}/", manager.resource()))
-    {
-        let available = crate::config::server_from_segment(segment).is_some_and(|server| {
-            gateway.as_ref().is_some_and(|router| {
-                router
-                    .server_manager()
-                    .server_statuses()
-                    .iter()
-                    .any(|s| s.server_id == server)
+    let resource = manager.parse_resource(&params.resource);
+    let available = match resource.as_ref().and_then(Resource::server) {
+        None => true,
+        Some(server) => gateway.is_some_and(|router| {
+            router
+                .server_manager()
+                .server_statuses()
+                .iter()
+                .any(|status| status.server_id == server)
+        }),
+    };
+    let authorization = if available {
+        manager
+            .begin_authorization(AuthorizationRequest {
+                response_type: &params.response_type,
+                client_id: &params.client_id,
+                redirect_uri: &params.redirect_uri,
+                state: &params.state,
+                code_challenge: &params.code_challenge,
+                code_challenge_method: &params.code_challenge_method,
+                scope: params.scope.as_deref(),
+                resource: &params.resource,
             })
-        });
-        if !available {
-            return oauth_error_response(&DownstreamOauthError::InvalidResource);
-        }
-    }
-    match manager
-        .begin_authorization(AuthorizationRequest {
-            response_type: &params.response_type,
-            client_id: &params.client_id,
-            redirect_uri: &params.redirect_uri,
-            state: &params.state,
-            code_challenge: &params.code_challenge,
-            code_challenge_method: &params.code_challenge_method,
-            scope: params.scope.as_deref(),
-            resource: &params.resource,
-        })
-        .await
-    {
+            .await
+    } else {
+        Err(DownstreamOauthError::InvalidResource)
+    };
+    match authorization {
         Ok(consent) => super::oauth_ui::consent_page(&consent, manager.owner_enrolled().await),
         Err(error) => {
             if !matches!(
@@ -1034,6 +1025,33 @@ mod tests {
         );
         assert_eq!(value["scopes_supported"], json!(["tools:read"]));
         assert_eq!(value["bearer_methods_supported"], json!(["header"]));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_server_is_refused_like_any_other_authorization_error() {
+        let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
+        let known = oauth_test_client(&manager, "known").await.client_id;
+        let app = build_router(oauth_test_state_with_manager(manager));
+        for (client, status) in [
+            (known.as_str(), StatusCode::FOUND),
+            ("unknown", StatusCode::BAD_REQUEST),
+        ] {
+            let mut request = oauth_authorize_request(client);
+            let uri = request
+                .uri()
+                .to_string()
+                .replace("%2Fmcp", "%2Fmcp%2Fmissing");
+            *request.uri_mut() = uri.parse().unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            if status == StatusCode::FOUND {
+                let location = response.headers()[header::LOCATION].to_str().unwrap();
+                assert!(location.starts_with("https://client.example.com/callback?error="));
+            } else {
+                let kind = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+                assert!(kind.starts_with("text/html"), "{kind}");
+            }
+        }
     }
 
     #[tokio::test]
