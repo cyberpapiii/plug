@@ -63,18 +63,20 @@ pub struct ServiceState {
     pub plist_path: PathBuf,
 }
 
-/// How long one `launchctl` or `id` call may take. A wedged launchd answers
+/// How long one `launchctl` call may take. A wedged launchd answers
 /// nothing at all, and every caller here would otherwise hang with it.
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn login_user_id() -> anyhow::Result<String> {
-    let mut command = Command::new("/usr/bin/id");
-    command.arg("-u");
-    let output = crate::process_util::bounded_output(command, LAUNCHCTL_TIMEOUT)?;
-    if !output.status.success() {
-        anyhow::bail!("unable to determine login user id");
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+/// The launchd domain of this user's login session.
+fn login_domain() -> String {
+    format!("gui/{}", rustix::process::getuid().as_raw())
+}
+
+/// Open Plug.app behind the current app (`-g`) and with no window (`-j`).
+pub(crate) fn open_app_command(bundle: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/open");
+    command.args(["-g", "-j"]).arg(bundle);
+    command
 }
 
 fn launchctl_output(args: &[&str], timeout: Duration) -> anyhow::Result<std::process::Output> {
@@ -96,7 +98,7 @@ fn launchctl(args: &[&str]) -> anyhow::Result<()> {
 
 /// Unregister one job from the login session's launchd domain.
 pub fn bootout(label: &str) -> anyhow::Result<()> {
-    launchctl(&["bootout", &format!("gui/{}/{label}", login_user_id()?)])
+    launchctl(&["bootout", &format!("{}/{label}", login_domain())])
 }
 
 fn cli_plist_path() -> PathBuf {
@@ -246,7 +248,7 @@ pub fn discover_launchd_jobs(
         }
         Ok(left)
     };
-    let domain = format!("gui/{}", login_user_id()?);
+    let domain = login_domain();
     let output = launchctl_output(&["print", &domain], remaining()?)?;
     if !output.status.success() {
         anyhow::bail!(
@@ -322,10 +324,9 @@ pub fn classify_launchctl_output(output: &str, cli_plist_exists: bool) -> Servic
 }
 
 pub fn inspect() -> anyhow::Result<ServiceState> {
-    let uid = login_user_id()?;
     let plist_path = cli_plist_path();
     let output = launchctl_output(
-        &["print", &format!("gui/{uid}/{DAEMON_LABEL}")],
+        &["print", &format!("{}/{DAEMON_LABEL}", login_domain())],
         LAUNCHCTL_TIMEOUT,
     )?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -477,8 +478,8 @@ pub async fn ensure_started(config_path: Option<&Path>) -> anyhow::Result<bool> 
         DaemonState::Starting => return Err(startup_timeout()),
         DaemonState::Stopped => {}
     }
-    let uid = login_user_id()?;
-    let job = format!("gui/{uid}/{DAEMON_LABEL}");
+    let domain = login_domain();
+    let job = format!("{domain}/{DAEMON_LABEL}");
     let state = inspect()?;
     let verified_app = crate::install::resolve_verified_app()?;
     match startup_action(verified_app.is_some(), state.ownership) {
@@ -495,17 +496,14 @@ pub async fn ensure_started(config_path: Option<&Path>) -> anyhow::Result<bool> 
             install_cli_plist(&state.plist_path, config_path)?;
             launchctl(&[
                 "bootstrap",
-                &format!("gui/{uid}"),
+                &domain,
                 &state.plist_path.display().to_string(),
             ])?;
             launchctl(&["kickstart", "-k", &job])?;
         }
         StartupAction::OpenApp => {
             let app = verified_app.expect("app-owned startup requires a verified app");
-            let output = Command::new("/usr/bin/open")
-                .args(["-gj"])
-                .arg(&app.bundle_path)
-                .output()?;
+            let output = open_app_command(&app.bundle_path).output()?;
             if !output.status.success() {
                 anyhow::bail!(
                     "Plug.app owns daemon startup but could not be opened: {}",

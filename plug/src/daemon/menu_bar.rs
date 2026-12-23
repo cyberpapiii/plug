@@ -84,10 +84,7 @@ pub(super) fn spawn(cancel: CancellationToken) {
                 continue;
             }
             tracing::info!(app = %bundle.display(), "opening Plug.app again: it was closed while the daemon is serving");
-            // -g: not brought to the front. -j: launched hidden.
-            let opened = tokio::process::Command::new("/usr/bin/open")
-                .args(["-g", "-j"])
-                .arg(&bundle)
+            let opened = tokio::process::Command::from(crate::service::open_app_command(&bundle))
                 .status()
                 .await;
             if !matches!(&opened, Ok(status) if status.success()) {

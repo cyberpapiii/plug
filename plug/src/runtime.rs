@@ -304,11 +304,7 @@ fn require_canonical_daemon_owner() -> anyhow::Result<plug_core::ipc::DaemonOwne
     let app_installed = !development && crate::install::resolve_verified_app()?.is_some();
     let ownership = crate::service::inspect()?.ownership;
     let app_managed = ownership == crate::service::ServiceOwnership::AppManaged;
-    let parent = std::process::Command::new("/bin/ps")
-        .args(["-o", "ppid=", "-p", &std::process::id().to_string()])
-        .output()?;
-    let parent_is_launchd =
-        parent.status.success() && String::from_utf8_lossy(&parent.stdout).trim() == "1";
+    let parent_is_launchd = std::os::unix::process::parent_id() == 1;
     anyhow::ensure!(
         daemon_invocation_is_canonical(app_installed, app_managed, parent_is_launchd, development,),
         "Plug.app owns daemon startup; open Plug.app to start or repair the service"
