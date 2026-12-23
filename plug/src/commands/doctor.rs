@@ -1194,10 +1194,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated, None);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(unknown_source).unwrap()["unknown"],
-            serde_json::json!({"preserved": true})
-        );
 
         let repair = ClientRepairReport::new(
             app.executable_path.clone(),

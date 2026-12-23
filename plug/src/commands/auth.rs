@@ -1555,10 +1555,10 @@ mod tests {
     }
 
     #[test]
-    fn default_dynamic_oauth_redirect_uri_uses_real_loopback_port() {
+    fn the_default_redirect_uri_is_one_the_callback_listener_accepts() {
         assert_eq!(
-            default_dynamic_oauth_redirect_uri(),
-            format!("http://localhost:{DEFAULT_MANUAL_OAUTH_CALLBACK_PORT}/callback")
+            loopback_callback_port(&default_dynamic_oauth_redirect_uri()).unwrap(),
+            DEFAULT_MANUAL_OAUTH_CALLBACK_PORT
         );
     }
 

@@ -687,15 +687,20 @@ mod tests {
         assert!(token.is_none());
     }
 
+    /// A listener other machines can reach needs a token, and it is the one
+    /// on disk that clients are given.
     #[test]
-    fn resolve_downstream_bearer_token_auto_loopback_no_public_base_url_disables_auth() {
+    fn resolve_downstream_bearer_token_auto_off_loopback_returns_the_stored_token() {
         let http = plug_core::config::HttpConfig {
-            auth_mode: plug_core::config::DownstreamAuthMode::Auto,
-            public_base_url: None,
+            bind_address: "0.0.0.0".to_string(),
             ..plug_core::config::HttpConfig::default()
         };
-        let token = resolve_downstream_bearer_token(&http).expect("resolve token");
-        assert!(token.is_none());
+        let token = resolve_downstream_bearer_token(&http)
+            .expect("resolve token")
+            .expect("a token is required");
+        let path = plug_core::auth::http_auth_token_path(http.port);
+        let stored = plug_core::auth::load_or_generate_token(&path).expect("stored token");
+        assert_eq!(&*token, stored.as_str());
     }
 
     #[test]
