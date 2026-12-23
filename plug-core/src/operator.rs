@@ -396,7 +396,10 @@ pub(crate) fn change(
             }
         }
         OperatorMutation::SetLazyTools { client, setting } => {
-            set_lazy_tools(config, &client, setting)?;
+            let client = client
+                .parse()
+                .map_err(|error: String| anyhow::anyhow!(error))?;
+            config.lazy_tools.set_for_client(client, setting);
             OperatorMutationResult::server(None)
         }
         OperatorMutation::SetRemoteAccess {
@@ -555,30 +558,6 @@ fn set_tool_enabled(config: &mut Config, tool: &str, enabled: bool) -> anyhow::R
     {
         config.disabled_tools.push(tool.to_string());
         config.disabled_tools.sort();
-    }
-    Ok(())
-}
-
-/// Store `setting` for `client` under its slug, replacing an entry under
-/// any of its other names, which would otherwise still apply.
-fn set_lazy_tools(
-    config: &mut Config,
-    client: &str,
-    setting: crate::types::LazyToolSetting,
-) -> anyhow::Result<()> {
-    use crate::clients::ClientTarget;
-    let target: ClientTarget = client
-        .parse()
-        .map_err(|error: String| anyhow::anyhow!(error))?;
-    config
-        .lazy_tools
-        .clients
-        .retain(|name, _| name.parse::<ClientTarget>().ok() != Some(target));
-    if setting != crate::types::LazyToolSetting::Auto {
-        config
-            .lazy_tools
-            .clients
-            .insert(target.slug().to_string(), setting);
     }
     Ok(())
 }

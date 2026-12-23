@@ -168,24 +168,15 @@ fn tool_loading(config: &plug_core::config::Config) -> Vec<plug_core::ipc::Clien
         clients: Default::default(),
     };
     ClientTarget::listed()
-        .map(|target| {
-            let setting = config
-                .lazy_tools
-                .clients
-                .iter()
-                .find(|(key, _)| key.parse::<ClientTarget>().ok() == Some(target))
-                .map(|(_, setting)| *setting)
-                .unwrap_or_default();
-            plug_core::ipc::ClientToolLoading {
-                target: target.slug().to_string(),
-                setting,
-                automatic: plug_core::clients::lazy_tool_policy(
-                    config.meta_tool_mode,
-                    &automatic,
-                    target.slug(),
-                )
-                .mode,
-            }
+        .map(|target| plug_core::ipc::ClientToolLoading {
+            target: target.slug().to_string(),
+            setting: config.lazy_tools.for_client(target),
+            automatic: plug_core::clients::lazy_tool_policy(
+                config.meta_tool_mode,
+                &automatic,
+                target.slug(),
+            )
+            .mode,
         })
         .collect()
 }

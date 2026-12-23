@@ -885,12 +885,7 @@ async fn prompt_lazy_tool_mode(config_path: Option<&PathBuf>) -> anyhow::Result<
         LazyToolSetting::Native,
         LazyToolSetting::Bridge,
     ];
-    let current = config
-        .lazy_tools
-        .clients
-        .get(slug)
-        .copied()
-        .unwrap_or_default();
+    let current = config.lazy_tools.for_client(target);
     let mode_selection = Select::with_theme(&cli_prompt_theme())
         .with_prompt("Lazy tool mode")
         .items(settings.map(|setting| setting.label()))
