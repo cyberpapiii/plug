@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
+# scripts/verified-pr.sh reads three names here to reuse a pull request's
+# results on main: "Classify changes", "Classify checkout <sha>" and
+# "CI complete". Rename them in both places.
 jobs:
   classify:
     name: Classify changes

@@ -48,3 +48,28 @@ pub async fn collect_sse_events(body: axum::body::Body, max_events: usize) -> Ve
     let _ = timeout.await;
     events
 }
+
+/// Hold the golden file `testdata/{file}` to `value` as pretty JSON, or write
+/// it there when `PLUG_REGENERATE_GOLDENS` is set.
+///
+/// Plug.app's tests read the same files, so a change here is one the app has
+/// to follow.
+pub fn check_golden(file: &str, value: &impl serde::Serialize) {
+    let contents = format!(
+        "{}\n",
+        serde_json::to_string_pretty(value).expect("golden serializes")
+    );
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../testdata")
+        .join(file);
+    if std::env::var_os("PLUG_REGENERATE_GOLDENS").is_some() {
+        std::fs::write(&path, contents).unwrap_or_else(|e| panic!("write {file}: {e}"));
+        return;
+    }
+    let golden = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {file}: {e}"));
+    assert!(
+        golden == contents,
+        "testdata/{file} is not what Plug writes. If that is meant to change, rerun with \
+         PLUG_REGENERATE_GOLDENS=1 and change the app to match."
+    );
+}

@@ -135,6 +135,13 @@ if everything:
 for key, samples in stages.items():
     row(key, samples)
 
+# A row that vanished reads like a quiet day, so name the message it needs.
+seen = {event.get("fields", {}).get("message") for event in events}
+for message in ("tool dispatch completed", "proxy tool call completed", "received SIGTERM",
+                "daemon started", "server startup complete"):
+    if message not in seen:
+        print(f"  no \"{message}\" events")
+
 def stamp(event):
     ts = event["timestamp"].rstrip("Z")
     main, _, frac = ts.partition(".")
