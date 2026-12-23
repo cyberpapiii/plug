@@ -40,31 +40,13 @@ pub(crate) async fn cmd_doctor(
 ) -> anyhow::Result<i32> {
     let resolved = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(config_path)?;
-    let mut report = plug_core::doctor::run_doctor(&config, &resolved).await;
-    report.checks.extend(runtime_doctor_checks(&config).await);
-    fold_daemon_liveness_checks(&mut report.checks);
+    let mut checks = plug_core::doctor::cold_checks(&config, &resolved).await;
+    checks.extend(runtime_doctor_checks(&config).await);
+    fold_daemon_liveness_checks(&mut checks);
     let unified_snapshot = unified_install_snapshot(&config.http).await;
-    report
-        .checks
-        .push(unified_install_check_from_snapshot(&unified_snapshot));
-    if let Some(interpreted) = synthesize_doctor_interpretation(&report.checks) {
-        report.checks.push(interpreted);
-    }
-    report.exit_code = if report
-        .checks
-        .iter()
-        .any(|c| matches!(c.status, CheckStatus::Fail))
-    {
-        1
-    } else if report
-        .checks
-        .iter()
-        .any(|c| matches!(c.status, CheckStatus::Warn))
-    {
-        2
-    } else {
-        0
-    };
+    checks.push(unified_install_check_from_snapshot(&unified_snapshot));
+    checks.extend(synthesize_doctor_interpretation(&checks));
+    let report = plug_core::doctor::DoctorReport::from_checks(checks);
     match output {
         OutputFormat::Json => println!(
             "{}",
