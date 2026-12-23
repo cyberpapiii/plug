@@ -15,8 +15,7 @@ struct AddServerView: View {
     @State private var name = ""
     /// The filled-in form, once a server was picked or a paste was understood.
     @State private var form: ServerForm?
-    @State private var saving = false
-    @State private var failure: SheetFailure?
+    @State private var work = SheetWork()
     /// The person's answer to "is this address an API?", when they gave one.
     @State private var addressIsAPI: Bool?
     /// The operations of the API being added, once the daemon has read its
@@ -40,15 +39,15 @@ struct AddServerView: View {
         SheetFrame(
             title: "Add Server",
             subtitle: subtitle,
-            failure: failure,
-            busy: saving,
+            failure: work.failure,
+            busy: work.busy,
             confirmTitle: form == nil ? "Continue" : "Add",
             confirmDisabled: form == nil ? draft == nil : !canAdd,
             confirm: { if form == nil { if let draft { start(draft) } } else { add() } },
             extra: {
                 if form != nil {
                     Button("Back") { back() }
-                        .disabled(saving)
+                        .disabled(work.busy)
                 }
             }
         ) {
@@ -186,7 +185,7 @@ struct AddServerView: View {
     }
 
     private func start(_ draft: ServerDraft) {
-        failure = nil
+        work.clearFailure()
         name = draft.name
         facts = draft.facts
         let form = ServerForm(config: draft.config)
@@ -198,7 +197,7 @@ struct AddServerView: View {
 
     private func back() {
         form = nil
-        failure = nil
+        work.clearFailure()
     }
 
     // MARK: - Step 2: what Plug understood
@@ -363,20 +362,13 @@ struct AddServerView: View {
         if let choice { config.operations = choice.setting }
         let finalName = trimmedName
         guard !finalName.isEmpty else { return }
-        saving = true
-        failure = nil
         let saved = config
         let store = form.keyStore.sent
-        Task {
-            do {
-                try await model.actions.addServer(finalName, saved, secretStore: store)
-                saving = false
-                router.reveal(server: finalName)
-                dismiss()
-            } catch {
-                failure = SheetFailure(error)
-                saving = false
-            }
+        work.run {
+            try await model.actions.addServer(finalName, saved, secretStore: store)
+        } then: {
+            router.reveal(server: finalName)
+            dismiss()
         }
     }
 }

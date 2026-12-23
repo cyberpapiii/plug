@@ -124,6 +124,34 @@ extension SheetFrame where Extra == EmptyView {
     }
 }
 
+/// The save a sheet is making: busy until it ends, then either the next step
+/// or a failure that stays until the next try.
+@MainActor @Observable
+final class SheetWork {
+    private(set) var busy = false
+    private(set) var failure: SheetFailure?
+
+    func run<Saved>(
+        _ save: @escaping () async throws -> Saved,
+        then finish: @escaping (Saved) -> Void
+    ) {
+        busy = true
+        failure = nil
+        Task {
+            do {
+                let saved = try await save()
+                busy = false
+                finish(saved)
+            } catch {
+                failure = SheetFailure(error)
+                busy = false
+            }
+        }
+    }
+
+    func clearFailure() { failure = nil }
+}
+
 /// A failure inside a sheet: the error's words, and the advice the error
 /// carries. The sheet keeps this, not the error's text, so the app's own
 /// errors keep the advice chosen with them.

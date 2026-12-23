@@ -16,9 +16,8 @@ struct ImportServersView: View {
 
     @State private var scan: ImportScan?
     @State private var chosen: Set<String> = []
-    @State private var failure: SheetFailure?
-    @State private var importing = false
-    @State private var scanFailed = false
+    @State private var scanFailure: SheetFailure?
+    @State private var work = SheetWork()
 
     /// The list scrolls once it is taller than this.
     private static let listHeight: CGFloat = 240
@@ -27,10 +26,10 @@ struct ImportServersView: View {
         SheetFrame(
             title: "Import Servers",
             subtitle: "Servers from other clients on this Mac. Their settings stay unchanged.",
-            failure: scanFailed ? nil : failure,
-            busy: importing,
+            failure: work.failure,
+            busy: work.busy,
             // With nothing to import there is nothing to confirm, only Done.
-            confirmTitle: (scan?.isEmpty == true || scanFailed) ? nil : importTitle,
+            confirmTitle: (scan?.isEmpty == true || scanFailure != nil) ? nil : importTitle,
             confirmDisabled: chosen.isEmpty || scan == nil,
             confirm: importChosen
         ) {
@@ -50,11 +49,11 @@ struct ImportServersView: View {
     // MARK: - What was found
 
     @ViewBuilder private var content: some View {
-        if scanFailed {
+        if let scanFailure {
             ProblemNote(
                 title: "Plug could not read your other clients' settings.",
-                reason: failure?.reason,
-                advice: failure?.advice,
+                reason: scanFailure.reason,
+                advice: scanFailure.advice,
                 actionTitle: "Try Again",
                 action: { Task { await load() } },
                 failed: true
@@ -167,18 +166,14 @@ struct ImportServersView: View {
     /// Reads what the other clients have, and ticks everything, because
     /// someone who opens this sheet wants their servers, not a checklist.
     private func load() async {
-        scanFailed = false
-        failure = nil
+        scanFailure = nil
         scan = nil
         do {
             let result = try await scanner.scan()
             scan = result
-            scanFailed = false
             chosen = Set(result.servers.map(\.id))
         } catch {
-            scan = nil
-            scanFailed = true
-            failure = SheetFailure(error)
+            scanFailure = SheetFailure(error)
         }
     }
 
@@ -186,19 +181,10 @@ struct ImportServersView: View {
     /// as it was to try again.
     private func importChosen() {
         guard let scan else { return }
-        importing = true
-        failure = nil
         let wanted = scan.servers.filter { chosen.contains($0.id) }
-        Task {
-            let names: [String]
-            do {
-                names = try await model.actions.importServers(wanted)
-            } catch {
-                importing = false
-                failure = SheetFailure(error)
-                return
-            }
-            importing = false
+        work.run {
+            try await model.actions.importServers(wanted)
+        } then: { names in
             // One server went in: show it. Several: the list shows them.
             if names.count == 1, let only = names.first {
                 router.reveal(server: only)

@@ -10,8 +10,7 @@ struct AddAccountView: View {
     let server: String
     @Environment(\.dismiss) private var dismiss
     @State private var typed = ""
-    @State private var saving = false
-    @State private var failure: SheetFailure?
+    @State private var work = SheetWork()
 
     private var label: String? { AccountDraft.label(from: typed) }
 
@@ -30,8 +29,8 @@ struct AddAccountView: View {
             title: "Add Another Account",
             subtitle: "Adds \(server) again under a new name.",
             icon: AnyView(ServerGlyph(name: server, size: Metric.glyphSlot)),
-            failure: failure,
-            busy: saving,
+            failure: work.failure,
+            busy: work.busy,
             confirmTitle: "Add",
             confirmDisabled: !canSave,
             confirm: add
@@ -47,7 +46,7 @@ struct AddAccountView: View {
         }
     }
 
-    private var canSave: Bool { label != nil && !taken && !saving }
+    private var canSave: Bool { label != nil && !taken }
 
     /// What the new server will be called, or why the name will not do.
     @ViewBuilder private var hint: some View {
@@ -71,18 +70,11 @@ struct AddAccountView: View {
 
     private func add() {
         guard let label else { return }
-        saving = true
-        failure = nil
-        Task {
-            do {
-                let added = try await model.actions.addAccount(server: server, label: label)
-                saving = false
-                router.reveal(server: added)
-                dismiss()
-            } catch {
-                failure = SheetFailure(error)
-                saving = false
-            }
+        work.run {
+            try await model.actions.addAccount(server: server, label: label)
+        } then: { added in
+            router.reveal(server: added)
+            dismiss()
         }
     }
 }
