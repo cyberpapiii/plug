@@ -110,7 +110,7 @@ private final class ProcessExecution: @unchecked Sendable {
             self?.expire()
         }
         lock.lock()
-        if continuation != nil {
+        if self.continuation != nil {
             timeoutTask = timer
         } else {
             timer.cancel()
