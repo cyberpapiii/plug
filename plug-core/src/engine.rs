@@ -1,8 +1,7 @@
-//! Core Engine — unified runtime for plug MCP multiplexer.
-//!
-//! The Engine owns all shared state (servers, routing, config, health) and
-//! exposes it through a query API. The daemon and CLI are thin frontends.
+//! The runtime behind the daemon and the CLI: servers, routing, config and
+//! health.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -21,6 +20,7 @@ use crate::proxy::{RouterConfig, ToolRouter};
 use crate::reload::{ReloadReport, ServerChange, server_change};
 use crate::server::{ServerManager, UpstreamEvents, UpstreamServer, retire_upstream_owned};
 use crate::supervision::Supervision;
+use crate::tool_naming::ServerNaming;
 use crate::types::ServerStatus;
 
 const ARTIFACT_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -29,10 +29,8 @@ const ARTIFACT_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// held.
 type StagedKeys = Vec<(String, Vec<(String, Option<crate::types::SecretString>)>)>;
 
-/// The core runtime that owns all shared state.
-///
-/// Created by `Engine::new()`, started with `Engine::start()`, stopped with
-/// `Engine::shutdown()`. The daemon and the CLI go through its methods.
+/// Made with [`Engine::new`], started with [`Engine::start`], stopped with
+/// [`Engine::shutdown`].
 pub struct Engine {
     server_manager: Arc<ServerManager>,
     tool_router: Arc<ToolRouter>,
@@ -50,12 +48,10 @@ pub struct Engine {
     reload_lock: Mutex<()>,
     /// Event sources opened by the daemon. See `crate::events`.
     event_sources: std::sync::OnceLock<Vec<Arc<dyn EventSource>>>,
-    /// Whether `start` has finished bringing every configured upstream up.
-    ///
-    /// The daemon binds its IPC socket before `start` runs, so callers that
-    /// need a complete picture of the merged surface — capability negotiation
-    /// above all, which a client performs exactly once and cannot repeat — have
-    /// to wait for this rather than answer from a half-built catalog.
+    /// Whether `start` has finished bringing every configured upstream up. The
+    /// daemon binds its socket before that, and a client negotiates
+    /// capabilities once and cannot repeat it, so it must not be answered from
+    /// a half-built catalog.
     ready: watch::Sender<bool>,
 }
 
@@ -71,15 +67,12 @@ impl crate::operator::Live for Engine {
     fn tools_of(&self, server: &str) -> Option<Vec<String>> {
         let upstream = self.server_manager.get_upstream(server)?;
         let settings = self.server_manager.settings(server)?;
+        let naming = ServerNaming::new(server, Some(&settings), None);
         let tools = upstream.tools.load();
         Some(
             tools
                 .iter()
-                .map(|tool| {
-                    let own = tool.name.as_ref();
-                    let name = settings.tool_renames.get(own).map_or(own, String::as_str);
-                    crate::tool_naming::sanitize_tool_name(name)
-                })
+                .map(|tool| naming.tidy_name(&tool.name))
                 .collect(),
         )
     }
@@ -108,8 +101,7 @@ impl crate::operator::Live for Engine {
 }
 
 impl Engine {
-    /// An engine for `config`, read from the usual file. Does NOT start any
-    /// servers — call `start()` to begin.
+    /// An engine for `config`, read from the usual file. No server is started.
     pub fn new(config: Config) -> Arc<Self> {
         Self::for_file(config, crate::paths::default_config_path())
     }
@@ -168,7 +160,6 @@ impl Engine {
         *self.ready.borrow()
     }
 
-    /// Resolve once `start` has finished bringing every configured upstream up.
     pub async fn wait_until_ready(&self) {
         let mut ready = self.ready.subscribe();
         while !*ready.borrow_and_update() {
@@ -184,11 +175,8 @@ impl Engine {
     pub async fn start(self: &Arc<Self>) {
         let config = self.config.load();
 
-        // Each server's health task starts as soon as that server's own start
-        // attempt settles, rather than after every server has settled. A single
-        // slow upstream used to hold back every other server's first health
-        // tick, so an upstream that failed the initial connect but came up
-        // moments later stayed down for the whole of the slow server's start.
+        // Each server's health task starts once its own start attempt settles,
+        // so a slow server does not hold back the others' first checks.
         let servers = config
             .servers
             .iter()
@@ -299,7 +287,6 @@ impl Engine {
         self.server_manager.server_statuses()
     }
 
-    /// The file the config is read from and saved to.
     pub fn config_path(&self) -> &PathBuf {
         &self.config_path
     }
@@ -355,17 +342,24 @@ impl Engine {
         }
     }
 
+    /// Whether the config still has `server_id`, to be started as it was with
+    /// `started_with`. This is the test a reload restarts servers by, so a
+    /// start is out of date exactly when a reload has already acted on the
+    /// server. Hold `reload_lock` across it and what follows from it.
+    fn still_starts_as(&self, server_id: &str, started_with: &ServerConfig) -> bool {
+        self.config
+            .load()
+            .servers
+            .get(server_id)
+            .is_some_and(|now| server_change(started_with, now) != ServerChange::Restart)
+    }
+
     /// Install a freshly connected upstream, unless the server was removed or
     /// reconfigured since `connected_with` was read.
     ///
     /// Holds `reload_lock`, so a reload is wholly before or after the commit,
     /// and must not be called with it held (tokio's `Mutex` is not
-    /// reentrant). Staleness is judged by `server_change`, the
-    /// predicate reload uses to decide which servers to restart: reload has
-    /// already acted on exactly those, and only those, so a change it ignores
-    /// must still commit, or a working reconnection would be thrown away.
-    /// The reverse order is benign: a commit that wins the lock is then
-    /// diffed by the reload like any running server.
+    /// reentrant).
     async fn commit_replacement(
         &self,
         server_id: &str,
@@ -378,10 +372,7 @@ impl Engine {
             == crate::config::UpstreamProtocolMode::Legacy
             || upstream.protocol_gate == self.server_manager.protocol_gate();
         match current.servers.get(server_id) {
-            Some(cfg)
-                if server_change(connected_with, cfg) != ServerChange::Restart
-                    && gate_is_current =>
-            {
+            Some(cfg) if self.still_starts_as(server_id, connected_with) && gate_is_current => {
                 // Settings a reload applies live may have moved meanwhile.
                 upstream.config = cfg.clone();
                 self.server_manager
@@ -420,8 +411,11 @@ impl Engine {
         {
             Ok(upstream) => upstream,
             Err(error) => {
-                self.server_manager
-                    .start_failed(server_id, server_config, &error);
+                let _guard = self.reload_lock.lock().await;
+                if self.still_starts_as(server_id, server_config) {
+                    self.server_manager
+                        .start_failed(server_id, server_config, &error);
+                }
                 return Err(error);
             }
         };
@@ -708,6 +702,7 @@ impl Engine {
             KeyChange::Added | KeyChange::Written(_) => None,
             KeyChange::Renamed(old) => Some(old.clone()),
         };
+        let running = self.config.load_full();
         let names = wrote.join("`, `");
         let store = store.to_string();
         let stores = self.server_manager.secret_stores();
@@ -717,14 +712,14 @@ impl Engine {
                 let Some(mut server) = config.servers.remove(name) else {
                     continue;
                 };
+                let mut taken: HashSet<String> = config
+                    .servers
+                    .values()
+                    .flat_map(ServerConfig::credentials)
+                    .map(|(_, value)| value.to_string())
+                    .collect();
                 match &renamed_from {
                     Some(old) if old != name => {
-                        let taken = config
-                            .servers
-                            .values()
-                            .flat_map(crate::config::ServerConfig::credentials)
-                            .map(|(_, value)| value.to_string())
-                            .collect();
                         for id in crate::secrets::WRITABLE {
                             let moved = stores.rename_staged(id, old, name, &mut server, &taken);
                             staged.push((id.to_string(), moved));
@@ -732,7 +727,16 @@ impl Engine {
                     }
                     Some(_) => {}
                     None => {
-                        let kept = stores.keep_staged(&store, name, &mut server);
+                        // A key it shares already is replaced for all.
+                        for (_, own) in running
+                            .servers
+                            .get(name)
+                            .iter()
+                            .flat_map(|s| s.credentials())
+                        {
+                            taken.remove(own);
+                        }
+                        let kept = stores.keep_staged(&store, name, &mut server, &taken);
                         staged.push((store.clone(), kept));
                     }
                 }
@@ -1017,12 +1021,12 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
             }
             oauth::RefreshResult::NoRefreshToken => {
                 tracing::warn!(server = %server_name, "no refresh_token available, cannot refresh");
-                engine.server_manager().mark_auth_required(server_name);
+                require_sign_in(engine, server_name, generation).await;
                 break;
             }
             oauth::RefreshResult::NoCredentials => {
                 tracing::warn!(server = %server_name, "no stored credentials, marking AuthRequired");
-                engine.server_manager().mark_auth_required(server_name);
+                require_sign_in(engine, server_name, generation).await;
                 break;
             }
             oauth::RefreshResult::AuthError(e) => {
@@ -1031,7 +1035,7 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
                     error = %e,
                     "token refresh rejected by authorization server, marking AuthRequired"
                 );
-                engine.server_manager().mark_auth_required(server_name);
+                require_sign_in(engine, server_name, generation).await;
                 break;
             }
             oauth::RefreshResult::TransientError(e) => {
@@ -1068,6 +1072,15 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
                 engine.recover_server(server_name);
             }
         }
+    }
+}
+
+/// Say that `server_name` needs its owner to sign in, unless the refresh loop
+/// of `generation` was replaced, or its server removed, while it was refreshing.
+async fn require_sign_in(engine: &Engine, server_name: &str, generation: u64) {
+    let _reload = engine.reload_lock.lock().await;
+    if engine.supervision.refresh_tasks.current(server_name) == Some(generation) {
+        engine.server_manager().mark_auth_required(server_name);
     }
 }
 
@@ -1269,7 +1282,8 @@ mod tests {
 
     /// Each healthy server's health task first waits a random 0-10 s so
     /// checks do not fire together. Three servers make it near-certain one of
-    /// those waits outlasts the budget, so a wait that ignores shutdown shows.
+    /// those waits outlasts the 2 s shutdown gives them, so a wait that ignores
+    /// shutdown leaves its task running.
     #[tokio::test]
     async fn shutdown_right_after_start_does_not_wait_for_health_checks() {
         let mut config = Config::default();
@@ -1282,13 +1296,8 @@ mod tests {
         engine.start().await;
         assert!(engine.server_manager().get_upstream("a").is_some());
 
-        let started = Instant::now();
         engine.shutdown().await;
-        assert!(
-            started.elapsed() < Duration::from_millis(1500),
-            "shutdown took {:?}",
-            started.elapsed()
-        );
+        assert!(engine.tracker.is_empty(), "a task outlived the shutdown");
     }
 
     #[tokio::test]
@@ -1392,8 +1401,7 @@ mod tests {
     }
 
     /// Renames, groups, the call limit and the breaker apply to a running
-    /// server. They used to be read from the config it connected with, so an
-    /// edit to them did nothing until some unrelated restart.
+    /// server.
     #[tokio::test]
     async fn settings_that_need_no_restart_apply_to_the_running_server() {
         let config = mock_stdio_config("foo", "echo");
@@ -1454,7 +1462,7 @@ mod tests {
     }
 
     /// A server marked down is not called, so its tools must leave the list
-    /// with it. Nothing used to say so after a failed reconnect.
+    /// with it.
     #[tokio::test]
     async fn a_failed_reconnect_takes_the_servers_tools_off_the_list() {
         let engine = Engine::new(mock_stdio_config("foo", "echo"));
@@ -1468,8 +1476,11 @@ mod tests {
         };
         assert!(listed(), "a running server's tools are listed");
 
-        let mut broken = engine.config().servers["foo"].clone();
+        let mut config = Config::clone(&engine.config());
+        let broken = config.servers.get_mut("foo").unwrap();
         broken.command = Some("/nonexistent/plug-reconnect-test-binary".to_string());
+        let broken = broken.clone();
+        engine.config.store(Arc::new(config));
         engine
             .start_and_commit("foo", &broken)
             .await
@@ -1493,9 +1504,7 @@ mod tests {
     // `Engine::commit_replacement` keeps a reconnect or restart from
     // bringing back a server that a concurrent reload removed or changed.
 
-    /// No reload in between: the commit installs.
-    #[tokio::test]
-    async fn commit_installs_when_config_unchanged() {
+    async fn started_but_not_committed() -> (Arc<Engine>, ServerConfig, UpstreamServer) {
         let engine = Engine::new(mock_stdio_config("foo", "echo"));
         let snapshot = engine
             .config()
@@ -1509,6 +1518,12 @@ mod tests {
             .start_server("foo", &snapshot)
             .await
             .expect("mock upstream connects");
+        (engine, snapshot, upstream)
+    }
+
+    #[tokio::test]
+    async fn commit_installs_when_config_unchanged() {
+        let (engine, snapshot, upstream) = started_but_not_committed().await;
 
         let outcome = engine.commit_replacement("foo", &snapshot, upstream).await;
         assert!(matches!(outcome, Reconnect::Reconnected));
@@ -1531,8 +1546,7 @@ mod tests {
         let engine = Engine::new(initial.clone());
         let snapshot = initial.servers["foo"].clone();
 
-        // Park the old reconnect immediately before commit. Gate-off forces
-        // this Auto server through legacy initialize.
+        // Gate-off forces this Auto server through legacy initialize.
         let stale = engine
             .server_manager()
             .start_server("foo", &snapshot)
@@ -1569,19 +1583,7 @@ mod tests {
     /// it back.
     #[tokio::test]
     async fn commit_discards_when_server_removed() {
-        let engine = Engine::new(mock_stdio_config("foo", "echo"));
-        let snapshot = engine
-            .config()
-            .servers
-            .get("foo")
-            .expect("foo configured")
-            .clone();
-
-        let upstream = engine
-            .server_manager()
-            .start_server("foo", &snapshot)
-            .await
-            .expect("mock upstream connects");
+        let (engine, snapshot, upstream) = started_but_not_committed().await;
 
         engine.reload_config(Config::default()).await;
 
@@ -1599,19 +1601,7 @@ mod tests {
     /// and leaves the reload's instance alone.
     #[tokio::test]
     async fn commit_discards_on_material_change() {
-        let engine = Engine::new(mock_stdio_config("foo", "echo"));
-        let snapshot = engine
-            .config()
-            .servers
-            .get("foo")
-            .expect("foo configured")
-            .clone();
-
-        let upstream = engine
-            .server_manager()
-            .start_server("foo", &snapshot)
-            .await
-            .expect("mock upstream connects");
+        let (engine, snapshot, upstream) = started_but_not_committed().await;
 
         let mut changed_config = Config::default();
         changed_config
@@ -1650,19 +1640,7 @@ mod tests {
     /// throw away a working reconnection and leave the server down.
     #[tokio::test]
     async fn commit_installs_on_non_material_change() {
-        let engine = Engine::new(mock_stdio_config("foo", "echo"));
-        let snapshot = engine
-            .config()
-            .servers
-            .get("foo")
-            .expect("foo configured")
-            .clone();
-
-        let upstream = engine
-            .server_manager()
-            .start_server("foo", &snapshot)
-            .await
-            .expect("mock upstream connects");
+        let (engine, snapshot, upstream) = started_but_not_committed().await;
 
         let mut unchanged_config = Config::default();
         unchanged_config
@@ -1763,6 +1741,23 @@ mod tests {
         let after = refresh_tasks.current("oauth-mock");
         assert!(after.is_some() && after != before);
 
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_asks_for_no_sign_in_to_a_server_since_removed() {
+        let engine = Engine::new(oauth_mock_stdio_config());
+        let generation = engine.supervision.refresh_tasks.next("oauth-mock");
+        require_sign_in(&engine, "oauth-mock", generation).await;
+        assert_eq!(
+            engine.server_manager().health("oauth-mock"),
+            Some(crate::types::ServerHealth::AuthRequired)
+        );
+
+        engine.reload_config(Config::default()).await;
+        assert_eq!(engine.server_manager().health("oauth-mock"), None);
+        require_sign_in(&engine, "oauth-mock", generation).await;
+        assert_eq!(engine.server_manager().health("oauth-mock"), None);
         engine.shutdown().await;
     }
 
@@ -2019,6 +2014,131 @@ mod tests {
             .await
             .unwrap();
         assert!(keychain.get("keeper.API_TOKEN").unwrap().is_none());
+    }
+
+    /// A second account keeps using the first one's key after that server is
+    /// removed. A new server of the old name must not replace it.
+    #[tokio::test]
+    async fn a_new_server_leaves_a_key_another_server_uses() {
+        use crate::operator::OperatorMutation;
+        use crate::secrets::SecretStore;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[servers.lent-work]
+command = "echo"
+enabled = false
+auth_token = "keychain:lent.token"
+"#,
+        )
+        .unwrap();
+        let engine = Engine::for_file(
+            crate::config::load_config(Some(&path)).unwrap(),
+            path.clone(),
+        );
+        let keychain = crate::secrets::Keychain;
+        keychain
+            .set("lent.token", &"work".to_string().into())
+            .unwrap();
+        let typed = |token: &str| -> ServerConfig {
+            serde_json::from_value(serde_json::json!({
+                "command": "echo", "enabled": false, "auth_token": token
+            }))
+            .unwrap()
+        };
+        let held = |name: &str| {
+            keychain
+                .get(name)
+                .unwrap()
+                .map(|value| value.as_str().to_string())
+        };
+        let own_name = || {
+            let saved = crate::config::load_editable_config(&path).unwrap();
+            let token = saved.servers["lent"].auth_token.clone().unwrap();
+            token
+                .as_str()
+                .strip_prefix("keychain:")
+                .unwrap()
+                .to_string()
+        };
+
+        engine
+            .apply_operator_mutation(
+                OperatorMutation::AddServer {
+                    name: "lent".into(),
+                    server: typed("new"),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(held("lent.token").as_deref(), Some("work"));
+        assert_eq!(held(&own_name()).as_deref(), Some("new"));
+
+        engine
+            .apply_operator_mutation(
+                OperatorMutation::UpdateServer {
+                    name: "lent".into(),
+                    server: typed("newer"),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(held("lent.token").as_deref(), Some("work"));
+        let own = own_name();
+        assert_eq!(held(&own).as_deref(), Some("newer"));
+
+        engine
+            .apply_operator_mutation(
+                OperatorMutation::RemoveServer {
+                    name: "lent".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(held(&own), None);
+        assert_eq!(held("lent.token").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_after_its_server_is_removed_leaves_no_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let removed = dir.path().join("removed");
+        let mut config = Config::default();
+        config.servers.insert(
+            "leaving".into(),
+            ServerConfig {
+                command: Some("sh".into()),
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "until [ -e '{}' ]; do sleep 0.05; done; exit 1",
+                        removed.display()
+                    ),
+                ],
+                ..Default::default()
+            },
+        );
+        let engine = Engine::new(config);
+        let starting = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.reconnect_server("leaving").await }
+        });
+        while engine.supervision.starting.claim("leaving").is_some() {
+            tokio::task::yield_now().await;
+        }
+        engine.reload_config(Config::default()).await;
+        std::fs::write(&removed, "").unwrap();
+        assert!(!matches!(
+            starting.await.unwrap(),
+            Ok(Reconnect::Reconnected)
+        ));
+        assert!(engine.server_statuses().is_empty());
+        engine.shutdown().await;
     }
 
     /// A renamed server's keys go by its new name, so removing it later

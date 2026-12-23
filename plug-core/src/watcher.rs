@@ -1,7 +1,4 @@
-//! Config file watcher — triggers hot-reload on config.toml changes.
-//!
-//! Uses `notify` with 500ms debounce. Spawns a background task that watches
-//! the config file and calls `Engine::reload_from_disk()` on change.
+//! Reloads the config when `config.toml` changes on disk.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,11 +11,8 @@ use crate::engine::Engine;
 
 const DEBOUNCE_MS: u64 = 500;
 
-/// Spawn a background task that watches `config.toml` for changes.
-///
-/// Returns a one-shot receiver that resolves after the OS directory watch is
-/// registered. It closes without a value if the watcher cannot be armed. The
-/// watcher task itself runs until the cancellation token is triggered.
+/// Watch until `cancel` fires. The receiver resolves once the OS watch is
+/// registered, and closes without a value if it cannot be.
 pub fn spawn_config_watcher(
     engine: Arc<Engine>,
     cancel: CancellationToken,
@@ -118,17 +112,8 @@ async fn run_watcher(
     Ok(())
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────────
-//
-// End-to-end coverage of the real chain: disk write → notify/debouncer event
-// → filename filter → `Engine::reload_from_disk` → diff applied.
-// These are wall-clock bound (real `notify` backend + the real 500ms
-// `DEBOUNCE_MS`), so they use `#[tokio::test(flavor = "multi_thread")]` —
-// paused/virtual tokio time cannot observe the debouncer's own OS thread.
-//
-// Not covered: the missing-directory branch (it needs a race between the
-// spawn and the directory appearing) and the dropped event when the channel
-// is full (it needs more than 16 debounced events in flight).
+// These run in real time: paused tokio time does not reach the debouncer's own
+// OS thread.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,12 +135,8 @@ mod tests {
         config
     }
 
-    /// Shared scaffold for every watcher test: a real temp directory (never
-    /// shared across tests — the watcher watches the whole directory, so a
-    /// shared dir would cross-trigger between parallel tests), a real
-    /// `Engine`, and a real `spawn_config_watcher` task in front of it.
+    /// Each has a directory of its own, since the watcher watches all of it.
     struct WatcherFixture {
-        // Held only to keep the directory alive for the fixture's lifetime.
         _dir: TempDir,
         config_path: PathBuf,
         engine: Arc<Engine>,
@@ -207,9 +188,7 @@ mod tests {
             fixture
         }
 
-        /// Poll (deadline-bounded, never a bare sleep-then-check) until a
-        /// config reload has been applied since the last one seen, or
-        /// `timeout` elapses.
+        /// Wait for a reload applied since the last one seen.
         async fn wait_for_reload(&mut self, timeout: Duration) -> bool {
             let deadline = tokio::time::Instant::now() + timeout;
             loop {
@@ -225,9 +204,8 @@ mod tests {
             }
         }
 
-        /// Write `config` to the watched file and wait for the watcher to
-        /// pick it up. Fixture awaits the watcher ready oneshot before mutate;
-        /// bounded rewrite retry covers FSEvents lag after arm.
+        /// Write `config` until a reload picks it up: FSEvents may miss a
+        /// write made just after the watch is registered.
         async fn mutate_and_await_reload(&mut self, config: &Config) -> bool {
             for _ in 0..3 {
                 write_config(&self.config_path, config);
@@ -279,8 +257,6 @@ mod tests {
             "config must be unchanged after a parse failure"
         );
 
-        // Load-bearing half: prove the watcher loop survived the bad write by
-        // applying a subsequent valid change.
         let reloaded = fixture
             .mutate_and_await_reload(&config_with_mock_server())
             .await;
@@ -305,9 +281,7 @@ mod tests {
             "watcher must ignore changes to sibling files in the same directory"
         );
 
-        // Positive control in the same test: a genuine config.toml change
-        // still fires, proving the negative result above isn't just a dead
-        // watcher.
+        // The watcher is still alive, so the silence above means something.
         let reloaded = fixture
             .mutate_and_await_reload(&config_with_mock_server())
             .await;
@@ -325,9 +299,8 @@ mod tests {
         let new_config = config_with_mock_server();
         let tmp_path = fixture.config_path.with_file_name("config.toml.tmp");
 
-        // The watcher watches the DIRECTORY (not the file inode), so a
-        // rename-over-target editor save must still be observed. Bounded
-        // retry mirrors `mutate_and_await_reload`'s arm-wait handling.
+        // An editor that saves by renaming over the file is seen because the
+        // directory is watched, not the file.
         let mut reloaded = false;
         for _ in 0..3 {
             write_config(&tmp_path, &new_config);

@@ -91,6 +91,15 @@ async fn tool_patterns_for_server(
             other => return Err(crate::ipc_client::unexpected(other)),
         }
     };
+    let listed: Option<Vec<_>> = listed.as_ref().map(|tools| {
+        tools
+            .iter()
+            .map(|tool| plug_core::tool_naming::ListedTool {
+                name: &tool.name,
+                server: &tool.server_id,
+            })
+            .collect()
+    });
     let patterns =
         plug_core::tool_naming::server_tool_patterns(&config, &server, listed.as_deref(), enabling);
     if patterns.is_empty() {

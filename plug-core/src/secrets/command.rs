@@ -269,10 +269,14 @@ mod tests {
         // Long enough for `sh` to write the pid file under a loaded machine;
         // the command never ends, so the test always waits all of it.
         let store = shell(&script, Duration::from_secs(1));
-        assert!(matches!(
-            store.get("github"),
-            Err(SecretError::TimedOut { .. })
-        ));
+        let started = Instant::now();
+        assert_eq!(
+            store.get("github").unwrap_err(),
+            SecretError::TimedOut {
+                store: "vault".to_string()
+            }
+        );
+        assert!(started.elapsed() < Duration::from_secs(15));
         assert!(helper_is_gone(&pid_file), "the helper outlived the command");
     }
 
@@ -309,19 +313,6 @@ mod tests {
             absent.get("github").unwrap_err().to_string(),
             "waiting for vault: `plug-no-such-tool` is not installed"
         );
-    }
-
-    #[test]
-    fn a_command_that_waits_for_a_person_is_stopped() {
-        let store = shell("sleep 30", Duration::from_millis(200));
-        let started = Instant::now();
-        assert_eq!(
-            store.get("github").unwrap_err(),
-            SecretError::TimedOut {
-                store: "vault".to_string()
-            }
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

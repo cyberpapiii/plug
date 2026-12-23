@@ -7,10 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::clients::{ClientTarget, ServerEntry};
 use crate::config::{Config, HttpConfig, ServerConfig, TransportType};
 
-/// A server discovered from a client config file.
 #[derive(Debug, Clone, Serialize)]
 pub struct DiscoveredServer {
-    /// Server name as defined in the source config.
     pub name: String,
     pub config: ServerConfig,
     #[serde(skip)]
@@ -20,7 +18,6 @@ pub struct DiscoveredServer {
     pub source_name: &'static str,
 }
 
-/// Result of scanning a single client.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanResult {
     #[serde(skip)]
@@ -31,7 +28,6 @@ pub struct ScanResult {
     pub error: Option<String>,
 }
 
-/// Result of a full import operation.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportReport {
     pub scanned: Vec<ScanResult>,

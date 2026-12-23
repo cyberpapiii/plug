@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-/// Errors returned as JSON-RPC error responses to clients.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ProtocolError {
     #[error("tool not found: {tool_name}")]
@@ -20,7 +19,6 @@ pub enum ProtocolError {
 }
 
 impl ProtocolError {
-    /// Returns the JSON-RPC error code for this error.
     pub fn code(&self) -> i64 {
         match self {
             ProtocolError::ToolNotFound { .. } => -32601,

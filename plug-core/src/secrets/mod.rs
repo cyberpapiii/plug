@@ -154,6 +154,11 @@ pub fn name_for(server: &str, field: &str) -> String {
     if fits(server) && fits(field) && plain.len() <= MAX_NAME {
         return plain;
     }
+    digest_name(server, field)
+}
+
+/// The name that ends in a digest, whether or not the plain one would do.
+fn digest_name(server: &str, field: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = hex::encode(Sha256::digest(format!("{server}\0{field}")));
     let mut name = readable_name(server, field);
@@ -188,7 +193,9 @@ fn readable_name(server: &str, field: &str) -> String {
 fn made_for(server: &str, field: &str, name: &str) -> bool {
     // An `env` entry stored under a marked name once went by its own.
     let field_then = field.strip_prefix(ENV_MARK).unwrap_or(field);
-    name == name_for(server, field) || name == readable_name(server, field_then)
+    name == name_for(server, field)
+        || name == digest_name(server, field)
+        || name == readable_name(server, field_then)
 }
 
 /// Whether `name` holds `field` of `server` or of the server it is a second
@@ -436,12 +443,14 @@ impl Stores {
     /// undone with [`Stores::put_back`].
     ///
     /// A value the store will not take stays where it is, so a machine with no
-    /// credential store keeps working the way it did.
+    /// credential store keeps working the way it did. So does one whose names
+    /// are all in `taken`, the references of other servers.
     pub fn keep_staged(
         &self,
         id: &str,
         server_name: &str,
         server: &mut ServerConfig,
+        taken: &HashSet<String>,
     ) -> Vec<(String, Option<SecretString>)> {
         let Some(store) = self.get(id) else {
             return Vec::new();
@@ -451,7 +460,15 @@ impl Stores {
             if !holds_secret(field) || !is_literal(value) || self.parse(value).is_some() {
                 return true;
             }
-            let name = name_for(server_name, &stored_field(field));
+            let stored_as = stored_field(field);
+            let Some(name) = [name_for, digest_name]
+                .map(|name| name(server_name, &stored_as))
+                .into_iter()
+                .find(|name| !taken.contains(&reference(id, name)))
+            else {
+                tracing::warn!(server = %server_name, "secret stays in the config file: other servers use its names");
+                return true;
+            };
             // Without the old value there is no undoing this, so a store
             // that cannot be read is not written to.
             let stored = store.get(&name).and_then(|before| {
@@ -889,7 +906,7 @@ OPENAI_API_KEY = "keychain:mine"
         );
         assert_eq!(stores.plaintext(&config), ["token", "GITHUB_TOKEN"]);
         let mut kept: Vec<String> = stores
-            .keep_staged(KEYCHAIN, "my-server", &mut config)
+            .keep_staged(KEYCHAIN, "my-server", &mut config, &HashSet::new())
             .into_iter()
             .map(|(name, _)| name)
             .collect();
@@ -914,7 +931,7 @@ OPENAI_API_KEY = "keychain:mine"
         // A second pass has nothing left to move.
         assert!(
             stores
-                .keep_staged(KEYCHAIN, "my-server", &mut config)
+                .keep_staged(KEYCHAIN, "my-server", &mut config, &HashSet::new())
                 .is_empty()
         );
 
@@ -950,7 +967,7 @@ OPENAI_API_KEY = "keychain:mine"
         let memory = Arc::new(Memory::default());
         let stores = Stores::default().with(KEYCHAIN, memory.clone());
         let mut original = server("command = \"server\"\nauth_token = \"typed-token\"\n");
-        stores.keep_staged(KEYCHAIN, "workspace", &mut original);
+        stores.keep_staged(KEYCHAIN, "workspace", &mut original, &HashSet::new());
         // A second account is a copy, references and all.
         let copy = original.clone();
 
@@ -968,9 +985,9 @@ OPENAI_API_KEY = "keychain:mine"
         let memory = Arc::new(Memory::default());
         let stores = Stores::default().with(KEYCHAIN, memory.clone());
         let mut renamed = server("command = \"server\"\nauth_token = \"one\"\n");
-        stores.keep_staged(KEYCHAIN, "slack", &mut renamed);
+        stores.keep_staged(KEYCHAIN, "slack", &mut renamed, &HashSet::new());
         let mut other = server("command = \"server\"\nauth_token = \"two\"\n");
-        stores.keep_staged(KEYCHAIN, "chat", &mut other);
+        stores.keep_staged(KEYCHAIN, "chat", &mut other, &HashSet::new());
         let taken = other
             .credentials()
             .map(|(_, value)| value.to_string())
@@ -991,7 +1008,7 @@ OPENAI_API_KEY = "keychain:mine"
             .unwrap();
         let mut config =
             server("command = \"server\"\nauth_token = \"typed\"\n[env]\nAPI_KEY = \"new\"\n");
-        let staged = stores.keep_staged(KEYCHAIN, "github", &mut config);
+        let staged = stores.keep_staged(KEYCHAIN, "github", &mut config, &HashSet::new());
         assert_eq!(
             memory.get("github.token").unwrap().unwrap().as_str(),
             "typed"
@@ -1017,7 +1034,7 @@ OPENAI_API_KEY = "keychain:mine"
             server("command = \"server\"\nauth_token = \"bearer\"\n[env]\ntoken = \"from-env\"\n")
         };
         let mut config = typed();
-        let staged = stores.keep_staged(KEYCHAIN, "github", &mut config);
+        let staged = stores.keep_staged(KEYCHAIN, "github", &mut config, &HashSet::new());
         assert_eq!(staged.len(), 2);
         assert_eq!(read("github.token").as_deref(), Some("bearer"));
         let env_name = config.env["token"].split_once(':').unwrap().1.to_string();
@@ -1031,7 +1048,7 @@ OPENAI_API_KEY = "keychain:mine"
 
         // Removing the server removes both.
         let mut config = typed();
-        stores.keep_staged(KEYCHAIN, "github", &mut config);
+        stores.keep_staged(KEYCHAIN, "github", &mut config, &HashSet::new());
         stores.forget("github", &config, []);
         assert_eq!(read("github.token"), None);
         assert_eq!(read(&env_name), None);
@@ -1045,7 +1062,7 @@ OPENAI_API_KEY = "keychain:mine"
         let mut config = server(
             "command = \"server\"\nauth_token = \"a\"\n[env]\ntoken = \"b\"\n\"env.token\" = \"c\"\n\"env.env.token\" = \"d\"\n",
         );
-        let staged = stores.keep_staged(KEYCHAIN, "github", &mut config);
+        let staged = stores.keep_staged(KEYCHAIN, "github", &mut config, &HashSet::new());
         assert_eq!(staged.len(), 4);
         let mut values: Vec<String> = [&config.auth_token.clone().unwrap().as_str().to_string()]
             .into_iter()
@@ -1085,7 +1102,7 @@ OPENAI_API_KEY = "keychain:mine"
         let mut config = server("command = \"server\"\nauth_token = \"typed-token\"\n");
         let kept = Stores::default()
             .with(KEYCHAIN, Arc::new(ReadOnly))
-            .keep_staged(KEYCHAIN, "s", &mut config);
+            .keep_staged(KEYCHAIN, "s", &mut config, &HashSet::new());
         assert!(kept.is_empty());
         assert_eq!(config.auth_token.unwrap().as_str(), "typed-token");
     }

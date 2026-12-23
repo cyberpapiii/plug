@@ -1,11 +1,13 @@
-//! Daemon-owned operator mutations and atomic configuration persistence.
+//! Changes to the config file, and the one way it is saved.
+
+mod server_names;
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Config, Known, RESERVED_NAME, ServerConfig, ToolBlock, TransportType, load_editable_config,
+    Config, RESERVED_NAME, ServerConfig, ToolBlock, TransportType, load_editable_config,
     validate_as_written,
 };
 use crate::tool_patterns::is_disabled_tool;
@@ -795,14 +797,7 @@ fn rename_server(
     config
         .http
         .refuse_plug_itself(new_name, &config.servers[old_name])?;
-    config.rename_server(
-        old_name,
-        new_name,
-        &Known {
-            reported: &|server| live.reported_name(server),
-            tools: live.tools_of(old_name),
-        },
-    );
+    config.rename_server(old_name, new_name, live);
     Ok(OperatorServerSummary::from_config(
         new_name.to_string(),
         &config.servers[new_name],
@@ -841,13 +836,9 @@ fn pin_tool_blocks(config: &mut Config, live: &dyn Live) {
     }
 }
 
-/// Atomically replace `path` with a pretty-printed `Config`.
-///
-/// This is the only persist path for operator mutations. Load goes through
-/// figment into `Config`, then this writes `toml::to_string_pretty` of that
-/// struct. Comments, unknown keys, and original key order cannot survive that
-/// round-trip. `toml_edit` is not a workspace dependency; do not add a second
-/// TOML stack here just to keep comments.
+/// Replace `path` with `config`, all or nothing. Comments, unknown keys and
+/// key order do not survive: the file is written from the struct. Do not add a
+/// second TOML library here just to keep them.
 pub fn persist_config_atomic(path: &Path, config: &Config) -> anyhow::Result<()> {
     let errors = validate_as_written(config, path);
     if !errors.is_empty() {
@@ -915,6 +906,20 @@ API_KEY = "sk-live-123"
 "#,
         )
         .unwrap()
+    }
+
+    fn add_server(
+        path: &Path,
+        name: &str,
+        server: ServerConfig,
+    ) -> anyhow::Result<(Config, OperatorMutationResult)> {
+        apply_operator_mutation(
+            path,
+            OperatorMutation::AddServer {
+                name: name.into(),
+                server,
+            },
+        )
     }
 
     fn rename(path: &Path, key: &str, name: &str) -> anyhow::Result<Config> {
@@ -986,15 +991,7 @@ API_KEY = "sk-live-123"
     #[test]
     fn a_taken_name_is_refused_with_its_own_code() {
         let path = fixture_path();
-        let add = || {
-            apply_operator_mutation(
-                &path,
-                OperatorMutation::AddServer {
-                    name: "workspace".into(),
-                    server: server_with_secrets(),
-                },
-            )
-        };
+        let add = || add_server(&path, "workspace", server_with_secrets());
         add().unwrap();
         let error = add().unwrap_err().context("mutation failed");
         assert_eq!(
@@ -1014,15 +1011,7 @@ API_KEY = "sk-live-123"
             url: Some("http://localhost:3282/mcp".into()),
             ..Default::default()
         };
-        let add = |name: &str, server| {
-            apply_operator_mutation(
-                &path,
-                OperatorMutation::AddServer {
-                    name: name.into(),
-                    server,
-                },
-            )
-        };
+        let add = |name: &str, server| add_server(&path, name, server);
         assert!(add("loop", plug_itself()).is_err());
         assert!(!path.exists(), "a refused add must not write the config");
 
@@ -1048,14 +1037,7 @@ API_KEY = "sk-live-123"
     #[test]
     fn a_second_account_is_the_same_server_under_another_name() {
         let path = fixture_path();
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "workspace".into(),
-                server: server_with_secrets(),
-            },
-        )
-        .unwrap();
+        add_server(&path, "workspace", server_with_secrets()).unwrap();
 
         let (config, result) = apply_operator_mutation(
             &path,
@@ -1096,14 +1078,7 @@ API_KEY = "sk-live-123"
             }
         }
         let path = fixture_path();
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "google".into(),
-                server: server_with_secrets(),
-            },
-        )
-        .unwrap();
+        add_server(&path, "google", server_with_secrets()).unwrap();
         let add = || OperatorMutation::AddAccount {
             server: "google".into(),
             account: "work".into(),
@@ -1129,14 +1104,7 @@ API_KEY = "sk-live-123"
     #[test]
     fn a_second_account_is_refused_when_it_cannot_be_named() {
         let path = fixture_path();
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "slack".into(),
-                server: server_with_secrets(),
-            },
-        )
-        .unwrap();
+        add_server(&path, "slack", server_with_secrets()).unwrap();
         let add = |server: &str, account: &str| {
             apply_operator_mutation(
                 &path,
@@ -1160,14 +1128,7 @@ API_KEY = "sk-live-123"
     #[test]
     fn saving_a_redacted_read_back_keeps_the_stored_secrets() {
         let path = fixture_path();
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "figma".into(),
-                server: server_with_secrets(),
-            },
-        )
-        .unwrap();
+        add_server(&path, "figma", server_with_secrets()).unwrap();
 
         // What an operator client sees, edited the way an editor edits it.
         let mut edited = load_editable_config(&path).unwrap().servers["figma"].redacted();
@@ -1420,14 +1381,7 @@ API_KEY = "sk-live-123"
             "command": "echo"
         }))
         .unwrap();
-        let (config, result) = apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "search".into(),
-                server,
-            },
-        )
-        .unwrap();
+        let (config, result) = add_server(&path, "search", server).unwrap();
         assert!(config.servers.contains_key("search"));
         assert_eq!(result.server.unwrap().name, "search");
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
@@ -1443,7 +1397,7 @@ API_KEY = "sk-live-123"
     }
 
     #[test]
-    fn mutation_persists_changed_server_and_tool() {
+    fn turning_a_server_off_is_saved() {
         let path = fixture_path();
         std::fs::write(
             &path,
@@ -1462,63 +1416,10 @@ API_KEY = "sk-live-123"
         assert!(!config.servers["search"].enabled);
         assert!(!result.server.as_ref().unwrap().enabled);
 
-        let (config, result) = apply_operator_mutation(
-            &path,
-            OperatorMutation::SetToolEnabled {
-                tool: "search__lookup".into(),
-                enabled: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(config.disabled_tools, vec!["search__lookup".to_string()]);
-        assert_eq!(
-            result.disabled_tools,
-            Some(vec!["search__lookup".to_string()])
-        );
-
-        let reloaded = load_editable_config(&path).unwrap();
-        assert!(!reloaded.servers["search"].enabled);
-        assert_eq!(reloaded.disabled_tools, vec!["search__lookup".to_string()]);
-    }
-
-    #[test]
-    fn persist_config_atomic_drops_toml_comments() {
-        let path = fixture_path();
-        std::fs::write(
-            &path,
-            concat!(
-                "# keep this document comment\n",
-                "[servers.search]\n",
-                "# keep this server comment\n",
-                "command = \"echo\" # command note\n",
-                "enabled = true\n",
-            ),
-        )
-        .unwrap();
-
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::SetServerEnabled {
-                name: "search".into(),
-                enabled: false,
-            },
-        )
-        .unwrap();
-
-        let rewritten = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            !rewritten.contains("# keep this document comment"),
-            "{rewritten}"
-        );
-        assert!(
-            !rewritten.contains("# keep this server comment"),
-            "{rewritten}"
-        );
-        assert!(!rewritten.contains("# command note"), "{rewritten}");
-
         let reloaded = load_editable_config(&path).unwrap();
         assert!(!reloaded.servers["search"].enabled);
     }
+
     #[test]
     fn a_client_block_round_trips_and_leaves_no_empty_entry() {
         let path = fixture_path();

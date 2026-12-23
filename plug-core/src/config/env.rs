@@ -94,9 +94,7 @@ pub fn env_refs(input: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse a `.env` file into key-value pairs.
-///
-/// Returns a map so that later lines override earlier ones (last wins).
+/// The last of several lines for one name wins.
 pub fn parse_dotenv(content: &str) -> HashMap<String, String> {
     let mut vars = HashMap::new();
 
@@ -207,14 +205,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_basic() {
-        let content = "FOO=bar\nBAZ=qux\n";
-        let vars = parse_dotenv(content);
-        assert_eq!(vars.get("FOO").unwrap(), "bar");
-        assert_eq!(vars.get("BAZ").unwrap(), "qux");
-    }
-
-    #[test]
     fn parse_quoted_values() {
         let content = "FOO=\"hello world\"\nBAR='single quoted'\n";
         let vars = parse_dotenv(content);
@@ -228,6 +218,7 @@ mod tests {
         let vars = parse_dotenv(content);
         assert_eq!(vars.len(), 2);
         assert_eq!(vars.get("FOO").unwrap(), "bar");
+        assert_eq!(vars.get("BAZ").unwrap(), "qux");
     }
 
     #[test]
