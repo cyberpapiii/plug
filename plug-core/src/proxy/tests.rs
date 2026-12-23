@@ -626,14 +626,12 @@ fn a_start_that_needs_sign_in_tells_clients() {
         ..Default::default()
     };
 
-    router.server_manager.record_start_failure(
-        "notion",
-        &config,
-        &anyhow::anyhow!("connection refused"),
-    );
+    router
+        .server_manager
+        .start_failed("notion", &config, &anyhow::anyhow!("connection refused"));
     assert!(rx.try_recv().is_err());
 
-    router.server_manager.record_start_failure(
+    router.server_manager.start_failed(
         "notion",
         &config,
         &anyhow::anyhow!(

@@ -101,19 +101,6 @@ impl Monitor {
         }
     }
 
-    /// Spawn the health task of every enabled server that has none yet.
-    pub(crate) fn spawn_missing_checks(&self, config: &Config) {
-        for (name, server_config) in &config.servers {
-            // A server whose start already settled has a live task. Spawning a
-            // second one would supersede it and hand the server a fresh full
-            // interval to wait out, which is exactly what this call is here to
-            // avoid for the servers that never settled.
-            if server_config.enabled && self.supervision.health_tasks.current(name).is_none() {
-                self.spawn_check(name, server_config);
-            }
-        }
-    }
-
     /// Spawn `name`'s health task, superseding any it had. The task ends when
     /// the server is removed, turned off, or given another interval.
     pub(crate) fn spawn_check(&self, name: &str, server_config: &ServerConfig) {
@@ -193,7 +180,6 @@ impl Monitor {
             Some(upstream) if upstream.client.is_transport_closed() => {
                 tracing::warn!(server = %name, "server connection ended; reconnecting");
                 servers.mark_start_failure(name);
-                servers.catalog_changed();
                 self.start_recovery(name, false);
                 return;
             }
@@ -202,7 +188,6 @@ impl Monitor {
 
         if let Some((old, new)) = health_check_server(servers, name).await {
             tracing::info!(server = %name, ?old, ?new, "health state changed, refreshing tools");
-            servers.catalog_changed();
             if new == ServerHealth::Failed {
                 self.start_recovery(name, false);
             }
@@ -436,8 +421,7 @@ fn network_changed(before: Option<std::net::IpAddr>, now: Option<std::net::IpAdd
 
 /// Ping a single upstream server and update its health state.
 ///
-/// Returns `Some((old, new))` if the health state changed (caller should
-/// refresh tools). Returns `None` if unchanged.
+/// Returns `Some((old, new))` if the health state changed, `None` if not.
 async fn health_check_server(
     mgr: &ServerManager,
     name: &str,
@@ -519,8 +503,8 @@ mod tests {
 
         let restarts = engine
             .server_manager()
-            .metrics_snapshot_or_default("dead")
-            .restart_count;
+            .metrics_snapshot("dead")
+            .map_or(0, |metrics| metrics.restart_count);
         assert!(
             restarts >= 1,
             "a server that failed to start should be retried at once, not after the start jitter"
