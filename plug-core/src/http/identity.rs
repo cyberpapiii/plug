@@ -151,16 +151,11 @@ impl HttpDownstreamContext {
         }
     }
 
-    /// Mark a stateless request as the only one its exchange carries.
-    pub(super) fn with_progress_stream(mut self) -> Self {
-        self.exchange = Some(NEXT_EXCHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        self
-    }
-
+    /// Tell this request apart from the client's others. A stateless request
+    /// has no session to do so; a legacy call needs it when its progress goes
+    /// down its own answer.
     pub(super) fn in_own_exchange(mut self) -> Self {
-        if self.protocol_era == crate::protocol::ProtocolEra::Modern {
-            self.exchange = Some(NEXT_EXCHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        }
+        self.exchange = Some(NEXT_EXCHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self
     }
 }

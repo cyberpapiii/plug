@@ -763,15 +763,30 @@ async fn handle_request(
         }
         _ => Some(open_session(headers, &state.sessions)?),
     };
-    let ctx = HttpDownstreamContext::new(
+    let is_call = matches!(request, ClientRequest::CallToolRequest(_));
+    let accepts_stream = headers.get_all(header::ACCEPT).iter().any(|value| {
+        value
+            .to_str()
+            .is_ok_and(|accept| accept.contains("text/event-stream"))
+    });
+    let progress_stream = is_call
+        && !modern
+        && accepts_stream
+        && params
+            .as_ref()
+            .and_then(|params| params.pointer("/_meta/progressToken"))
+            .is_some();
+    let mut ctx = HttpDownstreamContext::new(
         state,
         caller,
         session_id.as_deref(),
         request_id.clone(),
         trace_id,
         request_meta.as_ref(),
-    )
-    .in_own_exchange();
+    );
+    if modern || progress_stream {
+        ctx = ctx.in_own_exchange();
+    }
 
     if modern && let ClientRequest::SubscriptionsListenRequest(listen) = &request {
         let mut filter = listen.params.notifications.clone();
@@ -783,23 +798,7 @@ async fn handle_request(
         return listen_response(state, &ctx, &filter);
     }
 
-    if matches!(request, ClientRequest::CallToolRequest(_)) {
-        let accepts_stream = headers.get_all(header::ACCEPT).iter().any(|value| {
-            value
-                .to_str()
-                .is_ok_and(|accept| accept.contains("text/event-stream"))
-        });
-        let progress_stream = !modern
-            && accepts_stream
-            && params
-                .as_ref()
-                .and_then(|params| params.pointer("/_meta/progressToken"))
-                .is_some();
-        let ctx = if progress_stream {
-            ctx.with_progress_stream()
-        } else {
-            ctx
-        };
+    if is_call {
         let downstream = ctx.downstream_call_context();
         let target = downstream.progress_target();
         let router = Arc::clone(&state.router);
