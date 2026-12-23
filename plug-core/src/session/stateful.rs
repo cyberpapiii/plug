@@ -367,119 +367,34 @@ impl SessionStore {
     /// Deliver `message` to the session's stream, or queue it for the next
     /// stream. Returns whether the session was there to take it.
     pub fn send_to_live_session(&self, session_id: &str, message: SseMessage) -> bool {
-        let mut failed_sender: Option<mpsc::Sender<SseEvent>> = None;
-        let event;
-        {
-            let Some(mut entry) = self.sessions.get_mut(session_id) else {
-                return false;
-            };
-            let liveness = entry.liveness(self.timeout);
-            if liveness != Liveness::Live {
-                drop(entry);
-                self.retire(session_id, liveness);
-                return false;
-            }
-            let next = Self::next_event(&mut entry, message);
-            if let Some(sender) = entry.sse_sender.clone() {
-                match sender.try_send(next.clone()) {
-                    Ok(()) => {
-                        entry.last_activity = Instant::now();
-                        return true;
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            "dropping slow SSE client from targeted notification delivery"
-                        );
-                    }
-                }
-                failed_sender = Some(sender);
-            }
-            event = next;
-        }
-        if failed_sender.is_some() {
-            self.clear_sender_if_matching(session_id, failed_sender.as_ref(), Some(event));
-        } else {
-            self.enqueue_or_deliver_racy(session_id, event);
-        }
-        true
+        self.with_live_session_mut(session_id, |entry| {
+            Self::deliver(session_id, entry, message.clone());
+        })
+        .is_ok()
     }
 
-    /// Second phase of `send_to_live_session`'s no-live-sender-at-first-check
-    /// path. A reconnecting client may install a fresh sender in the window
-    /// between the initial `None` check (phase 1, where no sender was found)
-    /// and re-acquiring this entry's guard here (phase 2); blindly enqueuing
-    /// would strand the event in `pending_notifications` until the next
-    /// reconnect even though a live sender now exists. Mirrors
-    /// `clear_sender_if_matching`'s raced-new-sender handling: try live
-    /// delivery on the current sender before falling back to the queue.
-    ///
-    /// Returns `true` if the event was delivered live, `false` if it was
-    /// queued (or the session vanished in the interim).
-    fn enqueue_or_deliver_racy(&self, session_id: &str, event: SseEvent) -> bool {
-        let Some(mut entry) = self.sessions.get_mut(session_id) else {
-            return false;
+    /// Give `message` an id and send it down the session's stream. One that
+    /// is gone or not keeping up is dropped, and the message waits for the
+    /// next. The caller holds the entry throughout, so a client that
+    /// reconnects meanwhile finds the message sent or waiting.
+    fn deliver(session_id: &str, entry: &mut SessionState, message: SseMessage) {
+        let event = Self::next_event(entry, message);
+        let Some(sender) = &entry.sse_sender else {
+            return Self::enqueue_pending(entry, event);
         };
-        match entry.sse_sender.clone() {
-            Some(sender) => match sender.try_send(event.clone()) {
+        let (mpsc::error::TrySendError::Closed(event) | mpsc::error::TrySendError::Full(event)) =
+            match sender.try_send(event) {
                 Ok(()) => {
                     entry.last_activity = Instant::now();
-                    true
+                    return;
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(event))
-                | Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
-                    Self::enqueue_pending(&mut entry, event);
-                    false
-                }
-            },
-            None => {
-                Self::enqueue_pending(&mut entry, event);
-                false
-            }
-        }
-    }
-
-    /// Second phase of `send_to_live_session`'s clear path. Only nulls the entry's
-    /// `sse_sender` if it is still the same channel that failed delivery; a
-    /// reconnecting client may have installed a fresh, live sender in the window
-    /// between `send_to_live_session` releasing and re-acquiring this entry's guard,
-    /// and wiping that out would silently break the new connection.
-    fn clear_sender_if_matching(
-        &self,
-        session_id: &str,
-        failed_sender: Option<&mpsc::Sender<SseEvent>>,
-        queue_event: Option<SseEvent>,
-    ) {
-        if let Some(mut entry) = self.sessions.get_mut(session_id) {
-            let same = match (&entry.sse_sender, failed_sender) {
-                (Some(current), Some(failed)) => current.same_channel(failed),
-                _ => false,
+                Err(error) => error,
             };
-            if same {
-                entry.sse_sender = None;
-                if let Some(event) = queue_event {
-                    Self::enqueue_pending(&mut entry, event);
-                }
-            } else if let Some(event) = queue_event {
-                // A new sender raced in while the old one failed; the event was
-                // never delivered to it, so try delivering it live before falling
-                // back to the pending queue (which is only flushed on the next
-                // reconnect without a Last-Event-Id).
-                match entry.sse_sender.clone() {
-                    Some(new_sender) => match new_sender.try_send(event.clone()) {
-                        Ok(()) => {
-                            entry.last_activity = Instant::now();
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(event))
-                        | Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
-                            Self::enqueue_pending(&mut entry, event);
-                        }
-                    },
-                    None => Self::enqueue_pending(&mut entry, event),
-                }
-            }
+        if !sender.is_closed() {
+            tracing::warn!(session_id = %session_id, "dropping an SSE stream that is not keeping up");
         }
+        entry.sse_sender = None;
+        Self::enqueue_pending(entry, event);
     }
 
     fn send_replay_events(
@@ -739,19 +654,7 @@ impl SessionStore {
             if !entry.broadcast_audience.admits(kind) || !allowed(entry.grant.as_deref()) {
                 continue;
             }
-            let event = Self::next_event(&mut entry, message.clone());
-            if let Some(sender) = entry.sse_sender.clone() {
-                match sender.try_send(event) {
-                    Ok(()) => entry.last_activity = Instant::now(),
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(event))
-                    | Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
-                        entry.sse_sender = None;
-                        Self::enqueue_pending(&mut entry, event);
-                    }
-                }
-            } else {
-                Self::enqueue_pending(&mut entry, event);
-            }
+            Self::deliver(&session_id, &mut entry, message.clone());
         }
         for (session_id, why) in retired {
             self.retire(&session_id, why);
@@ -797,10 +700,6 @@ impl SessionStore {
                 }
             }
         });
-    }
-
-    pub fn session_count(&self) -> usize {
-        self.sessions.len()
     }
 
     /// The OAuth client whose token opened `session_id`, when one did.
@@ -904,7 +803,7 @@ mod tests {
         assert!(store.validate(&lost).is_ok());
         // Already open: nothing to do, and nothing is replaced.
         assert!(!reopen(&store, &lost, None).unwrap());
-        assert_eq!(store.session_count(), 1);
+        assert_eq!(store.sessions.len(), 1);
     }
 
     #[test]
@@ -1184,11 +1083,11 @@ mod tests {
     #[test]
     fn session_count() {
         let store = SessionStore::new(1800, 100);
-        assert_eq!(store.session_count(), 0);
+        assert_eq!(store.sessions.len(), 0);
         let id = store.open(OpenSession::default()).unwrap();
-        assert_eq!(store.session_count(), 1);
+        assert_eq!(store.sessions.len(), 1);
         store.end(&id, SessionEnd::ClosedByClient);
-        assert_eq!(store.session_count(), 0);
+        assert_eq!(store.sessions.len(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1210,7 +1109,7 @@ mod tests {
         store.spawn_cleanup_task(cancel.clone());
 
         store.open(OpenSession::default()).unwrap();
-        assert_eq!(store.session_count(), 1);
+        assert_eq!(store.sessions.len(), 1);
 
         // First tick: the interval fires immediately on its first poll, and
         // the session is already expired (0s timeout) by the time it's
@@ -1218,20 +1117,20 @@ mod tests {
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
         assert_eq!(
-            store.session_count(),
+            store.sessions.len(),
             0,
             "cleanup task should have purged the expired session on its first tick"
         );
 
         store.open(OpenSession::default()).unwrap();
-        assert_eq!(store.session_count(), 1);
+        assert_eq!(store.sessions.len(), 1);
 
         // Second expiry cycle — proves the task is still alive and ticking
         // rather than having silently died on the first pass.
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
         assert_eq!(
-            store.session_count(),
+            store.sessions.len(),
             0,
             "cleanup task must still be running for a second expiry cycle"
         );
@@ -1298,7 +1197,7 @@ mod tests {
             crate::session::BroadcastKind::ToolList,
         );
         assert_eq!(
-            store.session_count(),
+            store.sessions.len(),
             1,
             "the idle one ended at the next send"
         );
@@ -1385,7 +1284,7 @@ mod tests {
                 .iter()
                 .all(|snapshot| snapshot.session_id != id)
         );
-        assert_eq!(store.session_count(), 1);
+        assert_eq!(store.sessions.len(), 1);
     }
 
     #[test]
@@ -1597,50 +1496,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn racing_reconnect_sender_is_not_clobbered_by_stale_clear() {
-        // Reproduces the fix directly: `clear_sender_if_matching` is the exact
-        // second-phase decision `send_to_live_session` makes after releasing and
-        // re-acquiring the session guard. Here we drive it with a failed sender
-        // (A) while the entry's live sender has already moved on to a
-        // reconnected sender (B) -- simulating a client reconnect racing into
-        // the window between phase 1 (detecting A failed) and phase 2 (clearing
-        // it). B must survive and receive the event that failed to reach A.
-        let store = SessionStore::new(1800, 100);
-        let id = store.open(OpenSession::default()).unwrap();
-
-        // Install A and make it fail (closed receiver), as phase 1 of
-        // try_send_to_session would observe.
-        let (tx_a, rx_a) = mpsc::channel(1);
-        store.set_sse_sender(&id, tx_a.clone(), None).unwrap();
-        drop(rx_a);
-
-        // A reconnecting client installs a fresh, live sender B before phase 2 runs.
-        let (tx_b, mut rx_b) = mpsc::channel(4);
-        store.set_sse_sender(&id, tx_b, None).unwrap();
-        assert!(store.has_live_sse_sender(&id).unwrap());
-
-        // Now run phase 2 directly with the stale failed sender A.
-        let event = crate::session::SseEvent {
-            id: 1,
-            message: crate::session::SseMessage::from_json_value(
-                serde_json::json!({"type": "raced"}),
-            )
-            .unwrap(),
-        };
-        store.clear_sender_if_matching(&id, Some(&tx_a), Some(event));
-
-        // B must still be installed -- it was never the sender that failed.
-        assert!(store.has_live_sse_sender(&id).unwrap());
-
-        // And it should have received the event live rather than only queuing it.
-        let received = tokio::time::timeout(Duration::from_secs(1), rx_b.recv())
-            .await
-            .expect("live sender should receive the raced event")
-            .expect("event present");
-        assert_eq!(received.message.to_json_value()["type"], "raced");
-    }
-
-    #[tokio::test]
     async fn reconnect_replays_events_after_last_event_id() {
         let store = SessionStore::new(1800, 100);
         let id = store.open(OpenSession::default()).unwrap();
@@ -1760,59 +1615,6 @@ mod tests {
     // session while the drain-and-send loop runs, so "concurrent enqueue
     // during drain" is not reachable to simulate. Plain re-append (via
     // `requeue_front`) is therefore order-preserving by construction.
-
-    #[tokio::test]
-    async fn enqueue_recheck_flushes_to_new_sender() {
-        // Reproduces the fix directly: `enqueue_or_deliver_racy` is the exact
-        // second-phase decision `send_to_live_session` makes after releasing
-        // and re-acquiring the session guard when phase 1 found no sender.
-        // Here a live sender is installed AFTER the point where phase 1 would
-        // have observed `None`, simulating a client reconnect racing into the
-        // window between phase 1 and phase 2. The racing event must reach
-        // the new sender live rather than being stranded in the pending
-        // queue until the next reconnect.
-        let store = SessionStore::new(1800, 100);
-        let id = store.open(OpenSession::default()).unwrap();
-
-        // No sender yet -- this is what phase 1 of `send_to_live_session`
-        // would have seen.
-        assert!(!store.has_live_sse_sender(&id).unwrap());
-
-        // A reconnecting client installs a live sender before phase 2 runs.
-        let (tx, mut rx) = mpsc::channel(4);
-        store.set_sse_sender(&id, tx, None).unwrap();
-        assert!(store.has_live_sse_sender(&id).unwrap());
-
-        // Now run phase 2 directly with the event phase 1 would have queued.
-        let event = crate::session::SseEvent {
-            id: 1,
-            message: crate::session::SseMessage::from_json_value(
-                serde_json::json!({"type": "raced"}),
-            )
-            .unwrap(),
-        };
-        let delivered = store.enqueue_or_deliver_racy(&id, event);
-
-        assert!(
-            delivered,
-            "the racing event should be delivered live, not queued"
-        );
-        let received = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("live sender should receive the raced event")
-            .expect("event present");
-        assert_eq!(received.message.to_json_value()["type"], "raced");
-
-        // It must not also be stranded in the pending queue.
-        assert!(
-            store
-                .sessions
-                .get(&id)
-                .unwrap()
-                .pending_notifications
-                .is_empty()
-        );
-    }
 
     #[tokio::test]
     async fn replay_empty_queue_is_noop() {
