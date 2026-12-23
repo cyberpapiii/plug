@@ -1,5 +1,6 @@
-use dialoguer::console::style;
+use dialoguer::console::{StyledObject, style};
 use plug_core::clients::LinkTransport;
+use plug_core::config::DownstreamAuthMode;
 
 use crate::ipc_client::DaemonQueryAvailability;
 use crate::ui::{
@@ -203,17 +204,12 @@ pub(crate) fn print_overview(
                 }
                 acc
             });
-    let (downstream_auth_mode, downstream_auth_detail, _, downstream_http_endpoint) =
-        downstream_auth_info(config);
-    let downstream_auth_summary = match config.http.auth_mode {
-        plug_core::config::DownstreamAuthMode::Auto => {
-            format!("auto ({downstream_auth_detail})")
+    let auth = downstream_auth_summary(&config.http);
+    let auth = match config.http.auth_mode {
+        DownstreamAuthMode::Auto | DownstreamAuthMode::Oauth => {
+            format!("{} ({auth})", config.http.auth_mode.label())
         }
-        plug_core::config::DownstreamAuthMode::Oauth => {
-            format!("oauth ({downstream_auth_detail})")
-        }
-        plug_core::config::DownstreamAuthMode::None
-        | plug_core::config::DownstreamAuthMode::Bearer => downstream_auth_detail,
+        DownstreamAuthMode::None | DownstreamAuthMode::Bearer => auth.to_string(),
     };
 
     print_heading("Overview");
@@ -239,15 +235,8 @@ pub(crate) fn print_overview(
             style("stopped").yellow().bold()
         },
     );
-    print_label_value(
-        "Downstream Auth",
-        if downstream_auth_mode == "auto" {
-            style(downstream_auth_summary).bold()
-        } else {
-            style(downstream_auth_summary).yellow().bold()
-        },
-    );
-    print_label_value("HTTP Endpoint", downstream_http_endpoint);
+    print_label_value("Downstream Auth", styled_auth(&config.http, auth));
+    print_label_value("HTTP Endpoint", config.http.mcp_url());
     if let Some(public_base_url) = &config.http.public_base_url {
         print_label_value("Public URL", public_base_url);
     }
@@ -305,28 +294,24 @@ pub(crate) struct LiveStatus {
     pub(crate) http_auth: Option<HttpAuthState>,
 }
 
-/// Mode, summary, public URL and endpoint of the downstream listener.
-fn downstream_auth_info(c: &plug_core::config::Config) -> (String, String, Option<String>, String) {
-    let mode = c.http.auth_mode.label();
-    let summary = match c.http.auth_mode {
-        plug_core::config::DownstreamAuthMode::Auto => {
-            if c.http.requires_bearer() {
-                "reachable off this Mac => bearer".to_string()
-            } else {
-                "loopback => no auth".to_string()
-            }
-        }
-        plug_core::config::DownstreamAuthMode::None => "explicit none".to_string(),
-        plug_core::config::DownstreamAuthMode::Bearer => "explicit bearer".to_string(),
-        plug_core::config::DownstreamAuthMode::Oauth => "authorization-code + PKCE".to_string(),
-    };
-    let endpoint = c.http.mcp_url();
-    (
-        mode.to_string(),
-        summary,
-        c.http.public_base_url.clone(),
-        endpoint,
-    )
+/// What a client off this Mac needs to connect, in a few words.
+fn downstream_auth_summary(http: &plug_core::config::HttpConfig) -> &'static str {
+    match http.auth_mode {
+        DownstreamAuthMode::Auto if http.requires_bearer() => "reachable off this Mac => bearer",
+        DownstreamAuthMode::Auto => "loopback => no auth",
+        DownstreamAuthMode::None => "explicit none",
+        DownstreamAuthMode::Bearer => "explicit bearer",
+        DownstreamAuthMode::Oauth => "authorization-code + PKCE",
+    }
+}
+
+/// The `auto` mode plain, a chosen one in yellow.
+fn styled_auth(http: &plug_core::config::HttpConfig, text: String) -> StyledObject<String> {
+    if http.auth_mode == DownstreamAuthMode::Auto {
+        style(text).bold()
+    } else {
+        style(text).yellow().bold()
+    }
 }
 
 pub(crate) fn print_live_status(status: &LiveStatus, verbose: bool) {
@@ -340,7 +325,7 @@ pub(crate) fn print_live_status(status: &LiveStatus, verbose: bool) {
         http_auth,
         ..
     } = status;
-    let downstream_auth_info = config.as_ref().map(downstream_auth_info);
+    let http = config.as_ref().map(|config| &config.http);
     print_banner("◆", "Plug", "Plug is running");
     print_heading("Plug");
     print_label_value(
@@ -360,7 +345,7 @@ pub(crate) fn print_live_status(status: &LiveStatus, verbose: bool) {
             linked_clients.len()
         ),
     );
-    if let Some((_, _, Some(public_base_url), _)) = &downstream_auth_info {
+    if let Some(public_base_url) = http.and_then(|http| http.public_base_url.as_ref()) {
         print_label_value("Remote address", public_base_url);
     }
     if verbose {
@@ -392,17 +377,14 @@ pub(crate) fn print_live_status(status: &LiveStatus, verbose: bool) {
                 .join(", ");
             print_label_value("Linked Detail", linked_summary);
         }
-        if let Some((mode, summary, public_base_url, endpoint)) = &downstream_auth_info {
+        if let Some(http) = http {
+            let summary = downstream_auth_summary(http);
             print_label_value(
                 "Downstream Auth",
-                if mode == "auto" {
-                    style(format!("{mode} ({summary})")).bold()
-                } else {
-                    style(format!("{mode} ({summary})")).yellow().bold()
-                },
+                styled_auth(http, format!("{} ({summary})", http.auth_mode.label())),
             );
-            print_label_value("HTTP Endpoint", endpoint);
-            if let Some(public_base_url) = public_base_url {
+            print_label_value("HTTP Endpoint", http.mcp_url());
+            if let Some(public_base_url) = &http.public_base_url {
                 print_label_value("Public URL", public_base_url);
             }
         }
@@ -492,14 +474,12 @@ pub(crate) fn live_status_json(status: &LiveStatus) -> serde_json::Value {
                 .collect::<Vec<_>>()
         );
     }
-    if let Some((mode, summary, public_base_url, endpoint)) =
-        status.config.as_ref().map(downstream_auth_info)
-    {
+    if let Some(config) = &status.config {
         json_obj["downstream_auth"] = serde_json::json!({
-            "mode": mode,
-            "summary": summary,
-            "public_base_url": public_base_url,
-            "http_endpoint": endpoint,
+            "mode": config.http.auth_mode.label(),
+            "summary": downstream_auth_summary(&config.http),
+            "public_base_url": config.http.public_base_url,
+            "http_endpoint": config.http.mcp_url(),
         });
     }
     if let Some((token_exists, token)) = &status.http_auth {

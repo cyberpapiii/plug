@@ -168,9 +168,15 @@ fn resolve_client_key_by(
 /// The connected clients, with the names and places already given, so a
 /// client can be picked by one.
 async fn connected_clients(config_path: Option<&PathBuf>) -> Vec<LiveSessionView> {
-    let live = crate::ipc_client::live_sessions().await;
     let config = plug_core::config::load_config(config_path).ok();
-    live_session_views(&live, config.as_ref(), &downstream_grants().await)
+    match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await {
+        Ok(plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot }) => live_session_views(
+            &snapshot.live_sessions,
+            config.as_ref(),
+            &snapshot.downstream_clients,
+        ),
+        _ => Vec::new(),
+    }
 }
 
 fn client_settings(config_path: Option<&PathBuf>, key: &str) -> plug_core::config::ClientSettings {
@@ -226,6 +232,15 @@ async fn cmd_client_place(
     Ok(())
 }
 
+/// Say so when `key` is a name the client gives itself.
+fn print_security_note(key: &str) {
+    if plug_core::downstream_identity::grant_of_client_key(key).is_none() {
+        print_info_line(
+            style("This keeps the tool list tidy. It is not a security boundary: only a remote client's grant is verified.").dim(),
+        );
+    }
+}
+
 /// `plug clients block` and `unblock`: one mutation per server or tool named,
 /// then what the client is kept from now.
 async fn cmd_client_block(
@@ -260,11 +275,7 @@ async fn cmd_client_block(
 
     let settings = client_settings(config_path, &key);
     print_info_line(client_blocks_line(&key, &settings));
-    if plug_core::downstream_identity::grant_of_client_key(&key).is_none() {
-        print_info_line(
-            style("This keeps the tool list tidy. It is not a security boundary: only a remote client's grant is verified.").dim(),
-        );
-    }
+    print_security_note(&key);
     Ok(())
 }
 
@@ -315,11 +326,7 @@ async fn cmd_client_only(
     if !settings.blocked_servers.is_empty() || !settings.blocked_tools.is_empty() {
         print_info_line(client_blocks_line(&key, &settings));
     }
-    if plug_core::downstream_identity::grant_of_client_key(&key).is_none() {
-        print_info_line(
-            style("This keeps the tool list tidy. It is not a security boundary: only a remote client's grant is verified.").dim(),
-        );
-    }
+    print_security_note(&key);
     Ok(())
 }
 
@@ -385,18 +392,6 @@ pub(crate) fn client_views(
         .collect::<Vec<_>>();
     views.sort_by(|a, b| a.name.cmp(&b.name));
     views
-}
-
-/// The remote clients that signed in, as the daemon lists them. Empty when
-/// the daemon cannot be asked: the names are a nicety, not a need.
-pub(crate) async fn downstream_grants() -> Vec<plug_core::downstream_oauth::RegisteredClientSummary>
-{
-    match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await {
-        Ok(plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot }) => {
-            snapshot.downstream_clients
-        }
-        _ => Vec::new(),
-    }
 }
 
 pub(crate) fn live_session_views(
@@ -885,6 +880,18 @@ async fn prompt_client_actions(config_path: Option<&PathBuf>) -> anyhow::Result<
     }
 }
 
+/// Why the daemon gave no client list. Only one that does not answer at all
+/// can be starting: a running daemon holds the lock too.
+fn daemon_trouble(error: crate::ipc_client::IpcClientError) -> String {
+    match error {
+        crate::ipc_client::IpcClientError::NotRunning if crate::ipc_client::daemon_starting() => {
+            "daemon is starting".to_string()
+        }
+        crate::ipc_client::IpcClientError::NotRunning => "daemon not running".to_string(),
+        error => error.without_code().to_string(),
+    }
+}
+
 async fn cmd_client_list(
     config_path: Option<&PathBuf>,
     output: &OutputFormat,
@@ -893,20 +900,18 @@ async fn cmd_client_list(
     let interactive = matches!(output, OutputFormat::Text) && can_prompt_interactively();
 
     loop {
-        let (daemon_error, live, grants) =
-            match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await {
-                Ok(plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot }) => {
-                    (None, snapshot.live_sessions, snapshot.downstream_clients)
-                }
-                _ => {
-                    let err = if crate::ipc_client::daemon_starting() {
-                        "daemon is starting".to_string()
-                    } else {
-                        "daemon not running".to_string()
-                    };
-                    (Some(err), Vec::new(), Vec::new())
-                }
-            };
+        let answer = crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await;
+        let (daemon_error, live, grants) = match answer {
+            Ok(plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot }) => {
+                (None, snapshot.live_sessions, snapshot.downstream_clients)
+            }
+            Ok(other) => (
+                Some(crate::ipc_client::unexpected(other).to_string()),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Err(error) => (Some(daemon_trouble(error)), Vec::new(), Vec::new()),
+        };
         let inventory = crate::views::live::inventory(&live);
         let config_result = plug_core::config::load_config(config_path);
         let config_error = config_result.as_ref().err().map(|error| error.to_string());
@@ -963,6 +968,28 @@ mod tests {
         connected_secs: u64,
     ) -> LiveSessionView {
         LiveSessionView::sample(client_type, transport, connected_secs)
+    }
+
+    /// A running daemon holds the lock a starting one takes first, so the
+    /// lock alone does not mean it is starting.
+    #[test]
+    fn a_running_daemon_that_fails_to_answer_is_not_called_starting() {
+        use crate::ipc_client::IpcClientError;
+
+        let lock = plug_core::paths::pid_path();
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let lock = std::fs::File::create(lock).unwrap();
+        assert_eq!(
+            daemon_trouble(IpcClientError::NotRunning),
+            "daemon not running"
+        );
+        fs4::FileExt::lock(&lock).unwrap();
+        assert_eq!(
+            daemon_trouble(IpcClientError::NotRunning),
+            "daemon is starting"
+        );
+        let trouble = daemon_trouble(IpcClientError::Timeout(std::time::Duration::from_secs(5)));
+        assert!(trouble.contains("did not answer within 5s"), "{trouble}");
     }
 
     #[test]
