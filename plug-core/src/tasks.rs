@@ -74,6 +74,23 @@ struct TaskRecord {
     _quota_lease: Option<QuotaLease>,
 }
 
+impl TaskRecord {
+    fn complete(&mut self, result: Value) {
+        self.end(TaskStatus::Completed, "Completed".to_string(), Some(result));
+    }
+
+    /// The task ended by itself, so there is nothing left to stop.
+    fn end(&mut self, status: TaskStatus, message: String, result: Option<Value>) {
+        self.task.status = status;
+        self.task.status_message = Some(message);
+        self.task.last_updated_at = rmcp::task_manager::current_timestamp();
+        self.result = result;
+        self.abort_handle = None;
+        self.upstream = UpstreamRequestSlot::Unset;
+        self.last_touched = Instant::now();
+    }
+}
+
 /// Work detached from the store by stale in-flight expiry. The local future
 /// has already been aborted before this value is created. Keeping the quota
 /// lease here delays capacity release until the router has attempted bounded
@@ -375,34 +392,24 @@ impl TaskStore {
     }
 
     pub fn complete(&mut self, task_id: &str, result: Value) {
-        if let Some(record) = self.tasks.get_mut(task_id) {
-            if is_terminal(&record.task.status) {
-                record.last_touched = Instant::now();
-                return;
-            }
-            record.task.status = TaskStatus::Completed;
-            record.task.status_message = Some("Completed".to_string());
-            record.task.last_updated_at = rmcp::task_manager::current_timestamp();
-            record.result = Some(result);
-            record.abort_handle = None;
-            record.upstream = UpstreamRequestSlot::Unset;
-            record.last_touched = Instant::now();
-        }
-        self.enforce_owner_completed_retention();
+        self.settle(task_id, |record| record.complete(result));
     }
 
     pub fn fail(&mut self, task_id: &str, message: String) {
+        self.settle(task_id, |record| {
+            record.end(TaskStatus::Failed, message, None);
+        });
+    }
+
+    /// End a task that is still running. One that already ended keeps its
+    /// outcome.
+    fn settle(&mut self, task_id: &str, end: impl FnOnce(&mut TaskRecord)) {
         if let Some(record) = self.tasks.get_mut(task_id) {
             if is_terminal(&record.task.status) {
                 record.last_touched = Instant::now();
                 return;
             }
-            record.task.status = TaskStatus::Failed;
-            record.task.status_message = Some(message);
-            record.task.last_updated_at = rmcp::task_manager::current_timestamp();
-            record.abort_handle = None;
-            record.upstream = UpstreamRequestSlot::Unset;
-            record.last_touched = Instant::now();
+            end(record);
         }
         self.enforce_owner_completed_retention();
     }
@@ -458,16 +465,7 @@ impl TaskStore {
         task_id: &str,
         result: Value,
     ) -> Result<(), McpError> {
-        let record = self.owned(owner, task_id)?;
-
-        record.result = Some(result);
-        record.task.status = TaskStatus::Completed;
-        record.task.status_message = Some("Completed".to_string());
-        record.task.last_updated_at = rmcp::task_manager::current_timestamp();
-        record.upstream = UpstreamRequestSlot::Unset;
-        record.abort_handle = None;
-        record.last_touched = Instant::now();
-
+        self.owned(owner, task_id)?.complete(result);
         self.enforce_owner_completed_retention();
         Ok(())
     }
