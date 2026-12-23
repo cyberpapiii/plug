@@ -770,6 +770,27 @@ mod tests {
         }
     }
 
+    fn record(
+        id: &str,
+        payload_path: PathBuf,
+        original_size_bytes: usize,
+        expires_at: SystemTime,
+    ) -> ArtifactRecord {
+        ArtifactRecord {
+            id: id.to_string(),
+            source_tool: "tool".to_string(),
+            source_server: None,
+            source_own_tool: None,
+            original_size_bytes,
+            created_at: SystemTime::UNIX_EPOCH,
+            expires_at,
+            payload_path,
+            materialized_path: None,
+            chunk_count: original_size_bytes.div_ceil(ARTIFACT_CHUNK_BYTES),
+            preview: String::new(),
+        }
+    }
+
     #[test]
     fn serialized_len_matches_to_vec() {
         let result = CallToolResult::success(vec![
@@ -791,19 +812,12 @@ mod tests {
         std::fs::write(artifact_dir.join("result.json"), b"{}").unwrap();
         store.records.insert(
             "expired-id".to_string(),
-            ArtifactRecord {
-                id: "expired-id".to_string(),
-                source_tool: "tool".to_string(),
-                source_server: None,
-                source_own_tool: None,
-                original_size_bytes: 2,
-                created_at: SystemTime::UNIX_EPOCH,
-                expires_at: SystemTime::UNIX_EPOCH,
-                payload_path: artifact_dir.join("result.json"),
-                materialized_path: None,
-                chunk_count: 1,
-                preview: String::new(),
-            },
+            record(
+                "expired-id",
+                artifact_dir.join("result.json"),
+                2,
+                SystemTime::UNIX_EPOCH,
+            ),
         );
 
         store.prune_with_limits(SystemTime::now(), Duration::from_secs(1), u64::MAX);
@@ -824,19 +838,12 @@ mod tests {
         std::fs::write(artifact_dir.join("result.json"), b"{}").unwrap();
         store.records.insert(
             "expired-read-id".to_string(),
-            ArtifactRecord {
-                id: "expired-read-id".to_string(),
-                source_tool: "tool".to_string(),
-                source_server: None,
-                source_own_tool: None,
-                original_size_bytes: 2,
-                created_at: SystemTime::UNIX_EPOCH,
-                expires_at: SystemTime::UNIX_EPOCH,
-                payload_path: artifact_dir.join("result.json"),
-                materialized_path: None,
-                chunk_count: 1,
-                preview: String::new(),
-            },
+            record(
+                "expired-read-id",
+                artifact_dir.join("result.json"),
+                2,
+                SystemTime::UNIX_EPOCH,
+            ),
         );
 
         // On a thread of its own, so a deadlock fails the test instead of
@@ -870,19 +877,12 @@ mod tests {
             .collect();
         std::fs::write(&payload_path, content.as_bytes()).unwrap();
 
-        let record = ArtifactRecord {
-            id: "chunk-read-id".to_string(),
-            source_tool: "tool".to_string(),
-            source_server: None,
-            source_own_tool: None,
-            original_size_bytes: content.len(),
-            created_at: SystemTime::now(),
-            expires_at: SystemTime::now() + Duration::from_secs(3600),
-            payload_path: payload_path.clone(),
-            materialized_path: None,
-            chunk_count: content.len().div_ceil(ARTIFACT_CHUNK_BYTES),
-            preview: String::new(),
-        };
+        let record = record(
+            "chunk-read-id",
+            payload_path,
+            content.len(),
+            SystemTime::now() + Duration::from_secs(3600),
+        );
 
         let mut reconstructed = String::new();
         for i in 0..record.chunk_count {

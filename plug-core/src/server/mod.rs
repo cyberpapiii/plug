@@ -4440,13 +4440,13 @@ mod tests {
 
     /// The probe must not wait out `call_timeout_secs` (300 s by default)
     /// inside a 30 s start timeout.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn legacy_server_ignoring_tasks_list_still_starts_promptly() {
         let (transport, _) = silent_legacy_server();
 
         let mut config = test_server_config();
         config.call_timeout_secs = 300;
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let upstream = Connecting::new(
             "silent",
             &config,
