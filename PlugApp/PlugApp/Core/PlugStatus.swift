@@ -63,6 +63,11 @@ func lastKnown(_ line: String, stale: Bool) -> String {
     stale ? "Last known · \(line)" : line
 }
 
+extension BinaryInteger {
+    /// "1 tool", "2 tools".
+    func counted(_ noun: String) -> String { "\(self) \(noun)\(self == 1 ? "" : "s")" }
+}
+
 // MARK: - Facts
 
 /// Everything the interface knows about one server, in one flat value.
@@ -109,6 +114,35 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
         self.protocolNote = protocolNote
     }
 
+    /// A server from the settings, with what the daemon says of it. `status`
+    /// is nil until the daemon has loaded the server.
+    init(
+        configured: ConfiguredServer,
+        status: ServerStatus?,
+        account: AuthServer? = nil,
+        daemonUptimeSecs: UInt64 = 0,
+        isSigningIn: Bool = false
+    ) {
+        self.init(
+            name: configured.name,
+            enabled: configured.enabled,
+            transport: configured.transport,
+            usesOAuth: configured.oauth,
+            health: ServerHealth(
+                daemonValue: status?.health,
+                enabled: configured.enabled,
+                daemonUptimeSecs: daemonUptimeSecs
+            ),
+            toolCount: status?.toolCount ?? 0,
+            error: status?.error,
+            isSigningIn: isSigningIn,
+            tokenExpiresInSecs: account?.tokenExpiresInSecs,
+            authWarnings: account?.warnings ?? [],
+            selectedProtocolVersion: status?.selectedProtocolVersion,
+            protocolNote: status?.protocolNote
+        )
+    }
+
     /// The one button that fixes this server, or nil when nothing needs
     /// fixing. Every surface that offers a fix asks this, so the verb never
     /// differs between them. A sign-in already open offers Try Again, because
@@ -145,9 +179,7 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
         isSigningIn ? .init("Cancel", .cancelSignIn(server: name)) : nil
     }
 
-    var toolCountText: String {
-        toolCount == 1 ? "1 tool" : "\(toolCount) tools"
-    }
+    var toolCountText: String { toolCount.counted("tool") }
 
     var transportLabel: String {
         switch transport {
@@ -217,6 +249,7 @@ struct PlugSituation: Equatable, Sendable {
     var activeServers: [ServerFacts] { servers.filter(\.enabled) }
     var troubledServers: [ServerFacts] { activeServers.filter(\.health.needsAttention) }
     var workingServers: [ServerFacts] { activeServers.filter { $0.health == .working } }
+    var startingServers: [ServerFacts] { activeServers.filter(\.health.isSettling) }
     var totalTools: Int { activeServers.reduce(0) { $0 + $1.toolCount } }
 
     /// The servers with nothing wrong: running, or on their way up.
@@ -234,14 +267,14 @@ struct PlugSituation: Equatable, Sendable {
         let running = workingServers.count
         var summary = activeServers.contains(where: \.health.isSettling)
             ? "\(running) of \(activeServers.count) ready"
-            : "\(running) running · \(totalTools) \(totalTools == 1 ? "tool" : "tools")"
+            : "\(running) running · \(totalTools.counted("tool"))"
         if !offServers.isEmpty { summary += " · \(offServers.count) off" }
         return lastKnown(summary, stale: stale)
     }
 
     /// The one line the panel says about events.
     static func eventsSummary(count: Int, failing: Int) -> String {
-        let events = "\(count) \(count == 1 ? "event" : "events")"
+        let events = count.counted("event")
         guard failing > 0 else { return events }
         return "\(events) · \(failing) \(failing == 1 ? "needs" : "need") attention"
     }
@@ -254,10 +287,9 @@ struct PlugSituation: Equatable, Sendable {
             names.append(name)
         }
         func others(after shown: Int) -> String {
-            let count = connectedApps - shown
-            return "\(count) \(count == 1 ? "other" : "others")"
+            (connectedApps - shown).counted("other")
         }
-        let counted = connectedApps == 1 ? "1 client connected" : "\(connectedApps) clients connected"
+        let counted = "\(connectedApps.counted("client")) connected"
         switch (names.count, connectedApps) {
         case (_, 0): return ["No clients connected"]
         case (0, _): return [counted]
@@ -279,9 +311,8 @@ struct PlugSituation: Equatable, Sendable {
     /// The count line under the Servers title. Rows read before the daemon
     /// went away say so.
     func countsSummary(stale: Bool) -> String {
-        let count = activeServers.count
-        let tools = totalTools
-        let summary = "\(count) \(count == 1 ? "server" : "servers") · \(tools) \(tools == 1 ? "tool" : "tools")"
-        return lastKnown(summary, stale: stale)
+        lastKnown(
+            "\(activeServers.count.counted("server")) · \(totalTools.counted("tool"))", stale: stale
+        )
     }
 }

@@ -245,6 +245,7 @@ struct ClientsView: View {
         let name = names.name(forKey: app.target) ?? app.name
         let access = access(to: app, sessions: sessions)
         let known = app.detected || app.linked
+        let group: ClientEntry.Group = !app.linked && sessions.isEmpty ? .notUsing : .onThisMac
         let about = if !app.detected {
             "Not found on this Mac."
         } else if app.linked {
@@ -254,11 +255,8 @@ struct ClientsView: View {
         }
         return ClientEntry(
             id: id,
-            group: !app.linked && sessions.isEmpty ? .notUsing : .onThisMac,
-            place: ClientPlaces.place(
-                owners: names.place(forKey: app.target),
-                group: !app.linked && sessions.isEmpty ? .notUsing : .onThisMac
-            ),
+            group: group,
+            place: ClientPlaces.place(owners: names.place(forKey: app.target), group: group),
             name: name,
             originalName: app.name,
             status: ClientStatus.app(app, connections: sessions.count, limit: access?.summary),

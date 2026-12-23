@@ -101,7 +101,7 @@ final class AppModelTests: XCTestCase {
     @MainActor func testEmptyModelHasNotAskedYet() {
         let model = AppModel(home: makeTestHome())
         XCTAssertEqual(model.connectionState, .connecting)
-        XCTAssertTrue(model.visibleServers.isEmpty)
+        XCTAssertTrue(model.situation.servers.isEmpty)
     }
 
     /// The app these tests run inside must know it is a test host, or it
@@ -1074,34 +1074,35 @@ final class AppModelTests: XCTestCase {
 
     @MainActor
     func testDegradedServerSortsWithTheWorkingOnes() throws {
-        func presentation(_ name: String, health: String?, enabled: Bool = true) throws -> AppModel.ServerPresentation {
+        func facts(_ name: String, health: String?, uptime: UInt64 = 0) throws -> ServerFacts {
             let configured = try JSONDecoder().decode(
                 ConfiguredServer.self,
-                from: Data(#"{"name":"\#(name)","enabled":\#(enabled),"transport":"stdio","oauth":false}"#.utf8)
+                from: Data(#"{"name":"\#(name)","enabled":true,"transport":"stdio","oauth":false}"#.utf8)
             )
-            let runtime = try health.map {
+            let status = try health.map {
                 try JSONDecoder().decode(
                     ServerStatus.self,
                     from: Data(#"{"serverId":"\#(name)","health":"\#($0)","toolCount":1,"error":null}"#.utf8)
                 )
             }
-            return AppModel.ServerPresentation(configured: configured, runtime: runtime)
+            return ServerFacts(configured: configured, status: status, daemonUptimeSecs: uptime)
         }
 
         let ordered = AppModel.displayOrder([
-            try presentation("healthy", health: "Healthy"),
-            try presentation("degraded", health: "Degraded"),
-            try presentation("failed", health: "Failed"),
-            try presentation("auth", health: "AuthRequired"),
+            try facts("healthy", health: "Healthy"),
+            try facts("degraded", health: "Degraded"),
+            try facts("failed", health: "Failed"),
+            try facts("auth", health: "AuthRequired"),
         ])
 
         XCTAssertEqual(ordered.map(\.id), ["failed", "auth", "healthy", "degraded"])
         XCTAssertEqual(ordered.map(\.health), [.down, .signInNeeded, .working, .working])
 
-        var missing = try presentation("missing", health: nil)
-        XCTAssertEqual(missing.health, .starting)
-        missing.daemonUptimeSecs = 300
-        XCTAssertEqual(missing.health, .notLoaded, "the daemon's uptime reaches the row")
+        XCTAssertEqual(try facts("missing", health: nil).health, .starting)
+        XCTAssertEqual(
+            try facts("missing", health: nil, uptime: 300).health, .notLoaded,
+            "the daemon's uptime reaches the row"
+        )
     }
 
     /// The daemon names each server once. If it ever does not, the app shows

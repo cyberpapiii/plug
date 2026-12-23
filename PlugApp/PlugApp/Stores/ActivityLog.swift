@@ -42,7 +42,7 @@ struct ActivityLog: Equatable, Sendable {
         let failed = events.filter { CallFacts($0).failed }.count
         var summary = wasTruncated
             ? "Latest \(Self.limit) calls"
-            : "\(count) recent \(count == 1 ? "call" : "calls")"
+            : count.counted("recent call")
         if failed > 0 { summary += ", \(failed) failed" }
         return lastKnown(summary, stale: stale)
     }

@@ -88,10 +88,6 @@ struct ActivityView: View {
         .keepSelectionVisible(in: visible.map(\.sequence), selection: $router.place.call)
     }
 
-    private var selected: ActivityEvent? {
-        visible.first { $0.sequence == router.place.call }
-    }
-
     private var serverNames: Set<String> { Set(model.situation.servers.map(\.name)) }
 
     private var visible: [ActivityEvent] {

@@ -88,7 +88,7 @@ struct SettingsView: View {
         switch page {
         case .permissions:
             let off = settings.permissionsTurnedOff(serviceEnabled: model.serviceEnabled, notify: notify)
-            return off > 0 ? .needsYou(off == 1 ? "1 permission turned off" : "\(off) permissions turned off") : nil
+            return off > 0 ? .needsYou("\(off.counted("permission")) turned off") : nil
         case .checkup:
             if settings.checking { return .working }
             if let error = settings.checkupError { return .needsYou(error) }
@@ -390,7 +390,7 @@ private struct CheckupPage: View {
     }
 
     private func passedTitle(_ report: CheckupReport) -> String {
-        report.passed.count == 1 ? "1 check passed" : "\(report.passed.count) checks passed"
+        "\(report.passed.count.counted("check")) passed"
     }
 }
 

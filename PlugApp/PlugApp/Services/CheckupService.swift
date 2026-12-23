@@ -64,10 +64,10 @@ struct Checkup: Equatable, Sendable, Decodable {
         if isClean { return "All \(checks.count) checks passed" }
         var parts: [String] = []
         if !problems.isEmpty {
-            parts.append(problems.count == 1 ? "1 problem" : "\(problems.count) problems")
+            parts.append(problems.count.counted("problem"))
         }
         if !warnings.isEmpty {
-            parts.append(warnings.count == 1 ? "1 warning" : "\(warnings.count) warnings")
+            parts.append(warnings.count.counted("warning"))
         }
         return parts.joined(separator: ", ")
     }

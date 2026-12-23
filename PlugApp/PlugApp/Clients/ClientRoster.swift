@@ -54,7 +54,7 @@ struct ClientRoster: Equatable {
         let grants = snapshot.downstreamClients
         let apps = apps.filter { $0.detected || $0.linked || $0.live }
         let placed = AppRoster(apps: apps, sessions: sessions) {
-            names.knownTarget(named: names.name(forKey: $0.key))
+            ClientIdentity.knownTarget(named: names.name(forKey: $0.key))
         }
 
         // An app linked over the network is its sign-in's row, not one of

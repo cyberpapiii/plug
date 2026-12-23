@@ -12,21 +12,6 @@ final class AppModel {
     /// stopped until the drop outlasts `reconnectGrace`.
     enum ConnectionState: Equatable { case disconnected, unresponsive, connecting, reconnecting, incompatible, ready }
 
-    struct ServerPresentation: Identifiable, Equatable {
-        let configured: ConfiguredServer
-        let runtime: ServerStatus?
-        var daemonUptimeSecs: UInt64 = 0
-        var id: String { configured.name }
-        var health: ServerHealth {
-            ServerHealth(
-                daemonValue: runtime?.health,
-                enabled: configured.enabled,
-                daemonUptimeSecs: daemonUptimeSecs
-            )
-        }
-        var toolCount: Int { runtime?.toolCount ?? 0 }
-    }
-
     let gate: ReconciliationGate
     let actions: PlugActions
     private let daemon: DaemonClient
@@ -126,21 +111,10 @@ final class AppModel {
         Task { await refresh() }
     }
 
-    var visibleServers: [ServerPresentation] {
-        let runtimeByName = Dictionary(snapshot.servers.map { ($0.serverId, $0) }, uniquingKeysWith: { first, _ in first })
-        return Self.displayOrder(snapshot.configuredServers.map {
-            ServerPresentation(
-                configured: $0,
-                runtime: runtimeByName[$0.name],
-                daemonUptimeSecs: snapshot.uptimeSecs
-            )
-        })
-    }
-
     /// Servers that are not working come first; each group keeps config order.
     /// It reads the same health the rows show, so a degraded server, which
     /// still routes calls, sorts with the working ones.
-    static func displayOrder(_ servers: [ServerPresentation]) -> [ServerPresentation] {
+    static func displayOrder(_ servers: [ServerFacts]) -> [ServerFacts] {
         servers.enumerated().sorted {
             let lhsBad = $0.element.health != .working
             let rhsBad = $1.element.health != .working
@@ -223,28 +197,24 @@ final class AppModel {
 
     var verdict: Verdict { PlugVerdict.verdict(for: situation) }
 
-    var serverFacts: [ServerFacts] {
-        let auth = Dictionary(
+    private var serverFacts: [ServerFacts] {
+        let accounts = Dictionary(
             snapshot.upstreamAuth.map { ($0.name, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        return visibleServers.map { server in
-            let account = auth[server.configured.name]
-            return ServerFacts(
-                name: server.configured.name,
-                enabled: server.configured.enabled,
-                transport: server.configured.transport,
-                usesOAuth: server.configured.oauth,
-                health: server.health,
-                toolCount: server.toolCount,
-                error: server.runtime?.error,
-                isSigningIn: actions.signingInServers.contains(server.configured.name),
-                tokenExpiresInSecs: account?.tokenExpiresInSecs,
-                authWarnings: account?.warnings ?? [],
-                selectedProtocolVersion: server.runtime?.selectedProtocolVersion,
-                protocolNote: server.runtime?.protocolNote
+        let statuses = Dictionary(
+            snapshot.servers.map { ($0.serverId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return Self.displayOrder(snapshot.configuredServers.map {
+            ServerFacts(
+                configured: $0,
+                status: statuses[$0.name],
+                account: accounts[$0.name],
+                daemonUptimeSecs: snapshot.uptimeSecs,
+                isSigningIn: actions.signingInServers.contains($0.name)
             )
-        }
+        })
     }
 
     private var runtime: PlugSituation.Runtime {

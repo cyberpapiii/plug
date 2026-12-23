@@ -77,11 +77,10 @@ struct ClientAccess: Equatable {
         guard isLimited else { return nil }
         var parts: [String] = []
         if !offServers.isEmpty {
-            let count = offServers.count
-            parts.append(count == 1 ? "1 server" : "\(count) servers")
+            parts.append(offServers.count.counted("server"))
         }
         if !offTools.isEmpty {
-            parts.append(offTools.count == 1 ? "1 tool" : "\(offTools.count) tools")
+            parts.append(offTools.count.counted("tool"))
         }
         return parts.joined(separator: " and ") + " off"
     }

@@ -277,12 +277,8 @@ enum PlugVerdict {
     }
 
     private static func readyDetail(for situation: PlugSituation) -> String {
-        let servers = situation.activeServers.count
-        let serverWord = servers == 1 ? "server" : "servers"
-        let tools = situation.totalTools
-        guard tools > 0 else { return "\(servers) \(serverWord)" }
-        let toolWord = tools == 1 ? "tool" : "tools"
-        return "\(servers) \(serverWord) · \(tools) \(toolWord)"
+        let servers = situation.activeServers.count.counted("server")
+        return situation.totalTools > 0 ? "\(servers) · \(situation.totalTools.counted("tool"))" : servers
     }
 
     /// The menu bar icon: Plug's mark, asleep when Plug is off, and a badge on

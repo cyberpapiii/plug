@@ -207,8 +207,7 @@ struct ServerDetailView: View {
     private var accountLabel: String {
         guard let seconds = server.tokenExpiresInSecs else { return "Signed in" }
         if seconds >= 86_400 {
-            let days = seconds / 86_400
-            return "Signed in · renews in \(days) \(days == 1 ? "day" : "days")"
+            return "Signed in · renews in \((seconds / 86_400).counted("day"))"
         }
         if seconds >= 3_600 { return "Signed in · renews in \(seconds / 3_600) hr" }
         return "Signed in · renews soon"

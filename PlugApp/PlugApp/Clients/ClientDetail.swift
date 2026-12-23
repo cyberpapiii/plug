@@ -316,7 +316,7 @@ struct ClientDetail: View {
                     .font(.callout)
             } else {
                 if serverOn, off > 0 {
-                    Text(off == 1 ? "1 tool off" : "\(off) tools off")
+                    Text("\(off.counted("tool")) off")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

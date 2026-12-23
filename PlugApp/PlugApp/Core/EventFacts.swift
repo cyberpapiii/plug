@@ -104,8 +104,7 @@ struct EventFacts: Identifiable, Equatable, Sendable {
         case ..<3600: return "\(elapsed / 60) min ago"
         case ..<86400: return "\(elapsed / 3600) hr ago"
         default:
-            let days = elapsed / 86400
-            return days == 1 ? "1 day ago" : "\(days) days ago"
+            return "\((elapsed / 86400).counted("day")) ago"
         }
     }
 }

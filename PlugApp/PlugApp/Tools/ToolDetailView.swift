@@ -117,7 +117,7 @@ struct ToolDetailView: View {
             VStack(alignment: .leading, spacing: Metric.tight) {
                 SectionLabel(
                     text: "Also Off by This Rule",
-                    trailing: siblings.count == 1 ? "1 tool" : "\(siblings.count) tools"
+                    trailing: siblings.count.counted("tool")
                 )
                 ForEach(siblings.prefix(8)) { sibling in
                     Text(sibling.shortName)

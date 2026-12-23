@@ -581,9 +581,9 @@ final class AppRosterTests: XCTestCase {
         XCTAssertEqual(names.target(of: live[0]), "grok-bot")
         // A name Plug does not know leaves the icon to what the client reports.
         XCTAssertEqual(names.target(of: live[1]), "cursor")
-        XCTAssertEqual(names.knownTarget(named: "GrokBot"), "grok-bot")
-        XCTAssertEqual(names.knownTarget(named: "ChatGPT Desktop"), "chatgpt")
-        XCTAssertNil(names.knownTarget(named: "Work laptop"))
+        XCTAssertEqual(ClientIdentity.knownTarget(named: "GrokBot"), "grok-bot")
+        XCTAssertEqual(ClientIdentity.knownTarget(named: "ChatGPT Desktop"), "chatgpt")
+        XCTAssertNil(ClientIdentity.knownTarget(named: "Work laptop"))
     }
 
     func testANameTheOwnerGaveWinsAndFollowsTheClientNotTheSession() throws {

@@ -189,7 +189,6 @@ struct ClientNames: Equatable {
     /// The client a name belongs to, when the name is one Plug knows. An
     /// owner who names a client "Grok Bot" has said what it is, whatever the
     /// client reports about itself.
-    func knownTarget(named name: String?) -> String? { ClientIdentity.knownTarget(named: name) }
 
     /// The client a remote sign-in is pictured as.
     func target(ofGrant grant: DownstreamClient) -> String {
