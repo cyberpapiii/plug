@@ -5,19 +5,18 @@
 #   source scripts/lib/install-app.sh
 #   install_app_bundle /path/to/staged/Plug.app 0.8.11
 #
-# Replacing the bundle is the one destructive step. The swap moves the old
-# bundle aside rather than deleting it, because every MCP client's
-# `plug connect` re-execs the bundle's binary and macOS aborts a running process
-# whose signed executable is unlinked underneath it. The app itself notices the
-# new build number and replaces the daemon from inside the login session, which
-# is the only place a daemon may be started from.
+# Replacing the bundle is the one destructive step. The old bundle is moved
+# aside because its daemon keeps serving from it until the new one takes over,
+# and is deleted as soon as that happens. The app itself notices the new build
+# number and replaces the daemon from inside the login session, which is the
+# only place a daemon may be started from.
 
 install_app_bundle() {
   local staged_app="$1"
   local version="$2"
   local app="/Applications/Plug.app"
-  # Retired bundles wait here for their last clients to exit. Outside
-  # /Applications so a superseded copy never shows up in Spotlight or Launchpad.
+  # Outside /Applications so a superseded copy never shows up in Spotlight or
+  # Launchpad.
   local attic="${TMPDIR:-/tmp}/plug-retired-bundles"
 
   if pgrep -qf "$app/Contents/MacOS/Plug"; then
@@ -49,18 +48,14 @@ install_app_bundle() {
   if [[ -d "$app" ]]; then
     mkdir -p "$attic"
     mv "$app" "$retired"
-    # Moving keeps the build's date, and the cleanup below goes by date.
-    touch "$retired"
   fi
   mv "$incoming" "$app"
 
   open -a "$app"
 
-  # Yesterday's retired bundles have no processes left to protect.
-  find "$attic" -maxdepth 1 -name 'Plug.app.*' -mtime +0 -exec rm -rf {} + 2>/dev/null || true
-
   # Installing an update must not override the person's intentional off state.
   if [[ -f "$HOME/Library/Application Support/plug/service-disabled" ]]; then
+    rm -rf "$attic"
     echo "install: Plug $version is installed and remains off"
     return 0
   fi
@@ -76,6 +71,7 @@ install_app_bundle() {
     if launchctl print "gui/$(id -u)/com.plug.daemon" 2>/dev/null |
         grep -qE "parent bundle version = $build\b" &&
       [[ -S "$socket" ]] && "$app/Contents/Resources/plug" status >/dev/null 2>&1; then
+      rm -rf "$attic"
       echo "install: Plug $version (build $build) is running"
       return 0
     fi
