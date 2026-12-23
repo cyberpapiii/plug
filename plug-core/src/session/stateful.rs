@@ -638,7 +638,7 @@ impl SessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{AccessCheck, BroadcastAudience, GrantBinding};
+    use crate::session::{AccessCheck, BroadcastAudience, BroadcastKind, GrantBinding};
 
     /// A session with the full audience, under `grant` when one is given.
     fn session(grant: Option<(&str, AccessCheck)>) -> OpenSession {
@@ -661,6 +661,10 @@ mod tests {
     /// Reopen `id` on the combined address, for `grant` when one is given.
     fn reopen(store: &SessionStore, id: &str, grant: Option<&str>) -> Result<bool, SessionError> {
         store.reopen(id, None, caller(grant.map(|grant| (grant, always()))))
+    }
+
+    fn message(value: serde_json::Value) -> SseMessage {
+        SseMessage::from_json_value(value).unwrap()
     }
 
     fn always() -> AccessCheck {
@@ -729,9 +733,9 @@ mod tests {
         let store = SessionStore::new(1800, 10);
         let lost = uuid::Uuid::new_v4().to_string();
         assert!(reopen(&store, &lost, None).unwrap());
-        let message = || SseMessage::from_json_value(serde_json::json!({"n": 1})).unwrap();
-        store.send_to_live_session(&lost, message());
-        store.send_to_live_session(&lost, message());
+        let any = || message(serde_json::json!({"n": 1}));
+        store.send_to_live_session(&lost, any());
+        store.send_to_live_session(&lost, any());
 
         // The client remembers an id from the session Plug lost.
         let (tx, mut rx) = mpsc::channel(8);
@@ -750,10 +754,7 @@ mod tests {
     fn an_event_id_from_the_future_is_treated_as_none() {
         let store = SessionStore::new(1800, 10);
         let id = store.open(OpenSession::default()).unwrap();
-        store.send_to_live_session(
-            &id,
-            SseMessage::from_json_value(serde_json::json!({"n": 1})).unwrap(),
-        );
+        store.send_to_live_session(&id, message(serde_json::json!({"n": 1})));
 
         let (tx, mut rx) = mpsc::channel(8);
         store.set_sse_sender(&id, tx, Some(500)).unwrap();
@@ -767,11 +768,11 @@ mod tests {
     fn a_stream_opens_with_the_last_event_its_client_has() {
         let store = SessionStore::new(1800, 10);
         let id = store.open(OpenSession::default()).unwrap();
-        let message = || SseMessage::from_json_value(serde_json::json!({"n": 1})).unwrap();
+        let any = || message(serde_json::json!({"n": 1}));
         let (tx, _rx) = mpsc::channel(8);
         assert_eq!(store.set_sse_sender(&id, tx, None).unwrap(), 0);
-        store.send_to_live_session(&id, message());
-        store.send_to_live_session(&id, message());
+        store.send_to_live_session(&id, any());
+        store.send_to_live_session(&id, any());
 
         // It had both on the stream that dropped.
         let (tx, mut rx) = mpsc::channel(8);
@@ -784,10 +785,7 @@ mod tests {
 
         // Queued while no stream was open: it has what came before.
         drop(rx);
-        store.send_to_live_session(
-            &id,
-            SseMessage::from_json_value(serde_json::json!({"n": 3})).unwrap(),
-        );
+        store.send_to_live_session(&id, message(serde_json::json!({"n": 3})));
         let (tx, mut rx) = mpsc::channel(8);
         assert_eq!(store.set_sse_sender(&id, tx, None).unwrap(), 2);
         let queued = rx.try_recv().unwrap();
@@ -1063,17 +1061,13 @@ mod tests {
         allowed.store(false, Ordering::SeqCst);
         assert!(store.validate(&used).is_err(), "ended when next used");
         // A message meant for one session alone is held back as well.
-        let message = crate::session::SseMessage::from_json_value(serde_json::json!({})).unwrap();
-        assert!(!store.send_to_live_session(&sent_to, message));
+        assert!(!store.send_to_live_session(&sent_to, message(serde_json::json!({}))));
         assert!(matches!(
             events.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
 
-        store.broadcast(
-            crate::session::SseMessage::from_json_value(serde_json::json!({})).unwrap(),
-            crate::session::BroadcastKind::ToolList,
-        );
+        store.broadcast(message(serde_json::json!({})), BroadcastKind::ToolList);
         assert_eq!(
             store.sessions.len(),
             1,
@@ -1100,8 +1094,8 @@ mod tests {
         }
         let send = |blocked: Option<&str>| {
             store.broadcast_where(
-                crate::session::SseMessage::from_json_value(serde_json::json!({})).unwrap(),
-                crate::session::BroadcastKind::Logging,
+                message(serde_json::json!({})),
+                BroadcastKind::Logging,
                 &|grant| grant != blocked || blocked.is_none(),
             )
         };
@@ -1210,9 +1204,8 @@ mod tests {
         store.set_sse_sender(&id, tx, None).unwrap();
         store.backdate_for_tests(&id);
         store.broadcast(
-            crate::session::SseMessage::from_json_value(serde_json::json!({"type": "test"}))
-                .unwrap(),
-            crate::session::BroadcastKind::Logging,
+            message(serde_json::json!({"type": "test"})),
+            BroadcastKind::Logging,
         );
 
         assert!(store.validate(&id).is_err());
@@ -1235,7 +1228,7 @@ mod tests {
         slow_tx
             .try_send(crate::session::SseEvent {
                 id: 999,
-                message: crate::session::SseMessage::from_json_value(
+                message: SseMessage::from_json_value(
                     serde_json::json!({"type": "already-buffered"}),
                 )
                 .unwrap(),
@@ -1243,15 +1236,13 @@ mod tests {
             .unwrap();
 
         store.broadcast(
-            crate::session::SseMessage::from_json_value(serde_json::json!({"type": "broadcast"}))
-                .unwrap(),
-            crate::session::BroadcastKind::Logging,
+            message(serde_json::json!({"type": "broadcast"})),
+            BroadcastKind::Logging,
         );
 
-        let received = tokio::time::timeout(Duration::from_secs(1), fast_rx.recv())
-            .await
-            .expect("fast receiver should not be blocked")
-            .expect("fast receiver message present");
+        let received = fast_rx
+            .try_recv()
+            .expect("fast receiver should not be blocked");
         assert_eq!(received.message.to_json_value()["type"], "broadcast");
     }
 
@@ -1279,19 +1270,16 @@ mod tests {
             .unwrap();
 
         store.broadcast(
-            crate::session::SseMessage::from_json_value(serde_json::json!({"type": "resources"}))
-                .unwrap(),
-            crate::session::BroadcastKind::ResourceList,
+            message(serde_json::json!({"type": "resources"})),
+            BroadcastKind::ResourceList,
         );
         store.broadcast(
-            crate::session::SseMessage::from_json_value(serde_json::json!({"type": "tools"}))
-                .unwrap(),
-            crate::session::BroadcastKind::ToolList,
+            message(serde_json::json!({"type": "tools"})),
+            BroadcastKind::ToolList,
         );
         store.broadcast(
-            crate::session::SseMessage::from_json_value(serde_json::json!({"type": "logging"}))
-                .unwrap(),
-            crate::session::BroadcastKind::Logging,
+            message(serde_json::json!({"type": "logging"})),
+            BroadcastKind::Logging,
         );
 
         // The event it skips costs the narrow session no event id: its first is
@@ -1326,26 +1314,19 @@ mod tests {
         store.set_sse_sender(&id, tx.clone(), None).unwrap();
         tx.try_send(crate::session::SseEvent {
             id: 999,
-            message: crate::session::SseMessage::from_json_value(
-                serde_json::json!({"type": "already-buffered"}),
-            )
-            .unwrap(),
+            message: SseMessage::from_json_value(serde_json::json!({"type": "already-buffered"}))
+                .unwrap(),
         })
         .unwrap();
 
-        store.send_to_live_session(
-            &id,
-            crate::session::SseMessage::from_json_value(serde_json::json!({"type": "requeued"}))
-                .unwrap(),
-        );
+        store.send_to_live_session(&id, message(serde_json::json!({"type": "requeued"})));
 
         let (new_tx, mut new_rx) = mpsc::channel(1);
         store.set_sse_sender(&id, new_tx, None).unwrap();
 
-        let received = tokio::time::timeout(Duration::from_secs(1), new_rx.recv())
-            .await
-            .expect("requeued message should be delivered")
-            .expect("requeued message present");
+        let received = new_rx
+            .try_recv()
+            .expect("requeued message should be delivered");
         assert_eq!(received.message.to_json_value()["type"], "requeued");
     }
 
@@ -1358,11 +1339,7 @@ mod tests {
         store.set_sse_sender(&id, tx_a.clone(), None).unwrap();
         drop(rx_a);
 
-        store.send_to_live_session(
-            &id,
-            crate::session::SseMessage::from_json_value(serde_json::json!({"type": "closed"}))
-                .unwrap(),
-        );
+        store.send_to_live_session(&id, message(serde_json::json!({"type": "closed"})));
 
         assert!(!store.has_live_sse_sender(&id).unwrap());
     }
@@ -1374,14 +1351,8 @@ mod tests {
 
         let (first_tx, mut first_rx) = mpsc::channel(8);
         store.set_sse_sender(&id, first_tx, None).unwrap();
-        store.send_to_live_session(
-            &id,
-            crate::session::SseMessage::from_json_value(serde_json::json!({"seq": 1})).unwrap(),
-        );
-        store.send_to_live_session(
-            &id,
-            crate::session::SseMessage::from_json_value(serde_json::json!({"seq": 2})).unwrap(),
-        );
+        store.send_to_live_session(&id, message(serde_json::json!({"seq": 1})));
+        store.send_to_live_session(&id, message(serde_json::json!({"seq": 2})));
 
         let first = first_rx.recv().await.expect("first event");
         let second = first_rx.recv().await.expect("second event");
@@ -1406,7 +1377,7 @@ mod tests {
 
         store.send_to_live_session(
             &id,
-            crate::session::SseMessage::from_json_value_with_replay_key(
+            SseMessage::from_json_value_with_replay_key(
                 serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "roots/list"}),
                 crate::session::SseReplayKey::ReverseRequest(7),
             )
@@ -1426,11 +1397,7 @@ mod tests {
         let id = store.open(OpenSession::default()).unwrap();
 
         for seq in 1..=5u64 {
-            store.send_to_live_session(
-                &id,
-                crate::session::SseMessage::from_json_value(serde_json::json!({"seq": seq}))
-                    .unwrap(),
-            );
+            store.send_to_live_session(&id, message(serde_json::json!({"seq": seq})));
         }
 
         // Two sends fill the buffer and the third fails.
@@ -1461,7 +1428,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         store.set_sse_sender(&id, tx, None).unwrap();
         for seq in 1..=5u64 {
-            let message = SseMessage::from_json_value(serde_json::json!({"seq": seq})).unwrap();
+            let message = message(serde_json::json!({"seq": seq}));
             store.send_to_live_session(&id, message);
         }
 

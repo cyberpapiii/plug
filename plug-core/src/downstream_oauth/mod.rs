@@ -2065,11 +2065,13 @@ mod tests {
             .expect("finish owner registration")
     }
 
-    async fn begin_test_authorization(
+    /// Ask to authorize `client`, with the challenge RFC 7636 gives for
+    /// `dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk`.
+    async fn begin_for(
         manager: &DownstreamOauthManager,
+        client: &ClientRegistrationResponse,
         state: &str,
-    ) -> ConsentRequest {
-        let client = register(manager, state, &format!("https://{state}.example/callback")).await;
+    ) -> Result<ConsentRequest, DownstreamOauthError> {
         manager
             .begin_authorization(AuthorizationRequest {
                 response_type: "code",
@@ -2081,6 +2083,29 @@ mod tests {
                 scope: Some("tools:read"),
                 resource: "https://plug.example.com/mcp",
             })
+            .await
+    }
+
+    /// The owner's answer to `challenge`, on the issuer's own page.
+    fn sign(
+        manager: &DownstreamOauthManager,
+        authenticator: &mut BrowserAuthenticator,
+        challenge: &owner::OwnerApprovalChallenge,
+    ) -> AuthenticationResponse {
+        authenticator.authentication_response(
+            &challenge.public_key.challenge,
+            &manager.owner_security.rp_id,
+            "https://plug.example.com",
+            true,
+        )
+    }
+
+    async fn begin_test_authorization(
+        manager: &DownstreamOauthManager,
+        state: &str,
+    ) -> ConsentRequest {
+        let client = register(manager, state, &format!("https://{state}.example/callback")).await;
+        begin_for(manager, &client, state)
             .await
             .expect("begin test authorization")
     }
@@ -2096,12 +2121,7 @@ mod tests {
             .start_owner_approval(&first.consent_id)
             .await
             .unwrap();
-        let assertion = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let assertion = sign(&manager, &mut authenticator, &challenge);
         let redirect = manager
             .finish_owner_approval(&challenge.ceremony_id, assertion)
             .await
@@ -2146,17 +2166,7 @@ mod tests {
             .await;
             for consent_index in 0..5 {
                 let state = format!("abuse-{client_index}-{consent_index}");
-                let consent = manager
-                    .begin_authorization(AuthorizationRequest {
-                        response_type: "code",
-                        client_id: &client.client_id,
-                        redirect_uri: &client.redirect_uris[0],
-                        state: &state,
-                        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-                        code_challenge_method: "S256",
-                        scope: Some("tools:read"),
-                        resource: "https://plug.example.com/mcp",
-                    })
+                let consent = begin_for(&manager, &client, &state)
                     .await
                     .expect("begin abusive authorization");
                 manager
@@ -2270,17 +2280,7 @@ mod tests {
             .await;
             for consent_index in 0..5 {
                 let state = format!("churn-{client_index}-{consent_index}");
-                let consent = manager
-                    .begin_authorization(AuthorizationRequest {
-                        response_type: "code",
-                        client_id: &client.client_id,
-                        redirect_uri: &client.redirect_uris[0],
-                        state: &state,
-                        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-                        code_challenge_method: "S256",
-                        scope: Some("tools:read"),
-                        resource: "https://plug.example.com/mcp",
-                    })
+                let consent = begin_for(&manager, &client, &state)
                     .await
                     .expect("begin churn authorization");
                 manager
@@ -2296,12 +2296,7 @@ mod tests {
             .start_owner_approval(&legitimate.consent_id)
             .await
             .expect("start legitimate challenge");
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         let first_churn_consent = {
             let mut state = manager.state.lock().await;
             let legitimate_expiry =
@@ -2390,12 +2385,7 @@ mod tests {
             .start_owner_approval(&consent.consent_id)
             .await
             .unwrap();
-        let replaced_response = authenticator.authentication_response(
-            &first.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let replaced_response = sign(&manager, &mut authenticator, &first);
         assert_eq!(
             manager
                 .finish_owner_approval(&first.ceremony_id, replaced_response)
@@ -2403,12 +2393,7 @@ mod tests {
                 .unwrap_err(),
             DownstreamOauthError::InvalidOwnerAssertion
         );
-        let second_response = authenticator.authentication_response(
-            &second.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let second_response = sign(&manager, &mut authenticator, &second);
         manager
             .finish_owner_approval(&second.ceremony_id, second_response)
             .await
@@ -2456,11 +2441,10 @@ mod tests {
             .start_owner_approval(&approval_consent.consent_id)
             .await
             .unwrap();
-        let response = approval_authenticator.authentication_response(
-            &approval_second.public_key.challenge,
-            &approval_manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
+        let response = sign(
+            &approval_manager,
+            &mut approval_authenticator,
+            &approval_second,
         );
         let approved = approval_manager
             .finish_owner_approval(&approval_second.ceremony_id, response)
@@ -2582,12 +2566,7 @@ mod tests {
             .start_owner_approval(&consent.consent_id)
             .await
             .unwrap();
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         crate::fs_perm::faults::fail_next_dir_syncs(crate::fs_perm::DIR_SYNC_ATTEMPTS);
         assert!(matches!(
             manager
@@ -2780,12 +2759,7 @@ mod tests {
                 .pending_consent_exists_for_tests(&consent.consent_id)
                 .await
         );
-        let replay = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let replay = sign(&manager, &mut authenticator, &challenge);
         assert_eq!(
             manager
                 .finish_owner_approval(&challenge.ceremony_id, replay)
@@ -2822,12 +2796,7 @@ mod tests {
 
         let restarted = DownstreamOauthManager::new_with_state_path(test_config(), path.clone())
             .expect("restart manager");
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &restarted.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&restarted, &mut authenticator, &challenge);
         let redirect = restarted
             .finish_owner_approval(&challenge.ceremony_id, response)
             .await
@@ -2884,12 +2853,7 @@ mod tests {
             .start_owner_approval(&consent.consent_id)
             .await
             .unwrap();
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         crate::fs_perm::faults::fail_next_rename();
         assert!(matches!(
             manager
@@ -2916,12 +2880,7 @@ mod tests {
                 0
             );
         }
-        let retry = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let retry = sign(&manager, &mut authenticator, &challenge);
         manager
             .finish_owner_approval(&challenge.ceremony_id, retry)
             .await
@@ -2959,12 +2918,7 @@ mod tests {
                 .unwrap()
                 .consent_id = second.consent_id.clone();
         }
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         assert_eq!(
             manager
                 .finish_owner_approval(&challenge.ceremony_id, response)
@@ -3109,12 +3063,7 @@ mod tests {
                 .unwrap()
                 .expires_at = 0;
         }
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         assert_eq!(
             manager
                 .finish_owner_approval(&challenge.ceremony_id, response)
@@ -3278,12 +3227,7 @@ mod tests {
                 .start_owner_approval(&consent.consent_id)
                 .await
                 .unwrap();
-            let response = authenticator.authentication_response(
-                &challenge.public_key.challenge,
-                &manager.owner_security.rp_id,
-                "https://plug.example.com",
-                true,
-            );
+            let response = sign(&manager, &mut authenticator, &challenge);
             manager
                 .finish_owner_approval(&challenge.ceremony_id, response)
                 .await
@@ -3308,12 +3252,7 @@ mod tests {
             .await
             .unwrap();
         authenticator.set_counter(0);
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         assert_eq!(
             manager
                 .finish_owner_approval(&challenge.ceremony_id, response)
@@ -3413,17 +3352,7 @@ mod tests {
     async fn pending_authorization_survives_restart() {
         let (manager, path) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "restart-state",
-                code_challenge: "restart-challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "restart-state")
             .await
             .expect("begin authorization");
         drop(manager);
@@ -3462,18 +3391,7 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
         crate::fs_perm::faults::fail_next_dir_syncs(crate::fs_perm::DIR_SYNC_ATTEMPTS);
 
-        let result = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "failure-state",
-                code_challenge: "failure-challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
-            .await;
+        let result = begin_for(&manager, &client, "failure-state").await;
 
         assert!(matches!(result, Err(DownstreamOauthError::Persistence(_))));
         assert!(manager.durability_degraded());
@@ -3988,18 +3906,7 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
         crate::fs_perm::faults::fail_next_rename();
 
-        let result = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "pre-rename-failure",
-                code_challenge: "failure-challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
-            .await;
+        let result = begin_for(&manager, &client, "pre-rename-failure").await;
 
         assert!(matches!(result, Err(DownstreamOauthError::Persistence(_))));
         assert!(!manager.durability_degraded());
@@ -4022,17 +3929,7 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
         crate::fs_perm::faults::fail_next_dir_syncs(1);
 
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "retry-recovers",
-                code_challenge: "retry-challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "retry-recovers")
             .await
             .expect("second directory sync attempt succeeds");
 
@@ -4093,17 +3990,7 @@ mod tests {
     async fn pending_code_survives_restart() {
         let (manager, path) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "restart-state",
-                code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "restart-state")
             .await
             .expect("begin authorization");
         let redirect = test_owner::approve_consent(&manager, &consent.consent_id)
@@ -4212,18 +4099,7 @@ mod tests {
         client: &ClientRegistrationResponse,
     ) -> TokenResponsePayload {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-123",
-                code_challenge: challenge,
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(manager, client, "state-123")
             .await
             .expect("begin authorization");
         let redirect = test_owner::approve_consent(manager, &consent.consent_id)
@@ -4380,17 +4256,7 @@ mod tests {
     async fn repeated_consent_approval_replays_first_redirect_and_mints_one_code() {
         let (manager, _) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-123",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "state-123")
             .await
             .expect("begin authorization");
 
@@ -4400,14 +4266,7 @@ mod tests {
             .start_owner_approval(&consent.consent_id)
             .await
             .expect("start approval");
-        let mut assert = || {
-            authenticator.authentication_response(
-                &challenge.public_key.challenge,
-                &manager.owner_security.rp_id,
-                "https://plug.example.com",
-                true,
-            )
-        };
+        let mut assert = || sign(&manager, &mut authenticator, &challenge);
         let first = manager
             .finish_owner_approval(&challenge.ceremony_id, assert())
             .await
@@ -4430,17 +4289,7 @@ mod tests {
     async fn repeated_consent_denial_replays_first_access_denied_redirect() {
         let (manager, _) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-123",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "state-123")
             .await
             .expect("begin authorization");
 
@@ -4467,17 +4316,7 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
 
         for index in 0..MAX_PENDING_CONSENTS_PER_CLIENT {
-            let consent = manager
-                .begin_authorization(AuthorizationRequest {
-                    response_type: "code",
-                    client_id: &client.client_id,
-                    redirect_uri: &client.redirect_uris[0],
-                    state: &format!("state-{index}"),
-                    code_challenge: "challenge",
-                    code_challenge_method: "S256",
-                    scope: Some("tools:read"),
-                    resource: "https://plug.example.com/mcp",
-                })
+            let consent = begin_for(&manager, &client, &format!("state-{index}"))
                 .await
                 .expect("begin authorization within cap");
             manager
@@ -4486,18 +4325,7 @@ mod tests {
                 .expect("deny consent");
         }
 
-        let limited = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-over-cap",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
-            .await;
+        let limited = begin_for(&manager, &client, "state-over-cap").await;
 
         assert_eq!(
             limited.expect_err("completed decisions must keep capacity reserved"),
@@ -4514,18 +4342,7 @@ mod tests {
         for completed in manager.state.lock().await.completed_consents.values_mut() {
             completed.expires_at = 0;
         }
-        let after_expiry = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-after-expiry",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
-            .await;
+        let after_expiry = begin_for(&manager, &client, "state-after-expiry").await;
         assert!(
             after_expiry.is_ok(),
             "expired completed decisions must release capacity: {after_expiry:?}"
@@ -4536,17 +4353,7 @@ mod tests {
     async fn completed_consents_persist_expire_and_clear_on_revocation() {
         let (manager, path) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-123",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "state-123")
             .await
             .expect("begin authorization");
         manager
@@ -4569,17 +4376,7 @@ mod tests {
             assert!(state.completed_consents.is_empty());
         }
 
-        let second = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-456",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let second = begin_for(&manager, &client, "state-456")
             .await
             .expect("begin second authorization");
         manager
