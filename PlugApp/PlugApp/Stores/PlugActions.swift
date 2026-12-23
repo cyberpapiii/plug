@@ -173,7 +173,7 @@ final class PlugActions {
 
     func describeAPI(_ spec: String) async throws -> APISummary {
         guard canMutate() else { throw RuntimeUnavailableError() }
-        return try await daemon.describeAPI(spec)
+        return try await daemon.forChanges().describeAPI(spec)
     }
 
     /// No forced tool list afterwards. Every change a request can make to it
@@ -181,7 +181,7 @@ final class PlugActions {
     /// on that alone.
     private func change(_ requests: (DaemonClient) async throws -> Void) async throws {
         guard canMutate() else { throw RuntimeUnavailableError() }
-        try await requests(daemon)
+        try await requests(daemon.forChanges())
         await refresh()
     }
 

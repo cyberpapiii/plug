@@ -234,10 +234,6 @@ final class DaemonServiceManager {
         )
         switch ownership {
         case .appManagedCurrent, .appManagedStale:
-            let current = try await launchdInspector.daemonJobs(
-                canonical: canonical, recognizedLegacyPaths: legacyPaths
-            )
-            guard current == ownership else { throw DaemonServiceError.evidenceChanged }
             try await backend.unregisterAgent()
             guard !backend.enabled else { throw DaemonServiceError.commandFailed("Plug could not turn off. Try again.") }
         case .unmanaged where !backend.enabled:

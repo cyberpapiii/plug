@@ -297,6 +297,10 @@ fn require_canonical_daemon_owner() -> anyhow::Result<plug_core::ipc::DaemonOwne
     Ok(plug_core::ipc::DaemonOwnershipMode::Unknown)
 }
 
+/// How much longer than [`daemon::SHUTDOWN_LIMIT`] stopping waits: the daemon
+/// starts counting only once it has the request, and then has to exit.
+const STOP_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub(crate) async fn cmd_daemon_stop() -> anyhow::Result<()> {
     // The daemon removes its PID file last, or the next one rewrites it.
     let daemon_file = || std::fs::read(plug_core::paths::pid_path()).ok();
@@ -304,7 +308,7 @@ pub(crate) async fn cmd_daemon_stop() -> anyhow::Result<()> {
     match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Shutdown).await? {
         plug_core::ipc::IpcResponse::Ok => {
             // Until it is gone, `plug start` would find it still running.
-            tokio::time::timeout(daemon::SHUTDOWN_LIMIT, async {
+            tokio::time::timeout(daemon::SHUTDOWN_LIMIT + STOP_MARGIN, async {
                 while stopping.is_some() && daemon_file() == stopping {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }

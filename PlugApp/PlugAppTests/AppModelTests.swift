@@ -32,7 +32,8 @@ final class AppModelTests: XCTestCase {
         appLinker: any AppLinking = AppLinkService(),
         foregroundPollInterval: Duration = AppModel.foregroundPollInterval,
         backgroundPollInterval: Duration = AppModel.backgroundPollInterval,
-        reconnectGrace: Duration = AppModel.reconnectGrace
+        reconnectGrace: Duration = AppModel.reconnectGrace,
+        pollTimeout: TimeInterval = 3
     ) throws -> (
         model: AppModel, coordinator: RecordingInstallationCoordinator, server: OperatorFixtureServer, events: LockedEvents
     ) {
@@ -42,7 +43,7 @@ final class AppModelTests: XCTestCase {
         let coordinator = RecordingInstallationCoordinator(state: .healthy(makeInstallationSnapshot()), events: events)
         let model = AppModel(
             home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
+            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion, requestTimeout: pollTimeout),
             coordinator: coordinator,
             appLinker: appLinker,
             foregroundPollInterval: foregroundPollInterval,
@@ -681,6 +682,30 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(model.actions.actionError)
     }
 
+    /// The daemon answers a change once the servers it starts are up, which
+    /// takes longer than a poll may.
+    @MainActor
+    func testAChangeOutlastsAPollAndDoesNotHoldItUp() async throws {
+        let (model, _, server, events) = try makeLiveModel(pollTimeout: 1)
+        await model.start()
+        let gate = DispatchSemaphore(value: 0)
+        server.mutationGate = gate
+        let change = Task { await model.actions.setToolEnabled("mail__send", false) }
+        let asked = await eventually { events.values.contains("ipc.mutate") }
+        XCTAssertTrue(asked)
+
+        try await Task.sleep(for: .milliseconds(1_200))
+        let before = events.snapshotCount
+        await model.refresh()
+        XCTAssertEqual(events.snapshotCount, before + 1, "the poll waited behind the change")
+        XCTAssertEqual(model.connectionState, .ready)
+        XCTAssertEqual(model.actions.busyTools, ["mail__send"], "the change gave up before Plug answered")
+
+        gate.signal()
+        await change.value
+        XCTAssertNil(model.actions.actionError)
+    }
+
     @MainActor
     func testAFailedPressStaysAndSaysWhatToDo() async {
         let model = AppModel(
@@ -1078,7 +1103,6 @@ private final class OperatorFixtureServer: @unchecked Sendable {
     /// what a test varies.
     private let replies: [String: [String: Any]]
     private let lock = NSLock()
-    private let serveStopped = DispatchSemaphore(value: 0)
     private(set) var clientVersion: String?
     /// Bumped by a test to say the daemon's tool catalog would now answer
     /// differently. Read from the serve thread, written from the test thread.
@@ -1094,7 +1118,14 @@ private final class OperatorFixtureServer: @unchecked Sendable {
         set { lock.lock(); storedSnapshotGate = newValue; lock.unlock() }
     }
     private var storedSnapshotGate: DispatchSemaphore?
-    private var connection: Int32 = -1
+    /// When set, a change is recorded and then held until the test signals.
+    var mutationGate: DispatchSemaphore? {
+        get { lock.lock(); defer { lock.unlock() }; return storedMutationGate }
+        set { lock.lock(); storedMutationGate = newValue; lock.unlock() }
+    }
+    private var storedMutationGate: DispatchSemaphore?
+    private var connections: Set<Int32> = []
+    private let serving = DispatchGroup()
     private var didStop = false
 
     init(
@@ -1107,7 +1138,7 @@ private final class OperatorFixtureServer: @unchecked Sendable {
         replies = try ipcResponseGoldens()
         self.socketURL = providedSocketURL ?? TestSocket.uniquePath("plug-app-model")
         listener = try TestSocket.listen(at: self.socketURL.path)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.serve() }
+        DispatchQueue.global(qos: .userInitiated).async(group: serving) { [weak self] in self?.acceptConnections() }
     }
 
     func stop() {
@@ -1117,14 +1148,10 @@ private final class OperatorFixtureServer: @unchecked Sendable {
             return
         }
         didStop = true
-        let connection = self.connection
-        self.connection = -1
+        // Each connection's own thread closes it, once this wakes its read.
+        for connection in connections { Darwin.shutdown(connection, SHUT_RDWR) }
         lock.unlock()
 
-        if connection >= 0 {
-            Darwin.shutdown(connection, SHUT_RDWR)
-            Darwin.close(connection)
-        }
         // Closing a socket does not wake a thread blocked in `accept` on it,
         // on macOS it waits for that thread instead. A connection of its own
         // wakes it, and the loop sees `didStop` and returns.
@@ -1133,69 +1160,77 @@ private final class OperatorFixtureServer: @unchecked Sendable {
         Darwin.close(listener)
         Darwin.unlink(socketURL.path)
         XCTAssertEqual(
-            serveStopped.wait(timeout: .now() + 2),
+            serving.wait(timeout: .now() + 2),
             .success,
             "Fixture server did not finish before its socket path was reused"
         )
     }
 
-    private func serve() {
-        defer { serveStopped.signal() }
+    /// Each connection is served apart, as the daemon does.
+    private func acceptConnections() {
         while true {
             let accepted = Darwin.accept(listener, nil, nil)
             guard accepted >= 0 else { return }
+            // A client that gave up fails its own test, not the whole host.
+            var on: Int32 = 1
+            Darwin.setsockopt(accepted, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             lock.lock()
             let stopping = didStop
-            if !stopping { connection = accepted }
+            if !stopping { connections.insert(accepted) }
             lock.unlock()
             if stopping {
                 Darwin.close(accepted)
                 return
             }
-            while let request = TestSocket.readRequest(accepted), let outer = request["type"] as? String {
-                // An operator request names what it asks inside the envelope.
-                let object = outer == "Operator" ? request["request"] as? [String: Any] ?? [:] : request
-                switch object["type"] as? String ?? outer {
-                case "OperatorHandshake":
-                    clientVersion = object["client_version"] as? String
-                    events.append("ipc.handshake")
-                    send(response: reply("handshake", in: "handshake", ["daemon_version": daemonVersion]), to: accepted)
-                case "GetServerConfig":
-                    events.append("ipc.getServerConfig")
-                    var config = replies["server_config"] ?? [:]
-                    config["name"] = object["name"] as? String ?? ""
-                    send(response: config, to: accepted)
-                case "Snapshot":
-                    let gate = snapshotGate
-                    events.append("ipc.snapshot")
-                    _ = gate?.wait(timeout: .now() + 5)
-                    send(response: reply("snapshot", in: "snapshot", [
-                        "runtime_version": currentTestAppVersion, "uptime_secs": 1,
-                        "tool_catalog_revision": catalogRevision,
-                    ]), to: accepted)
-                case "ListTools":
-                    events.append("ipc.listTools")
-                    send(response: replies["tools"] ?? [:], to: accepted)
-                case "Activity":
-                    events.append("ipc.activity")
-                    send(response: replies["activity"] ?? [:], to: accepted)
-                case "Mutate":
-                    send(response: replies["mutation"] ?? [:], to: accepted)
-                case "Reload":
-                    send(response: replies["reloaded"] ?? [:], to: accepted)
-                default:
-                    send(response: replies["ok"] ?? [:], to: accepted)
-                }
-            }
-            lock.lock()
-            let ownsConnection = connection == accepted
-            if ownsConnection { connection = -1 }
-            lock.unlock()
-            if ownsConnection {
-                Darwin.close(accepted)
-                events.append("ipc.disconnect")
+            DispatchQueue.global(qos: .userInitiated).async(group: serving) { [self] in serve(accepted) }
+        }
+    }
+
+    private func serve(_ accepted: Int32) {
+        while let request = TestSocket.readRequest(accepted), let outer = request["type"] as? String {
+            // An operator request names what it asks inside the envelope.
+            let object = outer == "Operator" ? request["request"] as? [String: Any] ?? [:] : request
+            switch object["type"] as? String ?? outer {
+            case "OperatorHandshake":
+                clientVersion = object["client_version"] as? String
+                events.append("ipc.handshake")
+                send(response: reply("handshake", in: "handshake", ["daemon_version": daemonVersion]), to: accepted)
+            case "GetServerConfig":
+                events.append("ipc.getServerConfig")
+                var config = replies["server_config"] ?? [:]
+                config["name"] = object["name"] as? String ?? ""
+                send(response: config, to: accepted)
+            case "Snapshot":
+                let gate = snapshotGate
+                events.append("ipc.snapshot")
+                _ = gate?.wait(timeout: .now() + 5)
+                send(response: reply("snapshot", in: "snapshot", [
+                    "runtime_version": currentTestAppVersion, "uptime_secs": 1,
+                    "tool_catalog_revision": catalogRevision,
+                ]), to: accepted)
+            case "ListTools":
+                events.append("ipc.listTools")
+                send(response: replies["tools"] ?? [:], to: accepted)
+            case "Activity":
+                events.append("ipc.activity")
+                send(response: replies["activity"] ?? [:], to: accepted)
+            case "Mutate":
+                let gate = mutationGate
+                events.append("ipc.mutate")
+                _ = gate?.wait(timeout: .now() + 5)
+                send(response: replies["mutation"] ?? [:], to: accepted)
+            case "Reload":
+                send(response: replies["reloaded"] ?? [:], to: accepted)
+            default:
+                send(response: replies["ok"] ?? [:], to: accepted)
             }
         }
+        lock.lock()
+        connections.remove(accepted)
+        Darwin.close(accepted)
+        let stopping = didStop
+        lock.unlock()
+        if !stopping { events.append("ipc.disconnect") }
     }
 
     private func reply(_ name: String, in field: String, _ changes: [String: Any]) -> [String: Any] {
