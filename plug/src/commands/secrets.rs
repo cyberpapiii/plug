@@ -44,7 +44,7 @@ pub(crate) async fn cmd_secret(
                 place(&store)
             ));
         }
-        crate::SecretCommands::Move => move_keys(config_path, &stores).await?,
+        crate::SecretCommands::Move => move_keys(config_path).await?,
     }
     Ok(())
 }
@@ -68,10 +68,7 @@ fn place(store: &str) -> &'static str {
 
 /// Ask the running daemon to move every plaintext key in `config.toml` into
 /// the Keychain atomically and replace it with a reference.
-async fn move_keys(
-    config_path: Option<&std::path::PathBuf>,
-    _stores: &Stores,
-) -> anyhow::Result<()> {
+async fn move_keys(config_path: Option<&std::path::PathBuf>) -> anyhow::Result<()> {
     anyhow::ensure!(
         config_path.is_none(),
         "`plug secret move` works on the config Plug is running, not on --config"
@@ -79,11 +76,11 @@ async fn move_keys(
     crate::runtime::ensure_daemon_with_feedback(None, false).await?;
     let (moved, left) =
         match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::MoveKeysToKeychain)
-            .await?
+            .await
+            .map_err(crate::ipc_client::IpcClientError::without_code)?
         {
             plug_core::ipc::IpcResponse::KeysMoved { moved, left } => (moved, left),
-            plug_core::ipc::IpcResponse::Error { message, .. } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+            other => return Err(crate::ipc_client::unexpected(other)),
         };
     if moved.is_empty() && left.is_empty() {
         ui::print_info_line("No keys are written in the config file.");

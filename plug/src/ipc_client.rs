@@ -31,6 +31,19 @@ pub(crate) enum IpcClientError {
     Closed,
     /// A frame could not be written, read or decoded.
     Transport(String),
+    /// The daemon answered that it will not, or could not, do it.
+    Refused { code: String, message: String },
+}
+
+impl IpcClientError {
+    /// The error in words alone, for commands that do not print the code a
+    /// refusal carries.
+    pub(crate) fn without_code(self) -> anyhow::Error {
+        match self {
+            Self::Refused { message, .. } => anyhow::anyhow!(message),
+            other => other.into(),
+        }
+    }
 }
 
 impl std::fmt::Display for IpcClientError {
@@ -48,6 +61,7 @@ impl std::fmt::Display for IpcClientError {
             ),
             Self::Closed => f.write_str("daemon closed connection"),
             Self::Transport(message) => f.write_str(message),
+            Self::Refused { code, message } => write!(f, "{code}: {message}"),
         }
     }
 }
@@ -166,15 +180,27 @@ impl Connection {
     }
 }
 
-/// Send one request on a connection of its own and read the reply.
+/// The error for a reply that does not answer the request that was sent.
+pub(crate) fn unexpected(response: IpcResponse) -> anyhow::Error {
+    anyhow::anyhow!("unexpected daemon response: {response:?}")
+}
+
+/// Send one request on a connection of its own and read the reply. An error
+/// reply is [`IpcClientError::Refused`], never `Ok`.
 pub(crate) async fn request(request: IpcRequest) -> Result<IpcResponse, IpcClientError> {
     request_with_timeout(request, REQUEST_TIMEOUT).await
 }
 
 /// Send one request that needs the daemon token, read from its file.
 pub(crate) async fn operator(request: OperatorRequest) -> Result<IpcResponse, IpcClientError> {
+    let auth_token = match read_auth_token() {
+        Ok(token) => token.into(),
+        // A stopped daemon takes its token file with it.
+        Err(_) if !daemon_running().await => return Err(IpcClientError::NotRunning),
+        Err(error) => return Err(error),
+    };
     self::request(IpcRequest::Operator {
-        auth_token: read_auth_token()?.into(),
+        auth_token,
         request,
     })
     .await
@@ -189,9 +215,13 @@ pub(crate) async fn request_with_timeout(
     // A daemon that accepted the connection but cannot answer, because its
     // engine is stuck on an upstream or a Keychain read, would otherwise hang
     // the caller forever with nothing to report.
-    tokio::time::timeout(timeout, connection.recv(&mut |_| {}))
+    let response = tokio::time::timeout(timeout, connection.recv(&mut |_| {}))
         .await
-        .map_err(|_| IpcClientError::Timeout(timeout))?
+        .map_err(|_| IpcClientError::Timeout(timeout))??;
+    match response {
+        IpcResponse::Error { code, message } => Err(IpcClientError::Refused { code, message }),
+        response => Ok(response),
+    }
 }
 
 /// Every live downstream session, as the daemon reports them; none when it
@@ -341,6 +371,34 @@ mod tests {
             matches!(error, IpcClientError::Timeout(_)),
             "unexpected error: {error}"
         );
+    }
+
+    /// A stopped daemon leaves no token file, and that is not a file problem.
+    #[tokio::test]
+    async fn an_operator_request_to_a_stopped_daemon_says_it_is_not_running() {
+        let error = operator(OperatorRequest::Reload).await.unwrap_err();
+        assert!(matches!(error, IpcClientError::NotRunning), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_error_reply_is_a_refusal() {
+        let socket = plug_core::paths::socket_path();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut reader, mut writer) = stream.into_split();
+            ipc::read_frame(&mut reader).await.unwrap().unwrap();
+            let refusal = IpcResponse::Error {
+                code: "NOPE".to_string(),
+                message: "not today".to_string(),
+            };
+            ipc::send_response(&mut writer, &refusal).await.unwrap();
+        });
+
+        let error = request(IpcRequest::Status).await.unwrap_err();
+        assert_eq!(error.to_string(), "NOPE: not today");
+        assert_eq!(error.without_code().to_string(), "not today");
     }
 
     #[tokio::test]

@@ -22,10 +22,7 @@ pub(crate) async fn cmd_reload(output: &OutputFormat) -> anyhow::Result<()> {
             }
         }
         plug_core::ipc::IpcResponse::Ok => {}
-        plug_core::ipc::IpcResponse::Error { code, message } => {
-            anyhow::bail!("{code}: {message}");
-        }
-        other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        other => return Err(crate::ipc_client::unexpected(other)),
     }
     Ok(())
 }

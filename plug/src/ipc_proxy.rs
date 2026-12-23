@@ -910,9 +910,6 @@ impl IpcProxyHandler {
             .map_err(internal_error)?
         {
             IpcResponse::Ok => Ok(()),
-            IpcResponse::Error { code, message } => {
-                Err(McpError::internal_error(format!("{code}: {message}"), None))
-            }
             other => Err(McpError::internal_error(
                 format!("unexpected cancellation response: {other:?}"),
                 None,

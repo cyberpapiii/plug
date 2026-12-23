@@ -59,10 +59,12 @@ async fn tool_patterns_for_server(
         offline_server_patterns(&config, &server, server_config)?
     } else {
         ensure_daemon_with_feedback(None, false).await?;
-        let tools = match crate::ipc_client::request(plug_core::ipc::IpcRequest::ListTools).await? {
+        let tools = match crate::ipc_client::request(plug_core::ipc::IpcRequest::ListTools)
+            .await
+            .map_err(crate::ipc_client::IpcClientError::without_code)?
+        {
             plug_core::ipc::IpcResponse::Tools { tools } => tools,
-            plug_core::ipc::IpcResponse::Error { message, .. } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+            other => return Err(crate::ipc_client::unexpected(other)),
         };
         live_server_patterns(&tools, &server, &config.prefix_delimiter)
     };

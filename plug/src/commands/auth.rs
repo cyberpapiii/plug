@@ -11,6 +11,7 @@ use plug_core::ipc::{IpcResponse, OperatorRequest};
 use plug_core::oauth;
 
 use crate::OutputFormat;
+use crate::ipc_client::{IpcClientError, unexpected};
 use crate::ui;
 
 fn auth_recovery_hint(
@@ -117,22 +118,17 @@ async fn bind_reusable_callback_listener(
         .map_err(|e| anyhow::anyhow!("failed to bind stored callback listener: {e}"))
 }
 
+/// Restart the server so the running daemon uses its new credentials. False
+/// when no daemon is running.
 async fn refresh_live_daemon_server(server_name: &str) -> anyhow::Result<bool> {
-    if !plug_core::paths::socket_path().exists() {
-        return Ok(false);
-    }
-
     let request = plug_core::ipc::OperatorRequest::RestartServer {
         server_id: server_name.to_string(),
     };
 
     match crate::ipc_client::operator(request).await {
-        Ok(plug_core::ipc::IpcResponse::Ok) => Ok(true),
-        Ok(plug_core::ipc::IpcResponse::Error { code, message }) => {
-            anyhow::bail!("{code}: {message}");
-        }
-        Ok(other) => anyhow::bail!("unexpected daemon response: {other:?}"),
-        Err(crate::ipc_client::IpcClientError::Token { .. }) => Ok(false),
+        Ok(IpcResponse::Ok) => Ok(true),
+        Ok(other) => Err(unexpected(other)),
+        Err(IpcClientError::NotRunning) => Ok(false),
         Err(err) => Err(err.into()),
     }
 }
@@ -231,8 +227,7 @@ async fn ensure_daemon(config_path: Option<&PathBuf>) -> anyhow::Result<()> {
 async fn daemon_snapshot() -> anyhow::Result<plug_core::ipc::OperatorSnapshot> {
     match crate::ipc_client::operator(OperatorRequest::Snapshot).await? {
         IpcResponse::OperatorSnapshot { snapshot } => Ok(*snapshot),
-        IpcResponse::Error { code, message } => anyhow::bail!("{code}: {message}"),
-        other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        other => Err(unexpected(other)),
     }
 }
 
@@ -275,8 +270,7 @@ async fn revoke_registered_client(client_id: &str) -> anyhow::Result<()> {
     };
     match crate::ipc_client::operator(request).await? {
         IpcResponse::DownstreamClientRevoked { .. } => Ok(()),
-        IpcResponse::Error { code, message } => anyhow::bail!("{code}: {message}"),
-        other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        other => Err(unexpected(other)),
     }
 }
 
@@ -387,12 +381,13 @@ fn owner_sign_in_base_url(config_path: Option<&PathBuf>) -> anyhow::Result<Strin
 }
 
 async fn owner_enrollment_url(public_base_url: &str) -> anyhow::Result<String> {
-    let url = match crate::ipc_client::operator(OperatorRequest::EnrollOwnerPasskey).await? {
-        IpcResponse::OwnerEnrollment { url } => url,
-        IpcResponse::Error { message, .. } => {
+    let url = match crate::ipc_client::operator(OperatorRequest::EnrollOwnerPasskey).await {
+        Ok(IpcResponse::OwnerEnrollment { url }) => url,
+        Ok(other) => return Err(unexpected(other)),
+        Err(IpcClientError::Refused { message, .. }) => {
             anyhow::bail!("the running Plug service rejected owner enrollment ({message})")
         }
-        other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        Err(error) => return Err(error.into()),
     };
     validate_owner_enrollment_url(public_base_url, &url)?;
     Ok(url)
@@ -422,16 +417,18 @@ async fn remove_owner_passkey(
             credential_id: credential_id.to_string(),
             allow_last: yes || last,
         };
-        match crate::ipc_client::operator(request).await? {
-            IpcResponse::Ok => return Ok(true),
-            IpcResponse::Error { code, .. } if code == "LAST_OWNER_PASSKEY" && !last => last = true,
-            IpcResponse::Error { code, .. } if code == "UNKNOWN_OWNER_PASSKEY" => {
-                anyhow::bail!("owner credential not found")
-            }
-            IpcResponse::Error { message, .. } => anyhow::bail!(
+        let (code, message) = match crate::ipc_client::operator(request).await {
+            Ok(IpcResponse::Ok) => return Ok(true),
+            Ok(other) => return Err(unexpected(other)),
+            Err(IpcClientError::Refused { code, message }) => (code, message),
+            Err(error) => return Err(error.into()),
+        };
+        match code.as_str() {
+            "LAST_OWNER_PASSKEY" if !last => last = true,
+            "UNKNOWN_OWNER_PASSKEY" => anyhow::bail!("owner credential not found"),
+            _ => anyhow::bail!(
                 "the running Plug service rejected owner credential removal ({message})"
             ),
-            other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
     }
 }
@@ -1047,10 +1044,9 @@ async fn cmd_auth_status(
                 ),
                 None,
             ),
-            Err(crate::ipc_client::IpcClientError::NotRunning) => (None, None),
-            Ok(plug_core::ipc::IpcResponse::Error { message, .. }) => (None, Some(message)),
             Ok(_) => (None, Some("unexpected reply".to_string())),
-            Err(error) => (None, Some(error.to_string())),
+            Err(IpcClientError::NotRunning) => (None, None),
+            Err(error) => (None, Some(error.without_code().to_string())),
         };
 
     match output {

@@ -281,10 +281,7 @@ pub(crate) async fn cmd_daemon_stop() -> anyhow::Result<()> {
         plug_core::ipc::IpcResponse::Ok => {
             print_success_line("Stopped the shared background service.")
         }
-        plug_core::ipc::IpcResponse::Error { code, message } => {
-            anyhow::bail!("{code}: {message}");
-        }
-        other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        other => return Err(crate::ipc_client::unexpected(other)),
     }
     Ok(())
 }

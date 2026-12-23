@@ -133,9 +133,8 @@ async fn event_statuses(
                 return Ok((snapshot.events, None));
             }
             Err(crate::ipc_client::IpcClientError::NotRunning) => {}
-            Ok(plug_core::ipc::IpcResponse::Error { message, .. }) => note = Some(message),
             Ok(_) => note = Some("unexpected reply".to_string()),
-            Err(error) => note = Some(error.to_string()),
+            Err(error) => note = Some(error.without_code().to_string()),
         }
     }
     let note = note.map(|why| {
