@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use crate::OutputFormat;
 use crate::daemon;
-use crate::operator_http::{build_runtime_router, local_operator_authority};
 use crate::ui::{print_banner, print_info_line, print_success_line};
 use anyhow::Context as _;
 use axum::Router;
@@ -24,9 +23,6 @@ fn build_configured_http_runtime(
     ));
     let tool_router = engine.tool_router().clone();
     let auth_token = resolve_downstream_bearer_token(&config.http)?;
-    let operator_token = Arc::<str>::from(plug_core::auth::load_or_generate_token(
-        &plug_core::auth::http_operator_token_path(config.http.port),
-    )?);
     let downstream_oauth =
         plug_core::downstream_oauth::DownstreamOauthConfig::from_http_config(&config.http)
             .map(plug_core::downstream_oauth::DownstreamOauthManager::try_new)
@@ -118,14 +114,7 @@ fn build_configured_http_runtime(
     );
 
     Ok(ConfiguredHttpRuntime {
-        router: build_runtime_router(
-            Arc::clone(&http_state),
-            operator_token,
-            Arc::from(local_operator_authority(
-                &config.http.bind_address,
-                config.http.port,
-            )),
-        ),
+        router: plug_core::http::server::build_router(Arc::clone(&http_state)),
         state: http_state,
     })
 }
@@ -549,11 +538,7 @@ mod tests {
             sessions,
             engine.cancel_token().clone(),
         ));
-        let router = build_runtime_router(
-            state,
-            Arc::from("test-operator-token"),
-            Arc::from("127.0.0.1:3282"),
-        );
+        let router = plug_core::http::server::build_router(state);
 
         let (addr, cancel, cert_der) = spawn_https_test_server(router)
             .await
