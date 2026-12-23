@@ -76,7 +76,7 @@ final class SettingsState {
         do {
             let result = try await checkups.run()
             // A checkup that checked nothing did not run.
-            if result.checks.isEmpty { throw CheckupError.unreadable }
+            if result.checks.isEmpty { throw PlugCommandError.unreadable }
             checkup = CheckupReport(result)
         } catch {
             checkup = nil

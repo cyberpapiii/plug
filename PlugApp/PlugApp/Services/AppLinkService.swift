@@ -41,25 +41,6 @@ extension LinkableApp: Decodable {
     }
 }
 
-enum AppLinkError: LocalizedError, AdvisedError, Equatable {
-    case serviceMissing
-    case commandFailed(String)
-    case malformedOutput
-
-    var errorDescription: String? {
-        switch self {
-        case .serviceMissing: "Plug is damaged. Download it again and replace this copy."
-        case let .commandFailed(detail): detail
-        case .malformedOutput: "Plug gave an answer it could not read. Try again."
-        }
-    }
-
-    var advice: String {
-        if case let .commandFailed(detail) = self { return Explain.advice(forOutside: detail) }
-        return Explain.fallback
-    }
-}
-
 /// Reads and edits which AI apps are wired into Plug.
 ///
 /// This is the one part of the operator surface the daemon does not own: the
@@ -75,54 +56,30 @@ protocol AppLinking: Sendable {
 }
 
 struct AppLinkService: AppLinking {
-    private let runner: any ProcessRunning
-    private let timeout: Duration
-    private let executable: URL?
+    private let plug: PlugCommand
 
-    init(
-        runner: any ProcessRunning = ProcessRunner(),
-        timeout: Duration = .seconds(30),
-        executable: URL? = BundledPlug.executable
-    ) {
-        self.runner = runner
-        self.timeout = timeout
-        self.executable = executable
+    init(runner: any ProcessRunning = ProcessRunner(), executable: URL? = BundledPlug.executable) {
+        plug = PlugCommand(runner: runner, executable: executable)
     }
 
     func apps() async throws -> [LinkableApp] {
-        let output = try await run(["clients", "--output", "json"])
         struct Listing: Decodable { let clients: [LinkableApp] }
-        do {
-            return try JSONDecoder().decode(Listing.self, from: output).clients
-        } catch {
-            throw AppLinkError.malformedOutput
-        }
+        return try PlugCommand.read(Listing.self, from: await run(["clients", "--output", "json"])).clients
     }
 
     func link(target: String, overNetwork: Bool, servers: [String] = []) async throws {
         let transport = overNetwork ? "http" : "stdio"
-        _ = try await run(["link", target, "--yes", "--transport", transport, "--output", "json"] + servers.flatMap { ["--server", $0] })
+        try await run(["link", target, "--yes", "--transport", transport, "--output", "json"] + servers.flatMap { ["--server", $0] })
     }
 
     func unlink(target: String) async throws {
-        _ = try await run(["unlink", target, "--yes", "--output", "json"])
+        try await run(["unlink", target, "--yes", "--output", "json"])
     }
 
     @discardableResult
-    private func run(_ arguments: [String]) async throws -> Data {
-        guard let executable else { throw AppLinkError.serviceMissing }
-        let result = try await runner.run(
-            executable: executable,
-            arguments: arguments,
-            timeout: timeout
-        )
-        guard result.status == 0 else {
-            let detail = String(data: result.stderr, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw AppLinkError.commandFailed(
-                detail.flatMap { $0.isEmpty ? nil : $0 } ?? "Plug could not update that client."
-            )
-        }
-        return result.stdout
+    private func run(_ arguments: [String]) async throws -> ProcessResult {
+        let result = try await plug.run(arguments, timeout: .seconds(30))
+        guard result.status == 0 else { throw result.failure(or: "Plug could not update that client.") }
+        return result
     }
 }

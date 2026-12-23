@@ -1037,8 +1037,8 @@ final class PopoverRecentTests: XCTestCase {
         XCTAssertEqual(Explain.advice(for: DaemonServiceError.commandFailed("")), Explain.fallback)
 
         XCTAssertTrue(Explain.advice(for: PlugIPCError.daemon("E", "token expired")).contains("Sign in"))
-        XCTAssertTrue(Explain.advice(for: AppLinkError.commandFailed("Permission denied")).contains("access"))
-        XCTAssertTrue(Explain.advice(for: ClientRepairError.commandFailed(status: 1, stderr: "os error 2")).contains("command"))
+        XCTAssertTrue(Explain.advice(for: PlugCommandError.failed("Permission denied")).contains("access"))
+        XCTAssertTrue(Explain.advice(for: PlugCommandError.failed("os error 2")).contains("command"))
 
         let outside = NSError(domain: "x", code: 1, userInfo: [NSLocalizedDescriptionKey: "connection refused"])
         XCTAssertTrue(Explain.advice(for: outside).contains("address"))

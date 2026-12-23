@@ -78,18 +78,6 @@ struct Checkup: Equatable, Sendable, Decodable {
     }
 }
 
-enum CheckupError: LocalizedError, AdvisedError, Equatable {
-    case serviceMissing
-    case unreadable
-
-    var errorDescription: String? {
-        switch self {
-        case .serviceMissing: "Plug is damaged. Download it again and replace this copy."
-        case .unreadable: "Plug gave an answer it could not read. Try again."
-        }
-    }
-}
-
 protocol CheckupRunning: Sendable {
     func run() async throws -> Checkup
     /// Where the settings file lives, for the button that reveals it.
@@ -102,45 +90,20 @@ protocol CheckupRunning: Sendable {
 /// the port, the launchd jobs and the servers. The app asks the same question
 /// the terminal asks and shows the answer in rows instead of lines.
 struct CheckupService: CheckupRunning {
-    private let runner: any ProcessRunning
-    private let executable: URL?
-    private let timeout: Duration
+    private let plug: PlugCommand
 
-    init(
-        runner: any ProcessRunning = ProcessRunner(),
-        timeout: Duration = .seconds(60),
-        executable: URL? = BundledPlug.executable
-    ) {
-        self.runner = runner
-        self.timeout = timeout
-        self.executable = executable
+    init(runner: any ProcessRunning = ProcessRunner(), executable: URL? = BundledPlug.executable) {
+        plug = PlugCommand(runner: runner, executable: executable)
     }
 
     func run() async throws -> Checkup {
-        guard let executable else { throw CheckupError.serviceMissing }
-        // A checkup that finds problems exits non-zero. That is the answer, not
-        // a failure, so the exit status is deliberately not consulted.
-        let result = try await runner.run(
-            executable: executable,
-            arguments: ["doctor", "--output", "json"],
-            timeout: timeout
+        try PlugCommand.read(
+            Checkup.self, from: await plug.run(["doctor", "--output", "json"], timeout: .seconds(60))
         )
-        do {
-            return try JSONDecoder().decode(Checkup.self, from: result.stdout)
-        } catch {
-            throw CheckupError.unreadable
-        }
     }
 
     func configPath() async -> URL? {
-        guard let executable else { return nil }
-        guard let result = try? await runner.run(
-            executable: executable,
-            arguments: ["config", "path"],
-            timeout: .seconds(15)
-        ) else { return nil }
-        let text = String(data: result.stdout, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return text.isEmpty ? nil : URL(filePath: text)
+        guard let result = try? await plug.run(["config", "path"], timeout: .seconds(15)) else { return nil }
+        return result.stdoutText.isEmpty ? nil : URL(filePath: result.stdoutText)
     }
 }

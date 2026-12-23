@@ -24,23 +24,6 @@ struct ImportScan: Equatable, Sendable {
     var isEmpty: Bool { servers.isEmpty }
 }
 
-enum ImportError: Error, LocalizedError, AdvisedError, Equatable {
-    case missingExecutable
-    case failed(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .missingExecutable: "Plug is damaged. Download it again and replace this copy."
-        case let .failed(message): message
-        }
-    }
-
-    var advice: String {
-        if case let .failed(message) = self { return Explain.advice(forOutside: message) }
-        return Explain.fallback
-    }
-}
-
 protocol ImportScanning: Sendable {
     func scan() async throws -> ImportScan
 }
@@ -52,32 +35,18 @@ protocol ImportScanning: Sendable {
 /// what makes it safe to run the moment the sheet opens, before anyone has
 /// agreed to import anything.
 struct ImportService: ImportScanning {
-    private let runner: ProcessRunning
-    private let executable: URL?
+    private let plug: PlugCommand
 
-    init(
-        runner: ProcessRunning = ProcessRunner(),
-        executable: URL? = BundledPlug.executable
-    ) {
-        self.runner = runner
-        self.executable = executable
+    init(runner: any ProcessRunning = ProcessRunner(), executable: URL? = BundledPlug.executable) {
+        plug = PlugCommand(runner: runner, executable: executable)
     }
 
     func scan() async throws -> ImportScan {
-        guard let executable else { throw ImportError.missingExecutable }
-        let result = try await runner.run(
-            executable: executable,
-            arguments: ["import", "--output", "json"],
-            timeout: .seconds(20)
-        )
+        let result = try await plug.run(["import", "--output", "json"], timeout: .seconds(20))
         guard !result.stdout.isEmpty else {
-            let message = String(data: result.stderr, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw ImportError.failed(
-                message?.isEmpty == false ? message! : "Plug could not read your other clients' settings."
-            )
+            throw result.failure(or: "Plug could not read your other clients' settings.")
         }
-        return try ImportScan(json: result.stdout)
+        return try ImportScan(result)
     }
 }
 
@@ -103,12 +72,10 @@ extension ImportScan {
         let newServers: [Found]
     }
 
-    init(json data: Data) throws {
+    init(_ result: ProcessResult) throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let report = try? decoder.decode(Report.self, from: data) else {
-            throw ImportError.failed("Plug gave an answer it could not read. Try again.")
-        }
+        let report = try PlugCommand.read(Report.self, from: result, decoder: decoder)
         let unreadable = report.scanned.filter { !($0.error ?? "").isEmpty }.map(\.sourceName)
         // `plug import` has already left out Plug's own entries.
         let servers = report.newServers.compactMap(DiscoveredServer.init)

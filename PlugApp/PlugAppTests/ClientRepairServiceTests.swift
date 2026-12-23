@@ -37,8 +37,8 @@ final class ClientRepairServiceTests: XCTestCase {
         do {
             _ = try await service.inspect(canonicalExecutable: canonicalExecutable)
             XCTFail("Expected command failure")
-        } catch let error as ClientRepairError {
-            XCTAssertEqual(error, .commandFailed(status: 1, stderr: ""))
+        } catch let error as PlugCommandError {
+            XCTAssertEqual(error, .failed("Plug could not update your clients' settings (exit status 1)."))
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
@@ -64,8 +64,8 @@ final class ClientRepairServiceTests: XCTestCase {
         do {
             try await service.repairAll(canonicalExecutable: canonicalExecutable)
             XCTFail("Expected command failure")
-        } catch let error as ClientRepairError {
-            XCTAssertEqual(error, .commandFailed(status: 23, stderr: "permission denied"))
+        } catch let error as PlugCommandError {
+            XCTAssertEqual(error, .failed("Plug could not update your clients' settings: permission denied"))
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
@@ -87,8 +87,8 @@ final class ClientRepairServiceTests: XCTestCase {
             do {
                 _ = try await service.inspect(canonicalExecutable: canonicalExecutable)
                 XCTFail("Expected malformed repair JSON failure")
-            } catch let error as ClientRepairError {
-                XCTAssertEqual(error, .malformedOutput)
+            } catch let error as PlugCommandError {
+                XCTAssertEqual(error, .unreadable)
             } catch {
                 XCTFail("Unexpected error: \(error)")
             }

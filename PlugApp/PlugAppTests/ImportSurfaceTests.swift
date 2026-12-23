@@ -6,7 +6,7 @@ import PlugIPC
 /// does not own, so what it makes of that report is worth pinning down.
 final class ImportScanTests: XCTestCase {
     private func scan(_ json: String) throws -> ImportScan {
-        try ImportScan(json: Data(json.utf8))
+        try ImportScan(.exited(stdout: json))
     }
 
     func testReadsLocalAndRemoteServers() throws {
