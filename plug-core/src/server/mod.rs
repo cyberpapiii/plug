@@ -59,17 +59,16 @@ const REPLACEMENT_GRACE: Duration = Duration::from_secs(30);
 fn upstream_metadata_from_implementation(
     implementation: &Implementation,
     selected_protocol_version: &str,
-) -> Option<UpstreamServerMetadata> {
-    let icons = crate::icons::normalize_icons(implementation.icons.as_deref());
-    Some(UpstreamServerMetadata {
+) -> UpstreamServerMetadata {
+    UpstreamServerMetadata {
         name: implementation.name.clone(),
         version: implementation.version.clone(),
         title: implementation.title.clone(),
         description: implementation.description.clone(),
         website_url: implementation.website_url.clone(),
-        icons,
+        icons: crate::icons::normalize_icons(implementation.icons.as_deref()),
         selected_protocol_version: Some(selected_protocol_version.to_string()),
-    })
+    }
 }
 
 fn effective_upstream_protocol_mode(
@@ -2166,8 +2165,7 @@ mod tests {
         let metadata = upstream_metadata_from_implementation(
             &implementation,
             crate::protocol::SUPPORTED_PROTOCOL_VERSION,
-        )
-        .expect("metadata present");
+        );
 
         assert_eq!(metadata.name, "iMessage Max");
         assert_eq!(metadata.title.as_deref(), Some("iMessage Max"));
@@ -2185,8 +2183,7 @@ mod tests {
         let metadata = upstream_metadata_from_implementation(
             &implementation,
             crate::protocol::SUPPORTED_PROTOCOL_VERSION,
-        )
-        .expect("metadata present");
+        );
 
         assert_eq!(metadata.name, "plain-server");
         assert_eq!(metadata.version, "0.1.0");

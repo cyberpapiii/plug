@@ -289,11 +289,12 @@ impl<'a> Connecting<'a> {
                 .map(|info| info.protocol_version.clone())
                 .unwrap_or(rmcp::model::ProtocolVersion::V_2025_11_25),
         );
-        let upstream = server_info.as_ref().and_then(|info| {
-            info.server_info.as_ref().and_then(|implementation| {
+        let upstream = server_info
+            .as_ref()
+            .and_then(|info| info.server_info.as_ref())
+            .map(|implementation| {
                 upstream_metadata_from_implementation(implementation, &selected_protocol_version)
-            })
-        });
+            });
         if let Some(info) = server_info.as_ref() {
             let implementation = info.server_info.as_ref();
             tracing::info!(

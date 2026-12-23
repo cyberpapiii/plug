@@ -232,17 +232,16 @@ impl ArtifactStore {
     }
 
     pub fn read(&self, uri: &str) -> Result<ReadResourceResult, McpError> {
-        let request = parse_artifact_uri(uri).ok_or_else(|| {
-            McpError::from(ProtocolError::InvalidRequest {
-                detail: format!("artifact not found: {uri}"),
+        let (request, record) = parse_artifact_uri(uri)
+            .and_then(|request| {
+                let record = self.records.get(&request.id)?;
+                Some((request, record))
             })
-        })?;
-
-        let record = self.records.get(&request.id).ok_or_else(|| {
-            McpError::from(ProtocolError::InvalidRequest {
-                detail: format!("artifact not found: {uri}"),
-            })
-        })?;
+            .ok_or_else(|| {
+                McpError::from(ProtocolError::InvalidRequest {
+                    detail: format!("artifact not found: {uri}"),
+                })
+            })?;
 
         if SystemTime::now() > record.expires_at {
             // Release the DashMap read guard before `remove()` takes the
@@ -571,16 +570,12 @@ struct ArtifactRequest {
 }
 
 fn parse_artifact_uri(uri: &str) -> Option<ArtifactRequest> {
-    if !uri.starts_with(ARTIFACT_SCHEME_PREFIX) {
-        return None;
-    }
-    let rest = &uri[ARTIFACT_SCHEME_PREFIX.len()..];
-    let (id, suffix) = rest.split_once('/')?;
-    let kind = if suffix == "manifest" {
+    let rest = uri.strip_prefix(ARTIFACT_SCHEME_PREFIX)?;
+    let (id, suffix) = rest.split_at(rest.find('/')?);
+    let kind = if suffix == MANIFEST_SUFFIX {
         ArtifactRequestKind::Manifest
     } else {
-        let chunk = suffix.strip_prefix("chunk/")?;
-        ArtifactRequestKind::Chunk(chunk.parse().ok()?)
+        ArtifactRequestKind::Chunk(suffix.strip_prefix(CHUNK_PREFIX)?.parse().ok()?)
     };
     Some(ArtifactRequest {
         id: id.to_string(),
