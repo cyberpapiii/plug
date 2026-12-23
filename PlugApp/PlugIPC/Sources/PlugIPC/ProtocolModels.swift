@@ -30,7 +30,7 @@ public enum SessionTransport: String, Codable, CaseIterable, Sendable {
     case http
 }
 
-/// How a client is given its tools. `automatic` lets Plug choose.
+/// `automatic` lets Plug choose.
 public enum ToolLoading: String, Codable, CaseIterable, Sendable {
     case automatic = "auto"
     case standard, native, bridge
@@ -43,7 +43,6 @@ public enum DeviceSignIn: String, Codable, CaseIterable, Sendable {
     case bearer, oauth
 }
 
-/// How a watched event is doing.
 public enum WatchState: String, Codable, Sendable {
     case waiting
     case watching
@@ -53,7 +52,6 @@ public enum WatchState: String, Codable, Sendable {
     case tooLarge = "too_large"
 }
 
-/// How a call ended.
 public enum CallOutcome: String, Codable, Sendable {
     case success
     case error
@@ -89,7 +87,6 @@ public struct ServerStatus: Codable, Identifiable, Equatable, Sendable {
     public let health: DaemonHealth
     public let toolCount: Int
     public let error: String?
-    /// What the server said about itself when it connected.
     public var upstream: UpstreamInfo?
     public var selectedProtocolVersion: String?
     public var protocolNote: String?
@@ -103,7 +100,7 @@ public struct UpstreamInfo: Codable, Equatable, Sendable {
     public var icons: [ServerIcon]?
 }
 
-/// One icon a server offers for itself: a `data:` or `https:` address.
+/// `src` is a `data:` or `https:` address.
 public struct ServerIcon: Codable, Equatable, Sendable {
     public let src: String
     public var mimeType: String?
@@ -154,13 +151,11 @@ public struct ClientHost: Codable, Equatable, Sendable {
     public let app: String?
 }
 
-/// A name the owner gave a client.
 public struct ClientName: Codable, Equatable, Sendable {
     public let key: String
     public let name: String
 }
 
-/// Where the owner says a client runs.
 public struct ClientPlace: Codable, Equatable, Sendable {
     public let key: String
     public let place: String
@@ -182,7 +177,6 @@ public struct ClientBlocks: Codable, Equatable, Sendable {
     public var offTools: [OffTool]?
 }
 
-/// A listed tool a client is kept from.
 public struct OffTool: Codable, Equatable, Sendable {
     public let name: String
     /// The `*` rule among the client's blocks that covers this tool, when one does.
@@ -403,11 +397,8 @@ public struct OperatorSnapshot: Codable, Equatable, Sendable {
     /// The settings changed in the file that wait for Plug to start again.
     /// Absent when nothing waits.
     public var restartPending: [String]?
-    /// How each kind of client Plug can link is given its tools.
     public var toolLoading: [ClientToolLoading]?
-    /// How clients on other devices reach Plug and sign in.
     public var remote: RemoteAccess?
-    /// Whether clients and servers may use the newer MCP version.
     public var modernProtocol: ModernProtocol?
     /// Servers whose keys are written in the settings file itself.
     public var keysInFile: [String]?
@@ -427,7 +418,6 @@ public struct ClientToolLoading: Codable, Equatable, Sendable {
     /// How `restartPending` names a change to this that waits for a restart.
     public static let restartKey = "lazy_tools"
 
-    /// The client's slug, as `plug link` takes it.
     public let target: String
     /// What the file sets for it; `automatic` when nothing is.
     public let setting: ToolLoading
@@ -441,7 +431,6 @@ public struct ClientToolLoading: Codable, Equatable, Sendable {
     }
 }
 
-/// How clients on other devices reach Plug and sign in, as the file says.
 public struct RemoteAccess: Codable, Equatable, Sendable {
     /// The address a tunnel gives Plug.
     public let publicBaseUrl: String?
@@ -468,7 +457,6 @@ public struct ModernProtocol: Codable, Equatable, Sendable {
     }
 }
 
-/// One passkey that approves sign-ins from other devices.
 public struct OwnerPasskey: Codable, Equatable, Identifiable, Sendable {
     public var id: String { credentialId }
     public let credentialId: String
@@ -814,7 +802,6 @@ public enum OperatorRequest: Encodable, Equatable, Sendable {
     /// `replacing` checks the server in place of the one named `name`; else
     /// it is checked as a new server, whose name must be free.
     case validateServer(name: String, server: ServerConfig, replacing: Bool)
-    /// List the operations of an OpenAPI document before its server exists.
     case describeAPI(spec: String)
     /// `secretStore` names where the keys typed into a server are kept: the
     /// Keychain when nil, or `file` for Plug's `.env` file.
@@ -822,9 +809,7 @@ public enum OperatorRequest: Encodable, Equatable, Sendable {
     case restartServer(serverID: String)
     case reload
     case revokeClient(clientID: String)
-    /// Move every key written in the settings file to the Keychain.
     case moveKeysToKeychain
-    /// The address where a new owner passkey is added.
     case enrollOwnerPasskey
     /// Removing the last passkey needs `allowLast`.
     case removeOwnerPasskey(credentialID: String, allowLast: Bool)
@@ -896,7 +881,7 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
     case setClientPlace(key: String, place: String)
     /// For the allow-list kinds `blocked` means on the list.
     case setClientBlock(key: String, kind: ClientBlockKind, target: String, blocked: Bool)
-    /// Start watching a tool. The daemon checks the tool before it saves.
+    /// The daemon checks the tool before it saves.
     case addWatch(WatchConfig)
     case removeWatch(event: String)
     case setEventExpiration(event: String, setting: String)
@@ -906,7 +891,6 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
     /// The address a tunnel gives Plug, nil for none, and how clients on
     /// other devices sign in.
     case setRemoteAccess(publicBaseURL: String?, authMode: DeviceSignIn)
-    /// Whether clients and servers may use the newer MCP version.
     case setModernProtocol(clients: Bool, servers: Bool)
 
     private enum CodingKeys: String, CodingKey {
@@ -1015,7 +999,6 @@ public enum IPCResponse: Decodable, Sendable {
     /// The servers whose keys went to the Keychain, and those whose keys
     /// stayed in the file.
     case keysMoved(moved: [String], left: [String])
-    /// Where to add an owner passkey.
     case ownerEnrollment(url: String)
     case reloaded
     case ok

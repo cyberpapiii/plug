@@ -2,11 +2,9 @@ import XCTest
 import PlugIPC
 @testable import Plug
 
-/// Reading another app's settings is the one place Plug interprets a file it
-/// does not own, so what it makes of that report is worth pinning down.
 final class ImportScanTests: XCTestCase {
     private func scan(_ json: String) throws -> ImportScan {
-        try ImportScan(json: Data(json.utf8))
+        try ImportScan(.exited(stdout: json))
     }
 
     func testReadsLocalAndRemoteServers() throws {

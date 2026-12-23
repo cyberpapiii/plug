@@ -1,10 +1,6 @@
 import Foundation
 import PlugIPC
 
-// MARK: - Server health
-
-/// Health of one upstream server as the interface tells it, from the daemon's
-/// health and whether the server is on.
 enum ServerHealth: Equatable, Sendable {
     case working
     case starting
@@ -25,8 +21,7 @@ enum ServerHealth: Equatable, Sendable {
             return
         }
         switch daemonValue {
-        // Degraded still routes calls, so it reads as running rather than
-        // as an unknown state that asks for attention.
+        // Degraded still routes calls.
         case .healthy, .degraded: self = .working
         case nil where daemonUptimeSecs > Self.notLoadedAfterSecs: self = .notLoaded
         case nil: self = .starting
@@ -35,7 +30,6 @@ enum ServerHealth: Equatable, Sendable {
         }
     }
 
-    /// Words a person reads. Never protocol vocabulary.
     var label: String {
         switch self {
         case .working: "Running"
@@ -47,7 +41,6 @@ enum ServerHealth: Equatable, Sendable {
         }
     }
 
-    /// True when this server is the reason someone opened Plug.
     var needsAttention: Bool {
         switch self {
         case .signInNeeded, .down, .notLoaded: true
@@ -63,7 +56,9 @@ func lastKnown(_ line: String, stale: Bool) -> String {
     stale ? "Last known · \(line)" : line
 }
 
-// MARK: - Facts
+extension BinaryInteger {
+    func counted(_ noun: String) -> String { "\(self) \(noun)\(self == 1 ? "" : "s")" }
+}
 
 /// Everything the interface knows about one server, in one flat value.
 struct ServerFacts: Identifiable, Equatable, Sendable {
@@ -109,6 +104,35 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
         self.protocolNote = protocolNote
     }
 
+    /// A server from the settings, with what the daemon says of it. `status`
+    /// is nil until the daemon has loaded the server.
+    init(
+        configured: ConfiguredServer,
+        status: ServerStatus?,
+        account: AuthServer? = nil,
+        daemonUptimeSecs: UInt64 = 0,
+        isSigningIn: Bool = false
+    ) {
+        self.init(
+            name: configured.name,
+            enabled: configured.enabled,
+            transport: configured.transport,
+            usesOAuth: configured.oauth,
+            health: ServerHealth(
+                daemonValue: status?.health,
+                enabled: configured.enabled,
+                daemonUptimeSecs: daemonUptimeSecs
+            ),
+            toolCount: status?.toolCount ?? 0,
+            error: status?.error,
+            isSigningIn: isSigningIn,
+            tokenExpiresInSecs: account?.tokenExpiresInSecs,
+            authWarnings: account?.warnings ?? [],
+            selectedProtocolVersion: status?.selectedProtocolVersion,
+            protocolNote: status?.protocolNote
+        )
+    }
+
     /// The one button that fixes this server, or nil when nothing needs
     /// fixing. Every surface that offers a fix asks this, so the verb never
     /// differs between them. A sign-in already open offers Try Again, because
@@ -123,14 +147,12 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// What is wrong, for a server whose fix is not a sign-in.
     var problem: String {
         health == .notLoaded
             ? "This server is in the settings file, but Plug has not loaded it yet."
             : "Plug could not reach this server."
     }
 
-    /// What is wrong, in a few words under the server's name.
     var reason: String {
         switch health {
         case .signInNeeded: isSigningIn ? "Finish signing in with your browser" : "Needs sign-in"
@@ -140,14 +162,11 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// Stops a sign-in that is open in the browser.
     var cancelSignIn: Verdict.Button? {
         isSigningIn ? .init("Cancel", .cancelSignIn(server: name)) : nil
     }
 
-    var toolCountText: String {
-        toolCount == 1 ? "1 tool" : "\(toolCount) tools"
-    }
+    var toolCountText: String { toolCount.counted("tool") }
 
     var transportLabel: String {
         switch transport {
@@ -158,7 +177,6 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
     }
 }
 
-/// One connected client as the menu bar panel draws it.
 struct ConnectedClient: Equatable, Sendable {
     let target: String
     let name: String
@@ -166,19 +184,15 @@ struct ConnectedClient: Equatable, Sendable {
     var appPath: String?
 }
 
-/// The complete input to every status decision the interface makes. Keeping it
-/// a plain value means the verdict below is a pure function that tests can pin.
 struct PlugSituation: Equatable, Sendable {
-    /// Whether Plug itself is installed and permitted to run in the background.
     enum Setup: Equatable, Sendable {
         case ready
         case needsPermission
         case settingUp
         case needsRepair(detail: String)
-        case blocked(detail: String, hasLog: Bool)
+        case blocked(detail: String)
     }
 
-    /// Whether the background runtime is reachable and speaking our version.
     enum Runtime: Equatable, Sendable {
         case running
         case starting
@@ -217,13 +231,13 @@ struct PlugSituation: Equatable, Sendable {
     var activeServers: [ServerFacts] { servers.filter(\.enabled) }
     var troubledServers: [ServerFacts] { activeServers.filter(\.health.needsAttention) }
     var workingServers: [ServerFacts] { activeServers.filter { $0.health == .working } }
+    var startingServers: [ServerFacts] { activeServers.filter(\.health.isSettling) }
     var totalTools: Int { activeServers.reduce(0) { $0 + $1.toolCount } }
 
-    /// The servers with nothing wrong: running, or on their way up.
     var settledServers: [ServerFacts] { activeServers.filter { !$0.health.needsAttention } }
 
-    /// The servers that are turned off. The panel still shows them, dimmed,
-    /// so a server someone is looking for is never missing.
+    /// The panel still shows them, dimmed, so a server someone is looking for is
+    /// never missing.
     var offServers: [ServerFacts] { servers.filter { !$0.enabled } }
 
     var runningCount: String { "\(workingServers.count) of \(activeServers.count) servers running" }
@@ -234,14 +248,13 @@ struct PlugSituation: Equatable, Sendable {
         let running = workingServers.count
         var summary = activeServers.contains(where: \.health.isSettling)
             ? "\(running) of \(activeServers.count) ready"
-            : "\(running) running · \(totalTools) \(totalTools == 1 ? "tool" : "tools")"
+            : "\(running) running · \(totalTools.counted("tool"))"
         if !offServers.isEmpty { summary += " · \(offServers.count) off" }
         return lastKnown(summary, stale: stale)
     }
 
-    /// The one line the panel says about events.
     static func eventsSummary(count: Int, failing: Int) -> String {
-        let events = "\(count) \(count == 1 ? "event" : "events")"
+        let events = count.counted("event")
         guard failing > 0 else { return events }
         return "\(events) · \(failing) \(failing == 1 ? "needs" : "need") attention"
     }
@@ -254,10 +267,9 @@ struct PlugSituation: Equatable, Sendable {
             names.append(name)
         }
         func others(after shown: Int) -> String {
-            let count = connectedApps - shown
-            return "\(count) \(count == 1 ? "other" : "others")"
+            (connectedApps - shown).counted("other")
         }
-        let counted = connectedApps == 1 ? "1 client connected" : "\(connectedApps) clients connected"
+        let counted = "\(connectedApps.counted("client")) connected"
         switch (names.count, connectedApps) {
         case (_, 0): return ["No clients connected"]
         case (0, _): return [counted]
@@ -279,9 +291,8 @@ struct PlugSituation: Equatable, Sendable {
     /// The count line under the Servers title. Rows read before the daemon
     /// went away say so.
     func countsSummary(stale: Bool) -> String {
-        let count = activeServers.count
-        let tools = totalTools
-        let summary = "\(count) \(count == 1 ? "server" : "servers") · \(tools) \(tools == 1 ? "tool" : "tools")"
-        return lastKnown(summary, stale: stale)
+        lastKnown(
+            "\(activeServers.count.counted("server")) · \(totalTools.counted("tool"))", stale: stale
+        )
     }
 }

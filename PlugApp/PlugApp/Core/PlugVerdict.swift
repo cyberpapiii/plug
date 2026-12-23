@@ -20,19 +20,15 @@ struct Verdict: Equatable, Sendable {
         }
     }
 
-    /// What the verdict is about, for a surface that says it its own way.
     enum Cause: Equatable, Sendable {
         /// Nothing to act on: all is well, on its way, or turned off.
         case nothing
-        /// Plug's own installation needs work.
         case installation
         /// The background service needs a push.
         case service
         case stopped
         case noServers
-        /// There are servers, and every one is turned off.
         case serversOff
-        /// These servers need something.
         case servers([ServerFacts])
     }
 
@@ -42,7 +38,6 @@ struct Verdict: Equatable, Sendable {
     let detail: String?
     let primary: Button?
     let secondary: Button?
-    /// The face Plug's character wears while it says this.
     let mood: PlugMood
 
     init(
@@ -64,17 +59,12 @@ struct Verdict: Equatable, Sendable {
     }
 }
 
-/// What the menu bar icon is made of: Plug's mark, awake or asleep, whether
-/// it is busy looking around, and the badge on its corner, if any.
 struct MenuBarMark: Hashable, Sendable {
     let awake: Bool
     var working = false
     let badge: String?
 }
 
-// MARK: - Builder
-
-/// Turns a situation into the single verdict.
 /// The order of the checks below is the product: the most blocking, most
 /// specific, most actionable thing wins, and only one thing ever speaks.
 enum PlugVerdict {
@@ -95,8 +85,6 @@ enum PlugVerdict {
                 detail: "Finishing installation."
             )
         case .needsPermission:
-            // Leftover launchd still lands here. CLI leftover copy is
-            // LEFTOVER_LAUNCHD_ADOPT_SENTENCE, not this verdict.
             return Verdict(
                 tone: .attention,
                 cause: .service,
@@ -113,14 +101,14 @@ enum PlugVerdict {
                 detail: detail,
                 primary: .init("Repair", .repairInstallation)
             )
-        case let .blocked(detail, hasLog):
+        case let .blocked(detail):
             return Verdict(
                 tone: .blocked,
                 cause: .installation,
                 title: "Setup incomplete",
                 detail: detail,
                 primary: .init("Try Again", .repairInstallation),
-                secondary: hasLog ? .init("Show Logs", .showRepairLog) : nil
+                secondary: .init("Show Logs", .showRepairLog)
             )
         }
     }
@@ -267,7 +255,6 @@ enum PlugVerdict {
         )
     }
 
-    /// How the servers beside the one in trouble are doing.
     private static func othersDetail(for situation: PlugSituation) -> String? {
         let others = situation.settledServers
         if others.isEmpty { return nil }
@@ -277,17 +264,12 @@ enum PlugVerdict {
     }
 
     private static func readyDetail(for situation: PlugSituation) -> String {
-        let servers = situation.activeServers.count
-        let serverWord = servers == 1 ? "server" : "servers"
-        let tools = situation.totalTools
-        guard tools > 0 else { return "\(servers) \(serverWord)" }
-        let toolWord = tools == 1 ? "tool" : "tools"
-        return "\(servers) \(serverWord) · \(tools) \(toolWord)"
+        let servers = situation.activeServers.count.counted("server")
+        return situation.totalTools > 0 ? "\(servers) · \(situation.totalTools.counted("tool"))" : servers
     }
 
-    /// The menu bar icon: Plug's mark, asleep when Plug is off, and a badge on
-    /// its corner when something is happening or wrong. Shape carries the state, not colour, so it
-    /// stays readable in a monochrome menu bar and for colour-blind eyes.
+    /// Shape carries the state, not colour, so it stays readable in a monochrome
+    /// menu bar and for colour-blind eyes.
     static func menuBarMark(for verdict: Verdict) -> MenuBarMark {
         switch verdict.tone {
         case .good: MenuBarMark(awake: true, badge: nil)

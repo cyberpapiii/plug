@@ -1,9 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// One app, shown as itself. An app with no icon on this Mac gets a tile
-/// with its symbol or its first letter, so every row has a picture of the
-/// same size and weight.
+/// An app with no icon on this Mac gets a tile with its symbol or first letter,
+/// so every row has a picture of the same size and weight.
 struct AppGlyph: View {
     let target: String
     let name: String
@@ -31,8 +30,6 @@ struct AppGlyph: View {
     }
 }
 
-/// One server, shown as the best picture Plug has for it, and as a tile
-/// with its first letter when it has none.
 struct ServerGlyph: View {
     let name: String
     var size: CGFloat = Metric.rowGlyph
@@ -53,8 +50,8 @@ struct ServerGlyph: View {
             }
         }
         .frame(width: size, height: size)
-        // The gap around the dot is cut out of the icon, not painted over it,
-        // so it is right on any background, glass included.
+        // The gap around the dot is cut out of the icon, not painted over it, so it
+        // is right on any background, glass included.
         .mask {
             Rectangle()
                 .overlay(alignment: .bottomTrailing) {
@@ -91,8 +88,6 @@ struct MonogramTile: View {
 
     private nonisolated static let tints: [Color] = [.blue, .indigo, .purple, .pink, .orange, .teal, .green, .brown]
 
-    /// Which tint a name gets.
-    ///
     /// The same name always gets the same tint.
     nonisolated static func tintIndex(for name: String) -> Int {
         let sum = name.lowercased().unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) % 1_000_003 }
@@ -125,9 +120,7 @@ struct MonogramTile: View {
     }
 }
 
-/// The two menu items that let a person pick an icon and take it back.
 struct IconMenu: View {
-    /// The name the chosen icon is kept under.
     let key: String
 
     var body: some View {

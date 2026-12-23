@@ -15,9 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !TestHost.isActive else { return }
         NSApp.setActivationPolicy(.accessory)
-        // The daemon opens Plug hidden so no window comes up. A hidden app
-        // cannot show its menu bar panel either, so it is hidden only until
-        // it has finished opening.
+        // The daemon opens Plug hidden so no window comes up, but a hidden app
+        // cannot show its menu bar panel either.
         if NSApp.isHidden { NSApp.unhide(nil) }
         NotificationService.shared.install()
         UpdateService.shared.start()
@@ -85,17 +84,13 @@ struct PlugApplication: App {
     }
 
     var body: some Scene {
-        // The menu bar panel is the app. It answers "is Plug working?" and
-        // carries the fix for whatever it just said, so most visits never open
-        // a window at all.
         MenuBarExtra {
             PlugPopover(model: model, run: runner.run)
         } label: {
-            // The label is the one view that exists from launch, so the
-            // runtime connection starts here rather than in a window that may
-            // never be opened. Nothing in this scene reads the model's state:
-            // a scene that did would be rebuilt on every refresh, and the
-            // system redraws the whole menu bar item each time that happens.
+            // The label is the one view that exists from launch, so the runtime
+            // connection starts here. Nothing in this scene reads the model's state:
+            // a scene that did would be rebuilt on every refresh, and the system
+            // redraws the whole menu bar item each time.
             MenuBarStatus(model: model)
                 .task {
                     guard !TestHost.isActive else { return }
@@ -106,8 +101,6 @@ struct PlugApplication: App {
         }
         .menuBarExtraStyle(.window)
 
-        // The window is for the rare, deliberate work: adding a server,
-        // auditing who is connected, reading history.
         Window("Plug", id: Self.windowID) {
             RootView(model: model, router: router, run: runner.run, settings: settings)
                 .frame(minWidth: 860, minHeight: 520)
@@ -122,13 +115,11 @@ struct PlugApplication: App {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { runner.run(.checkForUpdates) }
             }
-            // Settings is a section of the window, still on Command-comma.
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { runner.run(.openWindow(.settings)) }
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .newItem) {
-                // One sheet at a time: these wait while another is open.
                 SheetCommand(
                     title: "Add Server…", shortcut: KeyboardShortcut("n", modifiers: .command),
                     model: model, router: router
@@ -155,9 +146,7 @@ struct PlugApplication: App {
                         .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
                 }
                 Divider()
-                // Plug refreshes itself, so a refresh button would be visual
-                // weight for something the app already does. The shortcut
-                // people reach for out of habit still works.
+                // Plug refreshes itself; the shortcut is for people who reach for it.
                 Button("Refresh") { runner.run(.refresh) }
                     .keyboardShortcut("r", modifiers: .command)
             }
@@ -186,9 +175,8 @@ struct PlugApplication: App {
     }
 }
 
-/// A menu command that opens a sheet. It reads the model and the router here,
-/// in its own body, so a change to either redraws this one menu item and not
-/// the whole scene.
+/// A menu command that opens a sheet. It reads the model and the router in its
+/// own body, so a change redraws this one item and not the whole scene.
 private struct SheetCommand: View {
     let title: LocalizedStringKey
     var shortcut: KeyboardShortcut?
@@ -205,9 +193,8 @@ private struct SheetCommand: View {
     }
 }
 
-/// Reads what the menu bar icon shows out of the model. The model changes far
-/// more often than the icon does, so the label below is compared before it is
-/// rebuilt.
+/// Reads what the icon shows out of the model, which changes far more often
+/// than the icon does, so the label below is compared before it is rebuilt.
 private struct MenuBarStatus: View {
     let model: AppModel
 
@@ -217,8 +204,6 @@ private struct MenuBarStatus: View {
     }
 }
 
-/// The menu bar icon. Awake, it blinks now and then; while Plug is busy it
-/// looks from side to side. With Reduce Motion on it holds still.
 private struct MenuBarLabel: View, Equatable {
     private enum Motion { case still, blinking, looking }
 
@@ -287,13 +272,11 @@ enum MenuBarIcon {
     static func image(for mark: MenuBarMark, blinking: Bool = false, gaze: Int = 0) -> NSImage {
         let drawing = Drawing(mark: mark, blinking: blinking, gaze: gaze)
         if let image = drawn[drawing] { return image }
-        // A plain plug takes no more room than it needs.
         let size = NSSize(width: mark.badge == nil ? 18 : 27, height: 18)
         let rect = CGRect(origin: .zero, size: size)
-        // The picture is drawn once, as finished bitmaps for ordinary and
-        // Retina displays. An image that draws itself on demand is drawn
-        // again whenever the menu bar asks for another display's scale, and
-        // with two displays the menu bar keeps asking.
+        // Drawn once, as finished bitmaps for ordinary and Retina displays. An
+        // image that draws itself on demand is drawn again for every display's
+        // scale, and with two displays the menu bar keeps asking.
         let image = NSImage(size: size)
         for scale in 1...2 {
             guard let bitmap = NSBitmapImageRep(
@@ -311,19 +294,16 @@ enum MenuBarIcon {
             NSGraphicsContext.restoreGraphicsState()
             image.addRepresentation(bitmap)
         }
-        // A template takes the menu bar's own colour, light or dark.
         image.isTemplate = true
         drawn[drawing] = image
         return image
     }
 
-    /// The plug and its badge, drawn into the current graphics context.
     @MainActor
     private static func draw(
         _ mark: MenuBarMark, blinking: Bool, gaze: Int, in rect: CGRect, context: CGContext
     ) {
-        // A badged plug sits at the left, so the badge clears its eyes. The
-        // plug's prongs make it look smaller and further left than it is, so
+        // The plug's prongs make it look smaller and further left than it is, so
         // it is drawn a touch large and a point to the right.
         let middle: CGFloat = mark.badge == nil ? rect.midX + 1 : 10
         drawPlug(

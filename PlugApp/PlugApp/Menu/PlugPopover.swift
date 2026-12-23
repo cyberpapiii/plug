@@ -2,19 +2,8 @@ import AppKit
 import PlugIPC
 import SwiftUI
 
-/// The app.
-///
-/// Plug is background infrastructure, so almost every visit is one of two
-/// questions: "is it working?" and "what do I press to fix it?". This panel
-/// answers both without opening a window. The window exists for the rare work —
-/// adding a server, auditing connections, reading history — and nothing that
-/// belongs here has been moved there.
-///
-/// Shape of the panel, top to bottom: Plug's character with the one line Plug
-/// says and the switch; a card for whatever needs you, with its fix at the end
-/// of its row; the servers that are fine, as a shelf of icons; who is
-/// connected; the last tool call; and the controls. When Plug is off, stopped,
-/// or has no servers, everything under the card folds away.
+/// The app. Almost every visit asks "is it working?" or "what do I press to fix
+/// it?", and this panel answers both without opening a window.
 struct PlugPopover: View {
     let model: AppModel
     let run: (PlugIntent) -> Void
@@ -76,7 +65,6 @@ struct PlugPopover: View {
 struct PanelFacts: Equatable {
     var situation: PlugSituation
     var serviceEnabled = true
-    /// The rows are what Plug said last, not what it says now.
     var stale = false
     var canFix = true
     var events: [EventFacts] = []
@@ -99,8 +87,6 @@ struct PanelView: View {
         facts.serviceEnabled ? PanelTrouble.trouble(for: situation) : nil
     }
 
-    /// Off, stopped, or with no servers, there is nothing under the card to
-    /// show.
     private var showsBody: Bool {
         facts.serviceEnabled && situation.setup == .ready && situation.runtime != .stopped
             && situation.runtime != .off && !situation.servers.isEmpty
@@ -143,12 +129,7 @@ struct PanelView: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: facts.callID)
     }
 
-    // MARK: - Header
-
-    /// Plug's own row, as a Mac app's menu bar extra shows itself: Plug, its
-    /// name, and how it is beside a coloured dot. The row is one button
-    /// into Settings, as Plug is at the top of the window's sidebar. Turned
-    /// off, the row offers to turn Plug on instead of the chevron.
+    /// The row is one button into Settings. Turned off, it offers to turn Plug on.
     private func header(_ trouble: PanelTrouble?) -> some View {
         let verdict = facts.verdict
         let more = showsBody || trouble != nil || error != nil
@@ -168,8 +149,7 @@ struct PanelView: View {
                         .padding(.trailing, Metric.snug)
                 }
             }
-            // The row's own padding holds its hover fill, so the icon and the
-            // chevron line up with the sections under them.
+            // The row's own padding holds its hover fill.
             .padding(.horizontal, Metric.panelInset - Metric.snug)
             .padding(.top, Metric.tight)
             .padding(.bottom, more ? Metric.rowGap : Metric.tight)
@@ -228,10 +208,7 @@ struct PanelView: View {
         return verdict.detail
     }
 
-    // MARK: - Servers
-
-    /// Every server that needs nothing from you, as icons: the ones running,
-    /// then the ones turned off, dimmed. Past two rows the rest are a number:
+    /// The servers that need nothing from you. Past two rows the rest are a number:
     /// the window lists them all.
     private var serversSection: some View {
         let servers = situation.settledServers + situation.offServers
@@ -271,8 +248,6 @@ struct PanelView: View {
     /// Two rows of the panel's width.
     private var shelfLimit: Int { 16 }
 
-    // MARK: - Clients
-
     private var clientsSection: some View {
         PanelSection(title: "Clients", open: { send(.openWindow(.clients)) }) {
             HStack(spacing: Metric.snug) {
@@ -292,9 +267,6 @@ struct PanelView: View {
         }
     }
 
-    // MARK: - Events
-
-    /// Shown only once there is an event to speak of.
     @ViewBuilder private var eventsSection: some View {
         let events = facts.events
         if !events.isEmpty {
@@ -314,9 +286,6 @@ struct PanelView: View {
         }
     }
 
-    // MARK: - Activity
-
-    /// The last tool call, on one line. A new one rolls in from below.
     private var activitySection: some View {
         PanelSection(title: "Activity", open: { send(.openWindow(.activity)) }) {
             Group {
@@ -332,8 +301,6 @@ struct PanelView: View {
             .clipped()
         }
     }
-
-    // MARK: - Footer
 
     private var footer: some View {
         HStack(spacing: Metric.tight) {
@@ -360,19 +327,13 @@ struct PanelView: View {
     }
 }
 
-// MARK: - Trouble
-
-/// What the panel's card says: the servers that need something, and one plain
-/// line with the thing to press. Worked out from the situation alone, so tests
-/// can pin it.
+/// The panel's card, worked out from the situation alone, so tests can pin it.
 struct PanelTrouble: Equatable {
-    /// A row each for this many servers; the rest are counted.
     static let visibleServers = 3
 
     var servers: [ServerFacts] = []
     var note: String?
     var icon: PlugIcon.Kind?
-    /// The one button to press, in Plug blue.
     var primary: Verdict.Button?
     var secondary: Verdict.Button?
     /// The colour washed behind the card: how bad the worst thing in it is.
@@ -413,7 +374,6 @@ struct PanelTrouble: Equatable {
         }
     }
 
-    /// Plug itself needs something: permission, repair, a restart.
     private static func plug(_ verdict: Verdict, icon: PlugIcon.Kind) -> PanelTrouble {
         PanelTrouble(
             note: verdict.detail, icon: icon, primary: verdict.primary, secondary: verdict.secondary, wash: verdict.tone
@@ -447,7 +407,6 @@ private struct TroubleCard: View {
         )
     }
 
-    /// One plain line: a small picture, a few words, and what to press.
     private var summary: some View {
         HStack(spacing: Metric.snug) {
             if let icon = trouble.icon {
@@ -477,8 +436,6 @@ private struct TroubleCard: View {
     }
 }
 
-/// One server that needs something: what it is, what is wrong in a few words,
-/// and its fix at the end of the row.
 private struct TroubleRow: View {
     let server: ServerFacts
     let prominent: Bool
@@ -534,10 +491,6 @@ private struct TroubleRow: View {
     }
 }
 
-// MARK: - Sections
-
-/// One group in the panel: its name, which opens its page in the window, and
-/// what it has to show.
 private struct PanelSection<Content: View>: View {
     let title: String
     var detail: String?
@@ -573,11 +526,8 @@ private struct PanelSection<Content: View>: View {
     }
 }
 
-// MARK: - Lines
-
-/// One server on the shelf. Off is the same tile with the colour taken away.
-/// The section's line already says how many are running, so only a server
-/// still on its way up carries a dot, as in the window's list.
+/// Off is the same tile with the colour taken away. The section's line already
+/// says how many are running, so only a server still on its way up has a dot.
 private struct ShelfTile: View {
     let server: ServerFacts
 
@@ -592,15 +542,13 @@ private struct ShelfTile: View {
 }
 
 extension ServerFacts {
-    /// What the shelf says about a server when you point at it.
     var shelfNote: String {
         guard enabled else { return "Off" }
         return health == .working ? toolCountText : health.label
     }
 }
 
-/// The last tool call: a dot for whether it worked, what ran, where, and how
-/// long it took. Nil is a panel that has seen no calls yet.
+/// Nil is a panel that has seen no calls yet.
 private struct LatestCallLine: View {
     let call: CallFacts?
 
@@ -647,9 +595,6 @@ private struct LatestCallLine: View {
     }
 }
 
-/// Up to three connected clients as one stack, each icon over the edge of
-/// the next, the way a row of faces shows who liked a post. They are the
-/// size of a server's tile.
 private struct AppIconStack: View {
     static let size = Metric.panelTile
     private static let overlap: CGFloat = 11
@@ -669,9 +614,9 @@ private struct AppIconStack: View {
         .accessibilityHidden(true)
     }
 
-    /// Everything but the corner the icon in front covers, and a sliver
-    /// more. The gap between two icons is the panel itself showing through,
-    /// so it is right on any background, glass included.
+    /// Everything but the corner the icon in front covers. The gap between two
+    /// icons is the panel itself showing through, so it is right on any background,
+    /// glass included.
     private var cutout: some View {
         Rectangle()
             .overlay(alignment: .leading) {

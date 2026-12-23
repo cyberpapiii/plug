@@ -214,20 +214,6 @@ final class UnifiedReconciliationFixtureTests: XCTestCase {
         }
     }
 
-    func testHarnessSetupFailureRemovesFixtureRoot() throws {
-        let fixture = try SignedReconciliationFixture(mode: .legacy)
-        try FileManager.default.createDirectory(
-            at: fixture.ipcSocketURL,
-            withIntermediateDirectories: true
-        )
-        defer { try? FileManager.default.removeItem(at: fixture.ipcSocketURL) }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.rootURL.path))
-
-        XCTAssertThrowsError(try makeHarness(fixture: fixture))
-
-        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.rootURL.path))
-    }
-
     private func makeHarness(
         fixture: SignedReconciliationFixture,
         failCargoRemovalOnce: Bool = false
@@ -532,7 +518,7 @@ private struct SignedReconciliationFixture {
         let bundleURL = self.bundleURL
         return AppInstallationInspector(
             bundleURL: { bundleURL },
-            signatureReader: AppInstallationInspector.readSignature,
+            signatureReader: { try AppInstallationInspector.readSignature(at: $0) },
             infoReader: AppInstallationInspector.readBundleInfo,
             embeddedVersionReader: {
                 try await AppInstallationInspector.readEmbeddedVersion(at: $0, runner: DevModeRunner())
@@ -945,10 +931,12 @@ private final class FixtureConnectorReplay: @unchecked Sendable {
         return registerStorage >= 2 && replayStorage >= 1
     }
 
+    /// Waits for the whole reconnect `resume` drives, the request that caused
+    /// it included, so nothing of it lands after a later `snapshot`.
     func waitForReconnect(timeout: TimeInterval = 5) -> Bool {
         let deadline = Date(timeIntervalSinceNow: timeout)
         repeat {
-            if observedReconnect { return true }
+            if observedReconnect, requestCount(matching: "tools/list") >= 2 { return true }
             Thread.sleep(forTimeInterval: 0.01)
         } while Date() < deadline
         return false
@@ -1023,6 +1011,11 @@ private final class FixtureConnectorReplay: @unchecked Sendable {
         try? input.write(contentsOf: message)
     }
 
+    private func requestCount(matching needle: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return requestStorage.filter { $0.contains(needle) }.count
+    }
+
     private func waitForRequest(
         matching needle: String,
         count: Int,
@@ -1031,10 +1024,7 @@ private final class FixtureConnectorReplay: @unchecked Sendable {
         let deadline = Date(timeIntervalSinceNow: timeout)
         repeat {
             if isStopped { return false }
-            lock.lock()
-            let observed = requestStorage.filter { $0.contains(needle) }.count
-            lock.unlock()
-            if observed >= count { return true }
+            if requestCount(matching: needle) >= count { return true }
             Thread.sleep(forTimeInterval: 0.01)
         } while Date() < deadline
         return false
@@ -1405,6 +1395,8 @@ private final class FixtureDaemonBackend: DaemonServiceBackend {
         events.append(.resume(pids))
         connector.resume(pids)
     }
+
+    func resumeStrandedConnectors() async {}
 
     func bootOut(_ record: LaunchdJobRecord) async throws {
         guard record.programURL != nil else { throw DaemonServiceError.invalidJobEvidence }

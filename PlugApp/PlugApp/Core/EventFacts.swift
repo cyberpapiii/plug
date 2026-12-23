@@ -1,7 +1,6 @@
 import Foundation
 import PlugIPC
 
-/// One event as the interface reads it.
 struct EventFacts: Identifiable, Equatable, Sendable {
     typealias Health = WatchState
 
@@ -37,7 +36,6 @@ struct EventFacts: Identifiable, Equatable, Sendable {
         problem = status.problem
     }
 
-    /// Only a watch can be stopped from here.
     var canRemove: Bool { tool != nil }
 
     /// What the event holds, for the one Plug makes from Slack
@@ -55,7 +53,6 @@ struct EventFacts: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// How the watch is doing, in a word or two for a row.
     var stateWord: String {
         if needsAttention { return "Needs attention" }
         guard tool != nil else { return listeners == 0 ? "Waiting for a subscriber" : listenerLine }
@@ -66,7 +63,6 @@ struct EventFacts: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// One plain sentence for how the watch is doing.
     func healthLine(now: UInt64) -> String {
         switch health {
         case .waiting:
@@ -104,8 +100,7 @@ struct EventFacts: Identifiable, Equatable, Sendable {
         case ..<3600: return "\(elapsed / 60) min ago"
         case ..<86400: return "\(elapsed / 3600) hr ago"
         default:
-            let days = elapsed / 86400
-            return days == 1 ? "1 day ago" : "\(days) days ago"
+            return "\((elapsed / 86400).counted("day")) ago"
         }
     }
 }
@@ -127,7 +122,6 @@ enum EventExpiration: String {
     }
 }
 
-/// What the add-a-watch sheet has gathered so far, and whether it is enough.
 struct WatchDraft: Equatable, Sendable {
     /// How often a watch may check. The daemon refuses anything under 30
     /// seconds; a minute is the shortest worth offering.
@@ -166,8 +160,6 @@ struct WatchDraft: Equatable, Sendable {
 }
 
 extension String {
-    /// A sentence fragment such as "every 5 minutes", made fit to stand alone
-    /// as a value.
     var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
 }
 

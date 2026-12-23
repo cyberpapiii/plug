@@ -1,7 +1,6 @@
 import PlugIPC
 import SwiftUI
 
-/// The one line under a client's name in its detail.
 struct ClientStatus: Equatable, Sendable {
     let text: String
 
@@ -9,12 +8,10 @@ struct ClientStatus: Equatable, Sendable {
         app.linked && app.overNetwork && grantTargets.contains(app.target)
     }
 
-    /// A state, followed by what is off for the client when something is.
     init(state: String, limit: String?) {
         text = limit.map { "\(state) · \($0)" } ?? state
     }
 
-    /// The state of a client with this many open connections.
     static func connected(_ connections: Int) -> String {
         connections == 1 ? "Connected" : "\(connections) connections"
     }
@@ -48,7 +45,6 @@ struct ClientStatus: Equatable, Sendable {
     }
 }
 
-/// One client as the list and the detail show it.
 struct ClientEntry: Identifiable, Equatable, Sendable {
     /// Where a client is. The title is also what a connection row says.
     enum Group: String, Sendable {
@@ -63,7 +59,6 @@ struct ClientEntry: Identifiable, Equatable, Sendable {
         /// A client allowed in over the network, pictured as `target`.
         case grant(target: String, name: String)
 
-        /// The name a chosen icon for this client is kept under.
         var iconKey: String {
             switch self {
             case let .app(target, _, _): IconStore.key(client: target)
@@ -75,7 +70,6 @@ struct ClientEntry: Identifiable, Equatable, Sendable {
     /// A new sign-in that gave a name earlier ones gave, and the question
     /// that settles which client it is.
     struct Asking: Equatable, Sendable {
-        /// One of the earlier sign-ins.
         struct Choice: Identifiable, Equatable, Sendable {
             var id: String { signIn.clientId }
             let signIn: DownstreamClient
@@ -103,10 +97,8 @@ struct ClientEntry: Identifiable, Equatable, Sendable {
 
     let id: ClientRoster.Client.ID
     let group: Group
-    /// Where it runs, which is the section it shows under.
     let place: String
     let name: String
-    /// What the client is called when the owner has not named it.
     let originalName: String
     let status: ClientStatus
     let isLive: Bool
@@ -126,21 +118,17 @@ struct ClientEntry: Identifiable, Equatable, Sendable {
     /// The key its place is stored under. An app set up on this Mac has one
     /// even when it reaches Plug over the network and cannot be renamed.
     let placeKey: String?
-    /// The owner has said where this client runs.
     var hasOwnPlace: Bool { place != group.rawValue }
     /// A few words that tell this client from another with the same name.
     /// Nil when its name is the only one like it.
     var disambiguator: String?
     /// Set for a client allowed in over the network.
     var grantID: String?
-    /// Its sign-in ended and it has to sign in again.
     var needsSignIn = false
     /// What Plug runs to sign it in again, when the client has a command.
     var signInCommand: String?
     /// Set while a new sign-in has not been told apart from earlier ones.
     var asking: Asking?
-    /// A few words a row says in place of a switch.
     var note: String?
-    /// Forgets an unfinished sign-in now.
     var forget: Press?
 }

@@ -2,9 +2,7 @@ import AppKit
 import PlugIPC
 import SwiftUI
 
-/// What the Add Client sheet offers, apart from how it is drawn.
 enum AddClient {
-    /// Which client is being added.
     enum Choice: Hashable {
         /// One Plug knows how to set up, by its link target.
         case app(String)
@@ -29,7 +27,6 @@ enum AddClient {
         }
     }
 
-    /// What the sheet does once a client and a way are chosen.
     enum Step: Equatable {
         /// Plug writes itself into the client's settings.
         case write(target: String)
@@ -46,10 +43,8 @@ enum AddClient {
     /// Clients that run on someone else's servers.
     static let hosted = ["ChatGPT", "Claude on the web or phone"]
 
-    /// The clients found on this Mac, by name.
     static func found(_ apps: [LinkableApp]) -> [LinkableApp] { sorted(apps.filter(\.detected)) }
 
-    /// The clients Plug knows and did not find here.
     static func notFound(_ apps: [LinkableApp]) -> [LinkableApp] { sorted(apps.filter { !$0.detected }) }
 
     private static func sorted(_ apps: [LinkableApp]) -> [LinkableApp] {
@@ -84,7 +79,6 @@ enum AddClient {
         return !["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
     }
 
-    /// What to do with the address.
     static func addressAdvice(_ address: String, name: String?) -> String {
         let place = name.map { "In \($0)" } ?? "In the client"
         let reach = reachesBeyondThisMac(address) ? "" : " It works only on this Mac."
@@ -156,11 +150,8 @@ enum ClientSignIn {
     }
 }
 
-/// Adding a client is two steps: which client, shown as the apps they are,
-/// then how it connects, with one button or one thing to paste.
 struct AddClientView: View {
     let model: AppModel
-    /// Nil while the first step is showing.
     @State private var choice: AddClient.Choice?
     var editing: LinkableApp?
     @State private var picking = false
@@ -173,7 +164,6 @@ struct AddClientView: View {
     @State private var failure: SheetFailure?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// The list of clients scrolls once it is taller than this.
     private static let listHeight: CGFloat = 340
 
     private var apps: [LinkableApp] { model.actions.connectableApps }
@@ -224,10 +214,7 @@ struct AddClientView: View {
         }
     }
 
-    // MARK: - Step 1: which client
-
     private var clients: some View {
-        // A short list takes only the room it needs; a long one scrolls.
         ViewThatFits(in: .vertical) {
             clientRows
             ScrollView { clientRows }
@@ -238,8 +225,8 @@ struct AddClientView: View {
 
     private var clientRows: some View {
         VStack(alignment: .leading, spacing: Metric.hairline) {
-            // The ones that do not use Plug yet come first: they are why
-            // someone opened this.
+            // The ones that do not use Plug yet come first: they are why someone
+            // opened this.
             let here = AddClient.found(apps)
             let found = here.filter { !$0.linked } + here.filter(\.linked)
             let notFound = AddClient.notFound(apps)
@@ -312,8 +299,6 @@ struct AddClientView: View {
         way = current?.overNetwork == true ? .network : .onThisMac
         choice = picked
     }
-
-    // MARK: - Step 2: how it connects
 
     private var connect: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -457,7 +442,6 @@ struct AddClientView: View {
         }
     }
 
-    /// Said for a client Plug knows and cannot find here.
     private var notFoundNote: String {
         if case .app = chosen, let chosenName { return "Plug cannot find \(chosenName) on this Mac, so set it up yourself. " }
         return ""
@@ -501,7 +485,6 @@ struct AddClientView: View {
 
     private func paste(label: String, value: String, entry: String) -> some View {
         VStack(alignment: .leading, spacing: Metric.tight) {
-            // The whole value shows, however long: it is the thing to paste.
             Text(label)
             Text(value)
                 .font(PanelType.code)

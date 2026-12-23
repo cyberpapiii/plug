@@ -3,12 +3,9 @@ import Foundation
 
 public actor PlugIPCClient {
     private var descriptor: Int32 = -1
-    /// The handshake this connection already negotiated.
-    ///
-    /// The answer describes the daemon behind the open descriptor, so it can
-    /// only change when that descriptor does. Every failed request closes it,
-    /// which clears this, so a re-handshake happens exactly when the connection
-    /// is new and never on a poll that had one already.
+    /// The handshake this connection already negotiated. It describes the daemon
+    /// behind the open descriptor, and every failed request closes that and clears
+    /// this, so a new connection always asks again.
     private var negotiated: OperatorHandshake?
     public nonisolated let socketURL: URL
     public nonisolated let clientVersion: String
@@ -28,7 +25,6 @@ public actor PlugIPCClient {
         decoder = Self.makeDecoder()
     }
 
-    /// The daemon's field names are snake case.
     static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
@@ -41,9 +37,8 @@ public actor PlugIPCClient {
         return decoder
     }
 
-    /// A client dropped while connected must not keep its socket. Callers are
-    /// expected to disconnect, but a descriptor leaked by every forgotten
-    /// client is how a long-running app runs out of them.
+    /// Callers are expected to disconnect; this keeps a forgotten client from
+    /// leaking its descriptor.
     deinit {
         if descriptor >= 0 { Darwin.close(descriptor) }
     }

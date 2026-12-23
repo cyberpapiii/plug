@@ -1,10 +1,6 @@
 import PlugIPC
 import SwiftUI
 
-/// Who can use Plug. Every client is one row: its icon, its name, and a mark
-/// when it is connected or needs you. Its switch and everything else about
-/// it, its servers, its name, what it has open, is beside the list when the
-/// row is selected, as it is for a server.
 struct ClientsView: View {
     let model: AppModel
     @Bindable var router: Router
@@ -16,8 +12,6 @@ struct ClientsView: View {
     @State private var editing: LinkableApp?
     private var names: ClientNames { model.clientNames }
 
-    /// The network client whose access is being removed, while the app asks
-    /// first.
     @State private var revoking: Revoking?
     /// The new sign-ins the owner has said which client they are, one id per
     /// line.
@@ -165,10 +159,9 @@ struct ClientsView: View {
         } message: { _ in
             Text("It loses access and has to ask you again to come back.")
         }
-        // Links change outside the app too (`plug link`, another tool editing
-        // a client's settings), so the list is read again while it is shown.
-        // Not while the window is covered or minimized, and only in the list
-        // pane so split columns never poll twice.
+        // Links change outside the app too (`plug link`, another tool editing a
+        // client's settings), so the list is read again while it is seen, and only
+        // in the list pane so split columns never poll twice.
         .task(id: pane == .detail ? nil : windowSeen) {
             guard pane != .detail, windowSeen else { return }
             while !Task.isCancelled {
@@ -192,16 +185,12 @@ struct ClientsView: View {
         }
     }
 
-    // MARK: - Entries
-
-    /// Every client the search leaves, in the order the list shows them. The
-    /// list and the detail beside it both read from here, so they cannot
-    /// disagree.
+    /// Every client the search leaves, in the order shown. The list and the detail
+    /// beside it both read from here, so they cannot disagree.
     private var entries: [ClientEntry] {
         let all = model.clientRoster.clients(calls: model.activities)
             .filter { searched($0).contains(where: matches) }
             .map(entry)
-        // Only clients that share a name need telling apart.
         let shared = Dictionary(grouping: all, by: \.name).filter { $0.value.count > 1 }
         return all.map { entry in
             guard shared[entry.name] == nil else { return entry }
@@ -211,7 +200,6 @@ struct ClientsView: View {
         }
     }
 
-    /// The words a search finds a client by.
     private func searched(_ client: ClientRoster.Client) -> [String] {
         switch client.kind {
         case let .app(app):
@@ -239,12 +227,11 @@ struct ClientsView: View {
         return model.actions.connectableApps.first { $0.target == target }
     }
 
-    /// A client on this Mac. Its switch adds Plug to the client's settings or
-    /// takes it out.
     private func appEntry(_ app: LinkableApp, id: ClientEntry.ID, sessions: [LiveSession]) -> ClientEntry {
         let name = names.name(forKey: app.target) ?? app.name
         let access = access(to: app, sessions: sessions)
         let known = app.detected || app.linked
+        let group: ClientEntry.Group = !app.linked && sessions.isEmpty ? .notUsing : .onThisMac
         let about = if !app.detected {
             "Not found on this Mac."
         } else if app.linked {
@@ -254,11 +241,8 @@ struct ClientsView: View {
         }
         return ClientEntry(
             id: id,
-            group: !app.linked && sessions.isEmpty ? .notUsing : .onThisMac,
-            place: ClientPlaces.place(
-                owners: names.place(forKey: app.target),
-                group: !app.linked && sessions.isEmpty ? .notUsing : .onThisMac
-            ),
+            group: group,
+            place: ClientPlaces.place(owners: names.place(forKey: app.target), group: group),
             name: name,
             originalName: app.name,
             status: ClientStatus.app(app, connections: sessions.count, limit: access?.summary),
@@ -277,9 +261,8 @@ struct ClientsView: View {
         )
     }
 
-    /// Something connected that Plug has no client entry for, with every
-    /// session it has open. There is nothing to switch: it is here because it
-    /// is connected.
+    /// Something connected that Plug has no client entry for. There is nothing to
+    /// switch: it is here because it is connected.
     private func sessionEntry(id: ClientEntry.ID, sessions: [LiveSession]) -> ClientEntry {
         let first = sessions[0]
         let name = names.displayName(first)
@@ -357,7 +340,6 @@ struct ClientsView: View {
         let access = access(key: grant.clientKey, name: name, isRemote: true)
         let host = URL(string: grant.clientId)?.host()
         let since = SignInFacts.day(grant.createdAt)
-        // A client with a connection open is plainly signed in.
         let needsSignIn = grant.needsSignIn && sessions.isEmpty
         let target = names.target(ofGrant: grant)
         let earlier = SignInFacts.earlier(

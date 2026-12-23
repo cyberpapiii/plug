@@ -1,7 +1,6 @@
 import PlugIPC
 import SwiftUI
 
-/// Where Plug keeps a key typed into a server's form.
 enum KeyStore: String, CaseIterable, Identifiable, Sendable {
     case keychain
     case file
@@ -21,11 +20,8 @@ enum KeyStore: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// The fields of one server, as a person fills them in.
-///
-/// Adding and editing are the same form. It starts from a complete server
-/// definition and gives one back, so settings the form has no field for stay
-/// as they were.
+/// The fields of one server. It starts from a complete server definition and
+/// gives one back, so settings the form has no field for stay as they were.
 struct ServerForm: Equatable, Sendable {
     var isRemote: Bool
     var command: String
@@ -34,7 +30,6 @@ struct ServerForm: Equatable, Sendable {
     /// A key typed now. Empty keeps whatever the server already has.
     var key = ""
     var removeKey = false
-    /// Where a key typed now is kept.
     var keyStore = KeyStore.keychain
     var settings: String
     private(set) var base: ServerConfig
@@ -54,7 +49,6 @@ struct ServerForm: Equatable, Sendable {
     var hasKey: Bool { base.authToken != nil }
     var isAPI: Bool { base.transport == .openapi }
 
-    /// Why the variables cannot be saved as typed, if they cannot.
     var settingsProblem: String? {
         let lines = settings.split(whereSeparator: { $0 == "\n" })
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -75,7 +69,6 @@ struct ServerForm: Equatable, Sendable {
             : !command.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
-    /// The server these fields describe.
     var config: ServerConfig {
         var config = base
         if isRemote {
@@ -130,11 +123,8 @@ struct ServerForm: Equatable, Sendable {
     }
 }
 
-/// The form itself, shared by Add Server and Edit: one grouped form. Add
-/// Server passes the name, and its own sections go last.
 struct ServerFormFields<Extra: View>: View {
     @Binding var form: ServerForm
-    /// The server's name, when the sheet lets it be chosen.
     var name: Binding<String>?
     @ViewBuilder var extra: Extra
 
@@ -242,8 +232,6 @@ extension ServerFormFields where Extra == EmptyView {
     }
 }
 
-/// A small warning beside a field or a row in a sheet: the orange triangle
-/// and a sentence. The words stay grey; only the symbol carries the colour.
 struct InlineWarning: View {
     let text: String
 

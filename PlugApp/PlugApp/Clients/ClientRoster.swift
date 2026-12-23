@@ -41,12 +41,10 @@ struct ClientRoster: Equatable {
 
     /// Connected from this Mac.
     private let connectedHere: [Client]
-    /// Apps on this Mac with nothing open.
     private let idle: [Client]
     private let overNetwork: [Client]
     /// The keys of the clients above, so a call of one of them adds no row.
     private let shownKeys: Set<String>
-    /// The clients with a connection open, first seen first.
     let connected: [Client]
 
     init(snapshot: OperatorSnapshot, names: ClientNames, apps: [LinkableApp]) {
@@ -54,7 +52,7 @@ struct ClientRoster: Equatable {
         let grants = snapshot.downstreamClients
         let apps = apps.filter { $0.detected || $0.linked || $0.live }
         let placed = AppRoster(apps: apps, sessions: sessions) {
-            names.knownTarget(named: names.name(forKey: $0.key))
+            ClientIdentity.knownTarget(named: names.name(forKey: $0.key))
         }
 
         // An app linked over the network is its sign-in's row, not one of
@@ -121,7 +119,6 @@ struct ClientRoster: Equatable {
             + recent.filter(\.remote).map { Client(kind: .recent($0)) }
     }
 
-    /// The connected clients as the panel draws them.
     func connectedClients(names: ClientNames) -> [ConnectedClient] {
         connected.map { client in
             let session = client.sessions[0]

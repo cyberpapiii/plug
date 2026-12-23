@@ -1,14 +1,11 @@
 import PlugIPC
 import SwiftUI
 
-/// Everything about one client. Its icon, its name, its switch and its two
-/// settings are the first thing on the page; the servers it can use follow.
 struct ClientDetail: View {
     let entry: ClientEntry
     var linkedApp: LinkableApp?
     var changeServers: (() -> Void)?
     let tools: ToolCatalog
-    /// The places the Runs on menu offers.
     let places: [String]
     let canMutate: Bool
     /// How this kind of client is given its tools. Nil for a client Plug
@@ -18,12 +15,10 @@ struct ClientDetail: View {
     var toolLoadingWaits = false
     let run: (PlugIntent) -> Void
     let press: (ClientEntry.Press) -> Void
-    /// The name as it is being typed.
     @State private var draft: String
     @FocusState private var naming: Bool
     /// A place being typed, while the sheet that asks for it is up.
     @State private var newPlace: String?
-    /// The servers whose tools are showing.
     @State private var opened: Set<String> = []
 
     init(
@@ -128,8 +123,6 @@ struct ClientDetail: View {
         }
     }
 
-    /// The icon is a menu and the name is a field, so both change where they
-    /// are shown.
     private var header: some View {
         HStack(spacing: Metric.snug) {
             Menu {
@@ -153,7 +146,6 @@ struct ClientDetail: View {
                             .textFieldStyle(.plain)
                             .labelsHidden()
                             .font(.title3.weight(.semibold))
-                            // As wide as the name, so the pencil sits beside it.
                             .fixedSize()
                             .focused($naming)
                             .onSubmit { rename(key) }
@@ -250,7 +242,6 @@ struct ClientDetail: View {
         }
     }
 
-    /// Where the client runs: the places already in use, or a new one.
     private func runsOn(key: String) -> some View {
         LabeledContent("Runs on") {
             Menu(entry.hasOwnPlace ? entry.place : "Not Set") {
@@ -281,8 +272,6 @@ struct ClientDetail: View {
         }
     }
 
-    /// One server's switch for this client, and under it, when opened, a
-    /// switch for each of its tools.
     @ViewBuilder private func serverRow(_ server: ConfiguredServer, access: ClientAccess) -> some View {
         let serverOn = access.isOn(server: server.name)
         let own = tools.tools(for: server.name).filter(\.isOn)
@@ -316,7 +305,7 @@ struct ClientDetail: View {
                     .font(.callout)
             } else {
                 if serverOn, off > 0 {
-                    Text(off == 1 ? "1 tool off" : "\(off) tools off")
+                    Text("\(off.counted("tool")) off")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

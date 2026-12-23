@@ -6,11 +6,11 @@ struct ProcessResult: Sendable {
     let stdout: Data
     let stderr: Data
 
-    /// Standard error as trimmed text, for the failure messages every caller
-    /// builds the same way.
-    var stderrText: String {
-        String(decoding: stderr, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    var stdoutText: String { Self.text(stdout) }
+    var stderrText: String { Self.text(stderr) }
+
+    private static func text(_ data: Data) -> String {
+        String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -110,7 +110,7 @@ private final class ProcessExecution: @unchecked Sendable {
             self?.expire()
         }
         lock.lock()
-        if continuation != nil {
+        if self.continuation != nil {
             timeoutTask = timer
         } else {
             timer.cancel()

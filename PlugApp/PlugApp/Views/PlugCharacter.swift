@@ -7,7 +7,6 @@ import SwiftUI
 enum PlugMark {
     /// How far the mark leans to the left, in degrees.
     static let lean: CGFloat = -10
-    /// How tall the leaning mark is.
     static let height: CGFloat = 81.7
     static let body = CGRect(x: 24, y: 40, width: 72, height: 54)
     static let bodyCorner: CGFloat = 18
@@ -65,25 +64,14 @@ enum PlugMark {
     }
 }
 
-/// Plug's mark, with a face for each thing Plug can be: awake, working,
-/// worried, asleep and the rest of `PlugMood`. Going from one face to the next it
-/// changes shape on springs; nothing is swapped. The prongs move like ears,
-/// and the two prongs and the body can pull apart into three dots, an
-/// exclamation mark, or one dot. A small mark beside it, a dot, a "?" or a
-/// "!", says there is something to look at.
-/// Cheered, it hops and sparks. Clicked, it winks, and clicked again it goes
-/// through every face it has. With Reduce Motion on it holds still in the
-/// face for its state.
-/// It takes the foreground style it is given. Given a `mark` colour too, the
-/// mark beside it takes that colour and the "z"s go grey, so the character
-/// itself can stay Plug blue while the mark says how bad things are.
+/// Plug's mark, with a face for each `PlugMood`. A change of face is a change of
+/// shape on springs; nothing is swapped. Clicked, it winks, and clicked again it
+/// goes through every face. With Reduce Motion on it holds still. It takes the
+/// foreground style it is given, and the mark beside it takes `mark`.
 struct PlugCharacter: View {
     let mood: PlugMood
-    /// Each time this goes up, the character cheers: it hops and sparks fly
-    /// off its prongs, as when a step is done.
+    /// Each time this goes up, the character cheers.
     var cheers = 0
-    /// The colour of the mark beside the character, when it is not the
-    /// character's own.
     var mark: Color?
 
     /// The drawing gets a surface of its own, so a frame of movement redraws
@@ -101,7 +89,6 @@ struct PlugCharacter: View {
     /// again and the watch over it starts again.
     @State private var nudges = 0
 
-    /// What the watch over the character starts again for.
     private struct Watch: Equatable {
         var moves: Bool
         var nudges: Int
@@ -140,7 +127,6 @@ struct PlugCharacter: View {
                     if !idle { idle = true }
                     // A face that holds still waits to be nudged.
                     guard due.isFinite else { return }
-                    // One sleep until the next blink or glance.
                     let wait = max(0, due - Date.now.timeIntervalSinceReferenceDate)
                     try? await Task.sleep(for: .seconds(wait), tolerance: .seconds(PlugPuppet.early))
                     if Task.isCancelled { return }
@@ -197,7 +183,6 @@ private struct PlugStage: View {
     }
 }
 
-/// The drawing on its own surface, in the colours of the place it was put.
 private struct PlugHostedStage: View {
     let stage: PlugStage
     let environment: EnvironmentValues
@@ -265,7 +250,6 @@ private final class PlugStageView: NSHostingView<PlugHostedStage> {
     }
 }
 
-/// Where every part of the character is, for one face at one moment.
 struct PlugPose: Equatable, Sendable {
     enum Part: Int, CaseIterable, Sendable {
         case lean, lift, stretchX, stretchY
@@ -280,7 +264,6 @@ struct PlugPose: Equatable, Sendable {
         /// How far each eye has crossed into an "x", and how much of a swirl
         /// has drawn itself around each.
         case cross, swirl
-        /// The "?" and the "!" beside the character.
         case question, bang
         /// How far down the lean turns from: the middle, or the feet.
         case pivot
@@ -324,7 +307,6 @@ struct PlugPose: Equatable, Sendable {
         ])
     }
 
-    /// Both eyes the same.
     func eyes(
         width: CGFloat? = nil, height: CGFloat? = nil, lid: CGFloat? = nil, cheek: CGFloat? = nil
     ) -> PlugPose {
@@ -336,7 +318,6 @@ struct PlugPose: Equatable, Sendable {
         return pose
     }
 
-    /// The three parts as three round things of one size.
     func dots(size: CGFloat, left: CGPoint, body: CGPoint, right: CGPoint, stem: CGFloat? = nil) -> PlugPose {
         with([
             .eyeScale: 0,
@@ -367,20 +348,17 @@ struct PlugPose: Equatable, Sendable {
             return rest.prongs(40, 36)
                 .with([.rightEyeHeight: 5, .rightEyeWidth: 13, .leftCheek: 0.35, .lean: -6])
         case .curious:
-            // Still, it holds the tilt: that is the face.
             guard !moving || pulse(5.5, every: 6, lasts: 1.8) else { return rest }
             return rest.prongs(44, 32).with([.lean: 6, .gazeX: 2])
         case .surprised:
             return rest.eyes(width: 13, height: 24).prongs(46, 46, apart: 4).with([.gazeY: -1])
         case .working:
-            // The prongs take turns, and the eyes follow.
             let right = moving && Int(t / 0.8) % 2 == 1
             return rest.prongs(right ? 42 : 33, right ? 33 : 42).with([.gazeX: right ? 3.5 : -3.5])
         case .thinking:
             return rest.eyes(lid: 0.3).prongs(34, 43)
                 .with([.lean: -15, .gazeX: 4 + (moving ? sin(t * 1.3) * 1.5 : 0), .gazeY: -4])
         case .loading:
-            /// Each dot in turn, a beat after the one before.
             func beat(_ index: CGFloat) -> CGFloat { moving ? max(0, sin(t * 4.2 - index * 0.9)) : 1 }
             return rest.dots(
                 size: 17,
@@ -400,7 +378,6 @@ struct PlugPose: Equatable, Sendable {
                     .lean: -4, .rightEyeHeight: 5, .rightEyeWidth: 15, .leftEyeHeight: 21, .gazeX: 2, .question: 1,
                 ])
         case .dizzy:
-            // It sways from its feet, so the whole head goes round.
             return rest.eyes(width: 5, height: 5).prongs(40, 33, apart: 6)
                 .with([.swirl: 1, .question: 1, .pivot: 94, .lean: moving ? 7 * sin(t * 1.7) : 0])
         case .worried:
@@ -429,7 +406,6 @@ struct PlugPose: Equatable, Sendable {
     /// began, looking from `time`. Never, for a face that holds still. Keep
     /// it in step with `pose` above.
     static func nextChange(for mood: PlugMood, after time: TimeInterval) -> TimeInterval {
-        /// The next start or end of a pulse.
         func edge(_ shift: TimeInterval, every: TimeInterval, lasts: TimeInterval) -> TimeInterval {
             let phase = (time + shift).truncatingRemainder(dividingBy: every)
             return time + (phase < lasts ? lasts : every) - phase
@@ -446,7 +422,6 @@ struct PlugPose: Equatable, Sendable {
     }
 }
 
-/// What to draw this instant.
 struct PlugFrame: Sendable {
     var pose: PlugPose
     /// From open (0) to shut (1).
@@ -527,7 +502,6 @@ final class PlugPuppet {
         enter(mood)
     }
 
-    /// How a face arrives, beyond changing shape.
     private func enter(_ mood: PlugMood) {
         switch mood {
         case .cheering:
@@ -539,10 +513,8 @@ final class PlugPuppet {
             speed[.stretchX] = -1
             hop(0.5)
         case .needsYou: hop(0.7)
-        // A shake of the head.
         case .worried: speed[.lean] = 260
         case .alert: hop(0.9)
-        // It keels over.
         case .out:
             speed[.lean] = -200
             speed[.stretchY] = -0.8
@@ -555,7 +527,7 @@ final class PlugPuppet {
         speed[.stretchY] += 1.2 * strength
     }
 
-    /// Stiffness and damping. The lean and the hop are loose, the rest firm.
+    /// The lean and the hop are loose, the rest firm.
     private static func spring(_ part: PlugPose.Part) -> (CGFloat, CGFloat) {
         switch part {
         case .lean: (210, 15)
@@ -606,7 +578,6 @@ final class PlugPuppet {
         return due - Self.early
     }
 
-    /// Nothing is moving and nothing is about to.
     private var isResting: Bool {
         let now = Self.now
         guard act == nil, now - sparkedAt > Self.sparkTime, now - blinkedAt > Self.blinkTime,
@@ -619,7 +590,6 @@ final class PlugPuppet {
     }
 }
 
-/// Draws one frame of the character.
 enum PlugDrawing {
     /// How many times the character's own frame the drawing gets.
     static let room: CGFloat = 3
@@ -629,7 +599,6 @@ enum PlugDrawing {
     ) {
         let pose = frame.pose
         let markShading: GraphicsContext.Shading = mark.map { .color($0) } ?? .foreground
-        // The same fit as the still mark, with a little room around it.
         let scale = side / (PlugMark.height + 8)
         var grid = context
         grid.concatenate(
@@ -638,7 +607,6 @@ enum PlugDrawing {
 
         var whole = grid
         whole.translateBy(x: 0, y: pose[.lift] * 120)
-        // It stretches and squashes from its feet.
         let middle = PlugMark.middle.x, feet = PlugMark.body.maxY
         whole.translateBy(x: middle, y: feet)
         whole.scaleBy(x: pose[.stretchX], y: pose[.stretchY])
@@ -650,9 +618,8 @@ enum PlugDrawing {
         let badge = CGPoint(x: 98, y: 38)
         let badgeSize = max(0, 10 * pose[.badge])
         whole.drawLayer { layer in
-            // The parts make one shape first, and the colour goes on once.
-            // Filled one by one, a see-through colour, such as the grey of
-            // an empty page, came out darker where the prongs meet the body.
+            // The parts make one shape first, and the colour goes on once. Filled one
+            // by one, a see-through colour is darker where the prongs meet the body.
             layer.clipToLayer { shape in
                 for part in parts(of: pose) {
                     shape.opacity = min(1, max(0, part.shown))
@@ -666,8 +633,6 @@ enum PlugDrawing {
                 layer.fill(eye, with: .color(.black))
             }
         }
-        // The dot that says "look here" sits a little apart from the
-        // character.
         if badgeSize > 0.5 { whole.fill(circle(at: badge, radius: badgeSize - 2), with: markShading) }
         let sign = max(pose[.question], pose[.bang])
         if sign > 0.05 {
@@ -685,7 +650,6 @@ enum PlugDrawing {
         if let sparks = frame.sparks { grid.fill(Self.sparks(sparks), with: .foreground) }
         if pose[.snore] > 0.02 {
             for index in [0.0, 1] {
-                // Each "z" drifts up and away, growing, and fades at both ends.
                 let drift = CGFloat((frame.time * 0.35 + index * 0.5).truncatingRemainder(dividingBy: 1))
                 grid.opacity = pose[.snore] * sin(drift * .pi)
                 grid.fill(
@@ -700,7 +664,6 @@ enum PlugDrawing {
         Path(ellipseIn: CGRect(x: centre.x - radius, y: centre.y - radius, width: radius * 2, height: radius * 2))
     }
 
-    /// The two prongs and the body, each a rounded bar.
     private static func parts(of pose: PlugPose) -> [(path: Path, shown: CGFloat)] {
         func bar(
             _ x: PlugPose.Part, _ y: PlugPose.Part, _ width: PlugPose.Part, _ height: PlugPose.Part,
@@ -708,7 +671,6 @@ enum PlugDrawing {
         ) -> Path {
             let width = max(0, pose[width]), height = max(0, pose[height])
             let radius = min(corner, width / 2, height / 2)
-            // A prong turns where it meets the body.
             let foot = CGPoint(x: pose[x], y: pose[y] + height / 2)
             return Path(
                 roundedRect: CGRect(x: pose[x] - width / 2, y: pose[y] - height / 2, width: width, height: height),
@@ -733,7 +695,6 @@ enum PlugDrawing {
     /// pushes up from below, which is all the expression they have.
     /// Crossed, each eye is itself twice, turned one way and the other.
     private static func eyes(of pose: PlugPose, blink: CGFloat, time: TimeInterval) -> [Path] {
-        // They shrink with the body, so they are gone before it is a dot.
         let scale = max(0, pose[.eyeScale]) * min(1, pose[.bodyWidth] / PlugMark.body.width)
         var paths: [Path] = []
         guard scale > 0.02 else { return paths }
@@ -779,8 +740,6 @@ enum PlugDrawing {
                 paths.append(eye.applying(place))
             }
             if drawn > 0.02 {
-                // Both swirls turn the same way at the same speed, the right
-                // one a little ahead.
                 let turn = ((offset < 0 ? 0 : 160) - spin) * .pi / 180
                 paths.append(
                     swirl.trimmedPath(from: 0, to: drawn)
@@ -792,7 +751,6 @@ enum PlugDrawing {
         return paths
     }
 
-    /// One and a bit turns out from the middle, ending on a round edge.
     private static let swirl: Path = {
         var path = Path()
         path.move(to: .zero)
@@ -804,8 +762,6 @@ enum PlugDrawing {
         return path
     }()
 
-    /// What flies off the prongs when the character is cheered: five short
-    /// bars that leave, stretch, and are gone.
     private static func sparks(_ progress: CGFloat) -> Path {
         let eased = 1 - (1 - progress) * (1 - progress)
         let size = PlugMark.height + 8
@@ -834,8 +790,6 @@ enum PlugDrawing {
     }
 }
 
-/// The heading of a page where Plug speaks about itself: the character, then
-/// the words.
 struct PlugCharacterLabel: View {
     let title: String
     let mood: PlugMood
@@ -850,7 +804,6 @@ struct PlugCharacterLabel: View {
 }
 
 extension PlugMood {
-    /// Coming out of one of these into all-is-well is a relief.
     fileprivate var isTrouble: Bool {
         switch self {
         case .working, .thinking, .needsYou, .unsure, .dizzy, .worried, .alert, .out: true

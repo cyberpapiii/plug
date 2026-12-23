@@ -372,8 +372,6 @@ final class DaemonServiceManagerTests: XCTestCase {
         XCTAssertFalse(launchd.events.contains(.unregister), "a daemon that is only slow is left alone")
     }
 
-    // MARK: - Helpers
-
     /// `registered` is what launchd lists once the app registers its agent,
     /// and `started` what answers once that agent starts.
     private func world(
@@ -477,7 +475,6 @@ private final class FakeLaunchd: DaemonServiceBackend {
         case resume([Int32])
     }
 
-    /// What `launchctl` lists now.
     private(set) var ownership: DaemonOwnershipState
     private let registered: DaemonOwnershipState
     /// What a later read finds instead: someone else changed the job after
@@ -489,7 +486,6 @@ private final class FakeLaunchd: DaemonServiceBackend {
     /// What answers once the agent starts, `startsAfter` after a kickstart.
     private let started: OperatorHandshake
     var startsAfter: Duration = .zero
-    /// The agent starts and nothing ever answers.
     var neverStarts = false
     private var startsAt: Duration?
     /// The time waited so far. Each wait takes one retry interval and no

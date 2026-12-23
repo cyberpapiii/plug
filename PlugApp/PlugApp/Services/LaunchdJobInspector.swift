@@ -113,17 +113,14 @@ struct LaunchdJobInspector: LaunchdJobInspecting {
                     timeout: .seconds(15)
                 )
             } catch ProcessRunnerError.timedOut where label != daemonLabel {
-                // launchd answers slowly for other people's jobs while the
-                // Mac is still logging in. Those jobs cannot be Plug's exact
-                // service, so a slow answer about one of them is not evidence
-                // about ownership. Plug's own label stays fail-closed.
+                // launchd answers slowly for other jobs while the Mac is still logging in.
+                // Those cannot be Plug's exact service, so a slow answer about one is not
+                // evidence about ownership. Plug's own label stays fail-closed.
                 continue
             }
             if detail.status != 0, label != daemonLabel {
-                // `launchctl list` includes transient jobs that can disappear
-                // before `print`. Their absence proves there is nothing left
-                // to inspect or mutate. Plug's exact service remains
-                // fail-closed below.
+                // A transient job can disappear between the list and its print, which leaves
+                // nothing to inspect. Plug's own label stays fail-closed below.
                 continue
             }
             guard detail.status == 0 else {
@@ -138,14 +135,9 @@ struct LaunchdJobInspector: LaunchdJobInspecting {
         return records
     }
 
-    /// The labels worth a `launchctl print`.
-    ///
-    /// Every label costs a subprocess, and a login session carries hundreds of
-    /// them. Apple reserves the `com.apple.` namespace for services shipped
-    /// with the OS, so no job in it can be a Plug daemon: the app registers
-    /// under its own bundle identifier, and every install path Plug has ever
-    /// used named its job `com.plug.*`. Excluding that namespace leaves a few
-    /// dozen labels to inspect instead of several hundred.
+    /// The labels worth a `launchctl print`. Every label costs a subprocess, and a
+    /// login session carries hundreds. Apple reserves `com.apple.` for services
+    /// shipped with the OS, so no job in it can be a Plug daemon.
     static func parseLabels(_ output: String) -> [String] {
         domainLabels(output).filter { !$0.hasPrefix("com.apple.") }
     }
@@ -258,18 +250,13 @@ struct LaunchdJobInspector: LaunchdJobInspecting {
 
 }
 
-/// Re-reads one launchd job in the moment before it is torn down.
-///
-/// `launchctl bootout` addresses a job by label, and a label is not an
-/// identity. Between the inspection that recognized a job and the bootout that
-/// removes it, the same label can come to belong to a different program, so
-/// the label alone is not evidence that the job about to be removed is the one
-/// the inspection authorized removing.
+/// Re-reads one launchd job in the moment before it is torn down. `launchctl
+/// bootout` addresses a job by label, and between the inspection and the bootout
+/// the same label can come to belong to a different program.
 struct LaunchdJobProbe: Sendable {
     enum Outcome: Equatable {
         /// The label still names the program the record described.
         case unchanged
-        /// The job is already gone, so there is nothing left to tear down.
         case vanished
         /// The label now names a different program, or one that cannot be read.
         case replaced(URL?)
@@ -297,10 +284,8 @@ struct LaunchdJobProbe: Sendable {
             label: record.label,
             output: String(decoding: result.stdout, as: UTF8.self)
         )
-        // A job that reports no program path cannot be matched against the
-        // record, so it is treated as replaced rather than assumed unchanged.
-        // Only recognized-legacy jobs are ever booted out, and those always
-        // carry a concrete `program`.
+        // A job that reports no program path cannot be matched against the record,
+        // so it is treated as replaced rather than assumed unchanged.
         guard let program = current.programURL else { return .replaced(nil) }
         let same = program.resolvedStandardized == expected.resolvedStandardized
         return same ? .unchanged : .replaced(program)

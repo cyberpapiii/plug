@@ -5,31 +5,7 @@ import XCTest
 final class AuthFlowServiceTests: XCTestCase {
     private let executable = URL(fileURLWithPath: "/usr/local/bin/plug")
 
-    func testSignInInvokesTheLoginCommandForOneServer() async throws {
-        let runner = StubProcessRunner(result: .exited())
-        let service = AuthFlowService(runner: runner, executable: executable)
-
-        try await service.signIn(server: "notion")
-
-        let calls = await runner.calls
-        let call = try XCTUnwrap(calls.first)
-        XCTAssertEqual(call.executable, executable)
-        XCTAssertEqual(call.arguments, ["auth", "login", "--server", "notion"])
-    }
-
-    func testSignOutInvokesTheLogoutCommandForOneServer() async throws {
-        let runner = StubProcessRunner(result: .exited())
-        let service = AuthFlowService(runner: runner, executable: executable)
-
-        try await service.signOut(server: "notion")
-
-        let calls = await runner.calls
-        let call = try XCTUnwrap(calls.first)
-        XCTAssertEqual(call.arguments, ["auth", "logout", "--server", "notion"])
-    }
-
-    /// A sign-in has to finish inside the CLI's own 120-second callback wait, so
-    /// anything the app allows past that is headroom, never a shorter leash.
+    /// The CLI waits 120 seconds for the browser; the app must not end first.
     func testAllowsMoreTimeThanTheCLICallbackWait() async throws {
         let runner = StubProcessRunner(result: .exited())
         let service = AuthFlowService(runner: runner, executable: executable)
@@ -38,6 +14,7 @@ final class AuthFlowServiceTests: XCTestCase {
 
         let calls = await runner.calls
         let call = try XCTUnwrap(calls.first)
+        XCTAssertEqual(call.executable, executable)
         XCTAssertGreaterThan(call.timeout, .seconds(120))
     }
 

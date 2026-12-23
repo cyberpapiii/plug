@@ -1,11 +1,7 @@
 import SwiftUI
 
-// MARK: - Tiles
-
-/// A place in the app as a small coloured tile with Plug's own glyph on it in
-/// white, the way the Mac's System Settings and Rex mark theirs. The colour
-/// tells the places apart before the name is read, and each colour means one
-/// place everywhere it appears.
+/// A place in the app as a small coloured tile. Each colour means one place
+/// everywhere it appears.
 struct PlaceTile: View {
     let kind: PlugIcon.Kind
     let color: Color
@@ -23,16 +19,13 @@ struct PlaceTile: View {
             .foregroundStyle(.white)
             .frame(width: size, height: size)
             .background(color.gradient, in: shape)
-            // A hairline of light along the edge, so a dark tile still reads
-            // against a dark sidebar.
+            // So a dark tile still reads against a dark sidebar.
             .overlay(shape.strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
             .accessibilityHidden(true)
     }
 }
 
-/// A state as a filled disc with a white glyph, the way Rex draws working,
-/// blocked, error and done. Bolder than a stroked icon, so a state reads at a
-/// glance beside a line of text, and never by colour alone: the glyph says it.
+/// Never by colour alone: the glyph says the state too.
 struct StatusDisc: View {
     let kind: PlugIcon.Kind
     let color: Color
@@ -52,8 +45,6 @@ struct StatusDisc: View {
             .frame(width: size, height: size)
             .background(color.gradient, in: Circle())
             .overlay(Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
-            // A state that changes gives a small pop, so the change is seen
-            // without being read.
             .phaseAnimator([1.0, 1.18, 1.0], trigger: kind) { disc, scale in
                 disc.scaleEffect(reduceMotion ? 1 : scale)
             } animation: { _ in .snappy(duration: 0.16) }
@@ -73,8 +64,6 @@ struct StatusDisc: View {
     }
 }
 
-/// A button that takes something away, drawn as Rex draws Stop Server: red
-/// words on a red wash, so it is plainly the one to think twice about.
 struct DestructiveCapsuleStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
@@ -82,7 +71,6 @@ struct DestructiveCapsuleStyle: ButtonStyle {
         configuration.label
             .foregroundStyle(StatusColor.stopped)
             .padding(.horizontal, Metric.snug)
-            // The height of every other button on a page.
             .frame(minHeight: 24)
             .background(
                 StatusColor.stopped.opacity(configuration.isPressed ? 0.26 : 0.15),
@@ -106,8 +94,6 @@ enum TileColor {
     static let advanced = Color.orange
 }
 
-/// A line saying that a change waits for Plug to start again, with the
-/// button that does it. Shown wherever such a change is made.
 struct RestartNote: View {
     let run: (PlugIntent) -> Void
 
@@ -122,9 +108,7 @@ struct RestartNote: View {
     }
 }
 
-// MARK: - Metrics
-
-/// One spacing scale for the whole app. Every gap in Plug is one of these.
+/// Every gap in Plug is one of these.
 enum Metric {
     static let hairline: CGFloat = 2
     static let rowGap: CGFloat = 4
@@ -133,48 +117,34 @@ enum Metric {
     static let regular: CGFloat = 14
     static let roomy: CGFloat = 20
     static let corner: CGFloat = 10
-    /// The hover field behind a quiet row.
     static let smallCorner: CGFloat = 7
     /// The one left edge every line of text in the menu bar panel shares.
     static let panelInset: CGFloat = tight + snug
-    /// The picture at the start of a detail header, the size Rex gives its
-    /// server at the top of its page.
+    /// The picture at the start of a detail header.
     static let glyphSlot: CGFloat = 32
-    /// The picture leading any row: a sidebar place, a server, a client, a
-    /// call, a permission, a check. One size everywhere, as Rex keeps it, so
-    /// the window's columns and cards line up.
+    /// The picture leading any row. One size everywhere, so the window's columns
+    /// and cards line up.
     static let rowGlyph: CGFloat = 20
-    /// A picture inside a line of words, and a small state mark at the end
-    /// of a row.
+    /// A picture inside a line of words, and a small state mark at a row's end.
     static let inlineGlyph: CGFloat = 16
     static let popoverWidth: CGFloat = 340
-    /// The space between one group and the next in the menu bar panel.
     static let panelGap: CGFloat = 12
     /// A server's tile in the menu bar panel, and the gap between two.
     static let panelTile: CGFloat = 28
     static let panelTileGap: CGFloat = 8
-    /// The list beside a detail, the same width in every section.
     static let listWidth: CGFloat = 270
-    /// A detail reads best as a column, not stretched across a wide window.
     static let detailMaxWidth: CGFloat = 680
     static let sheetWidth: CGFloat = 520
 }
 
-// MARK: - Type
-
 /// The three sizes of text in the menu bar panel. Nothing in it is smaller
 /// than `small`.
 enum PanelType {
-    /// The one line Plug says.
     static let title = Font.system(size: 15, weight: .semibold)
-    /// A name, or a line you can press.
     static let line = Font.system(size: 13)
-    /// What explains the line above it, and counts.
     static let small = Font.system(size: 12)
     static let code = Font.system(size: 12, design: .monospaced)
 }
-
-// MARK: - Tone
 
 /// The colours that say how something is. Every status colour in Plug is one
 /// of these, and each means one thing. Blue is not a status: it is Plug
@@ -217,11 +187,10 @@ extension ServerHealth {
         }
     }
 
-    /// Motion means "wait, this is changing". A server that is simply up is
-    /// not changing, and a whole column of pulsing dots read as unsettled.
+    /// Motion means "wait, this is changing", so a server that is simply up is
+    /// still.
     var pulses: Bool { isSettling }
 
-    /// Shape, not just colour, carries the state.
     var icon: PlugIcon.Kind {
         switch self {
         case .working: .working
@@ -234,11 +203,8 @@ extension ServerHealth {
     }
 }
 
-// MARK: - Small parts
-
-/// A tool's name. `dimmed` is for a tool that is off. In the window it is set like any other name, so a long list
-/// of tools reads as rows and not as a wall of boxes. The menu bar panel's
-/// small lines box it in code type, where it sits among words.
+/// `dimmed` is for a tool that is off. The menu bar panel's small lines box it in
+/// code type, where it sits among words.
 struct ToolName: View {
     let name: String
     var failed = false
@@ -269,9 +235,8 @@ struct ToolName: View {
     }
 }
 
-/// A server's state as one glyph. Carries its own accessibility wording so the
-/// meaning never lives in colour alone. The large one fills a detail header's
-/// glyph slot.
+/// Carries its own accessibility wording, so the meaning never lives in colour
+/// alone. The large one fills a detail header's glyph slot.
 struct StatusGlyph: View {
     let health: ServerHealth
     var large = false
@@ -297,8 +262,6 @@ struct StatusGlyph: View {
     }
 }
 
-/// A group's name over a form's rows: bold and in the text's own colour,
-/// so a page reads as a few named groups and not as one grey run.
 struct SectionLabel: View {
     let text: String
     var trailing: String?
@@ -320,15 +283,13 @@ struct SectionLabel: View {
 }
 
 extension Section where Parent == SectionLabel, Content: View, Footer == EmptyView {
-    /// A group in a form, named in the one heading style.
     init(heading: String, @ViewBuilder content: () -> Content) {
         self.init(content: content, header: { SectionLabel(text: heading) })
     }
 }
 
-/// The headline in the window's banner: Plug's character in the colour of
-/// what it says, the one sentence, and its buttons. The menu bar panel says
-/// the same words in its own top row, so the app cannot contradict itself.
+/// The window's banner. The menu bar panel says the same words in its own top
+/// row, so the app cannot contradict itself.
 struct VerdictView: View {
     let verdict: Verdict
     let run: (PlugIntent) -> Void
@@ -369,18 +330,12 @@ struct VerdictView: View {
     }
 }
 
-// MARK: - Fills
-
 extension ShapeStyle where Self == AnyShapeStyle {
-    /// The quiet field behind inset content in sheets and the guide.
     static var insetFill: AnyShapeStyle {
         AnyShapeStyle(HierarchicalShapeStyle.quaternary.opacity(0.3))
     }
 }
 
-// MARK: - Buttons
-
-/// A full-width, quiet row button — the popover's footer vocabulary.
 struct QuietRowButtonStyle: ButtonStyle {
     @State private var hovering = false
 
@@ -398,10 +353,7 @@ struct QuietRowButtonStyle: ButtonStyle {
     }
 }
 
-/// A choice someone picks by clicking it, such as a server or a client in a
-/// sheet: a quiet filled tile that lifts under the pointer and gives a
-/// little when pressed. The label sets its own height, so nothing in it is
-/// cut off.
+/// The label sets its own height, so nothing in it is cut off.
 struct TileButtonStyle: ButtonStyle {
     @State private var hovering = false
 

@@ -1,8 +1,6 @@
 import PlugIPC
 import SwiftUI
 
-/// What Plug can tell a client without being asked. Each row is one event a
-/// remote client can subscribe to, with how it is doing in a sentence.
 struct EventsView: View {
     let model: AppModel
     @Bindable var router: Router
@@ -14,7 +12,6 @@ struct EventsView: View {
     @State private var stoppingName = ""
 
     private var all: [EventFacts] { (model.snapshot.events ?? []).map(EventFacts.init(_:)) }
-    /// The events the search leaves.
     private func matching(in all: [EventFacts]) -> [EventFacts] {
         let query = search.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return all }
@@ -32,8 +29,7 @@ struct EventsView: View {
     private var serverNames: Set<String> { Set(model.situation.servers.map(\.name)) }
 
     var body: some View {
-        // Read once for each time the page is drawn; the list, the detail
-        // and the count line all use the same result.
+        // Read once for each time the page is drawn.
         let all = self.all
         let events = matching(in: all)
         let selected = events.first { $0.name == router.place.event }
@@ -121,7 +117,6 @@ struct EventsView: View {
     }
 }
 
-/// An event's state as one glyph, in the same symbols a server's state uses.
 /// The words beside it say the same thing, so it is hidden from VoiceOver.
 private struct EventGlyph: View {
     let event: EventFacts
@@ -170,13 +165,11 @@ private struct EventRow: View, Equatable {
     }
 }
 
-/// One event in full: where it comes from, how it is doing, and who hears it.
 private struct EventDetail: View {
     let event: EventFacts
     let now: UInt64
     let canMutate: Bool
     let save: (String) -> Void
-    /// Nil when the server is not one Plug can show.
     let showServer: (() -> Void)?
     let stop: () -> Void
 

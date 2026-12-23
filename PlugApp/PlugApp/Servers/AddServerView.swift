@@ -1,22 +1,16 @@
 import PlugIPC
 import SwiftUI
 
-/// Adding a server, in two steps.
-///
-/// First, which server: pick one Plug already knows, or paste what the
-/// server's instructions give you. A person with nothing to paste still has a
-/// next step. Then the same form Edit shows, filled in, so what Plug understood
-/// can be read and corrected before it is saved.
+/// Adding a server: pick one Plug knows or paste its instructions, then check
+/// what Plug understood before it is saved.
 struct AddServerView: View {
     let model: AppModel
     let router: Router
     @Environment(\.dismiss) private var dismiss
     @State private var pasted = ""
     @State private var name = ""
-    /// The filled-in form, once a server was picked or a paste was understood.
     @State private var form: ServerForm?
-    @State private var saving = false
-    @State private var failure: SheetFailure?
+    @State private var work = SheetWork()
     /// The person's answer to "is this address an API?", when they gave one.
     @State private var addressIsAPI: Bool?
     /// The operations of the API being added, once the daemon has read its
@@ -25,7 +19,6 @@ struct AddServerView: View {
     @State private var choiceFailure: String?
     @State private var showsOperations = false
 
-    /// What Plug understood about the server, as it was picked or pasted.
     @State private var facts: [DraftFact] = []
     /// False while the second step shows only what Plug understood. The
     /// whole form waits behind More Options until someone wants it.
@@ -40,20 +33,18 @@ struct AddServerView: View {
         SheetFrame(
             title: "Add Server",
             subtitle: subtitle,
-            failure: failure,
-            busy: saving,
+            failure: work.failure,
+            busy: work.busy,
             confirmTitle: form == nil ? "Continue" : "Add",
             confirmDisabled: form == nil ? draft == nil : !canAdd,
             confirm: { if form == nil { if let draft { start(draft) } } else { add() } },
             extra: {
                 if form != nil {
                     Button("Back") { back() }
-                        .disabled(saving)
+                        .disabled(work.busy)
                 }
             }
         ) {
-            // One sheet, two steps side by side: picking a server slides the
-            // first away and the second in, and Back slides them home.
             ZStack(alignment: .top) {
                 if let form {
                     details(form).transition(.step(.trailing))
@@ -87,8 +78,6 @@ struct AddServerView: View {
         guard let form else { return false }
         return form.isComplete && !trimmedName.isEmpty && choice?.problem == nil
     }
-
-    // MARK: - Step 1: which server
 
     private var choose: some View {
         VStack(alignment: .leading, spacing: Metric.regular) {
@@ -136,7 +125,6 @@ struct AddServerView: View {
         .padding(.horizontal, Metric.roomy)
     }
 
-    /// One line saying what the paste is, or why it could not be read.
     @ViewBuilder private var understood: some View {
         switch parse {
         case .empty:
@@ -186,7 +174,7 @@ struct AddServerView: View {
     }
 
     private func start(_ draft: ServerDraft) {
-        failure = nil
+        work.clearFailure()
         name = draft.name
         facts = draft.facts
         let form = ServerForm(config: draft.config)
@@ -198,10 +186,8 @@ struct AddServerView: View {
 
     private func back() {
         form = nil
-        failure = nil
+        work.clearFailure()
     }
-
-    // MARK: - Step 2: what Plug understood
 
     @ViewBuilder private func details(_ form: ServerForm) -> some View {
         if showsForm {
@@ -261,8 +247,7 @@ struct AddServerView: View {
                     }
                 }
 
-                // The same quiet disclosure Watch a Tool uses. Opening it
-                // trades this card for the whole form.
+                // Opening it trades this card for the whole form.
                 DisclosureGroup("More Options", isExpanded: $showsForm) {}
             }
             .padding(.horizontal, Metric.roomy)
@@ -301,8 +286,6 @@ struct AddServerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Which of an API's operations become tools. It sits under what Plug
-    /// understood, and in the form's last section once that is open.
     @ViewBuilder private var operations: some View {
         if let choice {
             DisclosureGroup(isExpanded: $showsOperations) {
@@ -351,8 +334,6 @@ struct AddServerView: View {
         }
     }
 
-    // MARK: - Saving
-
     private var trimmedName: String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -363,20 +344,13 @@ struct AddServerView: View {
         if let choice { config.operations = choice.setting }
         let finalName = trimmedName
         guard !finalName.isEmpty else { return }
-        saving = true
-        failure = nil
         let saved = config
         let store = form.keyStore.sent
-        Task {
-            do {
-                try await model.actions.addServer(finalName, saved, secretStore: store)
-                saving = false
-                router.reveal(server: finalName)
-                dismiss()
-            } catch {
-                failure = SheetFailure(error)
-                saving = false
-            }
+        work.run {
+            try await model.actions.addServer(finalName, saved, secretStore: store)
+        } then: {
+            router.reveal(server: finalName)
+            dismiss()
         }
     }
 }

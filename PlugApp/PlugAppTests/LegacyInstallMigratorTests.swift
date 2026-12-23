@@ -53,12 +53,7 @@ final class LegacyInstallMigratorTests: XCTestCase {
     }
 
     func testRemovesFormulaOnlyThroughTrustedBrewCommand() async throws {
-        let runner = StubProcessRunner { executable, arguments in
-            if arguments.first == "list" {
-                return ProcessResult(status: 0, stdout: Data("plug 0.6.4\n".utf8), stderr: Data())
-            }
-            return ProcessResult(status: 0, stdout: Data(), stderr: Data())
-        }
+        let runner = brewRunner()
         let fixture = try Fixture(runner: runner, formulaKeg: true)
         let snapshot = try await fixture.migrator.inspect(canonical: fixture.canonical)
 
@@ -70,12 +65,7 @@ final class LegacyInstallMigratorTests: XCTestCase {
     }
 
     func testFailedBrewUninstallPreservesLegacyFiles() async throws {
-        let runner = StubProcessRunner { _, arguments in
-            if arguments.first == "list" {
-                return ProcessResult(status: 0, stdout: Data("plug 0.6.4\n".utf8), stderr: Data())
-            }
-            return ProcessResult(status: 1, stdout: Data(), stderr: Data("busy".utf8))
-        }
+        let runner = brewRunner(uninstall: .exited(1, stderr: "busy"))
         let fixture = try Fixture(runner: runner, formulaKeg: true)
         try Data("cargo".utf8).write(to: fixture.cargo)
         let snapshot = try await fixture.migrator.inspect(canonical: fixture.canonical)
@@ -92,9 +82,7 @@ final class LegacyInstallMigratorTests: XCTestCase {
     /// Without a keg under brew's prefix there is no formula, so brew is not
     /// run at all. Each call costs about a second, more at login.
     func testBrewIsNotAskedWhenNoFormulaKegExists() async throws {
-        let runner = StubProcessRunner { _, _ in
-            ProcessResult(status: 0, stdout: Data("plug 0.6.4\n".utf8), stderr: Data())
-        }
+        let runner = StubProcessRunner(result: .exited(stdout: "plug 0.6.4\n"))
         let fixture = try Fixture(runner: runner)
 
         let snapshot = try await fixture.migrator.inspect(canonical: fixture.canonical)
@@ -107,13 +95,7 @@ final class LegacyInstallMigratorTests: XCTestCase {
 
     /// A keg reached through `opt/plug` alone still sends the question to brew.
     func testOptLinkAloneStillAsksBrew() async throws {
-        let runner = StubProcessRunner { _, arguments in
-            ProcessResult(
-                status: 0,
-                stdout: Data(arguments.first == "list" ? "plug 0.6.4\n".utf8 : "".utf8),
-                stderr: Data()
-            )
-        }
+        let runner = brewRunner()
         let fixture = try Fixture(runner: runner)
         try FileManager.default.createDirectory(
             at: fixture.root.appending(path: "opt"),
@@ -130,12 +112,7 @@ final class LegacyInstallMigratorTests: XCTestCase {
     }
 
     func testFormulaMustBeRemovedBeforeShellLinkRepair() async throws {
-        let runner = StubProcessRunner { _, arguments in
-            if arguments.first == "list" {
-                return ProcessResult(status: 0, stdout: Data("plug 0.6.4\n".utf8), stderr: Data())
-            }
-            return ProcessResult(status: 0, stdout: Data(), stderr: Data())
-        }
+        let runner = brewRunner()
         let fixture = try Fixture(runner: runner, formulaKeg: true)
 
         do {
@@ -148,9 +125,7 @@ final class LegacyInstallMigratorTests: XCTestCase {
     }
 
     func testUnprovenCargoBinaryIsNeverExecutedOrDeleted() async throws {
-        let runner = StubProcessRunner { _, _ in
-            ProcessResult(status: 0, stdout: Data("plug 0.7.0\n".utf8), stderr: Data())
-        }
+        let runner = StubProcessRunner(result: .exited(stdout: "plug 0.7.0\n"))
         let fixture = try Fixture(runner: runner)
         try Data("legacy plug".utf8).write(to: fixture.cargo)
         let snapshot = try await fixture.migrator.inspect(canonical: fixture.canonical)
@@ -162,9 +137,7 @@ final class LegacyInstallMigratorTests: XCTestCase {
     }
 
     func testCargoBinaryIsRetainedUntilExactProofThenDeleted() async throws {
-        let identity = LegacyBinaryIdentity(
-            sha256: "legacy-digest"
-        )
+        let identity = LegacyBinaryIdentity(sha256: "legacy-digest")
         let fixture = try Fixture(
             identityReader: { url in
                 guard (try? String(contentsOf: url, encoding: .utf8)) == "legacy plug" else { return nil }
@@ -198,9 +171,7 @@ final class LegacyInstallMigratorTests: XCTestCase {
     }
 
     func testCargoReplacementAfterInspectionIsNeverDeleted() async throws {
-        let identity = LegacyBinaryIdentity(
-            sha256: "legacy-digest"
-        )
+        let identity = LegacyBinaryIdentity(sha256: "legacy-digest")
         let fixture = try Fixture(
             identityReader: { url in
                 guard (try? String(contentsOf: url, encoding: .utf8)) == "legacy plug" else { return nil }
@@ -221,9 +192,7 @@ final class LegacyInstallMigratorTests: XCTestCase {
     }
 
     func testCargoDirectoryReplacementAfterIdentityCheckIsPreserved() async throws {
-        let identity = LegacyBinaryIdentity(
-            sha256: "legacy-digest"
-        )
+        let identity = LegacyBinaryIdentity(sha256: "legacy-digest")
         let fixture = try Fixture(
             identityReader: { url in
                 guard (try? String(contentsOf: url, encoding: .utf8)) == "legacy plug" else {
@@ -263,6 +232,13 @@ final class LegacyInstallMigratorTests: XCTestCase {
             try String(contentsOf: fixture.cargo.appending(path: "nested"), encoding: .utf8),
             "do not delete"
         )
+    }
+}
+
+/// A brew that lists an installed Plug and answers `uninstall` with `uninstall`.
+private func brewRunner(uninstall: ProcessResult = .exited()) -> StubProcessRunner {
+    StubProcessRunner { _, arguments in
+        arguments.first == "list" ? .exited(stdout: "plug 0.6.4\n") : uninstall
     }
 }
 

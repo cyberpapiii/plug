@@ -7,14 +7,12 @@ enum ReconciliationTrigger: Equatable, Sendable {
     case applicationLaunch
     case retry
     case explicitAdoption
-    /// Plug's own follow-up after a command timed out.
     case automaticRetry
     /// Plug's own later attempt after a failure it could not get past, so
     /// nobody has to press Try Again.
     case laterRetry
 }
 
-/// How a pass ended, for whoever runs the passes.
 enum ReconciliationOutcome: Equatable, Sendable {
     /// Nothing ran: the state waits for a person, or for a pass already due.
     case skipped
@@ -102,7 +100,6 @@ final class InstallationCoordinator {
     @discardableResult
     func reconcile(trigger: ReconciliationTrigger) async -> ReconciliationOutcome {
         guard !serviceDisabled.isSet, shouldStart(trigger: trigger) else { return .skipped }
-        // Only a follow-up to a timeout counts against the timeout budget.
         if trigger == .retry || trigger == .explicitAdoption || trigger == .laterRetry {
             transientFailures = 0
         }
@@ -120,10 +117,8 @@ final class InstallationCoordinator {
     }
 
     func openLog() {
-        guard case let .blocked(failure) = state,
-              let url = failure.logURL
-        else { return }
-        openURL(url)
+        guard case .blocked = state else { return }
+        openURL(logURL)
     }
 
     private func shouldStart(trigger: ReconciliationTrigger) -> Bool {
@@ -149,14 +144,12 @@ final class InstallationCoordinator {
             // gather again, so it skips that inspection.
             var changedInstallation = false
 
-            var inspectTimeLegacyPaths = Set<URL>()
             var leftoverAdoptSnapshot: DaemonServiceSnapshot?
             if legacy.formulaInstalled {
                 let preUninstallDaemon = try await daemonManager.inspect(
                     canonical: canonical,
                     legacyPaths: legacy.recognizedPaths
                 )
-                inspectTimeLegacyPaths = preUninstallDaemon.ownership.programURLs
                 if case .recognizedLegacy = preUninstallDaemon.ownership {
                     leftoverAdoptSnapshot = preUninstallDaemon
                 }
@@ -169,12 +162,9 @@ final class InstallationCoordinator {
                     publish(.removingLegacyFormula)
                     changedInstallation = true
                     try await legacyMigrator.removeRecognizedFormula(legacy)
-                    legacy = legacySnapshot(legacy, formulaInstalled: false)
+                    legacy.formulaInstalled = false
                 }
-                legacy = legacySnapshot(
-                    legacy,
-                    recognizedPaths: legacy.recognizedPaths.union(inspectTimeLegacyPaths)
-                )
+                legacy.recognizedPaths.formUnion(preUninstallDaemon.ownership.programURLs)
             }
 
             let shellLink: ShellLinkState
@@ -188,23 +178,19 @@ final class InstallationCoordinator {
                 publish(.repairingCommand)
                 changedInstallation = true
                 shellLink = try await legacyMigrator.repairShellLink(to: canonical.executableURL)
-                legacy = legacySnapshot(legacy, shellLink: shellLink)
+                legacy.shellLink = shellLink
             case let .canonical(target):
                 shellLink = .canonical(target.standardizedFileURL)
             case let .unrelated(path):
-                throw CoordinatorError.unrelatedShellCommand(path)
+                throw LegacyInstallError.unrelatedShellCommand(path)
             }
 
-            var clientsNeedRepair = try await clientRepairer.inspect(
-                canonicalExecutable: canonical.executableURL
-            )
-            if clientsNeedRepair {
+            if try await clientRepairer.inspect(canonicalExecutable: canonical.executableURL) {
                 publish(.repairingClients)
                 changedInstallation = true
                 try await clientRepairer.repairAll(
                     canonicalExecutable: canonical.executableURL
                 )
-                clientsNeedRepair = false
             }
 
             let liveDaemon = try await daemonManager.inspect(
@@ -215,8 +201,6 @@ final class InstallationCoordinator {
                 live: liveDaemon,
                 leftover: leftoverAdoptSnapshot
             )
-            // Anything but this app's own current daemon gets replaced or
-            // adopted below.
             if !canonical.isOwnCurrentDaemon(daemonSnapshot) {
                 changedInstallation = true
             }
@@ -224,7 +208,6 @@ final class InstallationCoordinator {
                 snapshot: daemonSnapshot,
                 canonical: canonical,
                 legacy: legacy,
-                clientRepairNeeded: clientsNeedRepair,
                 trigger: trigger
             )
 
@@ -239,11 +222,11 @@ final class InstallationCoordinator {
             if case let .reconcilingUpdate(phase) = state, phase != .inspecting {
                 publish(.verifying)
             }
-            let final: InstallationState
+            let final: InstallationSnapshot
             if changedInstallation {
-                final = try await inspectFinalState(expected: canonical)
+                final = try await inspectAgain(expected: canonical)
             } else {
-                final = .healthy(makeSnapshot(
+                final = makeSnapshot(
                     app: canonical,
                     legacy: legacy,
                     service: DaemonServiceSnapshot(
@@ -251,11 +234,11 @@ final class InstallationCoordinator {
                         daemonVersion: handshake.daemonVersion,
                         daemonExecutable: handshake.daemonExecutable
                     ),
-                    clientRepairNeeded: clientsNeedRepair
-                ))
+                    clientRepairNeeded: false
+                )
             }
-            try requireHealthy(final, expected: canonical)
-            state = final
+            try requireHealthy(final)
+            state = .healthy(final)
             transientFailures = 0
             log("reconcile finished healthy")
             return .finished
@@ -268,47 +251,19 @@ final class InstallationCoordinator {
         } catch let error as DaemonServiceError {
             return publishOperationalFailure(error)
         } catch let error as LegacyInstallError {
-            if case .unrelatedShellCommand = error {
-                state = .repairableDrift(
-                    InstallationDrift(
-                        detail: error.localizedDescription
-                    )
-                )
-                return .finished
-            } else {
-                return publishOperationalFailure(error)
-            }
+            guard case .unrelatedShellCommand = error else { return publishOperationalFailure(error) }
+            log("reconcile stopped: \(error.localizedDescription)")
+            state = .repairableDrift(detail: error.localizedDescription)
+            return .finished
         } catch {
             return publishOperationalFailure(error)
         }
     }
 
-    /// Publishes the adoption offer and stops when `isAdoptionAuthorized` says no.
-    private func requireAdoptionAuthorized(
-        snapshot: DaemonServiceSnapshot,
-        canonical: VerifiedAppInstallation,
-        legacy: LegacyInstallSnapshot,
-        clientRepairNeeded: Bool,
-        trigger: ReconciliationTrigger
-    ) throws {
-        guard isAdoptionAuthorized(trigger) else {
-            state = .adoptionRequired(
-                makeSnapshot(
-                    app: canonical,
-                    legacy: legacy,
-                    service: snapshot,
-                    clientRepairNeeded: clientRepairNeeded
-                )
-            )
-            throw CoordinatorError.adoptionRequired
-        }
-    }
-
-    /// Taking over a daemon this app does not own changes a running system, so
-    /// it happens only when the user asked for it or has already granted the
-    /// app the service. This is the single definition on purpose:
-    /// two copies of an authorization check that can drift is how a daemon gets
-    /// adopted without consent.
+    /// Taking over a daemon this app does not own changes a running system, so it
+    /// happens only when the user asked for it or has already granted the app the
+    /// service. The single definition on purpose: two copies could drift, and a
+    /// daemon would be adopted without consent.
     private func isAdoptionAuthorized(_ trigger: ReconciliationTrigger) -> Bool {
         trigger == .explicitAdoption || daemonManager.appServiceEnabled
     }
@@ -328,17 +283,13 @@ final class InstallationCoordinator {
         snapshot: DaemonServiceSnapshot,
         canonical: VerifiedAppInstallation,
         legacy: LegacyInstallSnapshot,
-        clientRepairNeeded: Bool,
         trigger: ReconciliationTrigger
     ) async throws -> OperatorHandshake {
-        if Self.requiresAdoption(snapshot) {
-            try requireAdoptionAuthorized(
-                snapshot: snapshot,
-                canonical: canonical,
-                legacy: legacy,
-                clientRepairNeeded: clientRepairNeeded,
-                trigger: trigger
-            )
+        if Self.requiresAdoption(snapshot), !isAdoptionAuthorized(trigger) {
+            state = .adoptionRequired(makeSnapshot(
+                app: canonical, legacy: legacy, service: snapshot, clientRepairNeeded: false
+            ))
+            throw CoordinatorError.adoptionRequired
         }
         switch snapshot.ownership {
         case .recognizedLegacy, .unmanaged:
@@ -366,7 +317,7 @@ final class InstallationCoordinator {
         }
     }
 
-    private func inspectFinalState(expected canonical: VerifiedAppInstallation) async throws -> InstallationState {
+    private func inspectAgain(expected canonical: VerifiedAppInstallation) async throws -> InstallationSnapshot {
         let finalApp = try await appInspector.inspectCurrentApp()
         guard finalApp == canonical else {
             throw CoordinatorError.finalDisagreement(
@@ -383,25 +334,19 @@ final class InstallationCoordinator {
             canonical: finalApp,
             legacyPaths: finalLegacy.recognizedPaths
         )
-        return .healthy(makeSnapshot(
+        return makeSnapshot(
             app: finalApp,
             legacy: finalLegacy,
             service: finalService,
             clientRepairNeeded: finalClients
-        ))
+        )
     }
 
-    private func requireHealthy(
-        _ final: InstallationState,
-        expected canonical: VerifiedAppInstallation
-    ) throws {
-        guard case let .healthy(snapshot) = final else {
-            throw CoordinatorError.finalDisagreement("Final installation state was not healthy.")
-        }
+    private func requireHealthy(_ snapshot: InstallationSnapshot) throws {
         if case .unknown = snapshot.service.ownership {
             throw CoordinatorError.unknownOwnership
         }
-        let disagreements = finalDisagreements(snapshot, expected: canonical)
+        let disagreements = finalDisagreements(snapshot)
         guard disagreements.isEmpty else {
             throw CoordinatorError.finalDisagreement(
                 "Final evidence disagrees with the verified installation: "
@@ -412,14 +357,9 @@ final class InstallationCoordinator {
 
     /// Names every final check that failed so the log can say what actually
     /// disagreed instead of listing every possible cause.
-    private func finalDisagreements(
-        _ snapshot: InstallationSnapshot,
-        expected canonical: VerifiedAppInstallation
-    ) -> [String] {
+    private func finalDisagreements(_ snapshot: InstallationSnapshot) -> [String] {
+        let canonical = snapshot.app
         var failures: [String] = []
-        if snapshot.app != canonical {
-            failures.append("The app bundle changed during reconciliation.")
-        }
         if snapshot.clientRepairNeeded {
             failures.append("A linked client still needs repair.")
         }
@@ -522,29 +462,13 @@ final class InstallationCoordinator {
         }
     }
 
-    private func legacySnapshot(
-        _ snapshot: LegacyInstallSnapshot,
-        formulaInstalled: Bool? = nil,
-        shellLink: ShellLinkState? = nil,
-        recognizedPaths: Set<URL>? = nil
-    ) -> LegacyInstallSnapshot {
-        LegacyInstallSnapshot(
-            formulaInstalled: formulaInstalled ?? snapshot.formulaInstalled,
-            cargoBinary: snapshot.cargoBinary,
-            cargoBinaryIdentity: snapshot.cargoBinaryIdentity,
-            shellLink: shellLink ?? snapshot.shellLink,
-            recognizedPaths: recognizedPaths ?? snapshot.recognizedPaths,
-            unknownPaths: snapshot.unknownPaths
-        )
-    }
-
     private func rejectUnknownLegacyState(_ snapshot: LegacyInstallSnapshot) throws {
         guard snapshot.unknownPaths.isEmpty else {
             let paths = snapshot.unknownPaths.map(\.path).sorted().joined(separator: ", ")
             throw CoordinatorError.unknownLocalState(paths)
         }
         if case let .unrelated(path) = snapshot.shellLink {
-            throw CoordinatorError.unrelatedShellCommand(path)
+            throw LegacyInstallError.unrelatedShellCommand(path)
         }
     }
 
@@ -553,12 +477,10 @@ final class InstallationCoordinator {
         canonical: VerifiedAppInstallation,
         shellLink: ShellLinkState
     ) throws -> OwnDaemonProof {
-        // `unknown` is an absence of evidence, not a disagreement. A daemon
-        // that cannot read its launchd registration refuses to start, so this
-        // stays only to fail closed if one ever answers. Repairable drift retries
-        // the whole adoption path on every trigger, so folding absence into
-        // drift would keep replacing a daemon nobody has proved is ours. Fail
-        // closed and wait to be asked.
+        // `unknown` is an absence of evidence, not a disagreement. Repairable drift
+        // retries the whole adoption path on every trigger, so folding absence into
+        // it would keep replacing a daemon nobody has proved is ours. Fail closed
+        // and wait to be asked.
         if handshake.ownership == .unknown {
             throw CoordinatorError.unknownOwnership
         }
@@ -583,22 +505,15 @@ final class InstallationCoordinator {
         state = .reconcilingUpdate(phase)
     }
 
-    /// A timed-out command is the one failure that fixes itself: right after
-    /// login every process is slow, and the same command finishes fine a few
-    /// seconds later. So Plug waits and tries again instead of
-    /// asking the person to, and only reports a block when the budget is
-    /// spent.
+    /// A timed-out command is the one failure that fixes itself: right after login
+    /// every process is slow. So Plug tries again, and only reports a block when
+    /// the budget is spent.
     private func handleTimeout() -> ReconciliationOutcome {
         transientFailures += 1
         let attempt = transientFailures
         guard attempt <= transientRetryLimit else {
             log("timed out \(attempt) times; giving up until Try Again")
-            state = .blocked(
-                InstallationFailure(
-                    detail: "Plug is taking too long to check itself. Try again in a minute.",
-                    logURL: logURL
-                )
-            )
+            state = .blocked(detail: "Plug is taking too long to check itself. Try again in a minute.")
             return tryLater()
         }
         log("timed out (attempt \(attempt) of \(transientRetryLimit)); retrying in \(retryDelay)")
@@ -620,38 +535,18 @@ final class InstallationCoordinator {
 
     private func publish(_ error: CoordinatorError) {
         switch error {
-        case let .unrelatedShellCommand(path):
-            state = .repairableDrift(
-                InstallationDrift(
-                    detail: LegacyInstallError.unrelatedShellCommand(path).localizedDescription
-                )
-            )
         case let .unknownLocalState(paths):
             state = .repairableDrift(
-                InstallationDrift(
-                    detail: "Plug found copies of itself it does not recognize: \(paths)."
-                )
+                detail: "Plug found copies of itself it does not recognize: \(paths)."
             )
         case .adoptionRequired:
-            if case .adoptionRequired = state { return }
-            state = .blocked(
-                InstallationFailure(
-                    detail: "An older copy of Plug is still running and has to be replaced.",
-                    logURL: logURL
-                )
-            )
+            // The state holds the offer.
+            break
         case .unknownOwnership:
-            state = .blocked(
-                InstallationFailure(
-                    detail: "Plug could not confirm that the running copy belongs to this app.",
-                    logURL: logURL
-                )
-            )
+            state = .blocked(detail: "Plug could not confirm that the running copy belongs to this app.")
         case .proofDisagreement, .finalDisagreement:
             state = .repairableDrift(
-                InstallationDrift(
-                    detail: "Plug's parts are out of step with each other. Repair puts them back in line."
-                )
+                detail: "Plug's parts are out of step with each other. Repair puts them back in line."
             )
         }
     }
@@ -659,12 +554,7 @@ final class InstallationCoordinator {
     private func publishOperationalFailure(_ error: Error) -> ReconciliationOutcome {
         let detail = Self.describe(error)
         log("reconcile failed: \(detail)")
-        state = .blocked(
-            InstallationFailure(
-                detail: detail,
-                logURL: logURL
-            )
-        )
+        state = .blocked(detail: detail)
         return tryLater()
     }
 
@@ -676,8 +566,6 @@ final class InstallationCoordinator {
     }
 }
 
-/// The reconciliation log the panel's Show Log button opens. One line per
-/// event, appended in place, so the file reads as a timeline.
 enum ReconciliationLog {
     private static let maxBytes = 256 * 1024
 
@@ -701,28 +589,23 @@ enum ReconciliationLog {
             try handle.seekToEnd()
             try handle.write(contentsOf: line)
         } catch {
-            // The log exists to help; failing to write it must not stop the
-            // work it describes.
+            // Failing to write the log must not stop the work it describes.
         }
     }
 }
 
 private enum CoordinatorError: Error {
     case adoptionRequired
-    case unrelatedShellCommand(URL)
     case unknownLocalState(String)
     case unknownOwnership
     case proofDisagreement
     case finalDisagreement(String)
 
-    /// The technical sentence for the log. What the person reads is written
-    /// where the state is published.
+    /// For the log. What the person reads is written where the state is published.
     var detail: String {
         switch self {
         case .adoptionRequired:
             return "Explicit adoption is required before the existing daemon can be replaced."
-        case let .unrelatedShellCommand(path):
-            return "An unrelated file or command occupies \(path.path)."
         case let .unknownLocalState(paths):
             return "Unknown installation paths were found: \(paths)."
         case .unknownOwnership:

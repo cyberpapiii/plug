@@ -65,6 +65,7 @@
 		6D02466341A5E96732383E80 /* ServerDraftParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C6821515ABD49E1CF6DD496 /* ServerDraftParser.swift */; };
 		6F155AD4540ABBC83F8C439A /* GuideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 254684F51DCF8AD6A1E18C54 /* GuideView.swift */; };
 		711532F652CB8274D9C13EF3 /* AddServerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB031695DA969096D2B34BD3 /* AddServerView.swift */; };
+		7165B7D68311D5FE4E063906 /* PlugCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02FCD8365797400AD50CED7B /* PlugCommand.swift */; };
 		73AC97355C8E72DCE402CDE7 /* PlugActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 062965A6C3E8D4C6B72E01C5 /* PlugActions.swift */; };
 		75BCE5314896FF21812B2100 /* ProcessRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7BDED0D0203E8B0A13A1B2E /* ProcessRunner.swift */; };
 		7F4794228FEEBCA056599581 /* ClientRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9D579210F78E7D32B77DDF8 /* ClientRows.swift */; };
@@ -131,6 +132,7 @@
 
 /* Begin PBXFileReference section */
 		00F9BAFB363C8A2D0C0D4CEA /* SheetFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SheetFrame.swift; sourceTree = "<group>"; };
+		02FCD8365797400AD50CED7B /* PlugCommand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlugCommand.swift; sourceTree = "<group>"; };
 		042518A40467835489C2D2CD /* MenuBarPresence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarPresence.swift; sourceTree = "<group>"; };
 		04FCC5EE705088A52A34CD77 /* KnownServers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnownServers.swift; sourceTree = "<group>"; };
 		062965A6C3E8D4C6B72E01C5 /* PlugActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlugActions.swift; sourceTree = "<group>"; };
@@ -500,6 +502,7 @@
 				46BA1893EFAEE2F0A561DFB7 /* LoginItems.swift */,
 				042518A40467835489C2D2CD /* MenuBarPresence.swift */,
 				6F5B09AFBCFD315B1AD3534C /* NotificationService.swift */,
+				02FCD8365797400AD50CED7B /* PlugCommand.swift */,
 				CF8A59E95B1BAE0B2AEFFA66 /* PreferenceStore.swift */,
 				B7BDED0D0203E8B0A13A1B2E /* ProcessRunner.swift */,
 				922FACE8E1C7C4E492962647 /* ServiceDisabledMarker.swift */,
@@ -797,6 +800,7 @@
 				73AC97355C8E72DCE402CDE7 /* PlugActions.swift in Sources */,
 				DC62E8AA069FD0F3FFFFDC8C /* PlugApplication.swift in Sources */,
 				665F76B78C2AF5A88B338A7B /* PlugCharacter.swift in Sources */,
+				7165B7D68311D5FE4E063906 /* PlugCommand.swift in Sources */,
 				2EAA9E7402A70B152C0C8051 /* PlugIcon.swift in Sources */,
 				353DA62D6244812854DBE34D /* PlugIntent.swift in Sources */,
 				67CCE47A0C36AC19DAA4715D /* PlugMood.swift in Sources */,

@@ -8,14 +8,11 @@ enum PlugIntent: Equatable, Sendable {
     /// One request to the daemon. `doing` finishes the sentence "Could not
     /// …". Each has a name below, which is what a view presses.
     case change(doing: String, OperatorRequest)
-    /// Open a sheet over the section it belongs to.
     case present(Router.Sheet)
     case openWindow(AppSection)
     case openCurrentWindow
     case reveal(server: String)
-    /// Open the Clients page on one client allowed in over the network.
     case revealClient(id: String)
-    /// Open Settings and check everything.
     case checkup
     case allowBackgroundRunning
     case repairInstallation
@@ -28,7 +25,6 @@ enum PlugIntent: Equatable, Sendable {
     case signIn(server: String)
     case cancelSignIn(server: String)
     case signOut(server: String)
-    /// Runs a client's own command for signing in to Plug.
     case signInClient(name: String, command: String)
     case setToolEnabled(String, Bool)
     case linkApp(String)
@@ -37,9 +33,7 @@ enum PlugIntent: Equatable, Sendable {
     /// of the sign-in it replaces, and that one loses its access.
     case replaceClient(old: DownstreamClient, new: DownstreamClient)
     case moveKeysToKeychain
-    /// Open the browser where a new owner passkey is made.
     case addOwnerPasskey
-    /// Read everything again now, the tool list included.
     case refresh
     case checkForUpdates
     case openLogs
@@ -60,9 +54,6 @@ enum PlugIntent: Equatable, Sendable {
     }
 }
 
-// MARK: - Changes to the daemon
-
-/// Each is one request and the words for when it fails.
 extension PlugIntent {
     static func restartServer(_ name: String) -> Self {
         .change(doing: "restart \(name)", .restartServer(serverID: name))
@@ -162,10 +153,6 @@ extension PlugIntent {
     }
 }
 
-// MARK: - Runner
-
-/// Where a `PlugIntent` turns into work: navigation through the router,
-/// everything else through the model.
 @MainActor
 struct PlugIntentRunner {
     let model: AppModel

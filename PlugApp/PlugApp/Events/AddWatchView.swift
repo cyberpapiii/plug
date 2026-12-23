@@ -1,9 +1,6 @@
 import PlugIPC
 import SwiftUI
 
-/// Watching a tool takes three choices: which server, which tool, how often.
-/// Everything else has an answer already, so the sheet asks for those three
-/// and keeps the rest out of the way.
 struct AddWatchView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -15,13 +12,11 @@ struct AddWatchView: View {
     @State private var arguments = ""
     @State private var showsAllTools = false
     @State private var showsOptions = false
-    @State private var saving = false
-    @State private var failure: SheetFailure?
+    @State private var work = SheetWork()
     @FocusState private var nameFocused: Bool
     @FocusState private var argumentsFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// Servers that have tools to watch right now.
     private var servers: [String] {
         model.situation.servers
             .filter { $0.enabled && !model.toolCatalog.tools(for: $0.name).isEmpty }
@@ -54,21 +49,20 @@ struct AddWatchView: View {
     }
 
     private var canSave: Bool {
-        chosen != nil && !trimmedName.isEmpty && argumentsAreValid && !saving
+        chosen != nil && !trimmedName.isEmpty && argumentsAreValid
     }
 
     var body: some View {
         SheetFrame(
             title: "Watch a Tool",
             subtitle: "Calls a tool on a timer and sends an event when its result changes.",
-            failure: failure,
-            busy: saving,
+            failure: work.failure,
+            busy: work.busy,
             confirmTitle: servers.isEmpty ? nil : "Start Watching",
             confirmDisabled: !canSave,
             confirm: add
         ) {
             if servers.isEmpty {
-                // Nothing to choose from yet, so the character waits here too.
                 VStack(spacing: Metric.snug) {
                     PlugCharacter(mood: .curious)
                         .foregroundStyle(.secondary)
@@ -91,14 +85,14 @@ struct AddWatchView: View {
             if server.isEmpty, let first = servers.first { server = first }
         }
         .onChange(of: server) { _, _ in
-            failure = nil
+            work.clearFailure()
             if !offered.contains(where: { own($0) == tool }) { tool = "" }
         }
         .onChange(of: showsAllTools) { _, _ in
             if !offered.contains(where: { own($0) == tool }) { tool = "" }
         }
         .onChange(of: tool) { _, _ in
-            failure = nil
+            work.clearFailure()
             if !nameEdited { name = WatchDraft.name(fromTool: tool) }
         }
     }
@@ -125,10 +119,8 @@ struct AddWatchView: View {
                         caption("Every \(server) tool can change things. Show them below to pick one.")
                     }
                 }
-                // This decides what the Tool picker offers, so it sits right
-                // under it and not inside More Options.
-                // A switch on the right like every other setting in the form,
-                // with what it means under its name.
+                // This decides what the Tool picker offers, so it sits right under it
+                // and not inside More Options.
                 Toggle(isOn: $showsAllTools) {
                     Text("Show tools that can change things")
                     if showsAllTools {
@@ -142,8 +134,7 @@ struct AddWatchView: View {
                     }
                 }
                 if chosen != nil, !trimmedName.isEmpty {
-                    // On its own line under the label, so a long name wraps
-                    // and is never cut.
+                    // On its own line under the label, so a long name wraps.
                     VStack(alignment: .leading, spacing: Metric.rowGap) {
                         Text("Clients listen for")
                         Text("\(server).\(trimmedName)")
@@ -213,17 +204,6 @@ struct AddWatchView: View {
             everySecs: everySecs,
             allowWrites: !chosen.isReadOnly
         )
-        saving = true
-        failure = nil
-        Task {
-            do {
-                try await model.actions.addWatch(watch)
-                saving = false
-                dismiss()
-            } catch {
-                failure = SheetFailure(error)
-                saving = false
-            }
-        }
+        work.run { try await model.actions.addWatch(watch) } then: { dismiss() }
     }
 }

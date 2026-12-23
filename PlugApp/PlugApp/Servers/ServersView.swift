@@ -1,14 +1,11 @@
 import PlugIPC
 import SwiftUI
 
-/// The workbench. Servers that need something come first, because that is why
-/// the window is open; everything healthy sits underneath, quiet.
 struct ServersView: View {
     let model: AppModel
     @Bindable var router: Router
     @Binding var search: String
     let run: (PlugIntent) -> Void
-    /// The server being removed, while the app asks first.
     @State private var removing: String?
     /// Its name, kept so the question still reads right while it closes.
     @State private var removingName = ""
@@ -64,15 +61,10 @@ struct ServersView: View {
         model.situation.servers.first { $0.name == router.place.server }
     }
 
-    /// Servers on the left, the selected one in full on the right. A server is
-    /// always selected, so the right side is never an empty placeholder.
     private var list: some View {
         ListDetail {
             List(selection: $router.place.server) {
-                group("Needs Attention", servers: matching(model.situation.troubledServers))
-                group("Starting", servers: matching(startingServers))
-                group("Running", servers: matching(runningServers))
-                group("Off", servers: matching(offServers))
+                ForEach(groups, id: \.title) { group($0.title, servers: $0.servers) }
             }
             .onDeleteCommand {
                 if model.canMutate, let name = router.place.server { askToRemove(name) }
@@ -94,52 +86,43 @@ struct ServersView: View {
         }
     }
 
-    private var visibleNames: [String] {
-        (matching(model.situation.troubledServers)
-            + matching(startingServers)
-            + matching(runningServers)
-            + matching(offServers)).map(\.name)
+    private var groups: [(title: String, servers: [ServerFacts])] {
+        let situation = model.situation
+        return [
+            ("Needs Attention", matching(situation.troubledServers)),
+            ("Starting", matching(situation.startingServers)),
+            ("Running", matching(situation.workingServers)),
+            ("Off", matching(situation.offServers)),
+        ].filter { !$0.servers.isEmpty }
     }
+
+    private var visibleNames: [String] { groups.flatMap(\.servers).map(\.name) }
 
     @ViewBuilder
     private func group(_ title: String, servers: [ServerFacts]) -> some View {
-        if !servers.isEmpty {
-            ListGroupHeader(title)
-            ForEach(servers) { server in
-                ServerListRow(server: server)
-                    .tag(server.name)
-                    .contextMenu {
-                        if model.canMutate {
-                            ServerActions(server: server, run: run)
-                            Divider()
-                        }
-                        IconMenu(key: IconStore.key(server: server.name))
-                        if model.canMutate {
-                            Divider()
-                            Button("Rename…") { run(.present(.renameServer(server.name))) }
-                            Button("Remove Server…", role: .destructive) { askToRemove(server.name) }
-                        }
+        ListGroupHeader(title)
+        ForEach(servers) { server in
+            ServerListRow(server: server)
+                .tag(server.name)
+                .contextMenu {
+                    if model.canMutate {
+                        ServerActions(server: server, run: run)
+                        Divider()
                     }
-            }
-            .listRowSeparator(.hidden)
+                    IconMenu(key: IconStore.key(server: server.name))
+                    if model.canMutate {
+                        Divider()
+                        Button("Rename…") { run(.present(.renameServer(server.name))) }
+                        Button("Remove Server…", role: .destructive) { askToRemove(server.name) }
+                    }
+                }
         }
+        .listRowSeparator(.hidden)
     }
 
     private var serverSummary: String? {
         guard model.hasLoadedSnapshot else { return nil }
         return model.situation.countsSummary(stale: model.dataIsStale)
-    }
-
-    private var runningServers: [ServerFacts] {
-        model.situation.activeServers.filter { $0.health == .working }
-    }
-
-    private var startingServers: [ServerFacts] {
-        model.situation.activeServers.filter { $0.health == .starting }
-    }
-
-    private var offServers: [ServerFacts] {
-        model.situation.servers.filter { !$0.enabled }
     }
 
     /// A search keeps a server whose name matches, and one that has a tool
@@ -154,9 +137,8 @@ struct ServersView: View {
     }
 }
 
-/// A server as a row: its icon, its name, and what it offers. The group it
-/// sits in already says whether it is running, so only a server that is not
-/// running as it should carries a state glyph.
+/// The group a row sits in already says whether it is running, so only a server
+/// that is not running as it should carries a state glyph.
 private struct ServerListRow: View {
     let server: ServerFacts
 
@@ -195,7 +177,6 @@ private struct ServerListRow: View {
     }
 }
 
-/// The same verbs everywhere a server can be acted on.
 struct ServerActions: View {
     let server: ServerFacts
     let run: (PlugIntent) -> Void

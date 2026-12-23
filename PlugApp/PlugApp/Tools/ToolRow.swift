@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// One tool: what it does, and whether connected clients can see it.
 struct ToolRow: View {
     let tool: ToolFacts
     let canManage: Bool
@@ -10,7 +9,6 @@ struct ToolRow: View {
 
     var body: some View {
         HStack(spacing: Metric.snug) {
-            // The words are the way in to a tool's details.
             Button(action: onSelect) {
                 VStack(alignment: .leading, spacing: Metric.rowGap) {
                     ToolName(tool.shortName, dimmed: !tool.isOn)
@@ -32,8 +30,8 @@ struct ToolRow: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// The switch stays in place while a change is under way, so the row does
-    /// not shift.
+    /// The switch stays in place while a change is under way, so the row does not
+    /// shift.
     @ViewBuilder private var trailing: some View {
         if let pattern = tool.lockedByPattern {
             Label("Off by rule", icon: .locked)
@@ -55,9 +53,8 @@ struct ToolRow: View {
     }
 }
 
-/// The small switch on a tool's row, drawn here. The system's switch is a
-/// whole AppKit control: a long list of them made a server's page slow to open
-/// and to scroll. This one is the same size and moves the same way.
+/// The small switch on a tool's row, drawn here. The system's switch is a whole
+/// AppKit control, and a long list of them makes a page slow to open and scroll.
 private struct RowSwitchStyle: ToggleStyle {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorSchemeContrast) private var contrast
@@ -77,8 +74,8 @@ private struct RowSwitchStyle: ToggleStyle {
                         .padding(.horizontal, 1.5)
                 }
                 .overlay {
-                    // The off track was a faint grey on a grey row. An edge
-                    // keeps it, and Increase Contrast darkens the edge.
+                    // Without an edge the off track is lost on a grey row. Increase
+                    // Contrast darkens it.
                     if !configuration.isOn {
                         Capsule().strokeBorder(
                             contrast == .increased ? AnyShapeStyle(.secondary) : AnyShapeStyle(.separator),

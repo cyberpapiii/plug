@@ -39,10 +39,8 @@ final class ReconciliationGate {
         serviceEnabled = !marker.isSet
     }
 
-    /// Read live rather than mirrored. A copy refreshed only when a
-    /// reconciliation ends reports the state the app was in before the work
-    /// started, which is how a repair in progress came to describe itself with
-    /// the pre-repair situation.
+    /// Read live, not mirrored: a copy refreshed when a reconciliation ends would
+    /// describe a repair in progress by the state from before it.
     var state: InstallationState { coordinator.state }
 
     var isInFlight: Bool { task != nil }
@@ -96,7 +94,6 @@ final class ReconciliationGate {
     /// explicit consent to register the app's own daemon. False means no change.
     func setServiceEnabled(_ enabled: Bool, whenQuiet: () async -> Void) async throws -> Bool {
         guard enabled != serviceEnabled, !isChangingService else { return false }
-        // Nothing else starts while this is set.
         isChangingService = true
         defer { isChangingService = false }
         await quiet()

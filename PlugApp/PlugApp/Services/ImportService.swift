@@ -1,20 +1,16 @@
 import Foundation
 import PlugIPC
 
-/// A server found in another app's settings, ready to be copied into Plug.
 struct DiscoveredServer: Identifiable, Equatable, Sendable {
     var id: String { "\(source)/\(name)" }
     let name: String
-    /// The app it was found in, as a linkable target ("cursor", "vscode"), so
-    /// the row can show that app's own icon.
+    /// The client it was found in, by its link target.
     let source: String
     let sourceName: String
     let config: ServerConfig
-    /// What it runs, in one line, for the row underneath the name.
     let detail: String
 }
 
-/// What a scan of the other apps on this Mac turned up.
 struct ImportScan: Equatable, Sendable {
     var servers: [DiscoveredServer] = []
     /// Apps whose settings could not be read, named so the person can see
@@ -24,64 +20,27 @@ struct ImportScan: Equatable, Sendable {
     var isEmpty: Bool { servers.isEmpty }
 }
 
-enum ImportError: Error, LocalizedError, AdvisedError, Equatable {
-    case missingExecutable
-    case failed(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .missingExecutable: "Plug is damaged. Download it again and replace this copy."
-        case let .failed(message): message
-        }
-    }
-
-    var advice: String {
-        if case let .failed(message) = self { return Explain.advice(forOutside: message) }
-        return Explain.fallback
-    }
-}
-
 protocol ImportScanning: Sendable {
     func scan() async throws -> ImportScan
 }
 
-/// Reads the other AI apps' settings files by asking the command line tool,
-/// which already knows where each app keeps them.
-///
-/// The JSON form of `plug import` only ever reports; it writes nothing. That is
-/// what makes it safe to run the moment the sheet opens, before anyone has
-/// agreed to import anything.
+/// `plug import` with JSON output only reports and writes nothing, so it is safe
+/// to run the moment the sheet opens.
 struct ImportService: ImportScanning {
-    private let runner: ProcessRunning
-    private let executable: URL?
+    private let plug: PlugCommand
 
-    init(
-        runner: ProcessRunning = ProcessRunner(),
-        executable: URL? = BundledPlug.executable
-    ) {
-        self.runner = runner
-        self.executable = executable
+    init(runner: any ProcessRunning = ProcessRunner(), executable: URL? = BundledPlug.executable) {
+        plug = PlugCommand(runner: runner, executable: executable)
     }
 
     func scan() async throws -> ImportScan {
-        guard let executable else { throw ImportError.missingExecutable }
-        let result = try await runner.run(
-            executable: executable,
-            arguments: ["import", "--output", "json"],
-            timeout: .seconds(20)
-        )
+        let result = try await plug.run(["import", "--output", "json"], timeout: .seconds(20))
         guard !result.stdout.isEmpty else {
-            let message = String(data: result.stderr, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw ImportError.failed(
-                message?.isEmpty == false ? message! : "Plug could not read your other clients' settings."
-            )
+            throw result.failure(or: "Plug could not read your other clients' settings.")
         }
-        return try ImportScan(json: result.stdout)
+        return try ImportScan(result)
     }
 }
-
-// MARK: - Reading the report
 
 extension ImportScan {
     /// The parts of `plug import --output json` the sheet reads. Each server
@@ -103,14 +62,11 @@ extension ImportScan {
         let newServers: [Found]
     }
 
-    init(json data: Data) throws {
+    init(_ result: ProcessResult) throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let report = try? decoder.decode(Report.self, from: data) else {
-            throw ImportError.failed("Plug gave an answer it could not read. Try again.")
-        }
+        let report = try PlugCommand.read(Report.self, from: result, decoder: decoder)
         let unreadable = report.scanned.filter { !($0.error ?? "").isEmpty }.map(\.sourceName)
-        // `plug import` has already left out Plug's own entries.
         let servers = report.newServers.compactMap(DiscoveredServer.init)
         self.init(servers: servers, unreadable: unreadable.sorted())
     }

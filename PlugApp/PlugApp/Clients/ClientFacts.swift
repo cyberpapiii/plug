@@ -1,8 +1,6 @@
 import Foundation
 import PlugIPC
 
-/// The apps on this Mac, split by the one thing a person checks first: is it
-/// talking to Plug right now.
 struct AppRoster: Equatable {
     struct Connected: Identifiable, Equatable {
         var id: String { app.target }
@@ -10,9 +8,7 @@ struct AppRoster: Equatable {
         let sessions: [LiveSession]
     }
 
-    /// Apps with an open session, each with the sessions that belong to it.
     let connected: [Connected]
-    /// Installed or configured apps with nothing open.
     let idle: [LinkableApp]
     /// Open sessions from something Plug has no app entry for.
     let other: [LiveSession]
@@ -62,7 +58,6 @@ struct AppRoster: Equatable {
 }
 
 extension LiveSession {
-    /// The session reached Plug over the network rather than from this Mac.
     var isRemote: Bool { transport == .http }
 
     /// The key the daemon keeps this client under: the one its requests
@@ -78,7 +73,6 @@ extension LiveSession {
     /// no choices of its own.
     var ownAccessKey: String? { accessKey == clientKey ? clientKey : nil }
 
-    /// The product name of a client Plug knows, nil for any other.
     var knownName: String? {
         if let name = target.flatMap(ClientIdentity.displayName(forTarget:)) { return name }
         for value in [clientType, clientInfo].compactMap({ $0 }) {
@@ -124,7 +118,6 @@ struct ClientNames: Equatable {
     private let names: [String: String]
     /// The name each remote client registered its grant under.
     private let grantNames: [String: String]
-    /// Where the owner says each client runs.
     private let places: [String: String]
 
     init(
@@ -153,7 +146,6 @@ struct ClientNames: Equatable {
     /// The name a remote client registered its sign-in under.
     func grantName(forKey key: String?) -> String? { key.flatMap { grantNames[$0] } }
 
-    /// A call under the names the owner and the client's sign-in gave it.
     func call(_ event: ActivityEvent, delimiter: String) -> CallFacts {
         CallFacts(
             event,
@@ -164,10 +156,8 @@ struct ClientNames: Equatable {
         )
     }
 
-    /// Where the owner says the client runs.
     func place(forKey key: String?) -> String? { key.flatMap { places[$0] } }
 
-    /// Every place the owner has typed, in order.
     var ownerPlaces: [String] {
         Set(places.values).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
@@ -179,7 +169,6 @@ struct ClientNames: Equatable {
         name(forKey: session.key) ?? originalName(session)
     }
 
-    /// What a session is called before the owner names it.
     func originalName(_ session: LiveSession) -> String {
         session.knownName
             ?? grantName(forKey: session.key)
@@ -189,9 +178,7 @@ struct ClientNames: Equatable {
     /// The client a name belongs to, when the name is one Plug knows. An
     /// owner who names a client "Grok Bot" has said what it is, whatever the
     /// client reports about itself.
-    func knownTarget(named name: String?) -> String? { ClientIdentity.knownTarget(named: name) }
 
-    /// The client a remote sign-in is pictured as.
     func target(ofGrant grant: DownstreamClient) -> String {
         ClientIdentity.resolve(
             ownerName: name(forKey: grant.clientKey), daemonTarget: grant.target,
@@ -208,11 +195,10 @@ struct ClientNames: Equatable {
         )
     }
 
-    /// The client a session no app or sign-in claimed is a connection of. Over the network a client is its key: a
-    /// sign-in's own, or the one every session without a sign-in shares,
-    /// since the daemon cannot tell those apart. On this Mac a client Plug
-    /// knows is one client however it is keyed, and any other is told apart
-    /// by its key.
+    /// The client a session no app or sign-in claimed is a connection of. Over the
+    /// network a client is its key, since the daemon cannot tell apart sessions
+    /// that share one. On this Mac a client Plug knows is one client however it is
+    /// keyed, and any other is told apart by its key.
     func client(of session: LiveSession) -> String {
         if session.isRemote { return session.key ?? session.sessionId }
         let target = target(of: session)
@@ -246,7 +232,6 @@ enum RecentCallers {
 /// The sections of the Clients column. A client sits under how it reaches
 /// Plug unless the owner has said where it runs; then it sits under that.
 enum ClientPlaces {
-    /// The section a client is listed under.
     static func place(owners: String?, group: ClientEntry.Group) -> String {
         if group != .notUsing, let owners, !owners.isEmpty { return owners }
         return group.rawValue
@@ -275,7 +260,6 @@ enum SignInFacts {
         return date.formatted(.dateTime.month(.abbreviated).day())
     }
 
-    /// What an unfinished sign-in's row says in place of a switch.
     static func goneIn(expiresAt: UInt64, now: Date = Date()) -> String {
         let left = TimeInterval(expiresAt) - now.timeIntervalSince1970
         if left < 60 { return "gone soon" }

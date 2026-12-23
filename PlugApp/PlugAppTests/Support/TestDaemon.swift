@@ -2,6 +2,15 @@ import Foundation
 @testable import Plug
 import PlugIPC
 
+extension JSONDecoder {
+    /// Reads the daemon's field names, which are snake case.
+    static func daemon() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }
+}
+
 /// A handshake as the daemon sends one (`handshake` in
 /// `testdata/ipc/responses.json`), decoded the way the app decodes it.
 func makeTestHandshake(
@@ -14,9 +23,7 @@ func makeTestHandshake(
         "ownership": ownership.rawValue,
     ]
     if let executable { object["daemon_executable"] = executable.path }
-    let decoder = JSONDecoder()
-    decoder.keyDecodingStrategy = .convertFromSnakeCase
-    return try! decoder.decode(OperatorHandshake.self, from: JSONSerialization.data(withJSONObject: object))
+    return try! JSONDecoder.daemon().decode(OperatorHandshake.self, from: JSONSerialization.data(withJSONObject: object))
 }
 
 /// The app as installed in /Applications, at one version and build.
