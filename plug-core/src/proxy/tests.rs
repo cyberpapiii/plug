@@ -5116,6 +5116,48 @@ fn a_block_on_a_tool_covers_a_watch_of_it_and_survives_a_rename() {
     assert!(!router.client_is_kept_from_a_server(None));
 }
 
+/// A call may use a tool's name in any casing, or its server's own name for
+/// it. A rule by listed name holds for each.
+#[tokio::test]
+async fn a_wildcard_block_holds_for_every_name_a_call_may_use() {
+    let router = router_with_git_commit_tool();
+    let block = |name: &str| {
+        router.set_client_access(&std::collections::BTreeMap::from([(
+            "cursor".to_string(),
+            crate::config::ClientSettings {
+                blocked_tools: vec![name.into()],
+                ..Default::default()
+            },
+        )]));
+    };
+    let key = Some("cursor");
+    for rule in ["git__com*", "git__commit"] {
+        block(rule);
+        for name in ["git__commit", "GIT__Commit", "commit"] {
+            assert!(!router.client_may_use_tool(key, name), "{rule}: {name}");
+            let error = router
+                .call_tool_with_context(name, None, None, Some(context_for(key)))
+                .await
+                .expect_err("blocked");
+            assert_eq!(
+                error,
+                McpError::from(ProtocolError::ToolNotFound {
+                    tool_name: name.to_string()
+                }),
+                "{rule}: {name}"
+            );
+        }
+    }
+    block("git__push*");
+    assert!(router.client_may_use_tool(key, "commit"));
+
+    // A watch outlives the listing of its tool, and so does the rule.
+    router.replace_snapshot(RouterSnapshot::default());
+    block("git__com*");
+    assert!(!router.client_may_watch(key, "git", "commit"));
+    assert!(router.client_may_watch(key, "git", "push"));
+}
+
 #[test]
 fn applying_settings_says_when_the_catalog_must_be_rebuilt() {
     let router = ToolRouter::new(Arc::new(ServerManager::new()), RouterConfig::default());

@@ -237,12 +237,24 @@ impl ClientAccess {
         let Some((server_id, own_name)) = cache.resolve_route(tool_name) else {
             return true;
         };
+        // The rules are written against the listed name, and a call may use
+        // another casing or the server's own name for the tool.
+        let listed = cache
+            .routes
+            .get_key_value(tool_name)
+            .or_else(|| {
+                cache
+                    .routes
+                    .iter()
+                    .find(|(_, (server, own))| server == server_id && own == own_name)
+            })
+            .map_or(tool_name, |(listed, _)| listed);
         // Plug's own tools are how a client finds the rest. What they hand
         // back is filtered for the client, so no list keeps them from it.
         if server_id == crate::tool_naming::INTERNAL_SERVER_ID {
             return true;
         }
-        !self.keeps_from(server_id, Some(own_name), tool_name, delimiter)
+        !self.keeps_from(server_id, Some(own_name), listed, delimiter)
     }
 
     fn has_allow_list(&self) -> bool {
@@ -1412,9 +1424,16 @@ impl ToolRouter {
         self.client_may_use_server(client_key, server)
             && match self.watched_tool(server, tool) {
                 Some((name, _)) => self.client_may_use_tool(client_key, &name),
-                // Not listed now, so asked the way a kept result is: by
-                // server and the server's own name for the tool.
-                None => self.client_may_read_result_of(client_key, Some(server), Some(tool), ""),
+                // Not listed now, so asked the way a kept result is, under
+                // the name Plug would list it by.
+                None => {
+                    let listed = crate::tool_naming::build_wire_name(
+                        &crate::tool_naming::format_server_prefix(server),
+                        &crate::tool_naming::sanitize_tool_name(tool),
+                        &self.config.prefix_delimiter,
+                    );
+                    self.client_may_read_result_of(client_key, Some(server), Some(tool), &listed)
+                }
             }
     }
 
