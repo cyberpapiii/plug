@@ -231,17 +231,19 @@ mod tests {
         assert!(validate_modern_request(&headers("other.example.com", None), &state).is_err());
     }
 
+    /// A POST to `/mcp` from a browser page served at `origin`.
+    fn post_from(origin: &'static str, message: &serde_json::Value) -> HttpRequest<Body> {
+        let mut request = legacy_post(None, message);
+        let origin = HeaderValue::from_static(origin);
+        request.headers_mut().insert(header::ORIGIN, origin);
+        request
+    }
+
     #[tokio::test]
     async fn origin_null_rejected() {
         let app = build_router(test_state());
 
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("origin", "null")
-            .header("content-type", "application/json")
-            .body(Body::from("{}"))
-            .unwrap();
+        let req = post_from("null", &json!({}));
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -251,13 +253,7 @@ mod tests {
     async fn origin_external_rejected() {
         let app = build_router(test_state());
 
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("origin", "https://evil.example.com")
-            .header("content-type", "application/json")
-            .body(Body::from("{}"))
-            .unwrap();
+        let req = post_from("https://evil.example.com", &json!({}));
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -291,13 +287,7 @@ mod tests {
             }
         });
 
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("origin", "https://claude.ai")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = post_from("https://claude.ai", &body);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -307,13 +297,7 @@ mod tests {
     async fn origin_localhost_subdomain_rejected() {
         let app = build_router(test_state());
 
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("origin", "http://localhost.evil.com")
-            .header("content-type", "application/json")
-            .body(Body::from("{}"))
-            .unwrap();
+        let req = post_from("http://localhost.evil.com", &json!({}));
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -338,13 +322,7 @@ mod tests {
             }
         });
 
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("origin", "http://localhost:3282")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = post_from("http://localhost:3282", &body);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -369,13 +347,7 @@ mod tests {
             }
         });
 
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("origin", "http://[::1]:3282")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = post_from("http://[::1]:3282", &body);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -470,18 +442,7 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_mode_requires_access_token_for_mcp_requests() {
-        let sm = Arc::new(crate::server::ServerManager::new());
-        let router = Arc::new(ToolRouter::new(sm, crate::proxy::RouterConfig::default()));
-        let state = Arc::new(
-            HttpState::new(
-                router,
-                Arc::new(crate::session::SessionStore::new(1800, 100)),
-                CancellationToken::new(),
-            )
-            .with_auth(crate::http::server::HttpAuth::Oauth(
-                isolated_oauth_manager(vec!["tools:read".to_string()]),
-            )),
-        );
+        let state = oauth_test_state();
         let app = build_router(state);
 
         let req = HttpRequest::builder()

@@ -123,10 +123,7 @@ mod tests {
             Some("nosniff")
         );
 
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let json = json_body(resp).await;
         assert_eq!(
             json["$schema"],
             "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json"
@@ -158,10 +155,7 @@ mod tests {
 
         let resp = build_router(state).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let json = json_body(resp).await;
         assert_eq!(json["name"], "io.github.cyberpapiii/plug");
         assert_eq!(json["remotes"][0]["url"], "/mcp");
         assert_eq!(
@@ -202,10 +196,7 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(resp.into_body(), 10_000)
-            .await
-            .unwrap();
-        let card: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let card = json_body(resp).await;
 
         assert!(card.get("servers").is_none());
         assert!(card.get("tools").is_none());
@@ -216,18 +207,7 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_server_card_when_unauth_on_oauth_protected_server_is_static() {
-        let sm = Arc::new(crate::server::ServerManager::new());
-        let router = Arc::new(ToolRouter::new(sm, crate::proxy::RouterConfig::default()));
-        let state = Arc::new(
-            HttpState::new(
-                router,
-                Arc::new(crate::session::SessionStore::new(1800, 100)),
-                CancellationToken::new(),
-            )
-            .with_auth(crate::http::server::HttpAuth::Oauth(
-                isolated_oauth_manager(vec!["tools:read".to_string()]),
-            )),
-        );
+        let state = oauth_test_state();
         let app = build_router(state);
 
         let req = HttpRequest::builder()
@@ -239,10 +219,7 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(resp.into_body(), 10_000)
-            .await
-            .unwrap();
-        let card: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let card = json_body(resp).await;
 
         assert!(card.get("servers").is_none());
         assert!(card.get("tools").is_none());
@@ -265,10 +242,7 @@ mod tests {
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(resp.into_body(), 10_000)
-            .await
-            .unwrap();
-        let card: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let card = json_body(resp).await;
 
         assert!(card.get("servers").is_none());
         assert!(card.get("tools").is_none());

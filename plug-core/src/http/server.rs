@@ -1093,10 +1093,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tools.status(), StatusCode::OK);
-        let tools_body = axum::body::to_bytes(tools.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let tools_value: serde_json::Value = serde_json::from_slice(&tools_body).unwrap();
+        let tools_value = json_body(tools).await;
         assert!(
             tools_value["result"]["tools"].is_array(),
             "granted tools:read must keep tools/list working, got {tools_value}"
@@ -1116,10 +1113,7 @@ mod tests {
             StatusCode::OK,
             "legacy denial stays inside an HTTP 200 envelope"
         );
-        let resources_body = axum::body::to_bytes(resources.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let resources_value: serde_json::Value = serde_json::from_slice(&resources_body).unwrap();
+        let resources_value = json_body(resources).await;
         assert_eq!(
             resources_value["error"]["code"],
             serde_json::json!(-32005),
@@ -1150,10 +1144,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let value = json_body(response).await;
             assert!(
                 value.get("error").is_none(),
                 "default-grant token must not be denied {method}, got {value}"
@@ -1307,10 +1298,7 @@ mod tests {
             StatusCode::OK,
             "legacy denial stays inside an HTTP 200 envelope"
         );
-        let denied_body = axum::body::to_bytes(denied.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let denied_value: serde_json::Value = serde_json::from_slice(&denied_body).unwrap();
+        let denied_value = json_body(denied).await;
         assert_eq!(
             denied_value["error"]["code"],
             serde_json::json!(-32005),
@@ -1330,10 +1318,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
-        let allowed_body = axum::body::to_bytes(allowed.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let allowed_value: serde_json::Value = serde_json::from_slice(&allowed_body).unwrap();
+        let allowed_value = json_body(allowed).await;
         assert!(
             allowed_value.get("error").is_none(),
             "default-grant token must not be denied logging/setLevel, got {allowed_value}"
@@ -1363,10 +1348,7 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("2026-07-28")
         );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(response).await;
         assert_eq!(value["result"]["resultType"], "complete");
         // The same port still serves `2025-11-25` through `initialize`.
         assert_eq!(
@@ -1579,10 +1561,7 @@ mod tests {
 
         let tools = app.oneshot(authorized("tools/list")).await.unwrap();
         assert_eq!(tools.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(tools.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(tools).await;
         assert_eq!(value["error"]["data"]["kind"], "permission_denied");
     }
 
@@ -1740,10 +1719,7 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(resp).await;
         assert_eq!(value["error"]["code"], HEADER_MISMATCH_CODE);
         assert_eq!(value["id"], 9);
         assert!(
@@ -1781,10 +1757,7 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(resp).await;
         assert_eq!(value["error"]["code"], HEADER_MISMATCH_CODE);
         assert_eq!(value["id"], 2);
         assert!(
@@ -1815,10 +1788,7 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some(crate::protocol::MODERN_PROTOCOL_VERSION)
         );
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = json_body(response).await;
         assert_eq!(value["error"]["code"], HEADER_MISMATCH_CODE);
         assert!(
             value["error"]["message"]
@@ -1837,12 +1807,7 @@ mod tests {
             "method": "tools/list"
         });
 
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(None, &body);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -1882,14 +1847,7 @@ mod tests {
         assert!(probe());
 
         let response = build_router(Arc::clone(&state))
-            .oneshot(
-                HttpRequest::builder()
-                    .method("DELETE")
-                    .uri("/mcp")
-                    .header(SESSION_ID_HEADER, &session_id)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(delete_session(&session_id))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1925,12 +1883,7 @@ mod tests {
         assert_eq!(state.router.task_count_for_owner(&owner).await, 1);
 
         let app = build_router(state.clone());
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri("/mcp")
-            .header(SESSION_ID_HEADER, &session_id)
-            .body(Body::empty())
-            .unwrap();
+        let req = delete_session(&session_id);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2068,12 +2021,7 @@ mod tests {
         );
 
         let app = build_router(state.clone());
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri("/mcp")
-            .header(SESSION_ID_HEADER, &session_id)
-            .body(Body::empty())
-            .unwrap();
+        let req = delete_session(&session_id);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2127,12 +2075,7 @@ mod tests {
                 "clientInfo": { "name": "lifecycle-test", "version": "1.0" }
             }
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(None, &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let session_id = resp
@@ -2149,14 +2092,7 @@ mod tests {
             "id": 2,
             "method": "tools/list"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
@@ -2182,12 +2118,7 @@ mod tests {
         );
 
         let app = build_router(state.clone());
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri("/mcp")
-            .header(SESSION_ID_HEADER, &session_id)
-            .body(Body::empty())
-            .unwrap();
+        let req = delete_session(&session_id);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
@@ -2197,14 +2128,7 @@ mod tests {
             "id": 4,
             "method": "tools/list"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
@@ -2223,22 +2147,12 @@ mod tests {
                 "uri": "memory://missing"
             }
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let json = json_body(resp).await;
         assert_eq!(json["id"], "request-123");
         assert!(json["error"]["code"].is_number());
     }
@@ -2278,21 +2192,11 @@ mod tests {
             "id": 2,
             "method": "tools/list"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let json = json_body(resp).await;
         let names = json["result"]["tools"]
             .as_array()
             .unwrap()
@@ -2317,12 +2221,7 @@ mod tests {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(None, &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
@@ -2337,14 +2236,7 @@ mod tests {
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header(SESSION_ID_HEADER, &session_id)
-            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION)
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(Some(&session_id), &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
     }
@@ -2401,12 +2293,7 @@ mod tests {
                 "clientInfo": { "name": "info-test", "version": "1.0" }
             }
         });
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
+        let req = legacy_post(None, &body);
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
@@ -2419,10 +2306,7 @@ mod tests {
             Some(SUPPORTED_PROTOCOL_VERSION)
         );
 
-        let resp_body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+        let json = json_body(resp).await;
         assert_eq!(
             json["result"]["protocolVersion"],
             SUPPORTED_PROTOCOL_VERSION
