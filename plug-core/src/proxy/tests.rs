@@ -123,6 +123,20 @@ fn client_metadata_never_changes_principal_identity() {
     assert_ne!(original.client_metadata, changed.client_metadata);
 }
 
+/// What a client the owner set no rule for is served.
+impl ToolRouter {
+    pub(crate) fn synthesized_capabilities_for_client(
+        &self,
+        client_type: ClientType,
+    ) -> ServerCapabilities {
+        self.capabilities_for_view(client_type, None)
+    }
+
+    pub(crate) fn list_tools_for_client(&self, client_type: ClientType) -> Arc<Vec<Tool>> {
+        self.list_tools_for_client_session(client_type, None, None)
+    }
+}
+
 pub(super) fn router_with_git_commit_tool() -> ToolRouter {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());

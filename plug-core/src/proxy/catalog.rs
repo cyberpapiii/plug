@@ -618,13 +618,6 @@ impl super::ToolRouter {
         ) && !self.cache.load().tools.listing().is_empty()
     }
 
-    pub fn synthesized_capabilities_for_client(
-        &self,
-        client_type: ClientType,
-    ) -> ServerCapabilities {
-        self.capabilities_for_view(client_type, None)
-    }
-
     pub(crate) fn capabilities_for_view(
         &self,
         client_type: ClientType,
@@ -685,12 +678,6 @@ impl super::ToolRouter {
         }
 
         capabilities
-    }
-
-    /// The tools a client of `client_type` sees, with no per-client blocks
-    /// applied.
-    pub fn list_tools_for_client(&self, client_type: ClientType) -> Arc<Vec<Tool>> {
-        self.list_tools_for_client_session(client_type, None, None)
     }
 
     /// The tools one client sees. `client_key` says whose per-client blocks

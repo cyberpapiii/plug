@@ -107,8 +107,6 @@ pub fn validate_input_responses(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContinuationKind {
-    Elicitation,
-    Sampling,
     NativeToolRound,
     NativePromptRound,
 }
@@ -272,26 +270,10 @@ impl<T> ContinuationRegistry<T> {
         }
     }
 
-    pub fn reserve(
-        &self,
-        principal: &PrincipalId,
-        payload_bytes: usize,
-    ) -> Result<ContinuationReservation, ContinuationError> {
-        let generation = self.capture_global_generation();
-        self.reserve_at(principal, payload_bytes, generation)
-    }
-
     pub fn capture_with_global_generation<R>(&self, capture: impl FnOnce() -> R) -> (R, u64) {
         let state = self.state.lock().expect("continuation mutex poisoned");
         let value = capture();
         (value, state.global_generation)
-    }
-
-    fn capture_global_generation(&self) -> u64 {
-        self.state
-            .lock()
-            .expect("continuation mutex poisoned")
-            .global_generation
     }
 
     pub fn reserve_at(
@@ -386,6 +368,17 @@ impl<T> ContinuationRegistry<T> {
         Ok(token)
     }
 
+    /// [`Self::reserve_at`] the generation as it is now.
+    #[cfg(test)]
+    pub(crate) fn reserve(
+        &self,
+        principal: &PrincipalId,
+        payload_bytes: usize,
+    ) -> Result<ContinuationReservation, ContinuationError> {
+        let ((), generation) = self.capture_with_global_generation(|| ());
+        self.reserve_at(principal, payload_bytes, generation)
+    }
+
     #[cfg(test)]
     pub(crate) fn insert(
         &self,
@@ -466,16 +459,11 @@ impl<T> ContinuationRegistry<T> {
         drop(revoked);
     }
 
+    /// Invalidate every reservation and entry. A reservation taken before
+    /// can never publish after this returns, even if its upstream response
+    /// was already paused immediately before insertion.
     pub fn clear(&self) {
-        self.invalidate_all_with(|| {});
-    }
-
-    /// Publish route/global state and invalidate every reservation/entry in
-    /// one registry critical section. Reservations captured against the old
-    /// world can never publish after this returns, even if their upstream
-    /// response was already paused immediately before insertion.
-    pub fn invalidate_all_with(&self, publish: impl FnOnce()) {
-        self.publish_with_invalidation(true, publish);
+        self.publish_with_invalidation(true, || {});
     }
 
     /// Publish a new route snapshot under the same lock used to capture route
@@ -523,7 +511,7 @@ mod tests {
             Sha256::digest(b"canonical tools/call").into(),
             route,
             7,
-            ContinuationKind::Elicitation,
+            ContinuationKind::NativeToolRound,
         )
     }
 
@@ -613,7 +601,7 @@ mod tests {
             Err(ContinuationError::Invalid)
         );
         let mut wrong_kind = b.clone();
-        wrong_kind.kind = ContinuationKind::Sampling;
+        wrong_kind.kind = ContinuationKind::NativePromptRound;
         assert_eq!(
             registry.consume(&token, &wrong_kind),
             Err(ContinuationError::Invalid)

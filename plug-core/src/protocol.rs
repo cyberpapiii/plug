@@ -149,7 +149,6 @@ pub enum ProtocolOutcome {
     Cancelled,
     ExpiredContinuation,
     PermissionDenied,
-    InputRequired,
     QuotaExceeded,
 }
 
@@ -180,7 +179,6 @@ impl ProtocolOutcome {
             Self::Cancelled => (-32800, -32800, "request cancelled", false),
             Self::ExpiredContinuation => (-32004, -32004, "continuation expired", false),
             Self::PermissionDenied => (-32005, -32005, "permission denied", false),
-            Self::InputRequired => (-32006, -32010, "input required", false),
             Self::QuotaExceeded => (-32007, -32007, "quota exceeded", true),
         };
         OutcomeEncoding {
