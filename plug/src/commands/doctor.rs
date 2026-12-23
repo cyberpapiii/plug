@@ -625,29 +625,18 @@ fn runtime_health_checks(
     clients: usize,
     uptime_secs: u64,
 ) -> Vec<CheckResult> {
-    let mut counts = RuntimeServerCounts {
-        healthy: 0,
-        degraded: 0,
-        auth_required: 0,
-        failed: 0,
+    let by_health = crate::views::servers::ByHealth::new(servers);
+    let troubled = by_health.healthy.len() < servers.len();
+    let counts = RuntimeServerCounts {
+        healthy: by_health.healthy.len(),
+        degraded: by_health.degraded.len(),
+        auth_required: by_health.auth_required.len(),
+        failed: by_health.failed.len(),
     };
-    let mut failed_servers = Vec::new();
-    let mut degraded_servers = Vec::new();
-    for server in servers {
-        match server.health {
-            plug_core::types::ServerHealth::Healthy => counts.healthy += 1,
-            plug_core::types::ServerHealth::Degraded => {
-                counts.degraded += 1;
-                degraded_servers.push(server_with_reason(server));
-            }
-            plug_core::types::ServerHealth::Failed => {
-                counts.failed += 1;
-                failed_servers.push(server_with_reason(server));
-            }
-            plug_core::types::ServerHealth::AuthRequired => counts.auth_required += 1,
-        }
-    }
-    let troubled = counts.failed > 0 || counts.degraded > 0 || counts.auth_required > 0;
+    let named = |servers: &[&plug_core::types::ServerStatus]| {
+        let names: Vec<_> = servers.iter().map(|s| server_with_reason(s)).collect();
+        names.join("; ")
+    };
 
     let mut checks = vec![CheckResult {
         name: check::RUNTIME_HEALTH.to_string(),
@@ -661,21 +650,21 @@ fn runtime_health_checks(
             "Use `plug status` for affected servers, then `plug auth status` for auth recovery details".to_string()
         }),
     }];
-    if !failed_servers.is_empty() {
+    if !by_health.failed.is_empty() {
         checks.push(CheckResult {
             name: check::RUNTIME_FAILURES.to_string(),
             status: CheckStatus::Fail,
-            message: format!("failing servers: {}", failed_servers.join("; ")),
+            message: format!("failing servers: {}", named(&by_health.failed)),
             fix_suggestion: Some(
                 "Fix the cause named for each server. Plug keeps retrying and picks the server back up without a restart".to_string(),
             ),
         });
     }
-    if !degraded_servers.is_empty() {
+    if !by_health.degraded.is_empty() {
         checks.push(CheckResult {
             name: check::RUNTIME_DEGRADED.to_string(),
             status: CheckStatus::Warn,
-            message: format!("degraded servers: {}", degraded_servers.join("; ")),
+            message: format!("degraded servers: {}", named(&by_health.degraded)),
             fix_suggestion: Some(
                 "Compare `plug status` and `plug doctor` to separate transient runtime degradation from cold connectivity or auth issues".to_string(),
             ),

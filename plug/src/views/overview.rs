@@ -428,16 +428,6 @@ pub(crate) fn print_live_status(status: &LiveStatus, verbose: bool) {
         println!("  No servers configured.");
     } else {
         let config_by_server = config.as_ref().map(|cfg| &cfg.servers);
-        let auth_required_servers = servers
-            .iter()
-            .filter(|s| matches!(s.health, plug_core::types::ServerHealth::AuthRequired))
-            .map(|s| s.server_id.clone())
-            .collect::<Vec<_>>();
-        let failed_servers = servers
-            .iter()
-            .filter(|s| matches!(s.health, plug_core::types::ServerHealth::Failed))
-            .map(|s| s.server_id.clone())
-            .collect::<Vec<_>>();
         print_heading("Servers");
         for s in servers {
             let server_cfg = config_by_server.and_then(|servers| servers.get(&s.server_id));
@@ -465,20 +455,12 @@ pub(crate) fn print_live_status(status: &LiveStatus, verbose: bool) {
             print_reason(s);
         }
 
-        if !auth_required_servers.is_empty() || !failed_servers.is_empty() {
-            println!();
-            print_heading("Needs you");
-            for name in &auth_required_servers {
-                print_info_line(format!(
-                    "{name} needs a sign-in. Run `plug auth login --server {name}`."
-                ));
-            }
-            for name in &failed_servers {
-                print_info_line(format!(
-                    "{name} is down. The reason is under its name; Plug keeps trying."
-                ));
-            }
+        // Unsteady servers are marked in the list only.
+        super::servers::ByHealth {
+            degraded: Vec::new(),
+            ..super::servers::ByHealth::new(servers)
         }
+        .print_needs_you();
         if !verbose {
             println!();
             print_info_line("`plug status -v` adds connections and addresses.");
