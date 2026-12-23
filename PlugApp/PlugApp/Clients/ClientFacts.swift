@@ -175,10 +175,7 @@ struct ClientNames: Equatable {
             ?? session.displayName
     }
 
-    /// The client a name belongs to, when the name is one Plug knows. An
-    /// owner who names a client "Grok Bot" has said what it is, whatever the
-    /// client reports about itself.
-
+    /// The client a remote sign-in is pictured as.
     func target(ofGrant grant: DownstreamClient) -> String {
         ClientIdentity.resolve(
             ownerName: name(forKey: grant.clientKey), daemonTarget: grant.target,

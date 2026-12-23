@@ -64,6 +64,7 @@ enum ClientIdentity {
         return names[key] ?? remoteNames[key]
     }
 
+    /// The client a name belongs to, when the name is one Plug knows.
     static func knownTarget(named name: String?) -> String? {
         guard let name, !name.isEmpty else { return nil }
         let target = guess(from: name)
