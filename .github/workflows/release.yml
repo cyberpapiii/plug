@@ -178,23 +178,10 @@ jobs:
           set -euo pipefail
           test -n "$SPARKLE_PRIVATE_KEY"
           mkdir -p "$RUNNER_TEMP/appcast-source" "$RUNNER_TEMP/sparkle-tools"
-          latest_release_error="$RUNNER_TEMP/latest-release-error"
-          if latest_release_tag="$(gh api 'repos/cyberpapiii/plug/releases/latest' \
-            --jq '.tag_name // ""' 2>"$latest_release_error")"; then
-            :
-          elif grep -Eiq '404|not found' "$latest_release_error"; then
-            latest_release_tag=""
-          else
-            cat "$latest_release_error" >&2
-            exit 1
-          fi
-          if [[ -n "$latest_release_tag" ]]; then
-            gh release download "$latest_release_tag" --repo cyberpapiii/plug \
-              --pattern appcast.xml --dir "$RUNNER_TEMP/appcast-source"
-            echo "HAS_PUBLISHED_PREDECESSOR=true" >> "$GITHUB_ENV"
-          else
-            echo "HAS_PUBLISHED_PREDECESSOR=false" >> "$GITHUB_ENV"
-          fi
+          # The new entry is added to the published history.
+          latest_release_tag="$(gh api repos/cyberpapiii/plug/releases/latest --jq .tag_name)"
+          gh release download "$latest_release_tag" --repo cyberpapiii/plug \
+            --pattern appcast.xml --dir "$RUNNER_TEMP/appcast-source"
           cp "$RUNNER_TEMP"/Plug-*.dmg "$RUNNER_TEMP/appcast-source/"
           # The appcast tool ships with the Sparkle the app embeds.
           sparkle_version="$(sed -n '/url:.*sparkle-project\/Sparkle/{n;s/.*exactVersion: *//p;}' PlugApp/project.yml)"
@@ -216,16 +203,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          verify_args=(
-            --tag "$GITHUB_REF_NAME"
-            --app "$RUNNER_TEMP/Plug.xcarchive/Products/Applications/Plug.app"
-            --appcast "$RUNNER_TEMP/appcast.xml"
+          ./scripts/verify-release-contract.sh \
+            --tag "$GITHUB_REF_NAME" \
+            --app "$RUNNER_TEMP/Plug.xcarchive/Products/Applications/Plug.app" \
+            --appcast "$RUNNER_TEMP/appcast.xml" \
             --cask "$RUNNER_TEMP/plug-app.rb"
-          )
-          if [[ "$HAS_PUBLISHED_PREDECESSOR" != true ]]; then
-            verify_args+=(--allow-no-history)
-          fi
-          ./scripts/verify-release-contract.sh "${verify_args[@]}"
 
       - name: Upload app release artifacts
         uses: actions/upload-artifact@v6
