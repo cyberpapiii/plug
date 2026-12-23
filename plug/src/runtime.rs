@@ -190,7 +190,7 @@ pub(crate) async fn serve_until(
     let config_path = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(Some(&config_path))?;
     preflight_http_bind(&config.http)?;
-    let engine = plug_core::engine::Engine::new(config);
+    let engine = plug_core::engine::Engine::for_file(config, config_path.clone());
 
     // The IPC socket binds at once; local clients see servers arrive through
     // `list_changed`. Remote clients cannot be told the catalog grew, so HTTP
@@ -198,18 +198,16 @@ pub(crate) async fn serve_until(
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let startup = {
         let engine = engine.clone();
-        let config_path = config_path.clone();
         tokio::spawn(async move {
             engine.start().await;
             let _ = started_tx.send(());
-            engine.pin_tool_blocks(&config_path).await;
+            engine.pin_tool_blocks().await;
         })
     };
     let http_runtime = build_configured_http_runtime(&engine.config(), &engine)?;
     let cancel = engine.cancel_token().clone();
     drop(plug_core::watcher::spawn_config_watcher(
         engine.clone(),
-        config_path.clone(),
         cancel.clone(),
         engine.tracker(),
     ));

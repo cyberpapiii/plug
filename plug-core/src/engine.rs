@@ -3,6 +3,7 @@
 //! The Engine owns all shared state (servers, routing, config, health) and
 //! exposes it through a query API. The daemon and CLI are thin frontends.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,8 @@ pub struct Engine {
     server_manager: Arc<ServerManager>,
     tool_router: Arc<ToolRouter>,
     config: Arc<ArcSwap<Config>>,
+    /// The file `config` is read from, and every change is saved to.
+    config_path: PathBuf,
     cancel: CancellationToken,
     tracker: TaskTracker,
     started_at: Instant,
@@ -106,8 +109,14 @@ impl crate::operator::Live for Engine {
 }
 
 impl Engine {
-    /// Does NOT start any servers — call `start()` to begin.
+    /// An engine for `config`, read from the usual file. Does NOT start any
+    /// servers — call `start()` to begin.
     pub fn new(config: Config) -> Arc<Self> {
+        Self::for_file(config, crate::paths::default_config_path())
+    }
+
+    /// [`Engine::new`], for a `config` read from `config_path`.
+    pub fn for_file(config: Config, config_path: PathBuf) -> Arc<Self> {
         Arc::new_cyclic(|engine: &Weak<Engine>| {
             let recovery: Weak<dyn Recovery> = engine.clone();
             let cancel = CancellationToken::new();
@@ -141,6 +150,7 @@ impl Engine {
                 server_manager,
                 tool_router,
                 config,
+                config_path,
                 cancel,
                 tracker,
                 started_at: Instant::now(),
@@ -154,8 +164,8 @@ impl Engine {
         })
     }
 
-    /// Whether `start` has finished.
-    pub fn is_ready(&self) -> bool {
+    #[cfg(test)]
+    fn is_ready(&self) -> bool {
         *self.ready.borrow()
     }
 
@@ -239,7 +249,6 @@ impl Engine {
         self.server_manager.shutdown_all().await;
     }
 
-    /// When this engine was created.
     /// Move every key written in the settings file to the Keychain, one
     /// server at a time, the way `plug secret move` does: each server is
     /// saved again with its keys typed in, and the save keeps them in the
@@ -247,7 +256,6 @@ impl Engine {
     /// the Keychain did not take.
     pub async fn move_keys_to_keychain(
         self: &Arc<Self>,
-        config_path: &std::path::Path,
     ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
         let stores = self.server_manager.secret_stores();
         let written = |config: &Config, name: &str| {
@@ -256,7 +264,7 @@ impl Engine {
                 .get(name)
                 .is_some_and(|server| !stores.plaintext(server).is_empty())
         };
-        let config = crate::config::load_editable_config(config_path)?;
+        let config = crate::config::load_editable_config(&self.config_path)?;
         let mut names: Vec<String> = config
             .servers
             .keys()
@@ -269,8 +277,7 @@ impl Engine {
             let Some(server) = config.servers.get(&name).cloned() else {
                 continue;
             };
-            self.apply_operator_mutation_keeping(
-                config_path,
+            self.apply_operator_mutation(
                 crate::operator::OperatorMutation::UpdateServer {
                     name: name.clone(),
                     server,
@@ -278,7 +285,10 @@ impl Engine {
                 None,
             )
             .await?;
-            if written(&crate::config::load_editable_config(config_path)?, &name) {
+            if written(
+                &crate::config::load_editable_config(&self.config_path)?,
+                &name,
+            ) {
                 left.push(name);
             } else {
                 moved.push(name);
@@ -293,16 +303,17 @@ impl Engine {
         crate::reload::restart_only_changes(&self.started_with, config)
     }
 
-    pub fn started_at(&self) -> Instant {
-        self.started_at
-    }
-
     pub fn uptime(&self) -> Duration {
         self.started_at.elapsed()
     }
 
     pub fn server_statuses(&self) -> Vec<ServerStatus> {
         self.server_manager.server_statuses()
+    }
+
+    /// The file the config is read from and saved to.
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_path
     }
 
     pub fn cancel_token(&self) -> &CancellationToken {
@@ -335,7 +346,7 @@ impl Engine {
         &self.health
     }
 
-    pub(crate) fn spawn_background_tasks_for_server(
+    fn spawn_background_tasks_for_server(
         self: &Arc<Self>,
         server_name: &str,
         server_config: &ServerConfig,
@@ -571,25 +582,16 @@ impl Engine {
         statuses
     }
 
-    /// Persist and apply one operator mutation under the same lock as reload.
+    /// Save one change to the config file and apply it, under the same lock as
+    /// reload. The credentials typed into a server are kept in
+    /// `secret_store`, one Plug can write to: its own `.env` file, or the
+    /// Keychain when none is named.
     pub async fn apply_operator_mutation(
         self: &Arc<Self>,
-        config_path: &std::path::Path,
-        mutation: crate::operator::OperatorMutation,
-    ) -> anyhow::Result<(crate::operator::OperatorMutationResult, ReloadReport)> {
-        self.apply_operator_mutation_keeping(config_path, mutation, None)
-            .await
-    }
-
-    /// [`Engine::apply_operator_mutation`], with the credentials typed into a
-    /// server kept in `secret_store` in place of the Keychain. Only a store
-    /// Plug can write to is taken: the Keychain or its own `.env` file.
-    pub async fn apply_operator_mutation_keeping(
-        self: &Arc<Self>,
-        config_path: &std::path::Path,
         mutation: crate::operator::OperatorMutation,
         secret_store: Option<&str>,
     ) -> anyhow::Result<(crate::operator::OperatorMutationResult, ReloadReport)> {
+        let config_path = self.config_path.as_path();
         let store = secret_store.unwrap_or(crate::secrets::KEYCHAIN);
         if !crate::secrets::WRITABLE.contains(&store) {
             anyhow::bail!(
@@ -648,7 +650,7 @@ impl Engine {
             }
             // The mutation persists the raw file, `$VAR` refs and all. Reload what the
             // daemon would load at startup, or every env-ref server looks changed.
-            let config = crate::config::load_config(Some(&config_path.to_path_buf()))?;
+            let config = crate::config::load_config(Some(&self.config_path))?;
             let report = self.apply_reload(config).await;
             if let Some((name, server)) = before {
                 let config = self.config.load_full();
@@ -683,7 +685,7 @@ impl Engine {
     /// Store by server and tool the tool blocks that were written by listed
     /// name before that was possible, now that the tools are known. Does
     /// nothing, and writes nothing, when there are none.
-    pub async fn pin_tool_blocks(self: &Arc<Self>, config_path: &std::path::Path) {
+    pub async fn pin_tool_blocks(self: &Arc<Self>) {
         let waiting = self.config.load().clients.values().any(|settings| {
             settings.blocked_tools.iter().any(|block| {
                 matches!(block, crate::config::ToolBlock::Named(name)
@@ -694,9 +696,8 @@ impl Engine {
             return;
         }
         let _guard = self.reload_lock.lock().await;
-        let saved = crate::operator::pin_tool_blocks_in_file(config_path, &**self).and_then(|_| {
-            crate::config::load_config(Some(&config_path.to_path_buf())).map_err(Into::into)
-        });
+        let saved = crate::operator::pin_tool_blocks_in_file(&self.config_path, &**self)
+            .and_then(|_| Ok(crate::config::load_config(Some(&self.config_path))?));
         match saved {
             Ok(config) => {
                 self.apply_reload(config).await;
@@ -804,6 +805,22 @@ impl Engine {
             name.to_string(),
             server,
         ))
+    }
+
+    /// Read the config file again and apply it. The file is read with the
+    /// lock held, so a change being saved is wholly in it or still to come.
+    /// One that cannot be read changes nothing.
+    pub async fn reload_from_disk(self: &Arc<Self>) -> anyhow::Result<ReloadReport> {
+        let _guard = self.reload_lock.lock().await;
+        let config = crate::config::load_config(Some(&self.config_path))?;
+        let report = self.apply_reload(config).await;
+        tracing::info!(
+            added = report.added.len(),
+            removed = report.removed.len(),
+            changed = report.changed.len(),
+            "config reloaded"
+        );
+        Ok(report)
     }
 
     /// Apply `new_config`: stop removed servers, restart changed ones, apply
@@ -1752,7 +1769,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         crate::operator::persist_config_atomic(&path, &config).unwrap();
-        let engine = Engine::new(config);
+        let engine = Engine::for_file(config, path.clone());
         engine.start().await;
         let listed = || -> Vec<String> {
             engine
@@ -1770,11 +1787,11 @@ mod tests {
 
         let (_, report) = engine
             .apply_operator_mutation(
-                &path,
                 crate::operator::OperatorMutation::SetToolEnabled {
                     tool: echo.clone(),
                     enabled: false,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1789,11 +1806,11 @@ mod tests {
 
         engine
             .apply_operator_mutation(
-                &path,
                 crate::operator::OperatorMutation::SetToolEnabled {
                     tool: echo.clone(),
                     enabled: true,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1816,7 +1833,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         crate::operator::persist_config_atomic(&path, &config).unwrap();
-        let engine = Engine::new(config);
+        let engine = Engine::for_file(config, path.clone());
         engine.start().await;
         let listed = || -> Vec<String> {
             engine
@@ -1841,7 +1858,7 @@ mod tests {
         };
         for tool in ["Slack__echo", "Slack__echo2", "Slack__chat_add"] {
             engine
-                .apply_operator_mutation(&path, set(tool))
+                .apply_operator_mutation(set(tool), None)
                 .await
                 .unwrap();
         }
@@ -1849,11 +1866,11 @@ mod tests {
 
         engine
             .apply_operator_mutation(
-                &path,
                 crate::operator::OperatorMutation::RenameServer {
                     old_name: "slack".into(),
                     new_name: "chat".into(),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1872,9 +1889,9 @@ mod tests {
 
     #[tokio::test]
     async fn operator_mutation_persists_and_reloads_under_engine_lock() {
-        let engine = Engine::new(Config::default());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
+        let engine = Engine::for_file(Config::default(), path.clone());
         crate::operator::persist_config_atomic(&path, &Config::default()).unwrap();
         let server: crate::config::ServerConfig = serde_json::from_value(serde_json::json!({
             "command": "echo",
@@ -1884,11 +1901,11 @@ mod tests {
 
         let (result, report) = engine
             .apply_operator_mutation(
-                &path,
                 crate::operator::OperatorMutation::AddServer {
                     name: "fixture".into(),
                     server,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1950,9 +1967,9 @@ mod tests {
     #[tokio::test]
     async fn a_key_typed_into_a_server_is_written_as_a_reference() {
         use crate::secrets::SecretStore;
-        let engine = Engine::new(Config::default());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
+        let engine = Engine::for_file(Config::default(), path.clone());
         crate::operator::persist_config_atomic(&path, &Config::default()).unwrap();
         let server: crate::config::ServerConfig = serde_json::from_value(serde_json::json!({
             "command": "echo",
@@ -1963,11 +1980,11 @@ mod tests {
 
         engine
             .apply_operator_mutation(
-                &path,
                 crate::operator::OperatorMutation::AddServer {
                     name: "keeper".into(),
                     server,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -1988,10 +2005,10 @@ mod tests {
 
         engine
             .apply_operator_mutation(
-                &path,
                 crate::operator::OperatorMutation::RemoveServer {
                     name: "keeper".into(),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -2017,7 +2034,10 @@ API_KEY = "file:before-move.API_KEY"
 SHARED_KEY = "keychain:my-own-name"
 "#;
         std::fs::write(&path, file).unwrap();
-        let engine = Engine::new(crate::config::load_config(Some(&path)).unwrap());
+        let engine = Engine::for_file(
+            crate::config::load_config(Some(&path)).unwrap(),
+            path.clone(),
+        );
         let keychain = crate::secrets::memory::keychain();
         let stores = engine.server_manager().secret_stores();
         let env = stores.get(crate::secrets::FILE).unwrap();
@@ -2040,7 +2060,7 @@ SHARED_KEY = "keychain:my-own-name"
         // Refused: another server in the file has no command.
         std::fs::write(&path, format!("{file}\n[servers.broken]\nenabled = true\n")).unwrap();
         engine
-            .apply_operator_mutation(&path, rename())
+            .apply_operator_mutation(rename(), None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -2056,7 +2076,7 @@ SHARED_KEY = "keychain:my-own-name"
 
         std::fs::write(&path, file).unwrap();
         engine
-            .apply_operator_mutation(&path, rename())
+            .apply_operator_mutation(rename(), None)
             .await
             .unwrap();
         let saved = crate::config::load_editable_config(&path).unwrap();
@@ -2077,10 +2097,10 @@ SHARED_KEY = "keychain:my-own-name"
 
         engine
             .apply_operator_mutation(
-                &path,
                 OperatorMutation::RemoveServer {
                     name: "after-move".into(),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -2108,18 +2128,18 @@ FROM_ENV = "$HOME"
         )
         .unwrap();
         let config = crate::config::load_config(Some(&path)).unwrap();
-        let engine = Engine::new(config);
+        let engine = Engine::for_file(config, path.clone());
         // What a client is given to edit: every value hidden.
         let mut edited = engine.config().servers["older"].redacted();
         edited.args = vec!["hello".into()];
 
         engine
             .apply_operator_mutation(
-                &path,
                 crate::operator::OperatorMutation::UpdateServer {
                     name: "older".into(),
                     server: edited,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -2148,9 +2168,9 @@ FROM_ENV = "$HOME"
     #[tokio::test]
     async fn an_imported_key_is_kept_under_the_name_the_server_gets() {
         use crate::secrets::SecretStore;
-        let engine = Engine::new(Config::default());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
+        let engine = Engine::for_file(Config::default(), path.clone());
         let mut config = Config::default();
         config.servers.insert(
             "github".into(),
@@ -2169,8 +2189,7 @@ FROM_ENV = "$HOME"
         .unwrap();
 
         let (result, _) = engine
-            .apply_operator_mutation_keeping(
-                &path,
+            .apply_operator_mutation(
                 crate::operator::OperatorMutation::ImportServers {
                     servers: vec![crate::import::ImportedServer {
                         name: "github".into(),
@@ -2200,9 +2219,9 @@ FROM_ENV = "$HOME"
 
     #[tokio::test]
     async fn a_key_is_kept_in_the_store_that_was_chosen() {
-        let engine = Engine::new(Config::default());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
+        let engine = Engine::for_file(Config::default(), path.clone());
         crate::operator::persist_config_atomic(&path, &Config::default()).unwrap();
         let server = || -> crate::config::ServerConfig {
             serde_json::from_value(serde_json::json!({
@@ -2218,7 +2237,7 @@ FROM_ENV = "$HOME"
         };
 
         engine
-            .apply_operator_mutation_keeping(&path, add("filed"), Some(crate::secrets::FILE))
+            .apply_operator_mutation(add("filed"), Some(crate::secrets::FILE))
             .await
             .unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
@@ -2237,10 +2256,10 @@ FROM_ENV = "$HOME"
 
         engine
             .apply_operator_mutation(
-                &path,
                 crate::operator::OperatorMutation::RemoveServer {
                     name: "filed".into(),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -2249,14 +2268,13 @@ FROM_ENV = "$HOME"
         // A second server of the same name is refused, and the key the
         // first one works with is still the one stored.
         engine
-            .apply_operator_mutation_keeping(&path, add("twice"), Some(crate::secrets::FILE))
+            .apply_operator_mutation(add("twice"), Some(crate::secrets::FILE))
             .await
             .unwrap();
         let mut other = server();
         other.env.insert("API_TOKEN".into(), "typed-again".into());
         engine
-            .apply_operator_mutation_keeping(
-                &path,
+            .apply_operator_mutation(
                 crate::operator::OperatorMutation::AddServer {
                     name: "twice".into(),
                     server: other,
@@ -2278,16 +2296,14 @@ FROM_ENV = "$HOME"
             server
         };
         let (refused, accepted) = tokio::join!(
-            engine.apply_operator_mutation_keeping(
-                &path,
+            engine.apply_operator_mutation(
                 crate::operator::OperatorMutation::AddServer {
                     name: "twice".into(),
                     server: with("refused"),
                 },
                 Some(crate::secrets::FILE),
             ),
-            engine.apply_operator_mutation_keeping(
-                &path,
+            engine.apply_operator_mutation(
                 crate::operator::OperatorMutation::UpdateServer {
                     name: "twice".into(),
                     server: with("accepted"),
@@ -2304,7 +2320,7 @@ FROM_ENV = "$HOME"
 
         // 1Password is read, never written, so it is not a place to keep a key.
         let error = engine
-            .apply_operator_mutation_keeping(&path, add("refused"), Some("op"))
+            .apply_operator_mutation(add("refused"), Some("op"))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("cannot write keys"), "{error}");
@@ -2314,6 +2330,28 @@ FROM_ENV = "$HOME"
                 .servers
                 .contains_key("refused")
         );
+    }
+
+    /// A reload reads the file once it is its turn. One that read it first
+    /// would undo a change saved while it waited.
+    #[tokio::test]
+    async fn a_reload_that_waited_applies_the_file_as_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "tool_filter_enabled = true\n").unwrap();
+        let engine = Engine::for_file(Config::default(), path.clone());
+
+        let guard = engine.reload_lock.lock().await;
+        let mut reload = std::pin::pin!(engine.reload_from_disk());
+        assert!(futures::poll!(reload.as_mut()).is_pending());
+        std::fs::write(&path, "tool_filter_enabled = false\n").unwrap();
+        drop(guard);
+        reload.await.unwrap();
+        assert!(!engine.config().tool_filter_enabled);
+
+        std::fs::write(&path, "not a config").unwrap();
+        engine.reload_from_disk().await.unwrap_err();
+        assert!(!engine.config().tool_filter_enabled);
     }
 
     #[tokio::test]
@@ -2334,15 +2372,15 @@ HOME_DIR = "$HOME"
         .unwrap();
         let config = crate::config::load_config(Some(&path)).unwrap();
         assert_ne!(config.servers["fixture"].env["HOME_DIR"], "$HOME");
-        let engine = Engine::new(config);
+        let engine = Engine::for_file(config, path.clone());
 
         let (_, report) = engine
             .apply_operator_mutation(
-                &path,
                 crate::operator::OperatorMutation::SetToolEnabled {
                     tool: "fixture__noop".into(),
                     enabled: false,
                 },
+                None,
             )
             .await
             .unwrap();

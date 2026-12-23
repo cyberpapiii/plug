@@ -1844,7 +1844,7 @@ mod tests {
         config: Config,
         config_path: std::path::PathBuf,
     ) -> (Arc<Engine>, JoinHandle<anyhow::Result<()>>) {
-        let engine = Engine::new(config);
+        let engine = Engine::for_file(config, config_path.clone());
         engine.start().await;
         let engine_for_task = Arc::clone(&engine);
         let mut handle =

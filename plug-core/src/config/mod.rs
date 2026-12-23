@@ -381,7 +381,7 @@ impl HttpConfig {
 
     /// Whether `url` reaches Plug itself: the address clients are given, or
     /// this Mac's listener under any loopback name or the address it binds.
-    pub fn is_own_mcp_url(&self, url: &str) -> bool {
+    fn is_own_mcp_url(&self, url: &str) -> bool {
         let Ok(url) = url::Url::parse(url) else {
             return false;
         };

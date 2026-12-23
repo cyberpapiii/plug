@@ -197,7 +197,7 @@ fn remote_access(http: &plug_core::config::HttpConfig) -> plug_core::ipc::Remote
     }
 }
 
-/// The answer to a passkey request while passkey sign-in is not running.
+/// Everything the app draws, in one answer.
 async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
     // The configured servers come from the file, so the app can see a
     // server the daemon has not loaded. A file that does not parse,
@@ -308,6 +308,7 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
     }
 }
 
+/// The answer to a passkey request while passkey sign-in is not running.
 fn passkeys_off() -> IpcResponse {
     IpcResponse::Error {
         code: "DOWNSTREAM_OAUTH_DISABLED".to_string(),
@@ -336,15 +337,13 @@ pub(super) async fn dispatch_operator(
         },
         OperatorRequest::Snapshot => snapshot(ctx).await,
         OperatorRequest::GetServerConfig { name } => server_config(&ctx.config_path, name),
-        OperatorRequest::MoveKeysToKeychain => {
-            match ctx.engine.move_keys_to_keychain(&ctx.config_path).await {
-                Ok((moved, left)) => IpcResponse::KeysMoved { moved, left },
-                Err(error) => IpcResponse::Error {
-                    code: "KEY_MOVE_FAILED".to_string(),
-                    message: format!("{error:#}"),
-                },
-            }
-        }
+        OperatorRequest::MoveKeysToKeychain => match ctx.engine.move_keys_to_keychain().await {
+            Ok((moved, left)) => IpcResponse::KeysMoved { moved, left },
+            Err(error) => IpcResponse::Error {
+                code: "KEY_MOVE_FAILED".to_string(),
+                message: format!("{error:#}"),
+            },
+        },
         OperatorRequest::EnrollOwnerPasskey => {
             let Some(manager) = ctx.http.downstream_oauth() else {
                 return passkeys_off();
@@ -435,11 +434,7 @@ pub(super) async fn dispatch_operator(
         } => {
             match ctx
                 .engine
-                .apply_operator_mutation_keeping(
-                    &ctx.config_path,
-                    (**mutation).clone(),
-                    secret_store.as_deref(),
-                )
+                .apply_operator_mutation((**mutation).clone(), secret_store.as_deref())
                 .await
             {
                 Ok((result, reload)) => IpcResponse::OperatorMutation { result, reload },
@@ -462,17 +457,8 @@ pub(super) async fn dispatch_operator(
                 },
             }
         }
-        OperatorRequest::Reload => match plug_core::config::load_config(Some(&ctx.config_path)) {
-            Ok(new_config) => {
-                let report = ctx.engine.reload_config(new_config).await;
-                tracing::info!(
-                    added = report.added.len(),
-                    removed = report.removed.len(),
-                    changed = report.changed.len(),
-                    "config reloaded via IPC"
-                );
-                IpcResponse::Reloaded { report }
-            }
+        OperatorRequest::Reload => match ctx.engine.reload_from_disk().await {
+            Ok(report) => IpcResponse::Reloaded { report },
             Err(e) => IpcResponse::Error {
                 code: "CONFIG_LOAD_FAILED".to_string(),
                 message: e.to_string(),

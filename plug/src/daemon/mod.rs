@@ -1684,7 +1684,7 @@ mod tests {
 
     pub(super) fn auth_status_test_context(config_path: std::path::PathBuf) -> ConnectionContext {
         let config = plug_core::config::load_config(Some(&config_path)).unwrap();
-        let engine = Engine::new(config);
+        let engine = Engine::for_file(config, config_path.clone());
         let client_registry = ClientRegistry::new();
         test_connection_context(
             &engine,
