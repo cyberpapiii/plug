@@ -31,6 +31,8 @@ esac
 source "$repo_root/scripts/lib/install-app.sh"
 # shellcheck source=scripts/lib/app-build.sh
 source "$repo_root/scripts/lib/app-build.sh"
+# shellcheck source=scripts/lib/sign-app.sh
+source "$repo_root/scripts/lib/sign-app.sh"
 lock_app_build
 if [[ "${1:-}" != --build-only ]]; then trim_build_cache; fi
 
@@ -77,23 +79,7 @@ fi
 rm -f "$log"
 
 echo "dev-install: signing"
-# Inside-out, the same order as the release signer. --deep is not used for
-# signing on purpose: it misses the daemon in Resources and misapplies
-# entitlements to Sparkle's helpers.
-sign() { codesign --force --sign "$identity" --options runtime "$@"; }
-sparkle="$app/Contents/Frameworks/Sparkle.framework/Versions/Current"
-sign "$sparkle/XPCServices/Installer.xpc"
-sign --preserve-metadata=entitlements "$sparkle/XPCServices/Downloader.xpc"
-sign "$sparkle/Autoupdate"
-sign "$sparkle/Updater.app"
-sign "$app/Contents/Frameworks/Sparkle.framework"
-sign --identifier com.cyberpapiii.plug.daemon "$app/Contents/Resources/plug"
-sign "$app"
-codesign --verify --deep --strict "$app"
-# The exact requirement the app and the CLI check at launch.
-codesign --verify \
-  '-R=anchor apple generic and identifier "com.cyberpapiii.plug" and certificate leaf[subject.OU] = "HJF7LN64XX"' \
-  "$app"
+sign_app_bundle "$app" "$identity"
 
 if [[ "${1:-}" == --build-only ]]; then
   echo "Verified $app without installation"

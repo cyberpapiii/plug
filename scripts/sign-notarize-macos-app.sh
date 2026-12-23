@@ -2,6 +2,9 @@
 # Sign, notarize, staple, and verify Plug.app and its distribution DMG.
 set -euo pipefail
 
+# shellcheck source=scripts/lib/sign-app.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/sign-app.sh"
+
 APP="${1:-}"
 DMG="${2:-}"
 if [[ ! -d "$APP" || -z "$DMG" ]]; then
@@ -47,28 +50,7 @@ printf '%s' "$MACOS_NOTARY_KEY_P8" | base64 --decode > "$WORK_DIR/notary.p8"
 chmod 600 "$WORK_DIR/notary.p8"
 
 echo "==> Signing app"
-# Sign inside-out. Apple's distribution guidance explicitly warns against
-# --deep for signing: it misses raw executables in resource locations and can
-# apply the wrong entitlements to Sparkle's helpers.
-SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
-SPARKLE_CURRENT="$SPARKLE/Versions/Current"
-codesign --force --sign "$MACOS_SIGNING_IDENTITY" --keychain "$KEYCHAIN" \
-  --options runtime --timestamp "$SPARKLE_CURRENT/XPCServices/Installer.xpc"
-codesign --force --sign "$MACOS_SIGNING_IDENTITY" --keychain "$KEYCHAIN" \
-  --options runtime --timestamp --preserve-metadata=entitlements \
-  "$SPARKLE_CURRENT/XPCServices/Downloader.xpc"
-codesign --force --sign "$MACOS_SIGNING_IDENTITY" --keychain "$KEYCHAIN" \
-  --options runtime --timestamp "$SPARKLE_CURRENT/Autoupdate"
-codesign --force --sign "$MACOS_SIGNING_IDENTITY" --keychain "$KEYCHAIN" \
-  --options runtime --timestamp "$SPARKLE_CURRENT/Updater.app"
-codesign --force --sign "$MACOS_SIGNING_IDENTITY" --keychain "$KEYCHAIN" \
-  --options runtime --timestamp "$SPARKLE"
-codesign --force --sign "$MACOS_SIGNING_IDENTITY" --keychain "$KEYCHAIN" \
-  --identifier com.cyberpapiii.plug.daemon --options runtime --timestamp \
-  "$APP/Contents/Resources/plug"
-codesign --force --sign "$MACOS_SIGNING_IDENTITY" --keychain "$KEYCHAIN" \
-  --options runtime --timestamp "$APP"
-codesign --verify --deep --strict --verbose=2 "$APP"
+sign_app_bundle "$APP" "$MACOS_SIGNING_IDENTITY" --keychain "$KEYCHAIN" --timestamp
 
 notarize() {
   local artifact="$1"
