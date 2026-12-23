@@ -1484,25 +1484,45 @@ mod tests {
     async fn modern_catalog_is_sessionless_and_deterministic() {
         let state = test_state();
         state.router.set_modern_downstream_enabled(true);
+        let published = ["Zeta__one", "Alpha__two", "Mid__three", "Beta__four"];
+        state
+            .router
+            .replace_snapshot(crate::proxy::RouterSnapshot::for_test(
+                published
+                    .iter()
+                    .map(|name| (name.to_string(), ("mock".to_string(), name.to_string())))
+                    .collect(),
+                published
+                    .iter()
+                    .map(|name| Tool::new(*name, "A tool", Arc::new(serde_json::Map::new())))
+                    .collect(),
+            ));
         let app = build_router(state);
-        let first = app
-            .clone()
-            .oneshot(modern_request("tools/list", json!({})))
-            .await
-            .unwrap();
-        let second = app
-            .oneshot(modern_request("tools/list", json!({})))
-            .await
-            .unwrap();
-        assert_eq!(first.status(), StatusCode::OK);
-        assert_eq!(second.status(), StatusCode::OK);
-        let first = axum::body::to_bytes(first.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let second = axum::body::to_bytes(second.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(first, second);
+
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(modern_request("tools/list", json!({})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(response.headers().get(SESSION_ID_HEADER).is_none());
+            answers.push(
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(answers[0], answers[1]);
+        let answer: serde_json::Value = serde_json::from_slice(&answers[0]).unwrap();
+        let listed: Vec<&str> = answer["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, published);
     }
 
     #[tokio::test]

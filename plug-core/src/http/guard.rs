@@ -445,7 +445,8 @@ mod tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+        // Past auth, and refused by the content type check.
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     #[tokio::test]
@@ -463,8 +464,8 @@ mod tests {
             .unwrap();
 
         let resp = app.oneshot(req).await.unwrap();
-        assert_ne!(resp.status(), StatusCode::FORBIDDEN);
-        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+        // Past auth and origin, and refused by the content type check.
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     #[tokio::test]

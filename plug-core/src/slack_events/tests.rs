@@ -764,7 +764,7 @@ async fn only_the_chosen_client_may_subscribe() {
         .subscribe("another-client", &params())
         .await
         .unwrap_err();
-    assert_eq!(error.code, denied().code);
+    assert_eq!(error.code, -32001);
     assert!(events.state().await.subscriptions.is_empty());
 }
 

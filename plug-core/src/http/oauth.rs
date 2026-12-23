@@ -1499,7 +1499,10 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_consent_never_redirects_to_an_unvalidated_callback() {
-        let app = build_router(oauth_test_state());
+        let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
+        // Without an owner the challenge is refused before the consent is read.
+        enroll_test_owner(&manager).await;
+        let app = build_router(oauth_test_state_with_manager(manager));
         let request = HttpRequest::builder()
             .method("POST")
             .uri("/oauth/consent/challenge")
@@ -1512,10 +1515,8 @@ mod tests {
         let response = app.oneshot(request).await.expect("challenge response");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.headers().get(header::LOCATION).is_none());
-        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .expect("unknown consent body");
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("OAuth error JSON");
+        let body = oauth_error_json(response).await;
+        assert_eq!(body["error"], "invalid_request");
         assert!(body.get("redirect_uri").is_none());
     }
 
@@ -2231,40 +2232,21 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_client_credentials_flow_is_rejected() {
-        let sm = Arc::new(crate::server::ServerManager::new());
-        let router = Arc::new(ToolRouter::new(sm, crate::proxy::RouterConfig::default()));
-        let state = Arc::new(
-            HttpState::new(
-                router,
-                Arc::new(crate::session::SessionStore::new(1800, 100)),
-                CancellationToken::new(),
-            )
-            .with_auth(crate::http::server::HttpAuth::Oauth(
-                isolated_oauth_manager(vec![
-                    "tools:read".to_string(),
-                    "offline_access".to_string(),
-                ]),
-            )),
-        );
-        let app = build_router(state);
-
-        let token_req = HttpRequest::builder()
+        let app = build_router(oauth_test_state());
+        let request = HttpRequest::builder()
             .method("POST")
             .uri("/oauth/token")
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header(header::AUTHORIZATION, "Basic Y2xpZW50LTEyMzpzZWNyZXQtMTIz")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(
-                "grant_type=client_credentials&scope=tools%3Aread+offline_access",
+                "grant_type=client_credentials&client_id=client-123&scope=tools%3Aread\
+                 &resource=https%3A%2F%2Fplug.example.com%2Fmcp",
             ))
             .unwrap();
 
-        let token_resp = app.clone().oneshot(token_req).await.unwrap();
-        assert_eq!(token_resp.status(), StatusCode::UNAUTHORIZED);
-        let body = axum::body::to_bytes(token_resp.into_body(), 10_000)
-            .await
-            .expect("body bytes");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
-        assert_eq!(value["error"], "invalid_client");
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = oauth_error_json(response).await;
+        assert_eq!(body["error"], "unsupported_grant_type");
     }
 
     #[tokio::test]
