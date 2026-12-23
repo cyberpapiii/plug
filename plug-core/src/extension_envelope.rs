@@ -313,7 +313,9 @@ fn is_reserved_extension_key(key: &str) -> bool {
         || lower.starts_with("com.plug/")
 }
 
-fn validate_trace_value(
+/// Check one W3C trace-context field, from MCP `_meta` or a mirrored HTTP
+/// header.
+pub(crate) fn validate_trace_value(
     key: &str,
     value: &serde_json::Value,
 ) -> Result<(), ExtensionEnvelopeError> {

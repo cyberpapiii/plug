@@ -118,29 +118,21 @@ pub(crate) fn inject_trace_context(
     }
 
     let mut values = Vec::new();
-    for (header_name, max_len) in [
-        (TRACEPARENT_HEADER, 512_usize),
-        (TRACESTATE_HEADER, 512),
-        (BAGGAGE_HEADER, 4096),
-    ] {
-        let Some(value) = headers.get(header_name) else {
+    for header_name in [TRACEPARENT_HEADER, TRACESTATE_HEADER, BAGGAGE_HEADER] {
+        let Some(header) = headers.get(header_name) else {
             continue;
         };
-        let value = value.to_str().map_err(|_| HeaderMismatch {
-            message: format!("{header_name} header is malformed"),
-        })?;
-        if value.len() > max_len || value.bytes().any(|byte| byte.is_ascii_control()) {
-            return Err(HeaderMismatch {
+        let value = header
+            .to_str()
+            .ok()
+            .map(Value::from)
+            .filter(|value| {
+                crate::extension_envelope::validate_trace_value(header_name, value).is_ok()
+            })
+            .ok_or_else(|| HeaderMismatch {
                 message: format!("{header_name} header is malformed"),
-            });
-        }
-        if header_name == TRACEPARENT_HEADER && !crate::extension_envelope::valid_traceparent(value)
-        {
-            return Err(HeaderMismatch {
-                message: "traceparent header is malformed".to_string(),
-            });
-        }
-        values.push((header_name, Value::String(value.to_string())));
+            })?;
+        values.push((header_name, value));
     }
     if values.is_empty() {
         return Ok(());
