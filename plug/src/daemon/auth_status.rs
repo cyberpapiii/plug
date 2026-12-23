@@ -48,7 +48,7 @@ pub(super) async fn auth_status_from_statuses(
     let mut servers = Vec::new();
     for (name, sc) in &oauth_servers {
         let store = oauth::get_or_create_store(name);
-        let snapshot = store.runtime_auth_snapshot();
+        let snapshot = store.snapshot(oauth::KeychainRead::Never);
         let has_creds = snapshot.credentials.is_some();
 
         let health = status_map
@@ -163,7 +163,8 @@ mod tests {
         assert!(servers[0].token_expires_in_secs.is_none());
         assert!(servers[0].warnings.is_empty());
 
-        let recovery = plug_core::oauth::get_or_create_store(&server_name).fallback_auth_snapshot();
+        let recovery = plug_core::oauth::get_or_create_store(&server_name)
+            .snapshot(plug_core::oauth::KeychainRead::IfNeeded);
         assert_eq!(recovery.source, Some("keyring"));
 
         clear_store(&server_name).await;

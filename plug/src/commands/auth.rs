@@ -84,7 +84,10 @@ fn persisted_oauth_client_state(
 
     PersistedOauthClientState {
         reusable_registration,
-        has_persisted_credentials: persisted_store.credential_snapshot().credentials.is_some(),
+        has_persisted_credentials: persisted_store
+            .snapshot(oauth::KeychainRead::Always)
+            .credentials
+            .is_some(),
     }
 }
 
@@ -1070,7 +1073,7 @@ async fn inject_credentials(
         token.set_expires_in(Some(&std::time::Duration::from_secs(secs)));
     }
 
-    let snapshot = store.credential_snapshot();
+    let snapshot = store.snapshot(oauth::KeychainRead::Always);
     let existing_client_id = snapshot
         .credentials
         .as_ref()
@@ -1152,7 +1155,7 @@ fn resolve_auth_server_row(
     live: Option<&plug_core::ipc::IpcAuthServerInfo>,
 ) -> AuthServerRow {
     let snapshot = if live.is_none() {
-        Some(oauth::get_or_create_store(name).fallback_auth_snapshot())
+        Some(oauth::get_or_create_store(name).snapshot(oauth::KeychainRead::IfNeeded))
     } else {
         None
     };
