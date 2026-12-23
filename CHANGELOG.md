@@ -297,6 +297,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - `plug doctor --config <path>` reads that config for every check. One check read the default config.
 - Linking or unlinking from the `plug clients` menu uses the config given with `--config`.
 - `plug tools -v` no longer crashes on a tool description with accented or other non-ASCII letters near the cut-off.
+- `plug clients rename`, `place`, `block`, `unblock` and `only` give the daemon's own error when it does not answer. They used to say no connected client has that name.
+- Reading the summary of an oversized tool result labels it `text/markdown`, as the link to it does. It used to be labelled `application/json`.
 - The sidebar slides all the way back in. It used to slide about halfway and then jump to its place.
 - The title in the window's bar no longer jumps when the sidebar slides back in. The count under it fades in and the title glides up to make room.
 - A server's page no longer jumps a moment after it opens. The Settings row showed late and pushed every row below it down; a page opened before now shows it at once.

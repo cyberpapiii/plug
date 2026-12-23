@@ -167,15 +167,30 @@ fn resolve_client_key_by(
 
 /// The connected clients, with the names and places already given, so a
 /// client can be picked by one.
-async fn connected_clients(config_path: Option<&PathBuf>) -> Vec<LiveSessionView> {
+async fn connected_clients(config_path: Option<&PathBuf>) -> anyhow::Result<Vec<LiveSessionView>> {
     let config = plug_core::config::load_config(config_path).ok();
-    match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await {
-        Ok(plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot }) => live_session_views(
+    match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await? {
+        plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot } => Ok(live_session_views(
             &snapshot.live_sessions,
             config.as_ref(),
             &snapshot.downstream_clients,
-        ),
-        _ => Vec::new(),
+        )),
+        other => Err(crate::ipc_client::unexpected(other)),
+    }
+}
+
+/// `resolve` among the connected clients. A key works without them; a name
+/// does not, and then the reason they could not be listed is the answer.
+fn resolve_among(
+    wanted: &str,
+    clients: anyhow::Result<Vec<LiveSessionView>>,
+    resolve: fn(&str, &[LiveSessionView]) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    match clients {
+        Ok(clients) => resolve(wanted, &clients),
+        Err(trouble) => resolve(wanted, &[]).map_err(|_| {
+            anyhow::anyhow!("could not look up a connected client called `{wanted}`: {trouble}")
+        }),
     }
 }
 
@@ -191,7 +206,11 @@ async fn cmd_client_rename(
     client: String,
     name: String,
 ) -> anyhow::Result<()> {
-    let key = resolve_client_key(&client, &connected_clients(config_path).await)?;
+    let key = resolve_among(
+        &client,
+        connected_clients(config_path).await,
+        resolve_client_key,
+    )?;
     let name = name.trim().to_string();
     crate::commands::apply_operator_mutation(
         config_path,
@@ -214,7 +233,11 @@ async fn cmd_client_place(
     client: String,
     place: String,
 ) -> anyhow::Result<()> {
-    let key = resolve_client_key(&client, &connected_clients(config_path).await)?;
+    let key = resolve_among(
+        &client,
+        connected_clients(config_path).await,
+        resolve_client_key,
+    )?;
     let place = place.trim().to_string();
     crate::commands::apply_operator_mutation(
         config_path,
@@ -255,7 +278,11 @@ async fn cmd_client_block(
     if servers.is_empty() && tools.is_empty() {
         anyhow::bail!("say what with --server <name> or --tool <name>");
     }
-    let key = resolve_client_access_key(&client, &connected_clients(config_path).await)?;
+    let key = resolve_among(
+        &client,
+        connected_clients(config_path).await,
+        resolve_client_access_key,
+    )?;
     let targets = servers
         .into_iter()
         .map(|server| (ClientBlockKind::Server, server))
@@ -294,7 +321,11 @@ async fn cmd_client_only(
     if !off && servers.is_empty() && tools.is_empty() {
         anyhow::bail!("say what with --server <name> or --tool <name>, or end the list with --off");
     }
-    let key = resolve_client_access_key(&client, &connected_clients(config_path).await)?;
+    let key = resolve_among(
+        &client,
+        connected_clients(config_path).await,
+        resolve_client_access_key,
+    )?;
     let targets: Vec<(ClientBlockKind, String)> = if off {
         vec![(ClientBlockKind::AllowList, "*".to_string())]
     } else {
@@ -1021,6 +1052,24 @@ mod tests {
             "warp"
         );
         assert!(resolve_client_access_key("nobody", &sessions).is_err());
+    }
+
+    #[test]
+    fn a_daemon_that_cannot_answer_is_not_reported_as_no_such_client() {
+        let failed = || {
+            Err(
+                crate::ipc_client::IpcClientError::Timeout(std::time::Duration::from_secs(60))
+                    .into(),
+            )
+        };
+        let error = resolve_among("Hermes", failed(), resolve_client_key)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not answer within 60s"), "{error}");
+        assert_eq!(
+            resolve_among("oauth:abc", failed(), resolve_client_key).unwrap(),
+            "oauth:abc"
+        );
     }
 
     #[test]

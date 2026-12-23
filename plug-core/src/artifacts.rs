@@ -24,6 +24,8 @@ const CHUNK_PREFIX: &str = "/chunk/";
 const ARTIFACT_CHUNK_BYTES: usize = 128 * 1024;
 const PREVIEW_TEXT_CHARS: usize = 4_000;
 const METADATA_FILE: &str = "metadata.json";
+const MANIFEST_MIME_TYPE: &str = "text/markdown";
+const PAYLOAD_MIME_TYPE: &str = "application/json";
 const PAYLOAD_FILE: &str = "result.json";
 
 #[derive(Clone, Debug)]
@@ -245,13 +247,16 @@ impl ArtifactStore {
             }));
         }
 
-        let text = match request.kind {
-            ArtifactRequestKind::Manifest => build_manifest_text(&record),
-            ArtifactRequestKind::Chunk(index) => read_chunk_text(&record, index)
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+        let (text, mime_type) = match request.kind {
+            ArtifactRequestKind::Manifest => (build_manifest_text(&record), MANIFEST_MIME_TYPE),
+            ArtifactRequestKind::Chunk(index) => (
+                read_chunk_text(&record, index)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+                PAYLOAD_MIME_TYPE,
+            ),
         };
         Ok(ReadResourceResult::new(vec![
-            ResourceContents::text(text, uri).with_mime_type("application/json"),
+            ResourceContents::text(text, uri).with_mime_type(mime_type),
         ]))
     }
 
@@ -421,7 +426,7 @@ fn build_artifact_result(is_error: bool, record: &ArtifactRecord) -> CallToolRes
     )
     .with_title(format!("{} oversized result", record.source_tool))
     .with_description("Artifact manifest for an oversized tool result")
-    .with_mime_type("text/markdown")
+    .with_mime_type(MANIFEST_MIME_TYPE)
     .with_size(record.original_size_bytes as u64);
 
     let mut meta = Meta::new();
@@ -931,18 +936,21 @@ mod tests {
             .maybe_spill_result_of(&ToolSource::unknown("rehydrate_tool"), result)
             .await
             .expect("spill result");
-        let uri = spilled
+        let link = spilled
             .content
             .iter()
             .find_map(ContentBlock::as_resource_link)
-            .expect("artifact resource_link")
-            .uri
-            .clone();
+            .expect("artifact resource_link");
+        let (uri, linked_type) = (link.uri.clone(), link.mime_type.clone());
 
         let rehydrated = test_store(base_dir.clone());
         rehydrated.rehydrate_from_disk();
         let manifest = rehydrated.read(&uri).expect("read rehydrated manifest");
         assert_eq!(manifest.contents.len(), 1);
+        let ResourceContents::TextResourceContents { mime_type, .. } = &manifest.contents[0] else {
+            panic!("a manifest is text");
+        };
+        assert_eq!(*mime_type, linked_type, "a link says what reading it gives");
     }
 
     #[tokio::test]
