@@ -3265,7 +3265,7 @@ mod call_metadata_regression_tests {
 }
 
 mod access;
-pub(crate) mod calls;
+mod calls;
 mod catalog;
 mod completion;
 pub mod continuations;

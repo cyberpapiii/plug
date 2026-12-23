@@ -40,6 +40,7 @@ pub mod protocol;
 pub mod proxy;
 mod public_address;
 pub mod reload;
+mod request_slot;
 mod response_body;
 pub mod secrets;
 pub mod server;

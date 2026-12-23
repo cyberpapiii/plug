@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use crate::admission::QuotaLease;
 use crate::legacy_tasks::{GetTaskPayloadResult, GetTaskResult, Task, TaskStatus};
-use crate::proxy::calls::UpstreamRequestSlot;
+use crate::request_slot::UpstreamRequestSlot;
 use crate::tool_naming::ToolSource;
 
 pub const DEFAULT_TASK_TTL_MS: u64 = 60 * 60 * 1000;
