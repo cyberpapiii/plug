@@ -820,13 +820,8 @@ impl IpcProxyHandler {
         }
     }
 
-    // An old daemon must reject named entries instead of silently
-    // serving its combined catalog when it ignores an unknown field.
     fn scoped_method(&self, method: &str) -> String {
-        match &self.shared.server {
-            Some(server) => format!("plug/server/{server}/{method}"),
-            None => method.to_owned(),
-        }
+        plug_core::dispatch::scope_method(self.shared.server.as_deref(), method)
     }
 
     async fn mcp_round_trip(

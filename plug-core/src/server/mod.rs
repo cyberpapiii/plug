@@ -3552,15 +3552,19 @@ mod tests {
             ctx,
             "tools/call",
             Some(serde_json::to_value(params).expect("params serialize")),
+            None,
         )
-        .await?;
+        .await?
+        .into_value()?;
         Ok(serde_json::from_value(value).expect("tool result"))
     }
 
     async fn dispatch_tools_list(router: &Arc<crate::proxy::ToolRouter>) -> Vec<Tool> {
-        let value = crate::dispatch::handle(router, &downstream_caller(0), "tools/list", None)
-            .await
-            .expect("list tools");
+        let value =
+            crate::dispatch::handle(router, &downstream_caller(0), "tools/list", None, None)
+                .await
+                .and_then(crate::dispatch::Reply::into_value)
+                .expect("list tools");
         serde_json::from_value::<ListToolsResult>(value)
             .expect("tool list")
             .tools

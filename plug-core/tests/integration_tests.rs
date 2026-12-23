@@ -548,7 +548,9 @@ impl Downstream {
             Arc::clone(&self.session_id),
             rmcp::model::RequestId::Number(request_id),
         );
-        let value = plug_core::dispatch::handle(&self.router, &ctx, method, params).await?;
+        let value = plug_core::dispatch::handle(&self.router, &ctx, method, params, None)
+            .await?
+            .into_value()?;
         Ok(serde_json::from_value(value).expect("result has the method's shape"))
     }
 

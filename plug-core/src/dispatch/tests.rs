@@ -10,6 +10,31 @@ use crate::proxy::tests::{
 use crate::proxy::{RouterConfig, RouterSnapshot};
 use crate::server::ServerManager;
 
+/// The answer as every client reads it, with no one server named.
+async fn handle(
+    router: &Arc<ToolRouter>,
+    ctx: &dyn DownstreamContext,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, McpError> {
+    super::handle(router, ctx, method, params, None)
+        .await?
+        .into_value()
+}
+
+#[test]
+fn a_method_for_one_server_reads_back_as_it_was_sent() {
+    for (server, method) in [
+        (Some("google-work"), "tools/call"),
+        (Some("git"), "plug/legacy/tasks/get"),
+        (None, "tools/list"),
+    ] {
+        assert_eq!(split_scope(&scope_method(server, method)), (server, method));
+    }
+    // The form a daemon and a `plug connect` of different versions share.
+    assert_eq!(scope_method(Some("git"), "ping"), "plug/server/git/ping");
+}
+
 fn router() -> Arc<ToolRouter> {
     Arc::new(ToolRouter::new(
         Arc::new(ServerManager::new()),

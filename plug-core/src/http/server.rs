@@ -914,8 +914,9 @@ pub(super) async fn handle_request(
                 armed: true,
             };
             let outcome =
-                crate::dispatch::handle_selected(&router, &ctx, &method, params, server.as_deref())
-                    .await;
+                crate::dispatch::handle(&router, &ctx, &method, params, server.as_deref())
+                    .await
+                    .and_then(crate::dispatch::Reply::into_value);
             guard.disarm();
             dispatch_message(outcome, request_id)
         };
@@ -934,9 +935,9 @@ pub(super) async fn handle_request(
         return json_response_for_era(&call.await, era);
     }
 
-    let outcome =
-        crate::dispatch::handle_selected(&state.router, &ctx, &method, params, server.as_deref())
-            .await;
+    let outcome = crate::dispatch::handle(&state.router, &ctx, &method, params, server.as_deref())
+        .await
+        .and_then(crate::dispatch::Reply::into_value);
     let message = dispatch_message(outcome, request_id);
     match (&req.request, session_id) {
         (ClientRequest::InitializeRequest(_), Some(session_id)) => {

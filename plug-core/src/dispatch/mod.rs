@@ -129,46 +129,50 @@ impl DownstreamContext for IpcContext {
     }
 }
 
-/// Answer one MCP request. The result is in the vocabulary of the caller's era.
-pub async fn handle(
-    router: &Arc<ToolRouter>,
-    ctx: &dyn DownstreamContext,
-    method: &str,
-    params: Option<Value>,
-) -> Result<Value, McpError> {
-    handle_selected(router, ctx, method, params, None).await
-}
-
-pub async fn handle_selected(
-    router: &Arc<ToolRouter>,
-    ctx: &dyn DownstreamContext,
-    method: &str,
-    params: Option<Value>,
-    server: Option<&str>,
-) -> Result<Value, McpError> {
-    match handle_selected_typed(router, ctx, method, params, server).await? {
-        Reply::Tools(page) => to_value(page),
-        Reply::Json(value) => Ok(value),
-    }
-}
-
-/// IPC can serialize the catalog straight from RMCP's page. HTTP still needs
-/// a JSON value to build its downstream envelope.
+/// An answer to one MCP request. IPC writes a tool list straight from the
+/// page; HTTP takes the JSON to build its envelope.
 pub enum Reply {
     Tools(ListToolsResult),
     Json(Value),
 }
 
-pub async fn handle_typed(
-    router: &Arc<ToolRouter>,
-    ctx: &dyn DownstreamContext,
-    method: &str,
-    params: Option<Value>,
-) -> Result<Reply, McpError> {
-    handle_selected_typed(router, ctx, method, params, None).await
+impl Reply {
+    pub fn into_value(self) -> Result<Value, McpError> {
+        match self {
+            Self::Tools(page) => to_value(page),
+            Self::Json(value) => Ok(value),
+        }
+    }
 }
 
-pub async fn handle_selected_typed(
+/// Before the name of the one server a request is for, in a method sent over
+/// the socket.
+const SERVER_METHOD_PREFIX: &str = "plug/server/";
+
+/// `method` as sent over the socket: for `server` alone when one is given.
+/// An old daemon refuses the prefixed method, where it would ignore an extra
+/// field and serve its combined catalog.
+pub fn scope_method(server: Option<&str>, method: &str) -> String {
+    match server {
+        Some(server) => format!("{SERVER_METHOD_PREFIX}{server}/{method}"),
+        None => method.to_owned(),
+    }
+}
+
+/// The server and method [`scope_method`] made `scoped` from.
+pub fn split_scope(scoped: &str) -> (Option<&str>, &str) {
+    match scoped
+        .strip_prefix(SERVER_METHOD_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+    {
+        Some((server, method)) => (Some(server), method),
+        None => (None, scoped),
+    }
+}
+
+/// Answer one MCP request, from `server` alone when one is given. The result
+/// is in the vocabulary of the caller's era.
+pub async fn handle(
     router: &Arc<ToolRouter>,
     ctx: &dyn DownstreamContext,
     method: &str,
