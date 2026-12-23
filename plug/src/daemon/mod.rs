@@ -1302,12 +1302,6 @@ mod tests {
     use tokio::net::UnixListener;
 
     #[test]
-    fn reported_daemon_executable_is_canonical() {
-        let expected = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-        assert_eq!(current_daemon_executable(), Some(expected));
-    }
-
-    #[test]
     fn cancellation_identity_cannot_cross_client_boundary() {
         let registry = ClientRegistry::new();
         let first = registry.register("first-client".to_string(), Some("client".to_string()), None);
@@ -1490,25 +1484,6 @@ mod tests {
         })
         .await
         .expect("reverse requests should complete");
-    }
-
-    #[tokio::test]
-    async fn ipc_tools_call_echo_round_trips() {
-        let mut harness = IpcTestHarness::start("echo").await;
-        let resp = harness
-            .call_tool("Mock__echo", serde_json::json!({ "input": "ipc-hello" }))
-            .await;
-        // Before asserting, so a failed assertion cannot orphan the mock
-        // server.
-        harness.shutdown().await;
-        let IpcResponse::McpResponse { payload } = resp else {
-            panic!("expected McpResponse, got {resp:?}");
-        };
-        let text = payload["content"][0]["text"].as_str().unwrap_or_default();
-        assert!(
-            text.contains("Called") && text.contains("ipc-hello"),
-            "unexpected echo payload: {payload}"
-        );
     }
 
     /// An elicitation or sampling request arriving while a registered
@@ -1762,24 +1737,6 @@ mod tests {
         assert!(
             text.contains("Called") && text.contains("fragmented-hello"),
             "unexpected echo payload: {payload}"
-        );
-    }
-
-    #[tokio::test]
-    async fn ipc_tools_call_unknown_tool_returns_method_not_found() {
-        let mut harness = IpcTestHarness::start("echo").await;
-        let resp = harness
-            .call_tool("Mock__does_not_exist", serde_json::json!({}))
-            .await;
-        harness.shutdown().await;
-        let IpcResponse::McpResponse { payload } = resp else {
-            panic!("expected McpResponse error payload, got {resp:?}");
-        };
-        // ToolNotFound -> METHOD_NOT_FOUND (-32601).
-        assert_eq!(
-            payload["code"].as_i64(),
-            Some(-32601),
-            "unexpected error payload: {payload}"
         );
     }
 

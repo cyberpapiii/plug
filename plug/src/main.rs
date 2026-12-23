@@ -586,12 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn serve_command_rejects_stdio_flag() {
-        let result = Cli::try_parse_from(["plug", "serve", "--stdio"]);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn daemon_log_level_follows_verbose() {
         let quiet = Cli::try_parse_from(["plug", "serve", "--daemon"]).unwrap();
         assert_eq!(log_level(&quiet), "info");

@@ -204,20 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn pid_lock_still_refuses_a_second_daemon_that_keeps_holding_it() {
-        let temp = plug_core::paths::test::scratch("daemon-pid-lock-held");
-        let pid_file = temp.join("plug.pid");
-
-        let _held = acquire_pid_lock(&pid_file).expect("first pid lock");
-        let error = acquire_pid_lock(&pid_file).expect_err("second pid lock must fail");
-        assert!(
-            error.to_string().contains("already running"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn acquire_pid_lock_does_not_truncate_existing_file_on_failed_relock() {
+    fn a_second_daemon_is_refused_and_leaves_the_pid_file_alone() {
         let temp = plug_core::paths::test::scratch("daemon-pid-lock");
         let pid_file = temp.join("plug.pid");
 
@@ -228,8 +215,11 @@ mod tests {
             "first lock should write the current pid"
         );
 
-        let second = acquire_pid_lock(&pid_file);
-        assert!(second.is_err(), "second pid lock should fail");
+        let error = acquire_pid_lock(&pid_file).expect_err("second pid lock must fail");
+        assert!(
+            error.to_string().contains("already running"),
+            "unexpected error: {error}"
+        );
 
         let after_failed_relock =
             std::fs::read_to_string(&pid_file).expect("read pid after failed relock");

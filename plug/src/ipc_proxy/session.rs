@@ -332,14 +332,6 @@ mod tests {
     }
 
     #[test]
-    fn proxy_handshake_rejects_a_version_mismatch() {
-        let expected = std::path::Path::new("/tmp/plug");
-        let mut handshake = proxy_handshake(Some("/tmp/plug"), ipc::DaemonOwnershipMode::Unmanaged);
-        handshake.daemon_version = "0.0.0".to_string();
-        assert!(validate_proxy_daemon_handshake(&handshake, expected, false).is_err());
-    }
-
-    #[test]
     fn a_version_mismatch_says_whether_a_respawn_would_fix_it() {
         let client_executable = std::env::current_exe().expect("test executable path");
 

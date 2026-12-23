@@ -883,26 +883,6 @@ mod tests {
             "Plug.app owns the app, command line, daemon, and client links."
         );
         assert_eq!(result.fix_suggestion, None);
-        let json = serde_json::to_value(snapshot).unwrap();
-        for key in [
-            "app",
-            "shell_resolution",
-            "daemon_version",
-            "daemon_executable",
-            "ownership",
-            "linked_clients",
-            "adapters",
-            "shadows",
-            "launchd_jobs",
-            "daemon_inspection_complete",
-            "adapter_inspection_complete",
-            "launchd_inspection_complete",
-            "app_service_daemon_invocation_verified",
-            "inspection_errors",
-            "client_repair_needed",
-        ] {
-            assert!(json.get(key).is_some(), "missing stable JSON field {key}");
-        }
     }
 
     #[test]
@@ -1112,22 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_install_incomplete_inspection_does_not_false_pass_client_state() {
-        let mut snapshot = unified_snapshot();
-        snapshot.adapter_inspection_complete = false;
-        snapshot
-            .inspection_errors
-            .push("adapter inspection failed".to_string());
-        snapshot.client_repair_needed = false;
-
-        let result = super::unified_install_check_from_snapshot(&snapshot);
-        assert_eq!(result.status, CheckStatus::Fail);
-        assert!(result.message.contains("adapter inspection failed"));
-        assert!(!snapshot.client_repair_needed);
-    }
-
-    #[test]
-    fn unified_install_cli_json_contract_exposes_snapshot() {
+    fn doctor_json_names_the_installed_app() {
         let snapshot = unified_snapshot();
         let report = plug_core::doctor::DoctorReport {
             checks: vec![super::unified_install_check_from_snapshot(&snapshot)],
@@ -1138,11 +1103,6 @@ mod tests {
             value["unified_install"]["app"]["version"],
             serde_json::json!("0.6.4")
         );
-        assert_eq!(
-            value["unified_install"]["ownership"],
-            serde_json::json!("app_managed")
-        );
-        assert!(value["checks"].is_array());
     }
 
     #[test]

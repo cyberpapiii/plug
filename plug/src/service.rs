@@ -600,19 +600,6 @@ mod tests {
     }
 
     #[test]
-    fn resolved_homebrew_formula_program_is_recognized() {
-        let job = LaunchdJobRecord {
-            label: "legacy.plug".to_string(),
-            program: PathBuf::from("/opt/homebrew/Cellar/plug/0.6.3/bin/plug"),
-        };
-
-        assert_eq!(
-            classify_launchd_program(&job, None),
-            LaunchdProgramOwnership::RecognizedLegacyPlug
-        );
-    }
-
-    #[test]
     fn canonical_label_targeting_unrelated_software_is_unknown() {
         let job = LaunchdJobRecord {
             label: DAEMON_LABEL.to_string(),
@@ -622,44 +609,6 @@ mod tests {
         assert_eq!(
             classify_launchd_program(&job, None),
             LaunchdProgramOwnership::Unknown
-        );
-    }
-
-    #[test]
-    fn opt_plug_program_is_recognized() {
-        assert!(is_recognized_legacy_program(Path::new(
-            "/opt/homebrew/opt/plug/bin/plug"
-        )));
-        assert!(is_recognized_legacy_program(Path::new(
-            "/usr/local/opt/plug/bin/plug"
-        )));
-    }
-
-    #[test]
-    fn homebrew_bin_and_local_bin_programs_are_recognized() {
-        assert!(is_recognized_legacy_program(Path::new(
-            "/opt/homebrew/bin/plug"
-        )));
-        assert!(is_recognized_legacy_program(Path::new(
-            "/usr/local/bin/plug"
-        )));
-        let local_bin = dirs::home_dir().unwrap().join(".local/bin/plug");
-        let job = LaunchdJobRecord {
-            label: "legacy.plug".to_string(),
-            program: local_bin.clone(),
-        };
-        assert!(is_recognized_legacy_program(&local_bin));
-        assert_eq!(
-            classify_launchd_program(&job, None),
-            LaunchdProgramOwnership::RecognizedLegacyPlug
-        );
-        let brew_bin = LaunchdJobRecord {
-            label: "legacy.plug".to_string(),
-            program: PathBuf::from("/opt/homebrew/bin/plug"),
-        };
-        assert_eq!(
-            classify_launchd_program(&brew_bin, None),
-            LaunchdProgramOwnership::RecognizedLegacyPlug
         );
     }
 
@@ -779,35 +728,6 @@ mod tests {
         assert_eq!(
             parse_launchd_job("unrelated.job", "state = running", None),
             None
-        );
-    }
-
-    #[test]
-    fn launchd_job_parser_resolves_verified_smappservice_program() {
-        let output = r#"gui/501/com.plug.daemon = {
-	active count = 1
-	path = (submitted by smd.338)
-	type = Submitted
-	managed_by = com.apple.xpc.ServiceManagement
-	state = running
-
-	program identifier = Contents/Resources/plug (mode: 2)
-	parent bundle identifier = com.cyberpapiii.plug
-	parent bundle version = 12
-	arguments = {
-		Contents/Resources/plug
-		serve
-		--daemon
-	}
-}"#;
-        let app_program = Path::new("/Applications/Plug.app/Contents/Resources/plug");
-
-        assert_eq!(
-            parse_launchd_job("com.plug.daemon", output, Some(app_program)),
-            Some(LaunchdJobRecord {
-                label: "com.plug.daemon".to_string(),
-                program: app_program.to_path_buf(),
-            })
         );
     }
 

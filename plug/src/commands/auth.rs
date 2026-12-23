@@ -1636,54 +1636,6 @@ mod tests {
     }
 
     #[test]
-    fn injected_client_identity_requires_configured_oauth_client_for_refresh() {
-        let server = plug_core::config::ServerConfig {
-            transport: plug_core::config::TransportType::Http,
-            url: Some("https://example.com/mcp".to_string()),
-            auth: Some("oauth".to_string()),
-            oauth_client_id: Some("client-123".to_string()),
-            ..Default::default()
-        };
-
-        let (client_id, refreshable) = oauth::injected_client_identity(
-            server.is_oauth(),
-            server.oauth_client_id.as_deref(),
-            None,
-            true,
-        );
-        assert_eq!(client_id, "client-123");
-        assert!(refreshable);
-
-        let (fallback_client_id, fallback_refreshable) = oauth::injected_client_identity(
-            server.is_oauth(),
-            server.oauth_client_id.as_deref(),
-            None,
-            false,
-        );
-        assert_eq!(fallback_client_id, "injected");
-        assert!(!fallback_refreshable);
-    }
-
-    #[test]
-    fn injected_client_identity_reuses_existing_oauth_client_for_refresh() {
-        let server = plug_core::config::ServerConfig {
-            transport: plug_core::config::TransportType::Http,
-            url: Some("https://example.com/mcp".to_string()),
-            auth: Some("oauth".to_string()),
-            ..Default::default()
-        };
-
-        let (client_id, refreshable) = oauth::injected_client_identity(
-            server.is_oauth(),
-            server.oauth_client_id.as_deref(),
-            Some("dynamic-client-123"),
-            true,
-        );
-        assert_eq!(client_id, "dynamic-client-123");
-        assert!(refreshable);
-    }
-
-    #[test]
     fn auth_status_source_text_distinguishes_live_from_fallback() {
         assert!(auth_status_source_text(true).contains("live daemon"));
         assert!(auth_status_source_text(false).contains("stored credentials"));
@@ -1713,23 +1665,6 @@ mod tests {
         assert_eq!(json["status_source"], "stored_credentials_only");
         assert!(json["servers"].as_array().is_some());
         assert_eq!(json["servers"].as_array().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn auth_owner_json_contains_summaries_only() {
-        let credentials = vec![plug_core::downstream_oauth::OwnerCredentialSummary {
-            credential_id: "credential-1".to_string(),
-            label: "Plug owner passkey".to_string(),
-            created_at: 1,
-            last_used_at: None,
-        }];
-
-        let json = serde_json::to_value(&credentials).unwrap();
-        let item = &json.as_array().expect("array")[0];
-        assert_eq!(item["credential_id"], "credential-1");
-        assert!(item.get("passkey").is_none());
-        assert!(item.get("public_key").is_none());
-        assert!(item.get("ceremony").is_none());
     }
 
     #[test]

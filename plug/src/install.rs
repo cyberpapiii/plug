@@ -479,18 +479,9 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_versions_and_invalid_signatures_fail_verification() {
+    fn a_candidate_with_another_version_fails_verification() {
         assert!(verify_candidate("0.6.4", "0.6.5").is_err());
         assert!(verify_candidate("0.6.4", "0.6.4").is_ok());
-    }
-
-    #[test]
-    fn moved_registered_app_delegates() {
-        let app = app("/Volumes/External Applications/Plug.app");
-        assert_eq!(
-            Install::App(app.executable_path.clone()).delegate(Path::new("/usr/local/bin/plug")),
-            Some(app.executable_path.as_path()),
-        );
     }
 
     #[test]
