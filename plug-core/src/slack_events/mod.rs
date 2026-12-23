@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::events::{
-    Access, DAY, EventDelivery, EventError, EventStatus, Hub, MAX_BODY, Pending, Source,
-    SourceState, State, Subscription, WatchHealth, denied, hmac_sha256, invalid, now,
+    Access, DAY, EventDelivery, EventError, EventStatus, Expiration, Hub, MAX_BODY, Pending,
+    Source, SourceState, State, Subscription, WatchHealth, denied, hmac_sha256, invalid, now,
     subscription_id, unavailable,
 };
 
@@ -42,9 +42,8 @@ const SIGNATURE_WINDOW_SECS: u64 = 300;
 pub trait EventAccess: Send + Sync {
     /// Checks current config before ingress/discovery without any network request.
     fn enabled(&self) -> bool;
-    fn policy(&self) -> String {
-        "never".into()
-    }
+    /// The event's expiration policy, `None` when it cannot be told.
+    fn policy(&self) -> Option<Expiration>;
     /// Recheck current downstream grant and current Slack account/channel visibility.
     async fn check(&self, channel: Option<&str>) -> Access;
 }
@@ -195,7 +194,7 @@ impl Source for SlackSource {
                 "required":["team_id","channel_id","user_id","message_ts","thread_ts","text","url","reason"],"additionalProperties":false}})]
     }
 
-    fn policy(&self, _event: &str) -> String {
+    fn policy(&self, _event: &str) -> Option<Expiration> {
         self.access.policy()
     }
 

@@ -20,6 +20,9 @@ struct FakeAccess {
 }
 #[async_trait::async_trait]
 impl WatchAccess for FakeAccess {
+    fn policy(&self, _: &str) -> Option<Expiration> {
+        Some(Expiration::Automatic)
+    }
     fn watches(&self) -> Vec<WatchConfig> {
         self.watches.lock().unwrap().clone()
     }

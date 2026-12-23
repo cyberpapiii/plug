@@ -1812,7 +1812,7 @@ command = "mail-mcp"
                 .unwrap()
                 .events
                 .policy("mail.inbox"),
-            "permanent"
+            Some("permanent".parse().unwrap())
         );
         set("7200").unwrap();
         assert_eq!(
@@ -1820,9 +1820,12 @@ command = "mail-mcp"
                 .unwrap()
                 .events
                 .policy("mail.inbox"),
-            "7200"
+            Some("7200".parse().unwrap())
         );
-        assert_eq!(config.events.policy("mail.inbox"), "automatic");
+        assert_eq!(
+            config.events.policy("mail.inbox"),
+            Some("automatic".parse().unwrap())
+        );
         assert_eq!(config.events.watch.len(), 1);
         assert!(add(watch("inbox", "mail")).is_err(), "same event twice");
         assert!(add(watch("inbox", "gone")).is_err(), "unknown server");

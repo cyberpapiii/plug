@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::hub::{Access, Hub, Pending, Source, SourceState, subscription_id};
-use crate::config::{MIN_WATCH_SECS, WatchConfig};
+use crate::config::{Expiration, MIN_WATCH_SECS, WatchConfig};
 
 use super::{EventDelivery, EventError, invalid, now, unavailable};
 
@@ -102,7 +102,7 @@ impl EventStatus {
             });
         }
         for row in &mut rows {
-            row.expiration = config.events.policy(&row.name).to_owned();
+            row.expiration = config.events.policy_as_written(&row.name);
             row.problem =
                 Some("Receiver unavailable. Check Plug’s event configuration and logs.".into());
         }
@@ -145,9 +145,8 @@ pub(super) struct Checked {
 pub trait WatchAccess: Send + Sync {
     /// The watches in the current config. Empty when events are not possible.
     fn watches(&self) -> Vec<WatchConfig>;
-    fn policy(&self, _event: &str) -> String {
-        "automatic".into()
-    }
+    /// The event's expiration policy, `None` when it cannot be told.
+    fn policy(&self, event: &str) -> Option<Expiration>;
     /// Whether `client_id` is kept from neither the watch's server nor the
     /// tool it watches. An event carries that tool's result.
     fn may_use(&self, client_id: &str, watch: &WatchConfig) -> bool;
@@ -242,7 +241,7 @@ impl Source for WatchSource {
             .is_some_and(|watch| watch.server == server)
     }
 
-    fn policy(&self, event: &str) -> String {
+    fn policy(&self, event: &str) -> Option<Expiration> {
         self.access.policy(event)
     }
 

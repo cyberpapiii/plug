@@ -13,7 +13,7 @@ pub use crate::unix_seconds as now;
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::Value;
 
-pub use crate::config::{EVENT_SCOPE, EventsConfig, WatchConfig, events_possible};
+pub use crate::config::{EVENT_SCOPE, EventsConfig, Expiration, WatchConfig, events_possible};
 
 pub use delivery::{DeliveryResponse, EventDelivery, HttpsDelivery};
 pub(crate) use delivery::{hmac_sha256, validate_url};

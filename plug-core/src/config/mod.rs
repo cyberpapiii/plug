@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::types::LazyToolSetting;
-pub(crate) use events::is_valid_slack_id;
 pub use events::{
-    EVENT_SCOPE, EventsConfig, MIN_WATCH_SECS, SLACK_EVENT_NAME, SLACK_SERVER, SlackEventsConfig,
-    WatchConfig, events_missing, events_possible,
+    EVENT_SCOPE, EventsConfig, Expiration, MIN_WATCH_SECS, SLACK_EVENT_NAME, SLACK_SERVER,
+    SlackEventsConfig, WatchConfig, events_missing, events_possible,
 };
+pub(crate) use events::{Lifetime, is_valid_slack_id};
 pub use secrets::{CommandStoreConfig, FILE, KEYCHAIN, OP, SecretsConfig};
 pub(crate) use server_names::Known;
 pub use server_names::RESERVED_NAME;

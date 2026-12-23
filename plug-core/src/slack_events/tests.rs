@@ -20,13 +20,12 @@ impl FakeAccess {
 }
 #[async_trait::async_trait]
 impl EventAccess for FakeAccess {
-    fn policy(&self) -> String {
-        if self.1.load(Ordering::SeqCst) {
-            "permanent"
+    fn policy(&self) -> Option<Expiration> {
+        Some(if self.1.load(Ordering::SeqCst) {
+            Expiration::Permanent
         } else {
-            "never"
-        }
-        .into()
+            Expiration::Never
+        })
     }
     fn enabled(&self) -> bool {
         true
@@ -593,6 +592,9 @@ async fn public_channels_are_dynamic_and_threads_are_channel_specific() {
 struct ChannelAccess(Access);
 #[async_trait::async_trait]
 impl EventAccess for ChannelAccess {
+    fn policy(&self) -> Option<Expiration> {
+        Some(Expiration::Never)
+    }
     fn enabled(&self) -> bool {
         true
     }

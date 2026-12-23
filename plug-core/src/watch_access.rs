@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use crate::downstream_oauth::DownstreamOauthManager;
 use crate::engine::Engine;
-use crate::events::{EVENT_SCOPE, WatchAccess, WatchConfig, events_possible};
+use crate::events::{EVENT_SCOPE, Expiration, WatchAccess, WatchConfig, events_possible};
 
 /// What a watch reads: the live config, grants, and servers. Nothing is
 /// copied into event storage: every check goes to the running daemon.
@@ -26,11 +26,8 @@ impl RuntimeWatchAccess {
 
 #[async_trait::async_trait]
 impl WatchAccess for RuntimeWatchAccess {
-    fn policy(&self, event: &str) -> String {
-        self.engine
-            .upgrade()
-            .map(|engine| engine.config().events.policy(event).to_owned())
-            .unwrap_or_default()
+    fn policy(&self, event: &str) -> Option<Expiration> {
+        self.engine.upgrade()?.config().events.policy(event)
     }
     fn watches(&self) -> Vec<WatchConfig> {
         let Some(engine) = self.engine.upgrade() else {
