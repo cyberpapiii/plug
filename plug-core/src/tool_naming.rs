@@ -90,6 +90,18 @@ pub fn format_server_prefix(server_name: &str) -> String {
     }
 }
 
+/// `tool` with its server's name left off either end, which the prefix
+/// already says: `slack_search` on `slack` is `search`.
+pub fn without_server_name<'a>(tool: &'a str, server_name: &str) -> &'a str {
+    let tool = tool
+        .strip_prefix(server_name)
+        .and_then(|rest| rest.strip_prefix(['_', '-']))
+        .unwrap_or(tool);
+    tool.strip_suffix(server_name)
+        .and_then(|rest| rest.strip_suffix(['_', '-']))
+        .unwrap_or(tool)
+}
+
 /// Generate a human-readable title from a server prefix and tool name.
 /// ("Slack", "search_messages") -> "Slack: Search Messages"
 /// ("Gmail", "get_messages_content_batch") -> "Gmail: Get Messages Content Batch"

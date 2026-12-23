@@ -1,6 +1,7 @@
 pub mod env;
 mod events;
 pub mod secrets;
+mod server_names;
 mod token_place;
 
 use std::collections::HashMap;
@@ -15,6 +16,8 @@ pub use events::{
     WatchConfig, events_missing, events_possible,
 };
 pub use secrets::{CommandStoreConfig, FILE, KEYCHAIN, OP, SecretsConfig};
+pub(crate) use server_names::Known;
+pub use server_names::RESERVED_NAME;
 pub use token_place::TokenPlace;
 
 /// Top-level configuration for plug.

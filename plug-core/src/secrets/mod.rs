@@ -14,7 +14,7 @@ pub mod command;
 pub mod file;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -88,7 +88,7 @@ pub trait SecretStore: Send + Sync {
 }
 
 /// The values of `server` that may be a reference.
-fn reference_values(server: &ServerConfig) -> impl Iterator<Item = &str> {
+pub(crate) fn reference_values(server: &ServerConfig) -> impl Iterator<Item = &str> {
     server
         .auth_token
         .iter()
@@ -197,6 +197,16 @@ fn made_for(server: &str, field: &str, name: &str) -> bool {
     // An `env` entry stored under a marked name once went by its own.
     let field_then = field.strip_prefix(ENV_MARK).unwrap_or(field);
     name == name_for(server, field) || name == readable_name(server, field_then)
+}
+
+/// Whether `name` holds `field` of `server` or of the server it is a second
+/// account of: a copy is named `<server>-<account>` and refers to the
+/// secrets made for `<server>`.
+fn stored_for(server: &str, field: &str, name: &str) -> bool {
+    made_for(server, field, name)
+        || server
+            .rsplit_once('-')
+            .is_some_and(|(base, _)| made_for(base, field, name))
 }
 
 /// The field an `env` entry is stored under. Its own name, except that an
@@ -502,7 +512,63 @@ impl Stores {
         kept
     }
 
-    /// Undo [`Stores::keep_staged`] in the store named `id`: each name gets
+    /// Copy what the store named `id` holds for `old` to the names `new`
+    /// goes by, and refer to it there. The old names stay until
+    /// [`Stores::forget`], so nothing is lost if the change is not saved.
+    /// Returns what [`Stores::keep_staged`] does.
+    ///
+    /// A key that cannot be read or written, and one whose new name is in
+    /// `taken`, stays where it is and is still referred to there.
+    pub fn rename_staged(
+        &self,
+        id: &str,
+        old: &str,
+        new: &str,
+        server: &mut ServerConfig,
+        taken: &HashSet<String>,
+    ) -> Vec<(String, Option<SecretString>)> {
+        let Some(store) = self.get(id) else {
+            return Vec::new();
+        };
+        let mut moved = Vec::new();
+        let mut copy = |field: &str, value: &str| -> Option<String> {
+            let (_, name) = self.parse(value).filter(|(found, _)| *found == id)?;
+            let to = name_for(new, field);
+            if !stored_for(old, field, name) || taken.contains(&reference(id, &to)) {
+                return None;
+            }
+            let copied = store.get(name).and_then(|value| {
+                let Some(value) = value else { return Ok(None) };
+                let before = store.get(&to)?;
+                store.set(&to, &value)?;
+                Ok(Some(before))
+            });
+            match copied {
+                Ok(before) => {
+                    moved.push((to.clone(), before?));
+                    Some(reference(id, &to))
+                }
+                Err(error) => {
+                    tracing::warn!(server = %new, %error, "secret stays under the old name");
+                    None
+                }
+            }
+        };
+        if let Some(token) = &server.auth_token
+            && let Some(reference) = copy("token", token.as_str())
+        {
+            server.auth_token = Some(reference.into());
+        }
+        for (key, value) in &mut server.env {
+            if let Some(reference) = copy(&env_field(key), value) {
+                *value = reference;
+            }
+        }
+        moved
+    }
+
+    /// Undo [`Stores::keep_staged`] or [`Stores::rename_staged`] in the store
+    /// named `id`: each name gets
     /// back what it held, or is removed when it held nothing.
     ///
     /// Returns the names that could not be put back.
@@ -547,26 +613,17 @@ impl Stores {
                         .map(|(key, value)| (env_field(key), value.as_str())),
                 )
         }
-        let in_use: std::collections::HashSet<&str> = remaining
+        let in_use: HashSet<&str> = remaining
             .into_iter()
             .flat_map(|server| fields(server).map(|(_, value)| value))
             .collect();
-        // An account copy is named `<server>-<account>` and holds the
-        // secrets made for `<server>`.
-        let owners = [
-            Some(server_name),
-            server_name.rsplit_once('-').map(|(base, _)| base),
-        ];
         for (field, value) in fields(server) {
             if in_use.contains(value) {
                 continue;
             }
             if let Some((id, name)) = self.parse(value)
                 && WRITABLE.contains(&id)
-                && owners
-                    .iter()
-                    .flatten()
-                    .any(|owner| made_for(owner, &field, name))
+                && stored_for(server_name, &field, name)
                 && let Some(store) = self.get(id)
                 && let Err(error) = store.remove(name)
             {
@@ -972,6 +1029,24 @@ OPENAI_API_KEY = "keychain:mine"
         // The copy is the last to go and takes the secret with it.
         stores.forget("workspace-personal", &copy, []);
         assert!(memory.get("workspace.token").unwrap().is_none());
+    }
+
+    /// Renaming to a name another server's secrets already go by must not
+    /// replace them.
+    #[test]
+    fn a_rename_leaves_a_secret_another_server_uses() {
+        let memory = Arc::new(Memory::default());
+        let stores = Stores::default().with(KEYCHAIN, memory.clone());
+        let mut renamed = server("command = \"server\"\nauth_token = \"one\"\n");
+        stores.keep_staged(KEYCHAIN, "slack", &mut renamed);
+        let mut other = server("command = \"server\"\nauth_token = \"two\"\n");
+        stores.keep_staged(KEYCHAIN, "chat", &mut other);
+        let taken = reference_values(&other).map(str::to_string).collect();
+
+        let moved = stores.rename_staged(KEYCHAIN, "slack", "chat", &mut renamed, &taken);
+        assert!(moved.is_empty());
+        assert_eq!(renamed.auth_token.unwrap().as_str(), "keychain:slack.token");
+        assert_eq!(memory.get("chat.token").unwrap().unwrap().as_str(), "two");
     }
 
     #[test]

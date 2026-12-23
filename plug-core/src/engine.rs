@@ -15,6 +15,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, ServerConfig};
 use crate::health::{Monitor, Reconnect, Recovery};
+use crate::operator::KeyChange;
 use crate::proxy::{RouterConfig, ToolRouter};
 use crate::reload::{ReloadReport, ServerChange, server_change};
 use crate::server::{ServerManager, UpstreamEvents, UpstreamServer, retire_upstream_owned};
@@ -22,6 +23,10 @@ use crate::supervision::Supervision;
 use crate::types::ServerStatus;
 
 const ARTIFACT_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// For each store written to before a change is saved, each name and what it
+/// held.
+type StagedKeys = Vec<(String, Vec<(String, Option<crate::types::SecretString>)>)>;
 
 /// The core runtime that owns all shared state.
 ///
@@ -60,6 +65,43 @@ impl crate::operator::Live for Engine {
         self.server_manager
             .get_upstream_metadata(server)
             .map(|metadata| metadata.name)
+    }
+    fn tools_of(&self, server: &str) -> Option<Vec<String>> {
+        let upstream = self.server_manager.get_upstream(server)?;
+        let settings = self.server_manager.settings(server)?;
+        let tools = upstream.tools.load();
+        Some(
+            tools
+                .iter()
+                .map(|tool| {
+                    let own = tool.name.as_ref();
+                    let name = settings.tool_renames.get(own).map_or(own, String::as_str);
+                    crate::tool_naming::sanitize_tool_name(name)
+                })
+                .collect(),
+        )
+    }
+    fn check_watch(&self, watch: &crate::events::WatchConfig) -> anyhow::Result<()> {
+        let config = self.config.load();
+        let Some(server) = config.servers.get(&watch.server) else {
+            anyhow::bail!("unknown server `{}`", watch.server);
+        };
+        if !server.enabled {
+            anyhow::bail!("server `{}` is turned off", watch.server);
+        }
+        match self.tool_router.watched_tool(&watch.server, &watch.tool) {
+            None => anyhow::bail!(
+                "`{}` has no tool named `{}` right now; see `plug tools {}`",
+                watch.server,
+                watch.tool,
+                watch.server
+            ),
+            Some((_, false)) if !watch.allow_writes => anyhow::bail!(
+                "`{}` is not marked read-only by its server, so calling it on a schedule could change things; add --allow-writes if you are sure it does not",
+                watch.tool
+            ),
+            Some(_) => Ok(()),
+        }
     }
 }
 
@@ -542,31 +584,6 @@ impl Engine {
         statuses
     }
 
-    /// Check a watch against the running servers before it is saved, so the
-    /// owner hears about a wrong tool name now and not from a log later.
-    pub fn check_watch(&self, watch: &crate::events::WatchConfig) -> anyhow::Result<()> {
-        let config = self.config.load();
-        let Some(server) = config.servers.get(&watch.server) else {
-            anyhow::bail!("unknown server `{}`", watch.server);
-        };
-        if !server.enabled {
-            anyhow::bail!("server `{}` is turned off", watch.server);
-        }
-        match self.tool_router.watched_tool(&watch.server, &watch.tool) {
-            None => anyhow::bail!(
-                "`{}` has no tool named `{}` right now; see `plug tools {}`",
-                watch.server,
-                watch.tool,
-                watch.server
-            ),
-            Some((_, false)) if !watch.allow_writes => anyhow::bail!(
-                "`{}` is not marked read-only by its server, so calling it on a schedule could change things; add --allow-writes if you are sure it does not",
-                watch.tool
-            ),
-            Some(_) => Ok(()),
-        }
-    }
-
     /// Persist and apply one operator mutation under the same lock as reload.
     pub async fn apply_operator_mutation(
         self: &Arc<Self>,
@@ -586,9 +603,6 @@ impl Engine {
         mutation: crate::operator::OperatorMutation,
         secret_store: Option<&str>,
     ) -> anyhow::Result<(crate::operator::OperatorMutationResult, ReloadReport)> {
-        if let crate::operator::OperatorMutation::AddWatch { watch } = &mutation {
-            self.check_watch(watch)?;
-        }
         let store = secret_store.unwrap_or(crate::secrets::KEYCHAIN);
         if !crate::secrets::WRITABLE.contains(&store) {
             anyhow::bail!(
@@ -601,56 +615,42 @@ impl Engine {
         let (result, report, kept_for) = {
             let _guard = self.reload_lock.lock().await;
             let file_before = std::fs::read(config_path).ok();
-            let (mutation, kept_for, before, staged) = self
-                .keep_typed_secrets(config_path, mutation, store.to_string())
+            let key_change = mutation.key_change();
+            let mut config = crate::config::load_editable_config(config_path)?;
+            let result = crate::operator::change(&mut config, mutation, &**self)?;
+            // The server as it was, so keys it stops referring to are removed.
+            let before = match &key_change {
+                KeyChange::Written(name) | KeyChange::Renamed(name) | KeyChange::Removed(name) => {
+                    self.config
+                        .load()
+                        .servers
+                        .get(name)
+                        .map(|server| (name.clone(), server.clone()))
+                }
+                KeyChange::Nothing | KeyChange::Added => None,
+            };
+            let (config, staged) = self
+                .stage_keys(config, &key_change, result.servers(), store)
                 .await?;
-            let renamed_from = match &mutation {
-                crate::operator::OperatorMutation::RenameServer { old_name, .. } => {
-                    Some(old_name.clone())
+            if let Err(error) = crate::operator::persist_config_atomic(config_path, &config) {
+                // The file can be in place and the save still report a
+                // failure after it. Its references then need their keys.
+                if std::fs::read(config_path).ok() != file_before {
+                    return Err(error.context("the change was saved, but not confirmed on disk"));
+                }
+                return Err(self.unstage_keys(staged, error).await);
+            }
+            let kept_for = match &key_change {
+                KeyChange::Written(name) if staged.iter().any(|(_, keys)| !keys.is_empty()) => {
+                    Some(name.clone())
                 }
                 _ => None,
             };
-            let result = match crate::operator::apply_operator_mutation_knowing(
-                config_path,
-                mutation,
-                &**self,
-            ) {
-                Ok((_, result)) => result,
-                // The file can be in place and the save still report a
-                // failure after it. Its references then need their keys.
-                Err(error) if std::fs::read(config_path).ok() != file_before => {
-                    return Err(error.context("the change was saved, but not confirmed on disk"));
-                }
-                Err(error) => {
-                    // Nothing was saved, so the stores go back to what they
-                    // held: a refused change must not replace a working key.
-                    let store = store.to_string();
-                    let stores = self.server_manager.secret_stores();
-                    let failed =
-                        match tokio::task::spawn_blocking(move || stores.put_back(&store, staged))
-                            .await
-                        {
-                            Ok(failed) => failed,
-                            Err(join) => {
-                                return Err(error.context(format!(
-                                    "the stored keys could not be put back: {join}"
-                                )));
-                            }
-                        };
-                    if failed.is_empty() {
-                        return Err(error);
-                    }
-                    return Err(error.context(format!(
-                        "these stored keys could not be put back: {}",
-                        failed.join(", ")
-                    )));
-                }
-            };
-            if let Some(old_name) = renamed_from
+            if let KeyChange::Renamed(old_name) = &key_change
                 && let Some(new_name) = result.server.as_ref().map(|s| s.name.as_str())
                 && old_name != new_name
                 && let Err(error) =
-                    crate::oauth::rename_stored_credentials(&old_name, new_name).await
+                    crate::oauth::rename_stored_credentials(old_name, new_name).await
             {
                 tracing::warn!(
                     old = %old_name,
@@ -718,105 +718,80 @@ impl Engine {
         }
     }
 
-    /// Before a server is written to the config file, move the credentials
-    /// typed into it to the Keychain. This runs in the service, which is the
-    /// one process sure to be in the login session.
+    /// Before `config` is saved, move the keys typed into the servers a
+    /// change `wrote` to `store`, or the stored keys of a renamed server to
+    /// its new name. This runs in the service, which is the one process sure
+    /// to be in the login session.
     ///
-    /// Returns the mutation to apply, the server that received new secrets,
-    /// and the server as it was, so secrets it stops referring to are removed.
-    async fn keep_typed_secrets(
+    /// Returns the config to save and what each store held before.
+    async fn stage_keys(
         &self,
-        config_path: &std::path::Path,
-        mutation: crate::operator::OperatorMutation,
-        store: String,
-    ) -> anyhow::Result<(
-        crate::operator::OperatorMutation,
-        Option<String>,
-        Option<(String, ServerConfig)>,
-        Vec<(String, Option<crate::types::SecretString>)>,
-    )> {
-        use crate::operator::OperatorMutation;
-        let keep = |name: String, mut server: ServerConfig| {
-            let store = store.clone();
-            let stores = self.server_manager.secret_stores();
-            async move {
-                let owner = name.clone();
-                tokio::task::spawn_blocking(move || {
-                    let kept = stores.keep_staged(&store, &owner, &mut server);
-                    (server, kept)
-                })
-                .await
-                // Writing the server with its keys still typed into it would put
-                // them in the file in the clear.
-                .map_err(|error| {
-                    anyhow::anyhow!("the keys typed into `{name}` could not be stored: {error}")
-                })
-            }
+        mut config: Config,
+        key_change: &KeyChange,
+        wrote: Vec<String>,
+        store: &str,
+    ) -> anyhow::Result<(Config, StagedKeys)> {
+        let renamed_from = match key_change {
+            KeyChange::Nothing | KeyChange::Removed(_) => return Ok((config, Vec::new())),
+            KeyChange::Added | KeyChange::Written(_) => None,
+            KeyChange::Renamed(old) => Some(old.clone()),
         };
-        let before = |name: &str| {
-            self.config
-                .load()
-                .servers
-                .get(name)
-                .map(|server| (name.to_string(), server.clone()))
-        };
-        match mutation {
-            OperatorMutation::AddServer { name, server } => {
-                let (server, staged) = keep(name.clone(), server).await?;
-                Ok((
-                    OperatorMutation::AddServer { name, server },
-                    None,
-                    None,
-                    staged,
-                ))
-            }
-            OperatorMutation::UpdateServer { name, mut server } => {
-                let before = before(&name);
-                // A key left untouched arrives as a placeholder. Put back what
-                // the file holds for it, so a key still written there in the
-                // clear is moved along with the ones typed now.
-                if let Ok(file) = crate::config::load_editable_config(config_path) {
-                    server.restore_redacted_secrets(file.servers.get(&name));
+        let names = wrote.join("`, `");
+        let store = store.to_string();
+        let stores = self.server_manager.secret_stores();
+        tokio::task::spawn_blocking(move || {
+            let mut staged = StagedKeys::new();
+            for name in &wrote {
+                let Some(mut server) = config.servers.remove(name) else {
+                    continue;
+                };
+                match &renamed_from {
+                    Some(old) if old != name => {
+                        let taken = config
+                            .servers
+                            .values()
+                            .flat_map(crate::secrets::reference_values)
+                            .map(str::to_string)
+                            .collect();
+                        for id in crate::secrets::WRITABLE {
+                            let moved = stores.rename_staged(id, old, name, &mut server, &taken);
+                            staged.push((id.to_string(), moved));
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        let kept = stores.keep_staged(&store, name, &mut server);
+                        staged.push((store.clone(), kept));
+                    }
                 }
-                let (server, staged) = keep(name.clone(), server).await?;
-                Ok((
-                    OperatorMutation::UpdateServer {
-                        name: name.clone(),
-                        server,
-                    },
-                    (!staged.is_empty()).then_some(name),
-                    before,
-                    staged,
-                ))
+                config.servers.insert(name.clone(), server);
             }
-            OperatorMutation::ImportServers { mut servers } => {
-                // Each key is stored under the name its server goes in under.
-                let file = crate::config::load_editable_config(config_path)?;
-                crate::import::settle_names(&file, &mut servers);
-                let mut staged = Vec::new();
-                for imported in &mut servers {
-                    let server = std::mem::take(&mut imported.server);
-                    let (server, kept) = keep(imported.name.clone(), server).await?;
-                    imported.server = server;
-                    staged.extend(kept);
-                }
-                Ok((
-                    OperatorMutation::ImportServers { servers },
-                    None,
-                    None,
-                    staged,
-                ))
-            }
-            OperatorMutation::RemoveServer { name } => {
-                let before = before(&name);
-                Ok((
-                    OperatorMutation::RemoveServer { name },
-                    None,
-                    before,
-                    Vec::new(),
-                ))
-            }
-            other => Ok((other, None, None, Vec::new())),
+            (config, staged)
+        })
+        .await
+        // Writing a server with its keys still typed into it would put them
+        // in the file in the clear.
+        .map_err(|error| anyhow::anyhow!("the keys of `{names}` could not be stored: {error}"))
+    }
+
+    /// Nothing was saved, so the stores go back to what they held: a refused
+    /// change must not replace a working key. Returns `error`, with what
+    /// could not be put back.
+    async fn unstage_keys(&self, staged: StagedKeys, error: anyhow::Error) -> anyhow::Error {
+        let stores = self.server_manager.secret_stores();
+        let undone = tokio::task::spawn_blocking(move || {
+            staged
+                .into_iter()
+                .flat_map(|(store, keys)| stores.put_back(&store, keys))
+                .collect::<Vec<_>>()
+        });
+        match undone.await {
+            Ok(failed) if failed.is_empty() => error,
+            Ok(failed) => error.context(format!(
+                "these stored keys could not be put back: {}",
+                failed.join(", ")
+            )),
+            Err(join) => error.context(format!("the stored keys could not be put back: {join}")),
         }
     }
 
@@ -830,7 +805,7 @@ impl Engine {
     ) -> anyhow::Result<crate::operator::OperatorServerSummary> {
         let mut config = (**self.config.load()).clone();
         if !replacing {
-            crate::operator::NameTaken::check(&config, name)?;
+            crate::operator::check_new_name(&config, name)?;
         }
         config.http.refuse_plug_itself(name, server)?;
         config.servers.insert(name.to_string(), server.clone());
@@ -1931,6 +1906,75 @@ mod tests {
         engine.shutdown().await;
     }
 
+    /// Renaming a server keeps its tools off, whichever way the new name
+    /// changes the names they are listed under.
+    #[tokio::test]
+    async fn a_renamed_servers_tools_stay_off() {
+        let mut config = mock_stdio_config("slack", "echo,slack_echo2,chat_add,greet");
+        config.clients.insert(
+            "stdio:cursor".into(),
+            crate::config::ClientSettings {
+                blocked_tools: vec!["Slack__ec*".into()],
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        crate::operator::persist_config_atomic(&path, &config).unwrap();
+        let engine = Engine::new(config);
+        engine.start().await;
+        let listed = || -> Vec<String> {
+            engine
+                .tool_router()
+                .list_tools_for_client(crate::types::ClientType::Unknown)
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect()
+        };
+        assert_eq!(
+            listed(),
+            [
+                "Slack__chat_add",
+                "Slack__echo",
+                "Slack__echo2",
+                "Slack__greet"
+            ]
+        );
+        let set = |tool: &str| crate::operator::OperatorMutation::SetToolEnabled {
+            tool: tool.into(),
+            enabled: false,
+        };
+        for tool in ["Slack__echo", "Slack__echo2", "Slack__chat_add"] {
+            engine
+                .apply_operator_mutation(&path, set(tool))
+                .await
+                .unwrap();
+        }
+        assert_eq!(listed(), ["Slack__greet"]);
+
+        engine
+            .apply_operator_mutation(
+                &path,
+                crate::operator::OperatorMutation::RenameServer {
+                    old_name: "slack".into(),
+                    new_name: "chat".into(),
+                },
+            )
+            .await
+            .unwrap();
+        // `slack_echo2` gets its first word back and `chat_add` loses its own.
+        assert_eq!(listed(), ["Chat__greet"]);
+        for tool in ["Chat__echo", "Chat__slack_echo2"] {
+            assert!(
+                !engine
+                    .tool_router()
+                    .client_may_use_tool(Some("stdio:cursor"), tool),
+                "{tool}"
+            );
+        }
+        engine.shutdown().await;
+    }
+
     #[tokio::test]
     async fn operator_mutation_persists_and_reloads_under_engine_lock() {
         let engine = Engine::new(Config::default());
@@ -2057,6 +2101,97 @@ mod tests {
             .await
             .unwrap();
         assert!(keychain.get("keeper.API_TOKEN").unwrap().is_none());
+    }
+
+    /// A renamed server's keys go by its new name, so removing it later
+    /// leaves none behind. A rename that is not saved moves nothing.
+    #[tokio::test]
+    async fn a_renamed_server_takes_its_keys_with_it() {
+        use crate::operator::OperatorMutation;
+        use crate::secrets::SecretStore;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let file = r#"
+[servers.before-move]
+command = "echo"
+enabled = false
+auth_token = "keychain:before-move.token"
+
+[servers.before-move.env]
+API_KEY = "file:before-move.API_KEY"
+SHARED_KEY = "keychain:my-own-name"
+"#;
+        std::fs::write(&path, file).unwrap();
+        let engine = Engine::new(crate::config::load_config(Some(&path)).unwrap());
+        let keychain = crate::secrets::memory::keychain();
+        let stores = engine.server_manager().secret_stores();
+        let env = stores.get(crate::secrets::FILE).unwrap();
+        let held = |store: &dyn SecretStore, name: &str| {
+            store.get(name).unwrap().map(|v| v.as_str().to_string())
+        };
+        keychain
+            .set("before-move.token", &"bearer".to_string().into())
+            .unwrap();
+        keychain
+            .set("my-own-name", &"mine".to_string().into())
+            .unwrap();
+        env.set("before-move.API_KEY", &"filed".to_string().into())
+            .unwrap();
+        let rename = || OperatorMutation::RenameServer {
+            old_name: "before-move".into(),
+            new_name: "after-move".into(),
+        };
+
+        // Refused: another server in the file has no command.
+        std::fs::write(&path, format!("{file}\n[servers.broken]\nenabled = true\n")).unwrap();
+        engine
+            .apply_operator_mutation(&path, rename())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            held(&*keychain, "before-move.token").as_deref(),
+            Some("bearer")
+        );
+        assert_eq!(
+            held(&**env, "before-move.API_KEY").as_deref(),
+            Some("filed")
+        );
+        assert_eq!(held(&*keychain, "after-move.token"), None);
+        assert_eq!(held(&**env, "after-move.API_KEY"), None);
+
+        std::fs::write(&path, file).unwrap();
+        engine
+            .apply_operator_mutation(&path, rename())
+            .await
+            .unwrap();
+        let saved = crate::config::load_editable_config(&path).unwrap();
+        let server = &saved.servers["after-move"];
+        assert_eq!(
+            server.auth_token.as_ref().unwrap().as_str(),
+            "keychain:after-move.token"
+        );
+        assert_eq!(server.env["API_KEY"], "file:after-move.API_KEY");
+        assert_eq!(server.env["SHARED_KEY"], "keychain:my-own-name");
+        assert_eq!(
+            held(&*keychain, "after-move.token").as_deref(),
+            Some("bearer")
+        );
+        assert_eq!(held(&**env, "after-move.API_KEY").as_deref(), Some("filed"));
+        assert_eq!(held(&*keychain, "before-move.token"), None);
+        assert_eq!(held(&**env, "before-move.API_KEY"), None);
+
+        engine
+            .apply_operator_mutation(
+                &path,
+                OperatorMutation::RemoveServer {
+                    name: "after-move".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(held(&*keychain, "after-move.token"), None);
+        assert_eq!(held(&**env, "after-move.API_KEY"), None);
+        assert_eq!(held(&*keychain, "my-own-name").as_deref(), Some("mine"));
     }
 
     #[tokio::test]
