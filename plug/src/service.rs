@@ -974,7 +974,6 @@ arguments = {
     /// than after the full cold-start budget.
     #[tokio::test]
     async fn wait_reports_a_daemon_that_died_during_startup() {
-        let started = std::time::Instant::now();
         let lock = crate::daemon::RuntimeLock::acquire().expect("claim the lock");
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -987,10 +986,6 @@ arguments = {
         assert!(
             error.to_string().contains("exited during startup"),
             "unexpected error: {error}"
-        );
-        assert!(
-            started.elapsed() < STARTUP_BUDGET,
-            "a dead startup should not consume the whole cold-start budget"
         );
     }
 

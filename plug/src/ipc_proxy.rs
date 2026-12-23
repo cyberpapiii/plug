@@ -5145,6 +5145,7 @@ mod tests {
     #[tokio::test]
     async fn connection_drop_resolves_every_in_flight_request_with_one_reconnect() {
         let listener = bind_fake_daemon_socket();
+        let (calls_done, all_failed) = tokio::sync::oneshot::channel();
         let daemon_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept 1");
             let (mut reader, writer, _seen) = fake_daemon_handshake(stream, "fake-session-1").await;
@@ -5154,16 +5155,16 @@ mod tests {
             drop(writer);
 
             let (stream, _) = listener.accept().await.expect("accept 2");
-            let (mut reader, _writer, _seen) =
-                fake_daemon_handshake(stream, "fake-session-2").await;
-            // One reconnect serves all three waiters: no third connection.
-            assert!(
-                tokio::time::timeout(Duration::from_millis(500), listener.accept())
-                    .await
-                    .is_err(),
+            let _session = fake_daemon_handshake(stream, "fake-session-2").await;
+            all_failed.await.expect("the calls ended");
+            // One reconnect serves all three waiters. A std listener asks the
+            // kernel whether a third connection is waiting.
+            let third = listener.into_std().expect("std listener").accept();
+            assert_eq!(
+                third.map(drop).map_err(|error| error.kind()),
+                Err(std::io::ErrorKind::WouldBlock),
                 "each failed request reconnected on its own"
             );
-            let _ = fake_read_frame(&mut reader).await;
         });
 
         let session =
@@ -5191,8 +5192,8 @@ mod tests {
             );
         }
         assert_eq!(proxy.shared.session_id(), "fake-session-2");
+        calls_done.send(()).expect("daemon waiting");
 
-        drop(proxy);
         tokio::time::timeout(Duration::from_secs(5), daemon_task)
             .await
             .expect("daemon task timeout")

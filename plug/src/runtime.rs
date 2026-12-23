@@ -656,12 +656,17 @@ mod tests {
         sse.write_all(sse_request.as_bytes())
             .await
             .expect("write sse request");
-        let mut buf = vec![0_u8; 1024];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(1), sse.read(&mut buf))
-            .await
-            .expect("sse read timeout")
-            .expect("read sse bytes");
-        let sse_response = String::from_utf8_lossy(&buf[..n]).to_string();
+        // The headers and the priming event may come in separate reads.
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !String::from_utf8_lossy(&received).contains("id: 0") {
+                let n = sse.read_buf(&mut received).await.expect("read sse bytes");
+                assert_ne!(n, 0, "the stream ended before its priming event");
+            }
+        })
+        .await
+        .expect("no priming event");
+        let sse_response = String::from_utf8_lossy(&received);
         assert!(
             sse_response.contains("200 OK"),
             "unexpected sse response: {sse_response}"
@@ -669,10 +674,6 @@ mod tests {
         assert!(
             sse_response.contains("text/event-stream"),
             "missing sse content type: {sse_response}"
-        );
-        assert!(
-            sse_response.contains("id: 0"),
-            "missing sse priming event: {sse_response}"
         );
 
         cancel.cancel();
