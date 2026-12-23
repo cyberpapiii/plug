@@ -4,8 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{CallToolRequestParams, ServerResult};
+use rmcp::service::ServiceError;
 use tokio::time::Instant;
+
+use crate::config::SLACK_SERVER;
 
 use super::{ServerManager, UpstreamServer, retire_upstream_owned};
 
@@ -16,26 +19,55 @@ pub(super) struct SlackActivity {
     last_prepare: Option<Instant>,
 }
 
-pub(crate) struct SlackCall<'a> {
-    activity: &'a Mutex<SlackActivity>,
+/// One call to a server, from before its connection is looked up until it is
+/// done. Whoever sends the call says when it goes out and what came back, and
+/// need not know which servers are watched, or for what.
+pub(crate) struct CallWatch<'a> {
+    /// Set for the one server that can be handed over.
+    activity: Option<&'a Mutex<SlackActivity>>,
     sent: bool,
     prepared: bool,
 }
 
-impl SlackCall<'_> {
+impl CallWatch<'_> {
+    /// The call is about to go out, and may run from here on.
     pub(crate) fn sending(&mut self) {
         self.sent = true;
     }
 
-    pub(crate) fn answered(&mut self, prepare: bool) {
+    /// The call made with `arguments` ended in `answer`.
+    pub(crate) fn answered(
+        &mut self,
+        arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+        answer: &Result<ServerResult, ServiceError>,
+    ) {
+        if self.activity.is_none() {
+            return;
+        }
+        let Ok(ServerResult::CallToolResult(result)) = answer else {
+            return;
+        };
+        // An MCP reply can itself report an unresolved Slack write.
+        if result
+            .structured_content
+            .as_ref()
+            .is_some_and(|content| content["error"]["code"] == "outcome_unknown")
+        {
+            return;
+        }
         self.sent = false;
-        self.prepared = prepare;
+        self.prepared = arguments
+            .and_then(|arguments| arguments.get("action")?.as_str())
+            .is_some_and(|action| action.trim() == "prepare");
     }
 }
 
-impl Drop for SlackCall<'_> {
+impl Drop for CallWatch<'_> {
     fn drop(&mut self) {
-        let mut state = self.activity.lock().expect("Slack activity lock");
+        let Some(activity) = self.activity else {
+            return;
+        };
+        let mut state = activity.lock().expect("Slack activity lock");
         state.active -= 1;
         // A lost response or cancellation cannot prove the old writer
         // stopped. Fail closed for this manager, including on future attempts.
@@ -91,13 +123,16 @@ impl UpstreamServer {
 }
 
 impl ServerManager {
-    pub(crate) fn begin_slack_call(&self) -> SlackCall<'_> {
-        self.slack_activity
-            .lock()
-            .expect("Slack activity lock")
-            .active += 1;
-        SlackCall {
-            activity: &self.slack_activity,
+    /// Count a call to `server` as running. Begin it before looking the
+    /// server's connection up: a promotion then either sees the call, or has
+    /// published the new connection the lookup finds.
+    pub(crate) fn begin_call(&self, server: &str) -> CallWatch<'_> {
+        let activity = (server == SLACK_SERVER).then_some(&self.slack_activity);
+        if let Some(activity) = activity {
+            activity.lock().expect("Slack activity lock").active += 1;
+        }
+        CallWatch {
+            activity,
             sent: false,
             prepared: false,
         }
@@ -136,7 +171,7 @@ impl ServerManager {
             .expect("server map write mutex poisoned");
         let servers = self.servers.load();
         let old = servers
-            .get("slack")
+            .get(SLACK_SERVER)
             .ok_or_else(|| anyhow::anyhow!("Slack removed"))?;
         ensure!(
             old.generation() == expected && !*self.shutdown_signal.borrow(),
@@ -158,7 +193,7 @@ impl ServerManager {
             "Slack catalog changed"
         );
         let mut next = std::collections::HashMap::clone(&servers);
-        next.insert("slack".into(), Arc::clone(candidate));
+        next.insert(SLACK_SERVER.into(), Arc::clone(candidate));
         self.servers.store(Arc::new(next));
         Ok(Arc::clone(old))
     }
@@ -173,12 +208,12 @@ impl ServerManager {
         let old = match checks.and_then(|()| self.publish_slack(expected, &candidate)) {
             Ok(old) => old,
             Err(error) => {
-                retire_upstream_owned("slack".into(), candidate, "candidate rejected").await;
+                retire_upstream_owned(SLACK_SERVER.into(), candidate, "candidate rejected").await;
                 return Err(error);
             }
         };
-        self.spawn_initial_log_level("slack", &candidate);
-        self.finish_replacement("slack", Some(old)).await;
+        self.spawn_initial_log_level(SLACK_SERVER, &candidate);
+        self.finish_replacement(SLACK_SERVER, Some(old)).await;
         Ok(())
     }
 }
