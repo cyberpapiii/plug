@@ -20,6 +20,7 @@ use plug_core::config::{ServerConfig, TransportType};
 use plug_core::doctor::{CheckResult, CheckStatus, DoctorReport};
 use plug_core::import::{DiscoveredServer, ImportReport, ScanResult};
 use plug_core::ipc::LiveSessionTransport;
+use plug_core::test_helpers::check_golden;
 
 use crate::commands::doctor::{
     ClientRepairItem, ClientRepairReport, PlugLinkDisposition, UnifiedInstallSnapshot,
@@ -33,22 +34,7 @@ fn dir() -> PathBuf {
 }
 
 fn check(name: &str, value: serde_json::Value) {
-    let contents = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&value).expect("golden serializes")
-    );
-    let path = dir().join(name);
-    if std::env::var_os("PLUG_REGENERATE_GOLDENS").is_some() {
-        std::fs::create_dir_all(dir()).expect("create testdata/cli");
-        std::fs::write(&path, contents).unwrap_or_else(|e| panic!("write {name}: {e}"));
-        return;
-    }
-    let golden = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
-    assert!(
-        golden == contents,
-        "testdata/cli/{name} is not what the command prints. If the report is meant to \
-         change, rerun with PLUG_REGENERATE_GOLDENS=1 and change the app to match."
-    );
+    check_golden(&format!("cli/{name}"), &value);
 }
 
 fn client(target: ClientTarget, linked: Option<LinkTransport>, live_sessions: usize) -> ClientView {

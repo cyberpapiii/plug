@@ -32,21 +32,14 @@ targets:
           - $(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Library/LaunchAgents/com.plug.daemon.plist
         script: |
           set -euo pipefail
-          ROOT="$SRCROOT/.."
-          CARGO_TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
-          if [ -n "${PLUG_RELEASE_BINARY:-}" ] && [ -x "$PLUG_RELEASE_BINARY" ]; then
-            PLUG_BIN="$PLUG_RELEASE_BINARY"
-          elif [ "$CONFIGURATION" = "Release" ]; then
-            cargo build --manifest-path "$ROOT/Cargo.toml" --release -p plug-mcp
-            PLUG_BIN="$CARGO_TARGET/release/plug"
-          else
-            cargo build --manifest-path "$ROOT/Cargo.toml" -p plug-mcp
-            PLUG_BIN="$CARGO_TARGET/debug/plug"
+          if [ ! -x "${PLUG_RELEASE_BINARY:-}" ]; then
+            echo "error: PLUG_RELEASE_BINARY must name a built plug daemon. Build the app with scripts/dev-install.sh." >&2
+            exit 1
           fi
           RESOURCES="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
           AGENTS="$TARGET_BUILD_DIR/$WRAPPER_NAME/Contents/Library/LaunchAgents"
           mkdir -p "$RESOURCES" "$AGENTS"
-          cp "$PLUG_BIN" "$RESOURCES/plug"
+          cp "$PLUG_RELEASE_BINARY" "$RESOURCES/plug"
           chmod 755 "$RESOURCES/plug"
           cp "$SRCROOT/PlugApp/Resources/com.plug.daemon.plist" "$AGENTS/com.plug.daemon.plist"
     settings:

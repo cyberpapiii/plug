@@ -72,8 +72,13 @@ while IFS= read -r path; do
     docs/guides/agent-setup.md) app=true ;;
     docs/assets/plug-icon.svg) rust=true; e2e=true ;;
     docs/assets/plug-icon-*.png) rust=true ;;
-    scripts/lib/app-build.sh) rust=true; app=true ;;
+    scripts/lib/app-build.sh | scripts/lib/version.sh) rust=true; app=true ;;
     docs/* | *.md) ;;
+    # The CLI's service tests read the app's launchd plist.
+    PlugApp/PlugApp/Resources/com.plug.daemon.plist)
+      rust=true
+      app=true
+      ;;
     PlugApp/*) app=true ;;
     testdata/*)
       rust=true
@@ -82,7 +87,10 @@ while IFS= read -r path; do
     package.json | package-lock.json | playwright.config.* | tests/e2e/*)
       e2e=true
       ;;
-    plug-core/src/downstream_oauth/* | plug-core/src/http/* | plug-core/src/oauth.rs)
+    # What the browser tests run: the sign-in pages, the `plug auth` commands
+    # that drive them, and the mock server.
+    plug-core/src/downstream_oauth/* | plug-core/src/http/* | plug-core/src/oauth.rs | \
+      plug/src/commands/auth* | plug-test-harness/*)
       rust=true
       e2e=true
       ;;

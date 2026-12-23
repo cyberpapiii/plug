@@ -65,16 +65,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          workspace_version="$(cargo metadata --no-deps --format-version 1 | \
-            python3 -c 'import json,sys; data=json.load(sys.stdin); print(next(p["version"] for p in data["packages"] if p["name"] == "plug-mcp"))')"
-          echo "version=${workspace_version}" >> "$GITHUB_OUTPUT"
+          source scripts/lib/version.sh
+          version="$(workspace_version)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Install build tools
         run: brew install xcodegen
 
-      # The app's build script embeds PLUG_RELEASE_BINARY only when it is
-      # executable, and otherwise builds a host-only daemon, so the placeholder
-      # is executable. It fails if it is ever run.
+      # The app's build script embeds PLUG_RELEASE_BINARY and refuses one that
+      # is not executable. The placeholder fails if it is ever run.
       - name: Build app archive
         env:
           WORKSPACE_VERSION: ${{ steps.version.outputs.version }}
@@ -179,27 +178,17 @@ jobs:
           set -euo pipefail
           test -n "$SPARKLE_PRIVATE_KEY"
           mkdir -p "$RUNNER_TEMP/appcast-source" "$RUNNER_TEMP/sparkle-tools"
-          latest_release_error="$RUNNER_TEMP/latest-release-error"
-          if latest_release_tag="$(gh api 'repos/cyberpapiii/plug/releases/latest' \
-            --jq '.tag_name // ""' 2>"$latest_release_error")"; then
-            :
-          elif grep -Eiq '404|not found' "$latest_release_error"; then
-            latest_release_tag=""
-          else
-            cat "$latest_release_error" >&2
-            exit 1
-          fi
-          if [[ -n "$latest_release_tag" ]]; then
-            gh release download "$latest_release_tag" --repo cyberpapiii/plug \
-              --pattern appcast.xml --dir "$RUNNER_TEMP/appcast-source"
-            echo "HAS_PUBLISHED_PREDECESSOR=true" >> "$GITHUB_ENV"
-          else
-            echo "HAS_PUBLISHED_PREDECESSOR=false" >> "$GITHUB_ENV"
-          fi
+          # The new entry is added to the published history.
+          latest_release_tag="$(gh api repos/cyberpapiii/plug/releases/latest --jq .tag_name)"
+          gh release download "$latest_release_tag" --repo cyberpapiii/plug \
+            --pattern appcast.xml --dir "$RUNNER_TEMP/appcast-source"
           cp "$RUNNER_TEMP"/Plug-*.dmg "$RUNNER_TEMP/appcast-source/"
-          gh release download 2.9.2 --repo sparkle-project/Sparkle \
-            --pattern Sparkle-2.9.2.tar.xz --dir "$RUNNER_TEMP/sparkle-tools"
-          tar -xJf "$RUNNER_TEMP/sparkle-tools/Sparkle-2.9.2.tar.xz" \
+          # The appcast tool ships with the Sparkle the app embeds.
+          sparkle_version="$(sed -n '/url:.*sparkle-project\/Sparkle/{n;s/.*exactVersion: *//p;}' PlugApp/project.yml)"
+          test -n "$sparkle_version"
+          gh release download "$sparkle_version" --repo sparkle-project/Sparkle \
+            --pattern "Sparkle-${sparkle_version}.tar.xz" --dir "$RUNNER_TEMP/sparkle-tools"
+          tar -xJf "$RUNNER_TEMP/sparkle-tools/Sparkle-${sparkle_version}.tar.xz" \
             -C "$RUNNER_TEMP/sparkle-tools"
           printf '%s' "$SPARKLE_PRIVATE_KEY" | \
             "$RUNNER_TEMP/sparkle-tools/bin/generate_appcast" \
@@ -214,16 +203,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          verify_args=(
-            --tag "$GITHUB_REF_NAME"
-            --app "$RUNNER_TEMP/Plug.xcarchive/Products/Applications/Plug.app"
-            --appcast "$RUNNER_TEMP/appcast.xml"
+          ./scripts/verify-release-contract.sh \
+            --tag "$GITHUB_REF_NAME" \
+            --app "$RUNNER_TEMP/Plug.xcarchive/Products/Applications/Plug.app" \
+            --appcast "$RUNNER_TEMP/appcast.xml" \
             --cask "$RUNNER_TEMP/plug-app.rb"
-          )
-          if [[ "$HAS_PUBLISHED_PREDECESSOR" != true ]]; then
-            verify_args+=(--allow-no-history)
-          fi
-          ./scripts/verify-release-contract.sh "${verify_args[@]}"
 
       - name: Upload app release artifacts
         uses: actions/upload-artifact@v6

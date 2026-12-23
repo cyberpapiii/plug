@@ -8,7 +8,7 @@ usage: publish-release-transaction.sh \
   --artifacts-dir <directory> \
   --notes-file <RELEASE_NOTES.md> \
   --tap-dir <homebrew-tap> \
-  [--repo <owner/repository>]
+  --repo <owner/repository>
 EOF
   exit 2
 }
@@ -17,8 +17,7 @@ TAG=""
 ARTIFACTS_DIR=""
 NOTES_FILE=""
 TAP_DIR=""
-REPO="${GITHUB_REPOSITORY:-cyberpapiii/plug}"
-GH_BIN="${GH_BIN:-gh}"
+REPO=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -61,13 +60,14 @@ done
 [[ -n "$ARTIFACTS_DIR" && -d "$ARTIFACTS_DIR" ]] || usage
 [[ -n "$NOTES_FILE" && -f "$NOTES_FILE" ]] || usage
 [[ -n "$TAP_DIR" && -d "$TAP_DIR" ]] || usage
+[[ -n "$REPO" ]] || usage
 
 die() {
   echo "release transaction: $*" >&2
   exit 1
 }
 
-command -v "$GH_BIN" >/dev/null 2>&1 || die "GitHub CLI not found: $GH_BIN"
+command -v gh >/dev/null 2>&1 || die "GitHub CLI not found"
 command -v jq >/dev/null 2>&1 || die "jq is required"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
 git -C "$TAP_DIR" rev-parse --git-dir >/dev/null 2>&1 || die "tap directory is not a git checkout: $TAP_DIR"
@@ -109,14 +109,10 @@ ASSET_PATHS+=("$CHECKSUMS_FILE")
 echo "Verifying staged release assets"
 (cd "$ARTIFACTS_DIR" && sha256sum -c "$(basename "$CHECKSUMS_FILE")")
 
-gh_run() {
-  "$GH_BIN" "$@"
-}
-
 release_json=""
 release_error="$(mktemp "${TMPDIR:-/tmp}/plug-release-view.XXXXXX")"
 release_exists=false
-if release_json="$(gh_run release view "$TAG" --repo "$REPO" --json isDraft,isPrerelease 2>"$release_error")"; then
+if release_json="$(gh release view "$TAG" --repo "$REPO" --json isDraft,isPrerelease 2>"$release_error")"; then
   release_exists=true
 else
   if ! grep -Eiq 'not found|404' "$release_error"; then
@@ -140,7 +136,7 @@ if [[ "$release_exists" == true ]]; then
     echo "Reusing published release $TAG; remote asset verification is read-only"
   elif [[ "$is_draft" == true ]]; then
     echo "Reusing draft release $TAG as prerelease"
-    gh_run release edit "$TAG" --repo "$REPO" --draft=false --prerelease
+    gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
     is_draft=false
     is_prerelease=true
   else
@@ -148,7 +144,7 @@ if [[ "$release_exists" == true ]]; then
   fi
 else
   echo "Creating prerelease $TAG"
-  gh_run release create "$TAG" \
+  gh release create "$TAG" \
     --repo "$REPO" \
     --verify-tag \
     --title "plug $TAG" \
@@ -158,10 +154,10 @@ fi
 
 if [[ "$release_was_published" == false ]]; then
   echo "Uploading complete asset set with --clobber"
-  gh_run release upload "$TAG" --repo "$REPO" "${ASSET_PATHS[@]}" --clobber
+  gh release upload "$TAG" --repo "$REPO" "${ASSET_PATHS[@]}" --clobber
 fi
 
-release_api="$(gh_run api "repos/$REPO/releases/tags/$TAG")"
+release_api="$(gh api "repos/$REPO/releases/tags/$TAG")"
 remote_asset_count="$(jq '.assets | length' <<<"$release_api")"
 (( remote_asset_count >= ${#ASSET_NAMES[@]} )) || \
   die "release $TAG has $remote_asset_count assets; expected at least ${#ASSET_NAMES[@]}"
@@ -187,7 +183,7 @@ cleanup_remote_assets() {
 trap cleanup_remote_assets EXIT
 
 echo "Downloading release assets for remote checksum verification"
-gh_run release download "$TAG" --repo "$REPO" --dir "$REMOTE_VERIFY_DIR" --clobber
+gh release download "$TAG" --repo "$REPO" --dir "$REMOTE_VERIFY_DIR" --clobber
 for asset_name in "${ASSET_NAMES[@]}"; do
   [[ -f "$REMOTE_VERIFY_DIR/$asset_name" ]] || die "downloaded release asset missing: $asset_name"
 done
@@ -240,15 +236,15 @@ if [[ "$release_was_published" == true ]]; then
   echo "Release $TAG already promoted; skipping promotion"
 else
   echo "Promoting $TAG after tap verification"
-  gh_run release edit "$TAG" --repo "$REPO" --draft=false --prerelease=false --latest
+  gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease=false --latest
 fi
 
-final_json="$(gh_run release view "$TAG" --repo "$REPO" --json isDraft,isPrerelease)"
+final_json="$(gh release view "$TAG" --repo "$REPO" --json isDraft,isPrerelease)"
 final_draft="$(jq -r '.isDraft // false' <<<"$final_json")"
 final_prerelease="$(jq -r '.isPrerelease // false' <<<"$final_json")"
 [[ "$final_draft" == false && "$final_prerelease" == false ]] || \
   die "release $TAG was not promoted"
-latest_json="$(gh_run api "repos/$REPO/releases/latest")"
+latest_json="$(gh api "repos/$REPO/releases/latest")"
 latest_tag="$(jq -r '.tag_name // ""' <<<"$latest_json")"
 [[ "$latest_tag" == "$TAG" ]] || \
   die "release $TAG is not latest (GitHub latest is ${latest_tag:-<none>})"

@@ -1,4 +1,11 @@
-"""Run Plug against a pinned, disposable upstream and the unmodified MCP suite."""
+"""Run the official MCP suite through Plug to a pinned, disposable upstream.
+
+  python3 scripts/mcp-reference.py        with the SSE correction applied
+  python3 scripts/mcp-reference.py --raw  with the original upstream responses
+
+Needs Node, npm, patch, Cargo and network. No installed daemon is used.
+"""
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -16,19 +23,19 @@ PINS = {
 }
 
 
-def prepare(root, env, variant):
+def prepare(root, env, raw):
     for file, digest in PINS.items():
         with urlopen(BASE + file, timeout=30) as response:
             data = response.read()
         if hashlib.sha256(data).hexdigest() != digest:
             raise SystemExit("Unexpected reference file: " + file)
         (root / file).write_bytes(data)
-    if variant == "reference":
+    if raw:
+        print("Using original upstream responses", flush=True)
+    else:
         print("Using the upstream SSE and progress correction", flush=True)
         subprocess.run(["patch", "-p0", "-i", str(ROOT / "mcp-reference-sse.patch")],
                        cwd=root, env=env, check=True)
-    else:
-        print("Using original upstream responses", flush=True)
     source = root / "everything-server.ts"
     text = source.read_text()
     source.write_text(text[:text.index("// Start server")] +
@@ -52,10 +59,14 @@ def wait_for_port(root, server):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--raw", action="store_true", help="skip the SSE correction")
+    options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="plug-reference-") as directory:
         root = Path(directory)
         env = {"PATH": os.environ["PATH"], "HOME": directory}
-        prepare(root, env, sys.argv[1])
+        prepare(root, env, options.raw)
         server = subprocess.Popen(["node", "--import", "tsx", "everything-server.ts"],
                                   cwd=root, env=env, stdout=subprocess.DEVNULL)
         try:
