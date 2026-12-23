@@ -1021,12 +1021,12 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
             }
             oauth::RefreshResult::NoRefreshToken => {
                 tracing::warn!(server = %server_name, "no refresh_token available, cannot refresh");
-                engine.server_manager().mark_auth_required(server_name);
+                require_sign_in(engine, server_name, generation).await;
                 break;
             }
             oauth::RefreshResult::NoCredentials => {
                 tracing::warn!(server = %server_name, "no stored credentials, marking AuthRequired");
-                engine.server_manager().mark_auth_required(server_name);
+                require_sign_in(engine, server_name, generation).await;
                 break;
             }
             oauth::RefreshResult::AuthError(e) => {
@@ -1035,7 +1035,7 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
                     error = %e,
                     "token refresh rejected by authorization server, marking AuthRequired"
                 );
-                engine.server_manager().mark_auth_required(server_name);
+                require_sign_in(engine, server_name, generation).await;
                 break;
             }
             oauth::RefreshResult::TransientError(e) => {
@@ -1072,6 +1072,15 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
                 engine.recover_server(server_name);
             }
         }
+    }
+}
+
+/// Say that `server_name` needs its owner to sign in, unless the refresh loop
+/// of `generation` was replaced, or its server removed, while it was refreshing.
+async fn require_sign_in(engine: &Engine, server_name: &str, generation: u64) {
+    let _reload = engine.reload_lock.lock().await;
+    if engine.supervision.refresh_tasks.current(server_name) == Some(generation) {
+        engine.server_manager().mark_auth_required(server_name);
     }
 }
 
@@ -1767,6 +1776,23 @@ mod tests {
         let after = refresh_tasks.current("oauth-mock");
         assert!(after.is_some() && after != before);
 
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_asks_for_no_sign_in_to_a_server_since_removed() {
+        let engine = Engine::new(oauth_mock_stdio_config());
+        let generation = engine.supervision.refresh_tasks.next("oauth-mock");
+        require_sign_in(&engine, "oauth-mock", generation).await;
+        assert_eq!(
+            engine.server_manager().health("oauth-mock"),
+            Some(crate::types::ServerHealth::AuthRequired)
+        );
+
+        engine.reload_config(Config::default()).await;
+        assert_eq!(engine.server_manager().health("oauth-mock"), None);
+        require_sign_in(&engine, "oauth-mock", generation).await;
+        assert_eq!(engine.server_manager().health("oauth-mock"), None);
         engine.shutdown().await;
     }
 
