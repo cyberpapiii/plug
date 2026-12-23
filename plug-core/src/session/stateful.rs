@@ -1482,21 +1482,20 @@ mod tests {
         let (tx, _rx) = mpsc::channel(2);
         store.set_sse_sender(&id, tx, None).unwrap();
 
-        let remaining: Vec<u64> = store
-            .sessions
-            .get(&id)
-            .unwrap()
-            .waiting()
-            .map(|event| event.id)
-            .collect();
-        assert_eq!(
-            remaining,
-            vec![3, 4, 5],
-            "the untried tail must survive a mid-drain send failure, in order"
-        );
         assert!(
             !store.has_live_sse_sender(&id).unwrap(),
             "the failed sender must still be cleared"
+        );
+
+        let (tx, mut rx) = mpsc::channel(8);
+        store.set_sse_sender(&id, tx, None).unwrap();
+        let sent: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(
+            sent,
+            [3, 4, 5],
+            "the untried tail must survive a mid-drain send failure, in order"
         );
     }
 

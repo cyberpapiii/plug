@@ -4141,7 +4141,7 @@ mod tests {
                 client_id: &client.client_id,
                 redirect_uri: &client.redirect_uris[0],
                 state: "restart-state",
-                code_challenge: "restart-challenge",
+                code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
                 code_challenge_method: "S256",
                 scope: Some("tools:read"),
                 resource: "https://plug.example.com/mcp",
@@ -4162,14 +4162,16 @@ mod tests {
         let restarted = DownstreamOauthManager::new_with_state_path(test_config(), path)
             .expect("restart manager");
 
-        assert!(
-            restarted
-                .state
-                .lock()
-                .await
-                .pending_codes
-                .contains_key(&code)
-        );
+        restarted
+            .exchange_authorization_code(
+                &client.client_id,
+                &code,
+                &client.redirect_uris[0],
+                "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+                "https://plug.example.com/mcp",
+            )
+            .await
+            .expect("the restarted issuer redeems the code");
     }
 
     #[tokio::test]

@@ -1453,18 +1453,21 @@ mod tests {
 
     #[test]
     fn reported_lifetime_follows_the_refresh_rule() {
-        let lifetime = |expires_in| {
-            CompositeCredentialStore::remaining_token_lifetime_secs(&make_test_token(
-                "a", None, expires_in,
-            ))
-            .unwrap()
-        };
-        // A second may pass between saving the token and reading it.
-        let about = |expected: u64| expected - 1..=expected;
-        assert!(about(MAX_EXPIRES_IN).contains(&lifetime(Some(10 * 365 * 86_400))));
-        assert!(about(MIN_EXPIRES_IN).contains(&lifetime(Some(5))));
-        assert!(about(DEFAULT_TOKEN_LIFETIME_SECS).contains(&lifetime(Some(0))));
-        assert!(about(DEFAULT_TOKEN_LIFETIME_SECS).contains(&lifetime(None)));
+        for (expires_in, expected) in [
+            (Some(10 * 365 * 86_400), MAX_EXPIRES_IN),
+            (Some(5), MIN_EXPIRES_IN),
+            (Some(0), DEFAULT_TOKEN_LIFETIME_SECS),
+            (None, DEFAULT_TOKEN_LIFETIME_SECS),
+        ] {
+            let before = crate::unix_seconds();
+            let token = make_test_token("a", None, expires_in);
+            let lifetime = CompositeCredentialStore::remaining_token_lifetime_secs(&token).unwrap();
+            let elapsed = crate::unix_seconds() - before;
+            assert!(
+                (expected - elapsed..=expected).contains(&lifetime),
+                "{expires_in:?}: {lifetime} is not {expected}, {elapsed}s later"
+            );
+        }
     }
 
     #[test]
