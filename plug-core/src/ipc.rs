@@ -5,7 +5,6 @@
 //! Wire format: 4-byte big-endian u32 length prefix + JSON payload.
 
 use base64::Engine as _;
-use std::borrow::Cow;
 use std::fmt;
 
 use rmcp::model::{
@@ -61,6 +60,10 @@ pub const IPC_PROTOCOL_VERSION: u16 = 4;
 /// rather than queueing it, so the proxy keeps to the same limit. Requests
 /// for which [`IpcRequest::runs_inline`] holds do not count.
 pub const MAX_CONCURRENT_REQUESTS_PER_CONNECTION: usize = 32;
+
+/// Most URIs one [`IpcRequest::RestoreResourceSubscriptions`] may carry. The
+/// daemon refuses more, so a proxy with more sends several.
+pub const MAX_RESTORED_SUBSCRIPTIONS: usize = 256;
 
 /// Longest a proxy waits for one reply before it gives up on the request.
 ///
@@ -398,7 +401,8 @@ pub enum IpcRequest {
         capabilities: Box<ClientCapabilities>,
     },
 
-    /// Restore many resource subscriptions in one IPC round-trip (reconnect replay).
+    /// Restore up to [`MAX_RESTORED_SUBSCRIPTIONS`] resource subscriptions in
+    /// one IPC round-trip (reconnect replay).
     RestoreResourceSubscriptions {
         session_id: String,
         uris: Vec<String>,
@@ -1076,9 +1080,10 @@ impl IpcResponse {
         }
     }
 
-    pub fn error(code: IpcErrorCode, message: impl Into<String>) -> Self {
+    /// `code` is an [`IpcErrorCode`], or plain text when no client acts on it.
+    pub fn error(code: impl fmt::Display, message: impl Into<String>) -> Self {
         IpcResponse::Error {
-            code: code.as_str().to_string(),
+            code: code.to_string(),
             message: message.into(),
         }
     }
@@ -1224,51 +1229,12 @@ pub async fn write_frame<W: tokio::io::AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Pre-encoded payloads for unit-shaped `IpcResponse` values (no params).
-fn cached_unit_response_payload(response: &IpcResponse) -> Option<&'static [u8]> {
-    use std::sync::OnceLock;
-    macro_rules! unit_payload {
-        ($variant:expr) => {{
-            static PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
-            Some(
-                PAYLOAD
-                    .get_or_init(|| {
-                        serde_json::to_vec(&$variant).expect("unit IpcResponse serializes")
-                    })
-                    .as_slice(),
-            )
-        }};
-    }
-    match response {
-        IpcResponse::ToolListChangedNotification => {
-            unit_payload!(IpcResponse::ToolListChangedNotification)
-        }
-        IpcResponse::ResourceListChangedNotification => {
-            unit_payload!(IpcResponse::ResourceListChangedNotification)
-        }
-        IpcResponse::PromptListChangedNotification => {
-            unit_payload!(IpcResponse::PromptListChangedNotification)
-        }
-        IpcResponse::Ok => unit_payload!(IpcResponse::Ok),
-        IpcResponse::Pong => unit_payload!(IpcResponse::Pong),
-        _ => None,
-    }
-}
-
-fn encode_response_payload(response: &IpcResponse) -> anyhow::Result<Cow<'_, [u8]>> {
-    if let Some(payload) = cached_unit_response_payload(response) {
-        return Ok(Cow::Borrowed(payload));
-    }
-    Ok(Cow::Owned(serde_json::to_vec(response)?))
-}
-
 /// Send an IpcResponse as a length-prefixed JSON frame.
 pub async fn send_response<W: tokio::io::AsyncWriteExt + Unpin>(
     writer: &mut W,
     response: &IpcResponse,
 ) -> anyhow::Result<()> {
-    let payload = encode_response_payload(response)?;
-    write_frame(writer, payload.as_ref()).await
+    write_frame(writer, &serde_json::to_vec(response)?).await
 }
 
 /// Send a `DaemonToProxyMessage` as a length-prefixed JSON frame.
@@ -1299,12 +1265,9 @@ pub async fn send_chunked_response_with_id<W: tokio::io::AsyncWriteExt + Unpin>(
     ipc_id: Option<u64>,
     response: &IpcResponse,
 ) -> anyhow::Result<()> {
-    let payload = match ipc_id {
-        None => encode_response_payload(response)?,
-        Some(id) => Cow::Owned(encode_tagged(Some(id), response)?),
-    };
+    let payload = encode_tagged(ipc_id, response)?;
     if payload.len() <= MAX_FRAME_SIZE as usize {
-        return write_frame(writer, payload.as_ref()).await;
+        return write_frame(writer, &payload).await;
     }
 
     if payload.len() > MAX_RESPONSE_BYTES {

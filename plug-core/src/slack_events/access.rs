@@ -1,6 +1,6 @@
 use super::{EventAccess, SlackEventsConfig};
 use crate::config::SLACK_SERVER;
-use crate::events::Access;
+use crate::events::{Access, EVENT_SCOPE, Expiration};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
@@ -62,11 +62,12 @@ impl RuntimeAccess {
 }
 #[async_trait::async_trait]
 impl EventAccess for RuntimeAccess {
-    fn policy(&self) -> String {
+    fn policy(&self) -> Option<Expiration> {
         self.engine
-            .upgrade()
-            .map(|engine| engine.config().events.policy(super::EVENT_NAME).to_owned())
-            .unwrap_or_default()
+            .upgrade()?
+            .config()
+            .events
+            .policy(super::EVENT_NAME)
     }
     fn enabled(&self) -> bool {
         self.engine.upgrade().is_some_and(|engine| {
@@ -77,8 +78,12 @@ impl EventAccess for RuntimeAccess {
         })
     }
     async fn check(&self, channel: Option<&str>) -> Access {
+        // A durable subscription outlives the access token it was made with, so
+        // each delivery asks again for a live grant with the events scope.
         if !self.enabled()
-            || !crate::events::delivery_permitted(&self.oauth, &self.config.subscriber_client_id)
+            || !self
+                .oauth
+                .holds_grant_for(&self.config.subscriber_client_id, EVENT_SCOPE, None)
                 .await
         {
             return Access::Denied;

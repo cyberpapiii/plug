@@ -1,6 +1,8 @@
+mod credentials;
 pub mod env;
 mod events;
 pub mod secrets;
+mod server_names;
 mod token_place;
 
 use std::collections::HashMap;
@@ -9,12 +11,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::types::LazyToolSetting;
-pub(crate) use events::is_valid_slack_id;
+pub(crate) use credentials::CredentialField;
+pub use credentials::REDACTED_SECRET;
 pub use events::{
-    EVENT_SCOPE, EventsConfig, MIN_WATCH_SECS, SLACK_EVENT_NAME, SLACK_SERVER, SlackEventsConfig,
-    WatchConfig, events_missing, events_possible,
+    EVENT_SCOPE, EventsConfig, Expiration, MIN_WATCH_SECS, SLACK_EVENT_NAME, SLACK_SERVER,
+    SlackEventsConfig, WatchConfig, events_missing, events_possible,
 };
+pub(crate) use events::{Lifetime, is_valid_slack_id};
 pub use secrets::{CommandStoreConfig, FILE, KEYCHAIN, OP, SecretsConfig};
+pub(crate) use server_names::Known;
+pub use server_names::RESERVED_NAME;
 pub use token_place::TokenPlace;
 
 /// Top-level configuration for plug.
@@ -378,7 +384,7 @@ impl HttpConfig {
 
     /// Whether `url` reaches Plug itself: the address clients are given, or
     /// this Mac's listener under any loopback name or the address it binds.
-    pub fn is_own_mcp_url(&self, url: &str) -> bool {
+    fn is_own_mcp_url(&self, url: &str) -> bool {
         let Ok(url) = url::Url::parse(url) else {
             return false;
         };
@@ -531,14 +537,6 @@ impl Default for ServerConfig {
     }
 }
 
-/// Stand-in the daemon sends in place of a stored secret. Operator clients hand
-/// it back untouched when they save, and [`ServerConfig::restore_redacted_secrets`]
-/// swaps the real value in again, so editing a server preserves credentials it
-/// never received. The value is deliberately legible in a text field: an editor
-/// that renders it shows the user that something is being kept, not lost.
-pub const REDACTED_SECRET: &str =
-    "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
-
 impl ServerConfig {
     /// Whether Plug signs in to this server with OAuth. `oauth_client_id`
     /// alone does not make it so: the server starts without OAuth.
@@ -555,53 +553,6 @@ impl ServerConfig {
         } else {
             "none"
         }
-    }
-
-    /// Copy with credential material replaced by [`REDACTED_SECRET`].
-    ///
-    /// Environment values are redacted wholesale rather than by key-name
-    /// heuristic, because a name-matching rule leaks every variable it fails to
-    /// recognize; the keys stay in the clear since that is what an editor needs
-    /// to render the list. `oauth_client_id` and `oauth_scopes` also stay: a
-    /// client ID is a public identifier and scopes are names, while the OAuth
-    /// secret lives in the credential store and never appears in this struct.
-    #[must_use]
-    pub fn redacted(&self) -> Self {
-        let mut redacted = self.clone();
-        redacted.auth_token = self
-            .auth_token
-            .as_ref()
-            .map(|_| crate::types::SecretString::from(REDACTED_SECRET.to_string()));
-        for value in redacted.env.values_mut() {
-            REDACTED_SECRET.clone_into(value);
-        }
-        redacted
-    }
-
-    /// Swap [`REDACTED_SECRET`] placeholders back for the values `stored` holds.
-    ///
-    /// A placeholder with nothing stored behind it was never a real value, so it
-    /// is dropped rather than written to disk.
-    pub fn restore_redacted_secrets(&mut self, stored: Option<&Self>) {
-        if self
-            .auth_token
-            .as_ref()
-            .is_some_and(|token| token.as_str() == REDACTED_SECRET)
-        {
-            self.auth_token = stored.and_then(|stored| stored.auth_token.clone());
-        }
-        self.env.retain(|key, value| {
-            if value != REDACTED_SECRET {
-                return true;
-            }
-            match stored.and_then(|stored| stored.env.get(key)) {
-                Some(original) => {
-                    value.clone_from(original);
-                    true
-                }
-                None => false,
-            }
-        });
     }
 }
 

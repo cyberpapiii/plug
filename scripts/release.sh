@@ -25,10 +25,8 @@ case "${1:-}" in
     ;;
 esac
 
-workspace_version() {
-  cargo metadata --no-deps --format-version 1 |
-    python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(p["version"] for p in d["packages"] if p["name"] == "plug-mcp"))'
-}
+# shellcheck source=scripts/lib/version.sh
+source "$repo_root/scripts/lib/version.sh"
 
 current="$(workspace_version)"
 version="${1:-}"

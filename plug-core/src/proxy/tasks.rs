@@ -87,7 +87,7 @@ async fn finish_cancels(cancels: Vec<tokio::task::JoinHandle<()>>) {
 /// cancel the task if one still arrives. If none does, the upstream task may
 /// be orphaned.
 ///
-/// rmcp 3.1.0 (`service.rs`): once the request-level cancel passes through
+/// rmcp 3.16.0 (`service.rs`): once the request-level cancel passes through
 /// the peer loop, rmcp resolves the pending responder with
 /// `ServiceError::Cancelled` and drops any later response for that id, so a
 /// late `CreateTaskResult` reaches this only when it beat the cancel. An

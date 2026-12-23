@@ -30,10 +30,8 @@ const STDERR_SETTLE: Duration = Duration::from_millis(250);
 /// they would redact ordinary words.
 pub(crate) fn config_secrets(config: &ServerConfig) -> Vec<String> {
     config
-        .env
-        .values()
-        .map(String::as_str)
-        .chain(config.auth_token.as_ref().map(|token| token.as_str()))
+        .credentials()
+        .map(|(_, value)| value)
         .filter(|value| value.len() >= 8)
         .map(|value| value.to_string())
         .collect()

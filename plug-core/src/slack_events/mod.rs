@@ -19,8 +19,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::events::{
-    Access, DAY, EventDelivery, EventError, Hub, MAX_BODY, Pending, Source, SourceState, State,
-    Subscription, denied, hmac_sha256, invalid, now, subscription_id, unavailable,
+    Access, DAY, EventDelivery, EventError, EventStatus, Expiration, Hub, MAX_BODY, Pending,
+    Source, SourceState, State, Subscription, WatchHealth, denied, hmac_sha256, invalid, now,
+    subscription_id, unavailable,
 };
 
 pub use crate::config::{SLACK_EVENT_NAME as EVENT_NAME, SlackEventsConfig};
@@ -41,9 +42,8 @@ const SIGNATURE_WINDOW_SECS: u64 = 300;
 pub trait EventAccess: Send + Sync {
     /// Checks current config before ingress/discovery without any network request.
     fn enabled(&self) -> bool;
-    fn policy(&self) -> String {
-        "never".into()
-    }
+    /// The event's expiration policy, `None` when it cannot be told.
+    fn policy(&self) -> Option<Expiration>;
     /// Recheck current downstream grant and current Slack account/channel visibility.
     async fn check(&self, channel: Option<&str>) -> Access;
 }
@@ -98,13 +98,6 @@ fn scope_arguments() -> Value {
 }
 
 impl Hub<SlackSource> {
-    pub(crate) async fn describe_slack(&self, status: &mut crate::events::EventStatus) {
-        if self.source().access.enabled() {
-            status.state = crate::events::WatchHealth::Watching;
-            self.describe_listeners(status).await;
-        }
-    }
-
     pub fn open(
         config: SlackEventsConfig,
         source_secret: crate::types::SecretString,
@@ -201,7 +194,7 @@ impl Source for SlackSource {
                 "required":["team_id","channel_id","user_id","message_ts","thread_ts","text","url","reason"],"additionalProperties":false}})]
     }
 
-    fn policy(&self, _event: &str) -> String {
+    fn policy(&self, _event: &str) -> Option<Expiration> {
         self.access.policy()
     }
 
@@ -233,8 +226,10 @@ impl Source for SlackSource {
         ]))
     }
 
-    fn accepts(&self, state: &SlackState) -> bool {
-        !state.source_revoked
+    fn refused(&self, state: &SlackState) -> Option<&'static str> {
+        state
+            .source_revoked
+            .then_some("Slack access was revoked. Reconnect the Slack installation.")
     }
 
     async fn permits(&self, client_id: &str, _event: &str) -> Access {
@@ -246,6 +241,14 @@ impl Source for SlackSource {
 
     async fn admits(&self, channel: &str) -> Access {
         self.access.check(Some(channel)).await
+    }
+
+    fn describe(&self, status: &mut EventStatus) -> bool {
+        let running = self.owns(&status.name) && self.access.enabled();
+        if running {
+            status.state = WatchHealth::Watching;
+        }
+        running
     }
 
     /// Returns a URL-verification response or an empty event acknowledgement.
@@ -431,11 +434,7 @@ impl Source for SlackSource {
 }
 
 fn valid_public_channel(value: &str) -> bool {
-    value.starts_with('C')
-        && value.len() > 1
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    crate::config::is_valid_slack_id(value, 'C')
 }
 
 fn valid_slack_ts(value: &str) -> bool {

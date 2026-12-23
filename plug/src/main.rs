@@ -15,7 +15,6 @@ mod install;
 mod ipc_client;
 mod ipc_proxy;
 mod legacy_programs;
-mod operator_http;
 mod process_util;
 mod runtime;
 mod service;
@@ -23,6 +22,7 @@ mod ui;
 mod views;
 
 use clap::{Parser, Subcommand};
+use plug_core::clients::LinkTransport;
 
 const HELP_OVERVIEW: &str = "\
 Everyday:
@@ -74,10 +74,15 @@ pub(crate) enum OutputFormat {
     Json,
 }
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-pub(crate) enum ClientLinkTransport {
-    Stdio,
-    Http,
+fn link_transport_parser() -> impl clap::builder::TypedValueParser<Value = LinkTransport> {
+    use clap::builder::{PossibleValuesParser, TypedValueParser as _};
+    let choices = [LinkTransport::Stdio, LinkTransport::Http];
+    PossibleValuesParser::new(choices.map(LinkTransport::as_str)).map(move |given| {
+        choices
+            .into_iter()
+            .find(|choice| choice.as_str() == given)
+            .expect("one of the possible values")
+    })
 }
 
 #[derive(Subcommand)]
@@ -93,8 +98,8 @@ enum Commands {
         #[arg(long)]
         yes: bool,
         /// How linked clients reach plug: stdio (`plug connect`) or http
-        #[arg(long, value_enum)]
-        transport: Option<ClientLinkTransport>,
+        #[arg(long, value_parser = link_transport_parser())]
+        transport: Option<LinkTransport>,
     },
     #[command(display_order = 3)]
     /// Is Plug running, and does anything need you (-v for detail)
@@ -134,7 +139,7 @@ enum Commands {
     /// Tools per server; `plug tools <server>` lists that server's tools, -v lists all
     Tools {
         #[command(subcommand)]
-        command: Option<ToolCommands>,
+        command: Option<commands::tools::ToolCommands>,
         /// Server name or tool group whose tools to list
         server: Option<String>,
     },
@@ -159,8 +164,8 @@ enum Commands {
         #[arg(long)]
         yes: bool,
         /// How linked clients reach plug: stdio (`plug connect`) or http
-        #[arg(long, value_enum)]
-        transport: Option<ClientLinkTransport>,
+        #[arg(long, value_parser = link_transport_parser())]
+        transport: Option<LinkTransport>,
     },
     #[command(display_order = 11)]
     /// Disconnect a client from Plug
@@ -178,7 +183,7 @@ enum Commands {
     /// Add, change, remove, or switch a server on and off
     Server {
         #[command(subcommand)]
-        command: ServerCommands,
+        command: commands::servers::ServerCommands,
     },
     #[command(display_order = 13, hide = true)]
     /// Internal: start the stdio adapter AI clients invoke
@@ -207,7 +212,7 @@ enum Commands {
         #[arg(long, hide = true)]
         path: bool,
         #[command(subcommand)]
-        command: Option<ConfigCommands>,
+        command: Option<commands::config::ConfigCommands>,
     },
     #[command(display_order = 17)]
     /// Bring servers over from your other clients
@@ -229,311 +234,21 @@ enum Commands {
     /// Sign in to a server, and see who is signed in
     Auth {
         #[command(subcommand)]
-        command: AuthCommands,
+        command: commands::auth::AuthCommands,
     },
     #[command(display_order = 20)]
     /// Keep a server's key in the Keychain instead of in the settings file
     Secret {
         #[command(subcommand)]
-        command: SecretCommands,
+        command: commands::secrets::SecretCommands,
     },
     #[command(hide = true)]
     /// Internal: remove only installation artifacts proven to belong to Plug.app
     UninstallCleanup,
 }
 
-#[derive(Subcommand)]
-pub(crate) enum SecretCommands {
-    /// Store a value under a name; the value is asked for, never an argument
-    Set {
-        /// The name a server refers to it by, as `<store>:<name>`
-        name: String,
-        /// Where to keep it: `keychain`, or `file` for Plug's `.env` file
-        #[arg(long, default_value = plug_core::secrets::KEYCHAIN)]
-        store: String,
-    },
-    /// Remove a stored value
-    Rm {
-        /// The name it was stored under
-        name: String,
-        /// Where it is kept: `keychain` or `file`
-        #[arg(long, default_value = plug_core::secrets::KEYCHAIN)]
-        store: String,
-    },
-    /// Move the keys written in the config file to the Keychain
-    Move,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ConfigCommands {
-    /// Print the config file path
-    Path,
-    /// Validate config syntax and rules
-    Check,
-    /// Print the resolved downstream configuration without secrets
-    Resolved,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ServerCommands {
-    /// Add a server (prompts for anything not given)
-    Add {
-        /// Server name
-        name: Option<String>,
-        /// Command that starts a stdio server
-        #[arg(long)]
-        command: Option<String>,
-        /// URL of an HTTP or SSE server
-        #[arg(long)]
-        url: Option<String>,
-        /// Comma-separated arguments for the command
-        #[arg(long, value_delimiter = ',')]
-        args: Vec<String>,
-        /// Environment variable as KEY=VALUE; repeat for more
-        #[arg(long = "env")]
-        env: Vec<String>,
-        /// Upstream transport: stdio, http, or sse
-        #[arg(long)]
-        transport: Option<String>,
-        /// Upstream auth for HTTP or SSE servers: none, bearer, or oauth
-        #[arg(long)]
-        auth: Option<String>,
-        /// Token sent as a bearer token (with --auth bearer)
-        #[arg(long)]
-        bearer_token: Option<String>,
-        /// Pre-registered OAuth client ID (with --auth oauth)
-        #[arg(long)]
-        oauth_client_id: Option<String>,
-        /// Comma-separated OAuth scopes to request
-        #[arg(long, value_delimiter = ',')]
-        oauth_scopes: Option<Vec<String>>,
-        /// Add the server switched off
-        #[arg(long)]
-        disabled: bool,
-        /// Turn an HTTP API into a server: the URL or file of its OpenAPI
-        /// document. --url overrides where the API lives
-        #[arg(long, value_name = "URL_OR_FILE")]
-        openapi: Option<String>,
-        /// Comma-separated operations of the API to expose (with --openapi);
-        /// `*` is a wildcard
-        #[arg(long, value_delimiter = ',')]
-        operations: Vec<String>,
-        /// Where the API wants the token from --bearer-token (with
-        /// --openapi): `bearer`, `header:<name>`, or `query:<name>`. Left
-        /// out, the OpenAPI document decides
-        #[arg(long, value_name = "PLACE")]
-        token_in: Option<String>,
-    },
-    /// Remove a server from the config
-    Remove {
-        /// Server name
-        name: Option<String>,
-        /// Remove without asking
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Add a server again for a second account, as <server>-<account>
-    AddAccount {
-        /// The server that is already configured
-        server: String,
-        /// A short name for the account: lowercase letters and digits
-        account: String,
-    },
-    /// Change a server's command, URL, env, or auth
-    Edit {
-        /// Server name
-        name: Option<String>,
-        /// Command that starts a stdio server
-        #[arg(long)]
-        command: Option<String>,
-        /// URL of an HTTP or SSE server
-        #[arg(long)]
-        url: Option<String>,
-        /// Comma-separated arguments for the command
-        #[arg(long, value_delimiter = ',')]
-        args: Option<Vec<String>>,
-        /// Environment variable as KEY=VALUE; repeat for more
-        #[arg(long = "env")]
-        env: Vec<String>,
-        /// Comma-separated environment variable names to remove
-        #[arg(long = "unset-env", value_delimiter = ',')]
-        unset_env: Vec<String>,
-        /// Upstream transport: stdio, http, or sse
-        #[arg(long)]
-        transport: Option<String>,
-        /// Upstream auth for HTTP or SSE servers: none, bearer, or oauth
-        #[arg(long)]
-        auth: Option<String>,
-        /// Token sent as a bearer token (with --auth bearer)
-        #[arg(long)]
-        bearer_token: Option<String>,
-        /// Pre-registered OAuth client ID (with --auth oauth)
-        #[arg(long)]
-        oauth_client_id: Option<String>,
-        /// Comma-separated OAuth scopes to request
-        #[arg(long, value_delimiter = ',')]
-        oauth_scopes: Option<Vec<String>>,
-    },
-    /// Switch a server on
-    #[command(name = "on", alias = "enable")]
-    Enable { name: Option<String> },
-    /// Switch a server off; it stays in the settings file
-    #[command(name = "off", alias = "disable")]
-    Disable { name: Option<String> },
-    /// Rename a server (carries over OAuth credentials, client rules, and watches)
-    Rename {
-        /// Current server name
-        old_name: String,
-        /// New server name
-        new_name: String,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ToolCommands {
-    /// Switch tools off for every client
-    #[command(name = "off", alias = "disable")]
-    Disable {
-        /// Switch off every tool from this server
-        #[arg(long)]
-        server: Option<String>,
-        /// Tool names or glob patterns, such as `github__delete_*`
-        patterns: Vec<String>,
-    },
-    /// Switch tools back on
-    #[command(name = "on", alias = "enable")]
-    Enable {
-        /// Switch on every tool from this server
-        #[arg(long)]
-        server: Option<String>,
-        /// Tool names or glob patterns, such as `github__delete_*`
-        patterns: Vec<String>,
-    },
-    /// List the tools that are off
-    #[command(name = "off-list", alias = "disabled")]
-    Disabled,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum AuthCommands {
-    /// Authenticate with an OAuth-protected upstream server
-    Login {
-        /// Server name from config
-        #[arg(long)]
-        server: String,
-        /// Print auth URL instead of opening browser
-        #[arg(long)]
-        no_browser: bool,
-    },
-    /// Inject pre-obtained OAuth tokens for a server
-    Inject {
-        /// Server name
-        #[arg(long)]
-        server: String,
-        /// Access token value
-        #[arg(long)]
-        access_token: String,
-        /// Refresh token value (enables auto-renewal)
-        #[arg(long)]
-        refresh_token: Option<String>,
-        /// Token lifetime in seconds
-        #[arg(long)]
-        expires_in: Option<u64>,
-    },
-    /// Store or remove the Slack Events signing secret in the OS Keychain
-    SlackEvents {
-        #[command(subcommand)]
-        command: SlackEventCredentialCommands,
-    },
-    /// Show OAuth authentication status for all servers
-    Status,
-    /// Complete an OAuth flow non-interactively with a pre-obtained code
-    Complete {
-        /// Server name from config
-        #[arg(long)]
-        server: String,
-        /// Authorization code from the OAuth callback
-        #[arg(long)]
-        code: String,
-        /// CSRF state parameter from the OAuth callback
-        #[arg(long)]
-        state: String,
-        /// Optional RFC 9207 issuer parameter from the OAuth callback
-        #[arg(long)]
-        issuer: Option<String>,
-    },
-    /// Clear stored OAuth credentials for a server
-    Logout {
-        /// Server name
-        #[arg(long)]
-        server: String,
-    },
-    /// List or revoke downstream OAuth client registrations
-    Clients {
-        #[command(subcommand)]
-        command: DownstreamOauthClientCommands,
-    },
-    /// Enroll or administer downstream OAuth owner passkeys
-    Owner {
-        #[command(subcommand)]
-        command: OwnerCommands,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum SlackEventCredentialCommands {
-    /// Enter the source app signing secret interactively without echo
-    Set {
-        #[arg(long)]
-        team_id: String,
-        #[arg(long)]
-        app_id: String,
-    },
-    /// Remove the stored signing secret; first disable events and restart through Plug.app
-    Remove {
-        #[arg(long)]
-        team_id: String,
-        #[arg(long)]
-        app_id: String,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum DownstreamOauthClientCommands {
-    /// List registered downstream OAuth clients without exposing credentials
-    List,
-    /// Revoke a client and every code or token issued to it
-    Revoke {
-        /// Registered client ID
-        client_id: String,
-        /// Skip the confirmation prompt
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub(crate) enum OwnerCommands {
-    /// Enroll a new owner passkey
-    Enroll {
-        /// Print enrollment URL instead of opening browser
-        #[arg(long)]
-        no_browser: bool,
-    },
-    /// List enrolled owner passkeys
-    List,
-    /// Remove an enrolled owner passkey
-    Remove {
-        /// Owner credential ID
-        credential_id: String,
-        /// Skip confirmation prompt
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
 fn main() -> anyhow::Result<()> {
-    install::maybe_delegate_to_app()?;
+    install::Install::settle()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -589,96 +304,18 @@ async fn run() -> anyhow::Result<()> {
         Some(Commands::Servers) => {
             commands::servers::cmd_server_list(cli.config.as_ref(), &cli.output).await?
         }
-        Some(Commands::Clients { command: None }) => {
-            commands::clients::cmd_client_list(cli.config.as_ref(), &cli.output, cli.verbose > 0)
-                .await?
-        }
-        Some(Commands::Clients {
-            command: Some(commands::clients::ClientCommands::Rename { client, name }),
-        }) => commands::clients::cmd_client_rename(cli.config.as_ref(), client, name).await?,
-        Some(Commands::Clients {
-            command: Some(commands::clients::ClientCommands::Place { client, place }),
-        }) => commands::clients::cmd_client_place(cli.config.as_ref(), client, place).await?,
-        Some(Commands::Clients {
-            command:
-                Some(commands::clients::ClientCommands::Block {
-                    client,
-                    servers,
-                    tools,
-                }),
-        }) => {
-            commands::clients::cmd_client_block(cli.config.as_ref(), client, servers, tools, true)
-                .await?
-        }
-        Some(Commands::Clients {
-            command:
-                Some(commands::clients::ClientCommands::Unblock {
-                    client,
-                    servers,
-                    tools,
-                }),
-        }) => {
-            commands::clients::cmd_client_block(cli.config.as_ref(), client, servers, tools, false)
-                .await?
-        }
-        Some(Commands::Clients {
-            command:
-                Some(commands::clients::ClientCommands::Only {
-                    client,
-                    servers,
-                    tools,
-                    remove,
-                    off,
-                }),
-        }) => {
-            commands::clients::cmd_client_only(
+        Some(Commands::Clients { command }) => {
+            commands::clients::cmd_clients(
                 cli.config.as_ref(),
-                client,
-                servers,
-                tools,
-                remove,
-                off,
+                command,
+                &cli.output,
+                cli.verbose > 0,
             )
             .await?
         }
-        Some(Commands::Events { command: None }) => {
-            commands::events::cmd_event_list(cli.config.as_ref(), &cli.output).await?
+        Some(Commands::Events { command }) => {
+            commands::events::cmd_events(cli.config.as_ref(), command, &cli.output).await?
         }
-        Some(Commands::Events {
-            command:
-                Some(commands::events::EventCommands::Watch {
-                    server,
-                    tool,
-                    name,
-                    every,
-                    args,
-                    allow_writes,
-                }),
-        }) => {
-            commands::events::cmd_event_watch(
-                cli.config.as_ref(),
-                server,
-                tool,
-                name,
-                every,
-                args,
-                allow_writes,
-            )
-            .await?
-        }
-        Some(Commands::Events {
-            command: Some(commands::events::EventCommands::Expiration { event, setting }),
-        }) => {
-            commands::apply_operator_mutation(
-                cli.config.as_ref(),
-                plug_core::operator::OperatorMutation::SetEventExpiration { event, setting },
-            )
-            .await?;
-            crate::ui::print_success_line("Expiration saved for new subscriptions and renewals.");
-        }
-        Some(Commands::Events {
-            command: Some(commands::events::EventCommands::Unwatch { event }),
-        }) => commands::events::cmd_event_unwatch(cli.config.as_ref(), event).await?,
         Some(Commands::Tools {
             command: None,
             server,
@@ -707,7 +344,7 @@ async fn run() -> anyhow::Result<()> {
             targets,
             all,
             yes,
-            transport.map(Into::into),
+            transport,
             &cli.output,
         )?,
         Some(Commands::Unlink { targets, all, yes }) => {
@@ -743,7 +380,7 @@ async fn run() -> anyhow::Result<()> {
             commands::repair::cmd_repair(cli.config.as_ref(), targets, all, dry_run, &cli.output)?
         }
         Some(Commands::Setup { yes, transport }) => {
-            commands::setup::cmd_setup(cli.config.as_ref(), yes, transport.map(Into::into)).await?
+            commands::setup::cmd_setup(cli.config.as_ref(), yes, transport).await?
         }
         Some(Commands::Reload) => commands::reload::cmd_reload(&cli.output).await?,
         Some(Commands::Config { path, command }) => {
@@ -761,15 +398,6 @@ async fn run() -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-impl From<ClientLinkTransport> for plug_core::clients::LinkTransport {
-    fn from(value: ClientLinkTransport) -> Self {
-        match value {
-            ClientLinkTransport::Stdio => Self::Stdio,
-            ClientLinkTransport::Http => Self::Http,
-        }
-    }
 }
 
 /// The log level `-v` asks for, for stderr and the daemon log alike.
@@ -843,6 +471,8 @@ fn init_stderr_tracing(level: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::auth::{AuthCommands, OwnerCommands, SlackEventCredentialCommands};
+    use crate::commands::tools::ToolCommands;
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::layer::SubscriberExt as _;
 

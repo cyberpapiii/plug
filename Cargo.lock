@@ -1182,16 +1182,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2511,7 +2501,6 @@ dependencies = [
  "dirs",
  "ed25519-dalek",
  "figment",
- "filetime",
  "fs4",
  "futures",
  "hex",
@@ -2556,21 +2545,17 @@ dependencies = [
  "anyhow",
  "axum",
  "axum-server",
- "base64 0.22.1",
  "clap",
  "console",
  "dashmap",
  "dialoguer",
  "dirs",
- "figment",
  "fs4",
- "hmac 0.12.1",
  "oauth2",
  "objc2-app-kit",
  "objc2-foundation",
  "open",
  "plug-core",
- "plug-test-harness",
  "rcgen",
  "reqwest",
  "rmcp",
@@ -2579,7 +2564,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
- "sha2 0.10.9",
  "socket2",
  "subtle",
  "tokio",
@@ -2601,7 +2585,6 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "rmcp",
- "serde",
  "serde_json",
  "tokio",
  "tracing",

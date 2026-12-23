@@ -133,6 +133,18 @@ pub fn format_server_prefix(server_name: &str) -> String {
     }
 }
 
+/// `tool` with its server's name left off either end, which the prefix
+/// already says: `slack_search` on `slack` is `search`.
+pub fn without_server_name<'a>(tool: &'a str, server_name: &str) -> &'a str {
+    let tool = tool
+        .strip_prefix(server_name)
+        .and_then(|rest| rest.strip_prefix(['_', '-']))
+        .unwrap_or(tool);
+    tool.strip_suffix(server_name)
+        .and_then(|rest| rest.strip_suffix(['_', '-']))
+        .unwrap_or(tool)
+}
+
 /// Generate a human-readable title from a server prefix and tool name.
 /// ("Slack", "search_messages") -> "Slack: Search Messages"
 /// ("Gmail", "get_messages_content_batch") -> "Gmail: Get Messages Content Batch"
@@ -249,7 +261,7 @@ fn strip_keyword(tool_name: &str, keyword: &str) -> String {
 
 /// Returns the built-in tool group rules for the Google Workspace MCP server.
 /// Used as defaults when no `tool_groups` config is specified for the `workspace` server.
-fn default_workspace_rules() -> Vec<crate::config::ToolGroupRule> {
+pub(crate) fn default_workspace_rules() -> Vec<crate::config::ToolGroupRule> {
     use crate::config::ToolGroupRule;
     vec![
         ToolGroupRule {
@@ -401,6 +413,71 @@ pub fn server_prefixes(
     prefixes
 }
 
+/// The `disabled_tools` patterns that switch every tool of `server` off or
+/// on, in the order to change them.
+///
+/// `listed` is what the running daemon lists. A prefix only this server's
+/// tools are listed under gives a wildcard, so a tool it adds later is
+/// covered too; under a prefix another server's tools share, each tool is
+/// named. Without a list there is a wildcard for each prefix the config
+/// says the server can have. Switching on also names each of its tools that
+/// was switched off by name.
+pub fn server_tool_patterns(
+    config: &crate::config::Config,
+    server_name: &str,
+    listed: Option<&[crate::ipc::IpcToolInfo]>,
+    enabling: bool,
+) -> Vec<String> {
+    let delimiter = config.prefix_delimiter.as_str();
+    let mut patterns: Vec<String> = match (listed, config.servers.get(server_name)) {
+        (Some(tools), _) => {
+            // Patterns match without regard to case.
+            let prefix_of = |name: &str| {
+                name.split_once(delimiter)
+                    .map(|(prefix, _)| prefix.to_ascii_lowercase())
+            };
+            let shared: std::collections::HashSet<String> = tools
+                .iter()
+                .filter(|tool| tool.server_id != server_name)
+                .filter_map(|tool| prefix_of(&tool.name))
+                .collect();
+            let mut patterns: Vec<String> = tools
+                .iter()
+                .filter(|tool| tool.server_id == server_name)
+                .map(|tool| match tool.name.split_once(delimiter) {
+                    Some((prefix, _)) if !shared.contains(&prefix.to_ascii_lowercase()) => {
+                        format!("{prefix}{delimiter}*")
+                    }
+                    _ => tool.name.clone(),
+                })
+                .collect();
+            patterns.sort();
+            patterns.dedup();
+            patterns
+        }
+        (None, Some(server)) if config.enable_prefix => server_prefixes(server_name, server, None)
+            .into_iter()
+            .map(|prefix| format!("{prefix}{delimiter}*"))
+            .collect(),
+        (None, _) => Vec::new(),
+    };
+    if enabling {
+        let named: Vec<String> = config
+            .disabled_tools
+            .iter()
+            .filter(|entry| {
+                !entry.contains('*') && crate::tool_patterns::is_disabled_tool(&patterns, entry)
+            })
+            .cloned()
+            .collect();
+        patterns.extend(named);
+        patterns.dedup();
+        // A tool cannot be switched on while a wildcard still covers it.
+        patterns.sort_by_key(|pattern| !pattern.contains('*'));
+    }
+    patterns
+}
+
 /// The prefixes under which two servers have a tool of the same name.
 ///
 /// Each claim is a server, the prefix it puts a tool under, and the tool's
@@ -423,7 +500,7 @@ fn shared_prefixes<'a>(
 
 /// A shared prefix with the server added, so `Gmail` from `google-work`
 /// becomes `GmailGoogleWork`.
-fn prefix_for_server(prefix: &str, server_name: &str) -> String {
+pub(crate) fn prefix_for_server(prefix: &str, server_name: &str) -> String {
     let mut qualified = prefix.to_string();
     for word in server_name
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -537,18 +614,6 @@ impl<'a> ServerNaming<'a> {
     }
 }
 
-/// `name` without `server` at its start or end, which the prefix repeats.
-fn without_server_name<'n>(name: &'n str, server: &str) -> &'n str {
-    let separators = ['_', '-'];
-    let name = name
-        .strip_prefix(server)
-        .and_then(|rest| rest.strip_prefix(separators))
-        .unwrap_or(name);
-    name.strip_suffix(server)
-        .and_then(|rest| rest.strip_suffix(separators))
-        .unwrap_or(name)
-}
-
 /// The name each of `choices` is listed by, in the same order, once all are
 /// known. Two servers with one name for a tool would leave one tool, so each
 /// gets its prefix with its own name added. A short name two tools share is
@@ -636,6 +701,69 @@ pub fn other_names(wire_name: &str, server_name: &str, delimiter: &str) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool(name: &str, server_id: &str) -> crate::ipc::IpcToolInfo {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "server_id": server_id,
+            "description": null,
+            "title": null,
+        }))
+        .expect("tool info")
+    }
+
+    /// A server's tools are the ones the router routes to it, whatever
+    /// prefix they are listed under: a group's, or one with a second
+    /// account's name added. A prefix another server's tools also carry is
+    /// not taken whole.
+    #[test]
+    fn a_servers_tools_are_the_ones_routed_to_it() {
+        let config = crate::config::Config::default();
+        let patterns = |tools: &[crate::ipc::IpcToolInfo], server: &str| {
+            server_tool_patterns(&config, server, Some(tools), false)
+        };
+        let tools = [
+            tool("GmailWorkspace__search_messages", "workspace"),
+            tool("GmailWorkspace__send_message", "workspace"),
+            tool("GoogleDrive__list_items", "workspace"),
+            tool("Workspace__render_page_to_image", "workspace"),
+            tool("GmailGoogleWork__search_messages", "google-work"),
+            tool("GoogleDrive__empty_trash", "drive-extras"),
+            tool("Slack__search_messages", "slack"),
+            tool("SlackWork__search_messages", "slack-work"),
+        ];
+        assert_eq!(
+            patterns(&tools, "workspace"),
+            [
+                "GmailWorkspace__*",
+                "GoogleDrive__list_items",
+                "Workspace__*",
+            ]
+        );
+        assert_eq!(patterns(&tools, "slack"), ["Slack__*"]);
+        assert!(patterns(&tools, "github").is_empty());
+    }
+
+    /// The wildcard goes first, since no tool it covers can be switched on
+    /// before it.
+    #[test]
+    fn switching_a_server_on_covers_its_tools_that_were_off_by_name() {
+        let config = crate::config::Config {
+            disabled_tools: ["Slack__post", "GitHub__fork", "Slack__*"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        let tools = [tool("Slack__post", "slack"), tool("GitHub__fork", "github")];
+        assert_eq!(
+            server_tool_patterns(&config, "slack", Some(&tools), true),
+            ["Slack__*", "Slack__post"]
+        );
+        assert_eq!(
+            server_tool_patterns(&config, "slack", Some(&tools), false),
+            ["Slack__*"]
+        );
+    }
 
     #[test]
     fn google_workspace_is_grouped_under_any_name() {

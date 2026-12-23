@@ -109,7 +109,7 @@ pub struct DoctorReport {
 }
 
 impl DoctorReport {
-    fn from_checks(checks: Vec<CheckResult>) -> Self {
+    pub fn from_checks(checks: Vec<CheckResult>) -> Self {
         let has_fail = checks.iter().any(|c| c.status == CheckStatus::Fail);
         let has_warn = checks.iter().any(|c| c.status == CheckStatus::Warn);
         let exit_code = if has_fail {
@@ -123,8 +123,8 @@ impl DoctorReport {
     }
 }
 
-/// Run all diagnostic checks and return an aggregated report.
-pub async fn run_doctor(config: &Config, config_path: &Path) -> DoctorReport {
+/// Everything that can be checked without asking the daemon.
+pub async fn cold_checks(config: &Config, config_path: &Path) -> Vec<CheckResult> {
     let (
         config_exists,
         config_perms,
@@ -155,7 +155,7 @@ pub async fn run_doctor(config: &Config, config_path: &Path) -> DoctorReport {
         check_codesign_identity(config),
     );
 
-    let checks = vec![
+    vec![
         config_exists,
         config_perms,
         check_keys_in_config(config_path),
@@ -171,9 +171,7 @@ pub async fn run_doctor(config: &Config, config_path: &Path) -> DoctorReport {
         oauth_config,
         oauth_tokens,
         codesign,
-    ];
-
-    DoctorReport::from_checks(checks)
+    ]
 }
 
 async fn check_downstream_oauth_owner(config: &Config) -> CheckResult {
@@ -466,7 +464,7 @@ async fn check_env_vars(config: &Config, config_path: &Path) -> CheckResult {
 
 /// Whether each stdio server's command is found in PATH.
 async fn check_server_binaries(config: &Config) -> CheckResult {
-    let login_path = crate::server::path::stdio_login_path().await;
+    let (login_path, _) = crate::server::path::stdio_path().await;
     server_binaries_result(
         config,
         |command| {

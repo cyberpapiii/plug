@@ -1,4 +1,3 @@
-mod discovery;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::future::Future;
@@ -6,11 +5,13 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use dashmap::mapref::one::RefMut;
+use futures::StreamExt as _;
 use futures::future::join_all;
 use futures::stream::BoxStream;
 use rmcp::ErrorData as McpError;
@@ -31,16 +32,24 @@ use rmcp::transport::streamable_http_client::{
 use rmcp::{ClientLifecycleMode, ClientServiceExt as _, ServiceExt as _};
 use sse_stream::{Error as SseError, Sse};
 
-use crate::circuit::{CircuitBreaker, CircuitBreakerConfig};
-use crate::config::{Config, ServerConfig, TransportType, UpstreamProtocolMode};
+use crate::circuit::CircuitBreaker;
+use crate::config::{ServerConfig, TransportType, UpstreamProtocolMode};
 use crate::transport::sse_client::{LegacySseClientTransport, LegacySseTransportConfig};
 use crate::types::{Availability, HealthState, ServerHealth, ServerStatus, UpstreamServerMetadata};
 
+mod connect;
+mod discovery;
 mod failure;
+mod fault;
 pub(crate) mod path;
 mod promotion;
+mod state;
+use connect::Connecting;
 use failure::StderrTail;
+pub(crate) use fault::Fault;
+use fault::refused_with;
 use path::{resolve_stdio_command, spawn_error, stdio_path};
+use state::{Listings, ServerState};
 
 type McpClient = rmcp::service::RunningService<rmcp::RoleClient, Arc<UpstreamClientHandler>>;
 const UPSTREAM_REPLACEMENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -87,86 +96,12 @@ fn client_lifecycle_mode(mode: UpstreamProtocolMode) -> ClientLifecycleMode {
     }
 }
 
-/// The HTTP status an upstream refused a streamable-HTTP request with.
-///
-/// rmcp 3.1.0 turns a 401 or 403 that carries `WWW-Authenticate` into
-/// `AuthRequired` / `InsufficientScope`, and any other refusal into
-/// `UnexpectedServerResponse("HTTP {status}: {body}")` (its reqwest client's
-/// `post_message`), where the status exists only as text. This is the one
-/// place that reads that text.
-fn refused_with(error: &StreamableHttpError<reqwest::Error>) -> Option<u16> {
-    match error {
-        StreamableHttpError::AuthRequired(_) => Some(401),
-        StreamableHttpError::InsufficientScope(_) => Some(403),
-        StreamableHttpError::UnexpectedServerResponse(message) => {
-            message.strip_prefix("HTTP ")?.get(..3)?.parse().ok()
-        }
-        _ => None,
-    }
-}
-
-/// The streamable-HTTP error behind a failed `initialize`.
-fn initialize_http_error(
-    error: &rmcp::service::ClientInitializeError,
-) -> Option<&StreamableHttpError<reqwest::Error>> {
-    let rmcp::service::ClientInitializeError::TransportError { error, .. } = error else {
-        return None;
-    };
-    error
-        .error
-        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
-}
-
-/// [`refused_with`] for a failed `initialize` over streamable HTTP.
-fn initialize_refused_with(error: &rmcp::service::ClientInitializeError) -> Option<u16> {
-    initialize_http_error(error).and_then(refused_with)
-}
-
-/// [`crate::transport::refusal_needs_sign_in`] on a streamable-HTTP refusal;
-/// `None` when `error` is not one.
-fn http_refusal_needs_sign_in(error: &StreamableHttpError<reqwest::Error>) -> Option<bool> {
-    let status = refused_with(error)?;
-    Some(crate::transport::refusal_needs_sign_in(
-        status,
-        error.auth_challenge(),
-    ))
-}
-
-/// [`crate::transport::refusal_needs_sign_in`] on a cause that carries the
-/// HTTP status it was refused with; `None` for any other cause.
-fn status_refusal_needs_sign_in(cause: &(dyn std::error::Error + 'static)) -> Option<bool> {
-    use crate::transport::sse_client::LegacySseError;
-    use rmcp::service::{ClientInitializeError, ServiceError};
-    // rmcp names neither error's transport error as its source, so the
-    // chain stops at them.
-    let transport = match (
-        cause.downcast_ref::<ClientInitializeError>(),
-        cause.downcast_ref::<ServiceError>(),
-    ) {
-        (Some(ClientInitializeError::TransportError { error, .. }), _)
-        | (_, Some(ServiceError::TransportSend(error))) => Some(&*error.error),
-        _ => None,
-    };
-    let cause: &(dyn std::error::Error + 'static) = match transport {
-        Some(error) => error,
-        None => cause,
-    };
-    if let Some(error) = cause.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
-        return http_refusal_needs_sign_in(error);
-    }
-    match cause.downcast_ref::<LegacySseError>()? {
-        error @ LegacySseError::UnexpectedStatus { .. } => Some(error.refuses_credentials()),
-        _ => None,
-    }
-}
-
-/// Whether `error` means the server refused Plug's credentials. A refusal
-/// that carries its HTTP status is judged by that status; only an error
-/// without one has its words read, as [`crate::oauth::is_auth_rejection`]
-/// does for rmcp's text-only OAuth failures.
+/// Whether `error` means the server refused Plug's credentials. An error that
+/// says what happened to the connection is judged by that; only the words of
+/// one that does not are read, as [`crate::oauth::is_auth_rejection`] does.
 fn refuses_credentials(error: &anyhow::Error) -> bool {
-    match error.chain().find_map(status_refusal_needs_sign_in) {
-        Some(needs_sign_in) => needs_sign_in,
+    match error.chain().find_map(Fault::of) {
+        Some(fault) => fault.needs_sign_in(),
         None => crate::oauth::is_auth_rejection(error),
     }
 }
@@ -174,7 +109,7 @@ fn refuses_credentials(error: &anyhow::Error) -> bool {
 /// Whether `error`, from starting `config`, means its owner has to sign in
 /// again: the server signs in with OAuth and refused the credentials. Any
 /// other failure is retried.
-pub(crate) fn start_needs_sign_in(config: &ServerConfig, error: &anyhow::Error) -> bool {
+fn start_needs_sign_in(config: &ServerConfig, error: &anyhow::Error) -> bool {
     config.is_oauth() && refuses_credentials(error)
 }
 
@@ -184,7 +119,8 @@ fn should_fallback_to_legacy_sse(
     mode: UpstreamProtocolMode,
     error: &rmcp::service::ClientInitializeError,
 ) -> bool {
-    mode == UpstreamProtocolMode::Legacy && initialize_refused_with(error) == Some(405)
+    mode == UpstreamProtocolMode::Legacy
+        && matches!(Fault::of(error), Some(Fault::Refused { status: 405, .. }))
 }
 
 /// RMCP 3.x intentionally dropped SEP-1686's top-level `capabilities.tasks`,
@@ -1035,66 +971,6 @@ pub(crate) fn next_upstream_generation() -> u64 {
         .expect("upstream connection generation exhausted")
 }
 
-/// Per-upstream call metrics for status output. Nothing decides on them.
-#[derive(Debug, Default)]
-pub(crate) struct UpstreamMetrics {
-    call_count: AtomicU64,
-    error_count: AtomicU64,
-    last_latency_ms: AtomicU64,
-    /// Unix epoch seconds since which calls have been failing; 0 = healthy.
-    degraded_since_epoch: AtomicU64,
-    /// Recovery episodes and supervised restarts since this server started.
-    restart_count: AtomicU64,
-    /// Unix epoch seconds of the most recent of them; 0 = never.
-    last_restart_epoch: AtomicU64,
-}
-
-impl UpstreamMetrics {
-    fn record_restart(&self) {
-        self.restart_count.fetch_add(1, Ordering::Relaxed);
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs().max(1))
-            .unwrap_or(1);
-        self.last_restart_epoch.store(now, Ordering::Relaxed);
-    }
-
-    fn record(&self, ok: bool, latency_ms: u64) {
-        self.call_count.fetch_add(1, Ordering::Relaxed);
-        self.last_latency_ms.store(latency_ms, Ordering::Relaxed);
-        if ok {
-            self.degraded_since_epoch.store(0, Ordering::Relaxed);
-        } else {
-            self.error_count.fetch_add(1, Ordering::Relaxed);
-            let now = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs().max(1))
-                .unwrap_or(1);
-            // Record the start of the degraded streak only on the first failure.
-            let _ = self.degraded_since_epoch.compare_exchange(
-                0,
-                now,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
-        }
-    }
-
-    fn snapshot(&self, circuit_state: &str) -> crate::types::UpstreamMetricsSnapshot {
-        let degraded = self.degraded_since_epoch.load(Ordering::Relaxed);
-        let last_restart = self.last_restart_epoch.load(Ordering::Relaxed);
-        crate::types::UpstreamMetricsSnapshot {
-            call_count: self.call_count.load(Ordering::Relaxed),
-            error_count: self.error_count.load(Ordering::Relaxed),
-            last_latency_ms: self.last_latency_ms.load(Ordering::Relaxed),
-            degraded_since_epoch_secs: (degraded != 0).then_some(degraded),
-            circuit_state: circuit_state.to_string(),
-            restart_count: self.restart_count.load(Ordering::Relaxed),
-            last_restart_epoch_secs: (last_restart != 0).then_some(last_restart),
-        }
-    }
-}
-
 /// Outcome of a single per-server listing call during catalog refresh.
 ///
 /// The distinction is the seam the degraded-vs-absent model hinges on: a timeout
@@ -1129,26 +1005,11 @@ pub struct ServerManager {
     /// store, drop the guard). Never hold this across an `await`.
     server_map_write_lock: std::sync::Mutex<()>,
     slack_activity: std::sync::Mutex<promotion::SlackActivity>,
-    health: DashMap<String, HealthState>,
-    configured_auth: DashMap<String, ConfiguredAuth>,
-    /// Each running server's current settings. Unlike the config an
-    /// `UpstreamServer` connected with, this follows a reload.
-    settings: DashMap<String, Arc<ServerConfig>>,
-    circuit_breakers: DashMap<String, Arc<CircuitBreaker>>,
-    metrics: DashMap<String, Arc<UpstreamMetrics>>,
-    /// Last-known-good resource/template/prompt listings per server, carried
-    /// forward when a live listing times out or errors so a transient stall does
-    /// not prune the catalog (and its active subscriptions). Tools already cache
-    /// on `UpstreamServer.tools`; these give resources/templates/prompts parity.
-    last_resources: DashMap<String, Arc<Vec<Resource>>>,
-    last_resource_templates: DashMap<String, Arc<Vec<ResourceTemplate>>>,
-    last_prompts: DashMap<String, Arc<Vec<Prompt>>>,
-    /// Current per-server catalog availability, recomputed each refresh cycle.
-    availability: DashMap<String, Availability>,
-    /// Why each server last failed to start or reconnect, already redacted.
-    /// Cleared when it starts; shown in status while it is unhealthy.
-    last_errors: DashMap<String, String>,
-    semaphores: DashMap<String, Arc<tokio::sync::Semaphore>>,
+    /// Every server that was ever started and not stopped since. Forgetting a
+    /// server is one remove. Only a start creates an entry, so a listing or a
+    /// check that ends after its server was stopped cannot bring it back.
+    /// Never hold a guard across an `await`.
+    states: DashMap<String, ServerState>,
     events: Weak<dyn UpstreamEvents>,
     /// Grace-period retirement tasks spawned by `replace_server` for
     /// old-generation upstreams still held by in-flight requests. Tracked so
@@ -1177,53 +1038,7 @@ pub struct ServerManager {
     check_now: Arc<tokio::sync::Notify>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConfiguredAuth {
-    None,
-    Bearer,
-    Oauth,
-}
-
 impl ServerManager {
-    fn configured_auth_for_server(config: &ServerConfig) -> ConfiguredAuth {
-        if config.is_oauth() {
-            ConfiguredAuth::Oauth
-        } else if config.auth_token.is_some() {
-            ConfiguredAuth::Bearer
-        } else {
-            ConfiguredAuth::None
-        }
-    }
-
-    fn auth_status_from_configured_auth(auth: ConfiguredAuth, health: ServerHealth) -> String {
-        match auth {
-            ConfiguredAuth::Oauth => {
-                if health == ServerHealth::AuthRequired {
-                    "auth-required".to_string()
-                } else {
-                    "oauth".to_string()
-                }
-            }
-            ConfiguredAuth::Bearer => "bearer".to_string(),
-            ConfiguredAuth::None => "none".to_string(),
-        }
-    }
-
-    pub(crate) fn record_start_failure(
-        &self,
-        name: &str,
-        config: &ServerConfig,
-        error: &anyhow::Error,
-    ) {
-        self.configured_auth
-            .insert(name.to_string(), Self::configured_auth_for_server(config));
-        if start_needs_sign_in(config, error) {
-            self.mark_auth_required(name);
-        } else {
-            self.mark_start_failure(name);
-        }
-    }
-
     /// A manager whose servers report to no one, for running upstreams
     /// without a router.
     pub fn new() -> Self {
@@ -1237,17 +1052,7 @@ impl ServerManager {
             servers: ArcSwap::from_pointee(HashMap::new()),
             server_map_write_lock: std::sync::Mutex::new(()),
             slack_activity: Default::default(),
-            health: DashMap::new(),
-            configured_auth: DashMap::new(),
-            settings: DashMap::new(),
-            circuit_breakers: DashMap::new(),
-            metrics: DashMap::new(),
-            last_resources: DashMap::new(),
-            last_resource_templates: DashMap::new(),
-            last_prompts: DashMap::new(),
-            availability: DashMap::new(),
-            last_errors: DashMap::new(),
-            semaphores: DashMap::new(),
+            states: DashMap::new(),
             events,
             retire_tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
             replacement_grace: REPLACEMENT_GRACE,
@@ -1299,86 +1104,79 @@ impl ServerManager {
     /// Record the outcome and latency of a tool call to an upstream. Read-side
     /// observability only — surfaced via `plug status --output json`.
     pub fn record_call(&self, server_id: &str, ok: bool, latency_ms: u64) {
-        self.metrics
-            .entry(server_id.to_string())
-            .or_default()
-            .record(ok, latency_ms);
+        if let Some(state) = self.states.get(server_id) {
+            state.metrics.record(ok, latency_ms);
+        }
     }
 
     /// Count a restart of `server_id` for status output.
     pub(crate) fn record_restart(&self, server_id: &str) {
-        self.metrics
-            .entry(server_id.to_string())
-            .or_default()
-            .record_restart();
+        if let Some(state) = self.states.get(server_id) {
+            state.metrics.record_restart();
+        }
     }
 
     pub(crate) fn health(&self, server_id: &str) -> Option<ServerHealth> {
-        self.health.get(server_id).map(|entry| entry.health)
+        self.states.get(server_id).map(|state| state.health.health)
     }
 
     /// Count one health check of `server_id`, returning its health before and
     /// after.
     pub(crate) fn record_check(&self, server_id: &str, ok: bool) -> (ServerHealth, ServerHealth) {
-        let mut entry = self.health.entry(server_id.to_string()).or_default();
-        let before = entry.health;
-        if ok {
-            entry.record_success();
-        } else {
-            entry.record_failure();
+        let Some(state) = self.states.get_mut(server_id) else {
+            return (ServerHealth::Healthy, ServerHealth::Healthy);
+        };
+        self.change_health(state, |health| {
+            if ok {
+                health.record_success();
+            } else {
+                health.record_failure();
+            }
+        })
+    }
+
+    /// Every change of a server's health but a new connection's. It decides
+    /// what the server contributes to the merged catalog, so the catalog is
+    /// told here and no caller has to remember to.
+    fn change_health(
+        &self,
+        mut state: RefMut<'_, String, ServerState>,
+        change: impl FnOnce(&mut HealthState),
+    ) -> (ServerHealth, ServerHealth) {
+        let before = state.health.health;
+        change(&mut state.health);
+        let after = state.health.health;
+        let connected = self.servers.load().contains_key(state.key());
+        drop(state);
+        if connected && before != after {
+            self.catalog_changed();
         }
-        (before, entry.health)
+        (before, after)
     }
 
     /// Whether `server_id`'s circuit breaker is currently open.
     pub(crate) fn circuit_open(&self, server_id: &str) -> bool {
-        self.circuit_breakers
-            .get(server_id)
-            .is_some_and(|cb| matches!(cb.state(), crate::circuit::CircuitState::Open))
+        self.circuit_breaker(server_id)
+            .is_some_and(|breaker| matches!(breaker.state(), crate::circuit::CircuitState::Open))
     }
 
     /// Current `(health, consecutive_failures)` for `server_id`, defaulting to
     /// healthy/0 when the server has no recorded health state.
-    pub(crate) fn health_streak(&self, server_id: &str) -> (crate::types::ServerHealth, u32) {
-        self.health
+    pub(crate) fn health_streak(&self, server_id: &str) -> (ServerHealth, u32) {
+        let health = self
+            .states
             .get(server_id)
-            .map(|h| (h.health, h.consecutive_failures))
-            .unwrap_or((crate::types::ServerHealth::Healthy, 0))
+            .map(|state| state.health.clone())
+            .unwrap_or_default();
+        (health.health, health.consecutive_failures)
     }
 
-    fn circuit_state_for(&self, server_id: &str) -> &'static str {
-        self.circuit_breakers
-            .get(server_id)
-            .map(|cb| cb.state().label())
-            .unwrap_or("closed")
-    }
-
-    /// Snapshot per-upstream metrics for status reporting, folding in the
-    /// current circuit-breaker state. `None` when the server has no recorded calls.
+    #[cfg(test)]
     pub(crate) fn metrics_snapshot(
         &self,
         server_id: &str,
     ) -> Option<crate::types::UpstreamMetricsSnapshot> {
-        let metrics = self.metrics.get(server_id)?;
-        Some(metrics.snapshot(self.circuit_state_for(server_id)))
-    }
-
-    /// Like `metrics_snapshot` but returns a zero-valued snapshot (with live
-    /// circuit state) for a known server that has had no calls yet, so the
-    /// `plug status --output json` schema stays stable — every configured
-    /// server always carries a `metrics` object, never a missing key.
-    pub(crate) fn metrics_snapshot_or_default(
-        &self,
-        server_id: &str,
-    ) -> crate::types::UpstreamMetricsSnapshot {
-        let circuit = self.circuit_state_for(server_id);
-        match self.metrics.get(server_id) {
-            Some(metrics) => metrics.snapshot(circuit),
-            None => crate::types::UpstreamMetricsSnapshot {
-                circuit_state: circuit.to_string(),
-                ..Default::default()
-            },
-        }
+        self.states.get(server_id)?.metrics_if_used()
     }
 
     /// Recompute per-server catalog availability after a refresh cycle.
@@ -1387,8 +1185,6 @@ impl ServerManager {
     /// this cycle (whether or not last-known-good was carried forward). A configured,
     /// routable server in that set is `Degraded`; a routable server not in it is
     /// `Healthy`; a non-routable server (failed/auth-required) is `Absent`.
-    /// State for servers no longer in the config — availability and any lingering
-    /// last-known-good cache — is dropped.
     pub(crate) fn update_availability(&self, degraded: &BTreeSet<String>) {
         let servers = self.servers.load();
         for name in servers.keys() {
@@ -1399,31 +1195,9 @@ impl ServerManager {
             } else {
                 Availability::Healthy
             };
-            self.availability.insert(name.clone(), availability);
-        }
-        // Drop state for servers no longer configured. This also reclaims any
-        // last-known-good cache that a Fresh listing could have resurrected after a
-        // concurrent stop_server, so an unconfigured name cannot leak stale entries.
-        self.availability
-            .retain(|name, _| servers.contains_key(name));
-        self.last_resources
-            .retain(|name, _| servers.contains_key(name));
-        self.last_resource_templates
-            .retain(|name, _| servers.contains_key(name));
-        self.last_prompts
-            .retain(|name, _| servers.contains_key(name));
-    }
-
-    /// Current catalog availability for a server. Falls back to a health-derived
-    /// default when no refresh has recorded it yet: routable ⇒ `Healthy`,
-    /// otherwise `Absent`.
-    fn availability_for(&self, name: &str, health: ServerHealth) -> Availability {
-        if let Some(entry) = self.availability.get(name) {
-            *entry
-        } else if health.is_routable() {
-            Availability::Healthy
-        } else {
-            Availability::Absent
+            if let Some(mut state) = self.states.get_mut(name) {
+                state.availability = Some(availability);
+            }
         }
     }
 
@@ -1435,7 +1209,7 @@ impl ServerManager {
     }
 
     /// Tell the downstream side the merged catalog may have changed.
-    pub(crate) fn catalog_changed(&self) {
+    fn catalog_changed(&self) {
         if let Some(events) = self.events.upgrade() {
             events.catalog_changed();
         }
@@ -1469,147 +1243,99 @@ impl ServerManager {
         removed
     }
 
-    /// Start all enabled servers from config, at most `config.startup_concurrency` at once.
+    /// Start `servers`, at most `concurrency` at once, and register each.
     ///
-    /// `on_settled` is called with each server's name the moment that server's own
-    /// start attempt resolves, whether it succeeded or failed. The caller uses it to
-    /// begin per-server background work without waiting for the slowest upstream:
-    /// one server that takes a minute to spawn must not delay the health task that
-    /// would otherwise be reconnecting an upstream that is already back.
-    pub async fn start_all(&self, config: &Config, on_settled: impl Fn(&str)) {
-        let enabled: Vec<(String, ServerConfig)> = config
-            .servers
-            .iter()
-            .filter(|(_, sc)| sc.enabled)
-            .map(|(name, sc)| (name.clone(), sc.clone()))
-            .collect();
-
-        if enabled.is_empty() {
-            tracing::info!("no servers configured");
+    /// `on_settled` is called for each server the moment its own start
+    /// succeeded or failed, so per-server background work does not wait for
+    /// the slowest: one server that takes a minute to spawn must not delay the
+    /// health task that would already be reconnecting another.
+    pub(crate) async fn start_many(
+        &self,
+        servers: Vec<(String, ServerConfig)>,
+        concurrency: usize,
+        mut on_settled: impl FnMut(&str, &ServerConfig, Result<(), anyhow::Error>),
+    ) {
+        if servers.is_empty() {
             return;
         }
+        let count = servers.len();
+        tracing::info!(count, concurrency, "starting upstream servers");
 
-        tracing::info!(
-            count = enabled.len(),
-            concurrency = config.startup_concurrency,
-            "starting upstream servers"
-        );
-
-        // A permit pool rather than fixed batches. Batching makes every server
-        // in a batch wait for the slowest one before the next batch may start,
-        // so one slow upstream idles the rest of the pool. A permit freed by a
-        // finished start goes straight to the next server in line.
-        let permits = Arc::new(tokio::sync::Semaphore::new(
-            config.startup_concurrency.max(1),
-        ));
-        let mut join_set = tokio::task::JoinSet::new();
-
-        for (name, server_config) in &enabled {
-            let permits = Arc::clone(&permits);
-            let name_clone = name.clone();
-            let sc = server_config.clone();
-            let reporting = self.reporting();
-            let protocol_gate = self.protocol_gate();
-            let stores = self.secret_stores();
-            let own_http = self.own_http.load_full();
-            join_set.spawn(async move {
-                let _permit = permits.acquire_owned().await;
-                let result = Self::connect(
-                    &name_clone,
-                    &sc,
-                    &stores,
-                    &own_http,
-                    reporting,
-                    protocol_gate,
-                )
-                .await;
-                (name_clone, result)
-            });
-        }
-
-        while let Some(join_result) = join_set.join_next().await {
-            match join_result {
-                Ok((name, Ok(upstream))) => {
+        let mut starts = futures::stream::iter(servers)
+            .map(|(name, config)| async move {
+                let result = self.start_server(&name, &config).await;
+                (name, config, result)
+            })
+            .buffer_unordered(concurrency.max(1));
+        let mut started = 0;
+        while let Some((name, config, result)) = starts.next().await {
+            let result = match result {
+                Ok(upstream) => {
                     tracing::info!(
                         server = %name,
                         tools = upstream.tools.load().len(),
                         "server started"
                     );
-
                     self.register_started(&name, upstream);
-                    on_settled(&name);
+                    started += 1;
+                    Ok(())
                 }
-                Ok((name, Err(e))) => {
+                Err(error) => {
                     // A warning: recovery retries it straight away, and at
                     // boot a local upstream is often just not listening yet.
-                    tracing::warn!(server = %name, error = %e, "server failed to start");
-                    if let Some(server_config) = config.servers.get(&name) {
-                        self.record_error(&name, server_config, &e);
-                        self.record_start_failure(&name, server_config, &e);
-                    }
-                    on_settled(&name);
+                    tracing::warn!(
+                        server = %name,
+                        error = %format_args!("{error:#}"),
+                        "server failed to start"
+                    );
+                    self.start_failed(&name, &config, &error);
+                    Err(error)
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, "server start task panicked");
-                }
-            }
+            };
+            on_settled(&name, &config, result);
         }
-
-        let servers = self.servers.load();
-        tracing::info!(started = servers.len(), "server startup complete");
+        tracing::info!(started, count, "server startup complete");
     }
 
-    pub async fn start_server(
-        &self,
-        name: &str,
-        config: &ServerConfig,
-    ) -> Result<UpstreamServer, anyhow::Error> {
-        let result = self.stage_server(name, config).await;
-        if let Err(error) = &result {
-            self.record_error(name, config, error);
+    /// Record that `name` could not be started or reconnected: why, how it
+    /// signs in, and whether it waits for its owner to sign in or is down and
+    /// retried. A network failure on a server that signs in is retried like
+    /// any other.
+    pub(crate) fn start_failed(&self, name: &str, config: &ServerConfig, error: &anyhow::Error) {
+        {
+            let mut state = self.states.entry(name.to_string()).or_default();
+            state.last_error = Some(failure::summarize_error(
+                error,
+                &failure::config_secrets(config),
+            ));
+            // A server that has one keeps it: a reload may have changed it
+            // since this start began.
+            state.config.get_or_insert_with(|| Arc::new(config.clone()));
         }
-        result
+        if start_needs_sign_in(config, error) {
+            self.mark_auth_required(name);
+        } else {
+            self.mark_start_failure(name);
+        }
     }
 
-    /// An unpublished candidate's failure must not change the live server's status.
-    pub(crate) async fn stage_server(
-        &self,
-        name: &str,
-        config: &ServerConfig,
-    ) -> Result<UpstreamServer, anyhow::Error> {
-        Self::connect(
-            name,
-            config,
-            &self.secret_stores(),
-            &self.own_http.load(),
-            self.reporting(),
-            self.protocol_gate(),
-        )
-        .await
-    }
-
-    /// Remember why `name` failed, for status output.
-    fn record_error(&self, name: &str, config: &ServerConfig, error: &anyhow::Error) {
-        let secrets = failure::config_secrets(config);
-        self.last_errors
-            .insert(name.to_string(), failure::summarize_error(error, &secrets));
-    }
-
-    /// Follow the secret references in `config`, then start the server.
+    /// Follow the secret references in `config`, then connect. The connection
+    /// is not published: the caller registers it, or says it failed with
+    /// [`Self::start_failed`]. A candidate's failure must not change the live
+    /// server's status.
     ///
     /// This is the only place a reference becomes a value. The value goes to
     /// the transport and nowhere else: the server keeps the config as the
     /// person wrote it, and an error that quotes the value is redacted here,
     /// while the value is still known.
-    async fn connect(
+    pub async fn start_server(
+        &self,
         name: &str,
         config: &ServerConfig,
-        stores: &crate::secrets::Stores,
-        own_http: &crate::config::HttpConfig,
-        reporting: Reporting,
-        protocol_gate: ProtocolGate,
     ) -> Result<UpstreamServer, anyhow::Error> {
-        own_http.refuse_plug_itself(name, config)?;
+        self.own_http.load().refuse_plug_itself(name, config)?;
+        let stores = self.secret_stores();
+        let protocol_gate = self.protocol_gate();
         // A store that is a command finds its tool on the PATH a terminal
         // would have.
         let path = if stores.refers(config) {
@@ -1618,7 +1344,9 @@ impl ServerManager {
             None
         };
         let resolved = stores.resolve_server(config, path).await?;
-        let result = Self::start_resolved(name, &resolved, reporting, protocol_gate).await;
+        let result = Connecting::new(name, &resolved, self.reporting(), protocol_gate)
+            .run()
+            .await;
         if matches!(resolved, std::borrow::Cow::Borrowed(_)) {
             return result;
         }
@@ -1644,435 +1372,9 @@ impl ServerManager {
         }
     }
 
-    async fn start_resolved(
-        name: &str,
-        config: &ServerConfig,
-        reporting: Reporting,
-        protocol_gate: ProtocolGate,
-    ) -> Result<UpstreamServer, anyhow::Error> {
-        let Reporting { events, check_now } = reporting;
-
-        let timeout_duration = Duration::from_secs(config.timeout_secs);
-        let discovery = discovery::Discovery::default();
-        let effective_protocol_mode =
-            effective_upstream_protocol_mode(config.protocol_mode, protocol_gate.enabled());
-
-        // Set once a stdio server is spawned, so a start that fails or times
-        // out afterwards can say what the server wrote to stderr.
-        let stderr_slot: std::sync::OnceLock<Arc<StderrTail>> = std::sync::OnceLock::new();
-
-        let result = tokio::time::timeout(timeout_duration, async {
-            match config.transport {
-                TransportType::Stdio => {
-                    let command = config
-                        .command
-                        .as_deref()
-                        .ok_or_else(|| anyhow::anyhow!("stdio transport requires a command"))?;
-
-                    let (login_path, path_source) = stdio_path().await;
-                    let mut cmd = build_stdio_command(command, &config.args, config, login_path)?;
-
-                    for (key, value) in &config.env {
-                        cmd.env(key, value);
-                    }
-
-                    // Args are not logged: some servers take their API token
-                    // as a command-line argument.
-                    tracing::info!(
-                        server = %name,
-                        command = %command,
-                        arg_count = config.args.len(),
-                        sandbox = config.sandbox.as_ref().is_some_and(|sandbox| sandbox.enabled),
-                        "spawning server process"
-                    );
-
-                    let (transport, stderr) =
-                        rmcp::transport::child_process::TokioChildProcess::builder(cmd)
-                            // Local tools return large artifacts before Plug spills them to disk.
-                            .max_line_length(32 * 1024 * 1024)
-                            .stderr(std::process::Stdio::piped())
-                            .spawn()
-                            .map_err(|e| spawn_error(command, &e, path_source))?;
-                    let child_pid = transport.id();
-                    let stderr_tail = stderr.map(|stderr| {
-                        StderrTail::capture(
-                            name,
-                            stderr,
-                            failure::config_secrets(config),
-                            check_now,
-                        )
-                    });
-                    if let Some(tail) = &stderr_tail {
-                        let _ = stderr_slot.set(Arc::clone(tail));
-                    }
-
-                    let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
-                    let handler = Arc::new(UpstreamClientHandler::new(
-                        name,
-                        Arc::clone(&tools),
-                        events.clone(),
-                        Duration::from_secs(config.call_timeout_secs),
-                    ));
-
-                    let client: McpClient = handler
-                        .serve_with_lifecycle(
-                            discovery.observe(transport),
-                            client_lifecycle_mode(effective_protocol_mode),
-                        )
-                        .await
-                        .map_err(|e| anyhow::anyhow!("failed to initialize client: {e}"))?;
-
-                    Self::finish_upstream_connection(
-                        name,
-                        config,
-                        client,
-                        tools,
-                        "stdio upstream",
-                        discovery,
-                        effective_protocol_mode,
-                        protocol_gate,
-                        ConnectionGeneration::new(),
-                    )
-                    .await
-                    .map(|upstream| UpstreamServer {
-                        child_pid,
-                        stderr_tail,
-                        ..upstream
-                    })
-                }
-                TransportType::Http => {
-                    let url = config
-                        .url
-                        .as_deref()
-                        .ok_or_else(|| anyhow::anyhow!("HTTP transport requires a URL"))?;
-
-                    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url);
-                    transport_config.retry_config = Arc::new(crate::backoff::Backoff::STREAM);
-
-                    // RMCP's auth_header accepts a raw token and adds the Bearer prefix.
-                    if let Some(token) = resolve_upstream_auth(name, url, config).await? {
-                        transport_config = transport_config.auth_header(token);
-                    }
-
-                    tracing::info!(
-                        server = %name,
-                        url = %url,
-                        "connecting to HTTP upstream"
-                    );
-
-                    // Created before the transport so the client wrapper and
-                    // the eventual `UpstreamServer` share one identity: the
-                    // wrapper is the only thing that ever sees rmcp swap the
-                    // upstream session, and it has to be able to say so.
-                    let connection = ConnectionGeneration::new();
-                    let transport = StreamableHttpClientTransport::with_client(
-                        InitializedNotificationCompatHttpClient::new(
-                            Arc::from(name),
-                            connection.clone(),
-                            events.clone(),
-                        )?,
-                        transport_config,
-                    );
-
-                    let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
-                    let handler = Arc::new(UpstreamClientHandler::new(
-                        name,
-                        Arc::clone(&tools),
-                        events.clone(),
-                        Duration::from_secs(config.call_timeout_secs),
-                    ));
-
-                    match handler
-                        .serve_with_lifecycle(
-                            discovery.observe(transport),
-                            client_lifecycle_mode(effective_protocol_mode),
-                        )
-                        .await
-                    {
-                        Ok(client) => {
-                            Self::finish_upstream_connection(
-                                name,
-                                config,
-                                client,
-                                tools,
-                                "HTTP upstream",
-                                discovery,
-                                effective_protocol_mode,
-                                protocol_gate,
-                                connection,
-                            )
-                            .await
-                        }
-                        Err(e) => {
-                            let fall_back =
-                                should_fallback_to_legacy_sse(effective_protocol_mode, &e);
-                            let error = anyhow::Error::new(e)
-                                .context("failed to connect to HTTP upstream");
-                            if fall_back {
-                                tracing::info!(
-                                    server = %name,
-                                    error = %error,
-                                    "HTTP upstream looks legacy-SSE compatible; falling back"
-                                );
-                                Self::connect_sse_upstream(
-                                    name,
-                                    config,
-                                    events,
-                                    protocol_gate,
-                                )
-                                .await
-                            } else {
-                                Err(error)
-                            }
-                        }
-                    }
-                }
-                TransportType::Sse => {
-                    if effective_protocol_mode != UpstreamProtocolMode::Legacy {
-                        anyhow::bail!(
-                            "legacy SSE transport does not support {:?} MCP lifecycle negotiation",
-                            effective_protocol_mode
-                        );
-                    }
-                    Self::connect_sse_upstream(name, config, events, protocol_gate)
-                        .await
-                }
-                TransportType::OpenApi => {
-                    let document = crate::openapi::load(name, config).await?;
-
-                    // The adapter is a real MCP server on the far end of an
-                    // in-process pipe. It stops when the client side drops.
-                    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-                    let adapter = crate::openapi::OpenApiServer::new(document, config)?;
-                    let server_name = name.to_string();
-                    tokio::spawn(async move {
-                        let ended = match adapter.serve(server_io).await {
-                            Ok(service) => service.waiting().await.map(|_| ()).map_err(|e| e.to_string()),
-                            Err(error) => Err(error.to_string()),
-                        };
-                        if let Err(error) = ended {
-                            tracing::debug!(server = %server_name, %error, "OpenAPI adapter stopped");
-                        }
-                    });
-
-                    let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
-                    let handler = Arc::new(UpstreamClientHandler::new(
-                        name,
-                        Arc::clone(&tools),
-                        events.clone(),
-                        Duration::from_secs(config.call_timeout_secs),
-                    ));
-                    let client: McpClient = handler
-                        .serve(client_io)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("failed to initialize client: {e}"))?;
-
-                    Self::finish_upstream_connection(
-                        name,
-                        config,
-                        client,
-                        tools,
-                        "OpenAPI upstream",
-                        discovery::Discovery::default(),
-                        UpstreamProtocolMode::Legacy,
-                        protocol_gate,
-                        ConnectionGeneration::new(),
-                    )
-                    .await
-                }
-            }
-        })
-        .await;
-
-        // Not logged here: every caller logs a failure once, with the server
-        // name and what it will do next, or returns it to the operator.
-        match result {
-            Ok(Ok(server)) => {
-                if let Some(tail) = &server.stderr_tail {
-                    tail.mark_running();
-                }
-                Ok(server)
-            }
-            Ok(Err(e)) => Err(match stderr_slot.get() {
-                Some(tail) => tail.explain(name, e).await,
-                None => e,
-            }),
-            Err(_) => {
-                let e = anyhow::anyhow!(
-                    "server '{name}' timed out after {}s during startup",
-                    config.timeout_secs
-                );
-                Err(match stderr_slot.get() {
-                    Some(tail) => tail.explain(name, e).await,
-                    None => e,
-                })
-            }
-        }
-    }
-
-    async fn connect_sse_upstream(
-        name: &str,
-        config: &ServerConfig,
-        events: Weak<dyn UpstreamEvents>,
-        protocol_gate: ProtocolGate,
-    ) -> Result<UpstreamServer, anyhow::Error> {
-        let url = config
-            .url
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("SSE transport requires a URL"))?;
-
-        let auth_token = resolve_upstream_auth(name, url, config).await?;
-        let mut transport_config = LegacySseTransportConfig::with_uri(url)
-            .endpoint_wait_timeout(Duration::from_secs(config.timeout_secs))
-            .post_timeout(Duration::from_secs(config.timeout_secs));
-        if let Some(token) = auth_token {
-            transport_config = transport_config.auth_token(token.as_str());
-        }
-
-        tracing::info!(
-            server = %name,
-            url = %url,
-            "connecting to legacy SSE upstream"
-        );
-
-        // Created before the transport so the retry loop and the eventual
-        // `UpstreamServer` share one identity: the loop reconnects underneath
-        // without anything above it being rebuilt, and advancing the shared
-        // value is the only way that reaches the subscription registry.
-        let connection = ConnectionGeneration::new();
-        let transport_config = transport_config.session_observer({
-            let connection = connection.clone();
-            let events = events.clone();
-            Arc::new(move || on_upstream_session_replaced(&connection, &events))
-        });
-
-        let transport = LegacySseClientTransport::connect(transport_config)
-            .await
-            .context("failed to connect to legacy SSE upstream")?;
-
-        let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
-        let handler = Arc::new(UpstreamClientHandler::new(
-            name,
-            Arc::clone(&tools),
-            events,
-            Duration::from_secs(config.call_timeout_secs),
-        ));
-
-        let client: McpClient = handler
-            .serve(transport)
-            .await
-            .context("failed to connect to legacy SSE upstream")?;
-
-        Self::finish_upstream_connection(
-            name,
-            config,
-            client,
-            tools,
-            "legacy SSE upstream",
-            discovery::Discovery::default(),
-            UpstreamProtocolMode::Legacy,
-            protocol_gate,
-            connection,
-        )
-        .await
-    }
-
-    /// Every transport ends here, so the start paths cannot drift apart.
-    #[allow(clippy::too_many_arguments)]
-    async fn finish_upstream_connection(
-        name: &str,
-        config: &ServerConfig,
-        client: McpClient,
-        tools: Arc<ArcSwap<Vec<Tool>>>,
-        transport_label: &str,
-        discovery: discovery::Discovery,
-        effective_protocol_mode: UpstreamProtocolMode,
-        protocol_gate: ProtocolGate,
-        connection: ConnectionGeneration,
-    ) -> Result<UpstreamServer, anyhow::Error> {
-        let server_info = client.peer().peer_info();
-        let selected_protocol_version = server_info
-            .as_ref()
-            .map(|info| info.protocol_version.to_string())
-            .unwrap_or_else(|| crate::protocol::SUPPORTED_PROTOCOL_VERSION.to_string());
-        let protocol_era = crate::protocol::ProtocolEra::from_version(
-            &server_info
-                .as_ref()
-                .map(|info| info.protocol_version.clone())
-                .unwrap_or(rmcp::model::ProtocolVersion::V_2025_11_25),
-        );
-        let upstream = server_info.as_ref().and_then(|info| {
-            info.server_info.as_ref().and_then(|implementation| {
-                upstream_metadata_from_implementation(implementation, &selected_protocol_version)
-            })
-        });
-        if let Some(info) = server_info.as_ref() {
-            let implementation = info.server_info.as_ref();
-            tracing::info!(
-                server = %name,
-                server_name = implementation.map(|value| value.name.as_ref()).unwrap_or("unknown"),
-                server_version = implementation.map(|value| value.version.as_ref()).unwrap_or("unknown"),
-                configured_protocol = ?config.protocol_mode,
-                effective_protocol = ?effective_protocol_mode,
-                selected_protocol = %info.protocol_version,
-                "connected to {transport_label}"
-            );
-        }
-
-        let mut capabilities = server_info
-            .map(|info| info.capabilities.clone())
-            .unwrap_or_default();
-        let legacy = protocol_era == crate::protocol::ProtocolEra::Legacy;
-        if !legacy {
-            capabilities.extensions = None;
-            capabilities.experimental = None;
-        }
-
-        // The legacy task probe runs beside the tool listing rather than after
-        // it, and on its own short bound, so a legacy server that ignores
-        // `tasks/list` costs at most the probe bound instead of its whole
-        // start timeout.
-        let probe_timeout =
-            LEGACY_TASKS_PROBE_TIMEOUT.min(Duration::from_secs(config.call_timeout_secs));
-        let (tools_result, ()) = tokio::join!(client.peer().list_all_tools(), async {
-            if legacy {
-                restore_legacy_task_capability(client.peer(), &mut capabilities, probe_timeout)
-                    .await;
-            }
-        });
-        let tools_result = tools_result.context("failed to list tools")?;
-        tools.store(Arc::new(tools_result));
-
-        Ok(UpstreamServer {
-            name: name.to_string(),
-            config: config.clone(),
-            client,
-            tools,
-            capabilities,
-            upstream,
-            protocol_era,
-            selected_protocol_version,
-            protocol_note: if !legacy {
-                None
-            } else if config.protocol_mode == UpstreamProtocolMode::Legacy {
-                Some("Configured for legacy MCP".into())
-            } else if !protocol_gate.enabled() {
-                Some("Modern upstream negotiation is disabled".into())
-            } else {
-                discovery.explanation()
-            },
-            protocol_gate,
-            connection,
-            child_pid: None,
-            stderr_tail: None,
-        })
-    }
-
     /// Whether calls may be routed to `name`. A server not checked yet may.
     fn is_routable(&self, name: &str) -> bool {
-        self.health
-            .get(name)
-            .is_none_or(|entry| entry.health.is_routable())
+        self.health(name).is_none_or(|health| health.is_routable())
     }
 
     /// The running servers calls may be routed to, sorted by name.
@@ -2102,7 +1404,7 @@ impl ServerManager {
         self.list_all(
             "resources",
             |caps| caps.resources.is_some(),
-            &self.last_resources,
+            |listed| &mut listed.resources,
             |upstream| async move { upstream.client.peer().list_all_resources().await },
         )
         .await
@@ -2112,7 +1414,7 @@ impl ServerManager {
         self.list_all(
             "resource templates",
             |caps| caps.resources.is_some(),
-            &self.last_resource_templates,
+            |listed| &mut listed.resource_templates,
             |upstream| async move { upstream.client.peer().list_all_resource_templates().await },
         )
         .await
@@ -2122,7 +1424,7 @@ impl ServerManager {
         self.list_all(
             "prompts",
             |caps| caps.prompts.is_some(),
-            &self.last_prompts,
+            |listed| &mut listed.prompts,
             |upstream| async move { upstream.client.peer().list_all_prompts().await },
         )
         .await
@@ -2136,7 +1438,7 @@ impl ServerManager {
         &self,
         what: &str,
         offers: impl Fn(&ServerCapabilities) -> bool,
-        last_known_good: &DashMap<String, Arc<Vec<T>>>,
+        last_known_good: impl Fn(&mut Listings) -> &mut Option<Arc<Vec<T>>>,
         list: impl Fn(Arc<UpstreamServer>) -> Fut,
     ) -> ListingResult<T>
     where
@@ -2187,7 +1489,9 @@ impl ServerManager {
             let listed = match outcome {
                 ListingOutcome::Fresh(fresh) => {
                     let fresh = Arc::new(fresh);
-                    last_known_good.insert(server_name.clone(), Arc::clone(&fresh));
+                    if let Some(mut state) = self.states.get_mut(&server_name) {
+                        *last_known_good(&mut state.listed) = Some(Arc::clone(&fresh));
+                    }
                     Some(fresh)
                 }
                 ListingOutcome::Unavailable => {
@@ -2195,9 +1499,9 @@ impl ServerManager {
                     // serve, its first listing included: marking it only when
                     // a cache exists would report a failing server healthy.
                     degraded.insert(server_name.clone());
-                    last_known_good
-                        .get(&server_name)
-                        .map(|cached| Arc::clone(cached.value()))
+                    self.states
+                        .get_mut(&server_name)
+                        .and_then(|mut state| last_known_good(&mut state.listed).clone())
                 }
             };
             for item in listed.iter().flat_map(|listed| listed.iter()) {
@@ -2205,13 +1509,6 @@ impl ServerManager {
             }
         }
         ListingResult { items, degraded }
-    }
-
-    pub fn healthy_capabilities(&self) -> Vec<ServerCapabilities> {
-        self.healthy_upstreams()
-            .into_iter()
-            .map(|(_, upstream)| upstream.capabilities.clone())
-            .collect()
     }
 
     /// Returns an Arc clone for wait-free access — no lock held.
@@ -2289,94 +1586,32 @@ impl ServerManager {
             .await;
         }
 
-        self.health.clear();
-        self.configured_auth.clear();
-        self.settings.clear();
-        self.circuit_breakers.clear();
-        self.metrics.clear();
-        self.last_resources.clear();
-        self.last_resource_templates.clear();
-        self.last_prompts.clear();
-        self.availability.clear();
-        self.last_errors.clear();
-        self.semaphores.clear();
+        self.states.clear();
     }
 
     /// Return health/status information for all servers.
     pub fn server_statuses(&self) -> Vec<ServerStatus> {
         let servers = self.servers.load();
         let mut statuses: Vec<ServerStatus> = servers
-            .values()
-            .map(|upstream| {
-                let health = self
-                    .health
-                    .get(&upstream.name)
-                    .map_or(ServerHealth::Healthy, |h| h.health);
-                let auth_status = Self::auth_status_from_configured_auth(
-                    Self::configured_auth_for_server(&upstream.config),
-                    health,
-                );
-                ServerStatus {
-                    server_id: upstream.name.clone(),
-                    health,
-                    tool_count: upstream.tools.load().len(),
-                    auth_status,
-                    upstream: upstream.upstream.clone(),
-                    metrics: Some(self.metrics_snapshot_or_default(&upstream.name)),
-                    availability: self.availability_for(&upstream.name, health),
-                    protocol_note: upstream.protocol_note.clone(),
-                    selected_protocol_era: Some(upstream.protocol_era),
-                    selected_protocol_version: Some(upstream.selected_protocol_version.clone()),
-                    error: self.error_for(&upstream.name, health),
-                    last_seen: None,
-                }
+            .iter()
+            .map(|(name, upstream)| match self.states.get(name) {
+                Some(state) => state.status(name, Some(upstream)),
+                None => ServerState::default().status(name, Some(upstream)),
             })
             .collect();
-
-        for entry in &self.health {
-            if servers.contains_key(entry.key()) {
-                continue;
+        for state in &self.states {
+            if !servers.contains_key(state.key()) {
+                statuses.push(state.status(state.key(), None));
             }
-            let configured_auth = self
-                .configured_auth
-                .get(entry.key())
-                .map(|value| *value)
-                .unwrap_or(ConfiguredAuth::None);
-            let auth_status = Self::auth_status_from_configured_auth(configured_auth, entry.health);
-            statuses.push(ServerStatus {
-                server_id: entry.key().clone(),
-                health: entry.health,
-                tool_count: 0,
-                auth_status,
-                upstream: None,
-                metrics: self.metrics_snapshot(entry.key()),
-                availability: self.availability_for(entry.key(), entry.health),
-                protocol_note: None,
-                selected_protocol_era: None,
-                selected_protocol_version: None,
-                error: self.error_for(entry.key(), entry.health),
-                last_seen: None,
-            });
         }
-
         statuses.sort_by(|a, b| a.server_id.cmp(&b.server_id));
         statuses
     }
 
-    /// The last failure reason for `name`, only while it is unhealthy: a
-    /// server that recovered on its own has nothing to explain.
-    fn error_for(&self, name: &str, health: ServerHealth) -> Option<String> {
-        if health == ServerHealth::Healthy {
-            return None;
-        }
-        self.last_errors.get(name).map(|error| error.clone())
-    }
-
     /// Whether every call slot of `name` is taken by a running call.
     pub(crate) fn busy_with_a_call(&self, name: &str) -> bool {
-        self.semaphores
-            .get(name)
-            .is_some_and(|semaphore| semaphore.available_permits() == 0)
+        self.call_slots(name)
+            .is_some_and(|slots| slots.available_permits() == 0)
     }
 
     /// Have every server checked now, and every server that is down retried
@@ -2391,24 +1626,25 @@ impl ServerManager {
 
     /// Mark `name` down, so status shows it and recovery takes it on.
     pub fn mark_start_failure(&self, name: &str) {
-        self.health.insert(name.to_string(), HealthState::failed());
+        self.change_health(self.states.entry(name.to_string()).or_default(), |health| {
+            *health = HealthState::failed();
+        });
     }
 
     /// Mark a server as requiring OAuth authentication, and say so to
     /// clients. Every path that finds a server needs sign-in comes here.
     /// AuthRequired is sticky — it persists until explicit credential provision + reconnect.
     pub fn mark_auth_required(&self, name: &str) {
-        self.configured_auth
-            .insert(name.to_string(), ConfiguredAuth::Oauth);
-        self.health
-            .insert(name.to_string(), HealthState::auth_required());
+        self.change_health(self.states.entry(name.to_string()).or_default(), |health| {
+            *health = HealthState::auth_required();
+        });
         if let Some(events) = self.events.upgrade() {
             events.auth_required(name);
         }
     }
 
-    /// Start a single server and register it in the manager.
-    pub async fn start_and_register(
+    #[cfg(test)]
+    pub(crate) async fn start_and_register(
         &self,
         name: &str,
         config: &ServerConfig,
@@ -2418,50 +1654,35 @@ impl ServerManager {
         Ok(())
     }
 
-    /// Register a freshly started upstream: a clean health entry, fresh call
-    /// guards, and the effective log level.
+    /// Register a freshly started upstream, and give it the effective log
+    /// level.
     fn register_started(&self, name: &str, upstream: UpstreamServer) {
         let upstream = Arc::new(upstream);
-        self.install_call_guards(name, &upstream.config, true);
-        self.insert_upstream(name.to_string(), Arc::clone(&upstream));
-        self.health.insert(name.to_string(), HealthState::new());
-        self.last_errors.remove(name);
+        self.install(name, Arc::clone(&upstream));
+        self.connected(name);
         self.spawn_initial_log_level(name, &upstream);
     }
 
-    /// Give `name` the per-server concurrency limit and circuit breaker every
-    /// call path expects, plus its configured auth kind.
-    ///
-    /// `fresh` (a new start) installs new guards. Otherwise (a reconnect) an
-    /// existing semaphore is kept so in-flight permits stay accounted for, an
-    /// existing breaker is reset, and whichever is missing is created: a
-    /// server that failed at boot has neither until it first recovers.
-    fn install_call_guards(&self, name: &str, config: &ServerConfig, fresh: bool) {
-        self.configured_auth
-            .insert(name.to_string(), Self::configured_auth_for_server(config));
-        self.settings
-            .insert(name.to_string(), Arc::new(config.clone()));
-        let new_semaphore = || Arc::new(tokio::sync::Semaphore::new(config.max_concurrent));
-        let new_breaker = || Arc::new(CircuitBreaker::new(CircuitBreakerConfig::default()));
-        if fresh {
-            self.semaphores.insert(name.to_string(), new_semaphore());
-            if config.circuit_breaker_enabled {
-                self.circuit_breakers
-                    .insert(name.to_string(), new_breaker());
+    /// Put a connection in the map, beside the call guards its calls go
+    /// through. Returns the connection it replaced.
+    fn install(&self, name: &str, upstream: Arc<UpstreamServer>) -> Option<Arc<UpstreamServer>> {
+        {
+            let mut state = self.states.entry(name.to_string()).or_default();
+            state.configure(&upstream.config);
+            if let Some(breaker) = &state.breaker {
+                breaker.reset();
             }
-            return;
         }
-        // Read-only check first: a queued call holds a read guard on this
-        // map while it waits for a permit, and `entry()` would block on the
-        // shard write lock until that call finishes.
-        if !self.semaphores.contains_key(name) {
-            self.semaphores.insert(name.to_string(), new_semaphore());
-        }
-        if let Some(cb) = self.circuit_breakers.get(name) {
-            cb.reset();
-        } else if config.circuit_breaker_enabled {
-            self.circuit_breakers
-                .insert(name.to_string(), new_breaker());
+        self.insert_upstream(name.to_string(), upstream)
+    }
+
+    /// `name` has a new connection: healthy, with nothing to explain. Unlike
+    /// a health change it is not announced. Whoever made the connection
+    /// publishes its catalog, which may differ even if the health does not.
+    fn connected(&self, name: &str) {
+        if let Some(mut state) = self.states.get_mut(name) {
+            state.health = HealthState::new();
+            state.last_error = None;
         }
     }
 
@@ -2469,47 +1690,25 @@ impl ServerManager {
     /// limit, its circuit breaker, and how its tools are named. Calls already
     /// holding a slot finish under the old limit.
     pub(crate) fn apply_live_settings(&self, name: &str, config: &ServerConfig) {
-        let previous = self.settings(name);
-        if previous
-            .as_ref()
-            .is_none_or(|previous| previous.max_concurrent != config.max_concurrent)
-        {
-            self.semaphores.insert(
-                name.to_string(),
-                Arc::new(tokio::sync::Semaphore::new(config.max_concurrent)),
-            );
+        if let Some(mut state) = self.states.get_mut(name) {
+            state.configure(config);
         }
-        if !config.circuit_breaker_enabled {
-            self.circuit_breakers.remove(name);
-        } else if !self.circuit_breakers.contains_key(name) {
-            self.circuit_breakers.insert(
-                name.to_string(),
-                Arc::new(CircuitBreaker::new(CircuitBreakerConfig::default())),
-            );
-        }
-        self.settings
-            .insert(name.to_string(), Arc::new(config.clone()));
     }
 
     /// The circuit breaker every call to `name` goes through, if it has one.
     pub(crate) fn circuit_breaker(&self, name: &str) -> Option<Arc<CircuitBreaker>> {
-        self.circuit_breakers
-            .get(name)
-            .map(|entry| Arc::clone(entry.value()))
+        self.states.get(name)?.breaker.clone()
     }
 
     /// The slots that bound how many calls to `name` run at once.
     pub(crate) fn call_slots(&self, name: &str) -> Option<Arc<tokio::sync::Semaphore>> {
-        self.semaphores
-            .get(name)
-            .map(|entry| Arc::clone(entry.value()))
+        self.states.get(name)?.slots.clone()
     }
 
-    /// `name`'s current settings, while it runs.
+    /// `name`'s current settings. Unlike the config an `UpstreamServer`
+    /// connected with, these follow a reload.
     pub(crate) fn settings(&self, name: &str) -> Option<Arc<ServerConfig>> {
-        self.settings
-            .get(name)
-            .map(|entry| Arc::clone(entry.value()))
+        self.states.get(name)?.config.clone()
     }
 
     /// Push the router's effective log level to a newly registered upstream so
@@ -2544,20 +1743,10 @@ impl ServerManager {
 
     /// Stop and remove a single upstream server.
     pub async fn stop_server(&self, name: &str) {
-        self.last_errors.remove(name);
         // A server that never connected, one waiting for sign-in or one that
         // failed to start, has a status but no upstream. Forget it too, or a
         // removed server stays in the list.
-        self.health.remove(name);
-        self.configured_auth.remove(name);
-        self.settings.remove(name);
-        self.circuit_breakers.remove(name);
-        self.metrics.remove(name);
-        self.last_resources.remove(name);
-        self.last_resource_templates.remove(name);
-        self.last_prompts.remove(name);
-        self.availability.remove(name);
-        self.semaphores.remove(name);
+        self.states.remove(name);
         if let Some(upstream_arc) = self.remove_upstream(name) {
             retire_upstream_owned(name.to_string(), upstream_arc, "stop").await;
         }
@@ -2569,26 +1758,18 @@ impl ServerManager {
     /// `Engine::commit_replacement`, which checks that, or a removed server
     /// comes back.
     ///
-    /// Unlike [`stop_server`], the last-known-good listing caches (`last_resources`,
-    /// `last_resource_templates`, `last_prompts`) and `availability` are intentionally
-    /// preserved across replacement: the same logical upstream is reconnecting, so
-    /// carrying its catalog forward keeps subscriptions and routes stable until its
-    /// first post-reconnect listing succeeds. They are overwritten on the next Fresh
-    /// listing and reclaimed by `stop_server`/`update_availability` if the server is
-    /// removed from config.
+    /// Unlike [`Self::stop_server`] this keeps the rest of the server's state:
+    /// the same logical upstream is reconnecting, so the permits held by its
+    /// running calls stay accounted for, and its last-known-good listings keep
+    /// subscriptions and routes stable until the first listing succeeds.
     pub(crate) async fn replace_server(&self, name: &str, upstream: UpstreamServer) {
-        self.install_call_guards(name, &upstream.config, false);
         self.spawn_initial_log_level(name, &upstream);
-        let old_upstream = self.insert_upstream(name.to_string(), Arc::new(upstream));
-
+        let old_upstream = self.install(name, Arc::new(upstream));
         self.finish_replacement(name, old_upstream).await;
     }
 
     async fn finish_replacement(&self, name: &str, old_upstream: Option<Arc<UpstreamServer>>) {
-        if let Some(mut entry) = self.health.get_mut(name) {
-            *entry = HealthState::new();
-        }
-        self.last_errors.remove(name);
+        self.connected(name);
 
         tracing::info!(server = %name, "server replaced after reconnection");
 
@@ -2709,42 +1890,6 @@ impl Default for ServerManager {
     }
 }
 
-/// Resolve the bearer token to send to a remote upstream: the verified OAuth
-/// token for `auth = "oauth"`, the static `auth_token` otherwise. Shared by
-/// the HTTP and legacy SSE paths.
-async fn resolve_upstream_auth(
-    name: &str,
-    url: &str,
-    config: &ServerConfig,
-) -> Result<Option<String>, anyhow::Error> {
-    reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("invalid URL '{url}': {e}"))?;
-
-    if !config.is_oauth() {
-        return Ok(config.auth_token.as_ref().map(|t| t.as_str().to_string()));
-    }
-    match crate::oauth::verified_access_token_for_resource(
-        name,
-        url,
-        Duration::from_secs(config.timeout_secs),
-    )
-    .await
-    {
-        Ok(Some(token)) => Ok(Some(token)),
-        Err(error) => Err(anyhow::anyhow!(
-            "OAuth authority verification failed for server '{name}': {error}"
-        )),
-        Ok(None) => {
-            tracing::info!(
-                server = %name,
-                "OAuth server has no available token, marking AuthRequired"
-            );
-            Err(anyhow::Error::new(crate::oauth::AuthRejected(format!(
-                "OAuth authorization required for server '{name}'. Run `plug auth login --server {name}` to authenticate."
-            ))))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2772,22 +1917,23 @@ mod tests {
         }
     }
 
-    /// `start_all` reports each server the moment that server's own start attempt
+    /// `start_many` reports each server the moment that server's own start attempt
     /// resolves. Reporting only after every server settled meant one slow upstream
     /// held back the health tasks of all the others, so an upstream that failed the
     /// initial connect but came back moments later went unnoticed for that whole
     /// time.
     #[tokio::test]
-    async fn start_all_reports_each_server_as_it_settles() {
-        let mut config = Config::default();
-        config.servers.insert(
-            "fast".to_string(),
-            stdio_test_config("/nonexistent/plug-start-all-test-binary", &[], 30),
-        );
-        config.servers.insert(
-            "slow".to_string(),
-            stdio_test_config("/bin/sleep", &["30"], 30),
-        );
+    async fn start_many_reports_each_server_as_it_settles() {
+        let servers = vec![
+            (
+                "fast".to_string(),
+                stdio_test_config("/nonexistent/plug-start-many-test-binary", &[], 30),
+            ),
+            (
+                "slow".to_string(),
+                stdio_test_config("/bin/sleep", &["30"], 30),
+            ),
+        ];
 
         let manager = Arc::new(ServerManager::new());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2796,7 +1942,7 @@ mod tests {
             let manager = Arc::clone(&manager);
             tokio::spawn(async move {
                 manager
-                    .start_all(&config, move |name| {
+                    .start_many(servers, 2, move |name, _, _| {
                         let _ = tx.send(name.to_string());
                     })
                     .await;
@@ -2896,47 +2042,51 @@ mod tests {
     }
 
     #[test]
-    fn availability_for_defaults_by_health_then_prefers_recorded_state() {
-        let sm = ServerManager::new();
+    fn availability_defaults_by_health_then_prefers_recorded_state() {
+        let mut state = ServerState::default();
+        let mut availability_at = |health| {
+            state.health.health = health;
+            state.current_availability()
+        };
         // No recorded availability yet: derive from health.
         assert_eq!(
-            sm.availability_for("x", ServerHealth::Healthy),
+            availability_at(ServerHealth::Healthy),
             Availability::Healthy
         );
         assert_eq!(
-            sm.availability_for("x", ServerHealth::Degraded),
+            availability_at(ServerHealth::Degraded),
             Availability::Healthy,
             "degraded *health* (connection) is still routable; catalog availability defaults healthy until a refresh records otherwise"
         );
+        assert_eq!(availability_at(ServerHealth::Failed), Availability::Absent);
         assert_eq!(
-            sm.availability_for("x", ServerHealth::Failed),
-            Availability::Absent
-        );
-        assert_eq!(
-            sm.availability_for("x", ServerHealth::AuthRequired),
+            availability_at(ServerHealth::AuthRequired),
             Availability::Absent
         );
 
         // A recorded availability takes precedence over the health-derived default.
-        sm.availability
-            .insert("x".to_string(), Availability::Degraded);
-        assert_eq!(
-            sm.availability_for("x", ServerHealth::Healthy),
-            Availability::Degraded
-        );
+        let state = ServerState {
+            availability: Some(Availability::Degraded),
+            ..Default::default()
+        };
+        assert_eq!(state.current_availability(), Availability::Degraded);
     }
 
-    #[test]
-    fn update_availability_evicts_servers_no_longer_configured() {
+    /// A refresh and a health check both end some time after they began. One
+    /// that ends after its server was stopped must not bring it back.
+    #[tokio::test]
+    async fn work_that_ends_after_a_stop_does_not_bring_the_server_back() {
         let sm = ServerManager::new();
-        // Seed a stale availability for a server that is not in the (empty) config.
-        sm.availability
-            .insert("ghost".to_string(), Availability::Degraded);
+        let upstream = Arc::new(make_connected_test_upstream("ghost").await);
+        sm.mark_start_failure("ghost");
+        sm.stop_server("ghost").await;
+
+        // The refresh still sees the connection it started with.
+        sm.insert_upstream("ghost".to_string(), upstream);
         sm.update_availability(&BTreeSet::new());
-        assert!(
-            sm.availability.get("ghost").is_none(),
-            "availability for a server absent from config must be dropped"
-        );
+        sm.record_check("ghost", false);
+        sm.record_call("ghost", true, 1);
+        assert!(sm.states.is_empty());
     }
     use rmcp::ServiceExt;
     use rmcp::handler::server::ServerHandler;
@@ -2955,6 +2105,7 @@ mod tests {
     #[test]
     fn upstream_metrics_record_success_error_and_recovery() {
         let sm = ServerManager::new();
+        sm.mark_start_failure("s1");
 
         // No calls yet -> no snapshot.
         assert!(sm.metrics_snapshot("s1").is_none());
@@ -2990,11 +2141,10 @@ mod tests {
     }
 
     #[test]
-    fn metrics_snapshot_or_default_is_zero_filled_for_uncalled_server() {
+    fn metrics_snapshot_is_zero_filled_for_uncalled_server() {
         // Schema stability: a known server with no recorded calls still yields a
         // zero-valued snapshot (never a missing metrics object).
-        let sm = ServerManager::new();
-        let snap = sm.metrics_snapshot_or_default("never-called");
+        let snap = ServerState::default().metrics_snapshot();
         assert_eq!(snap.call_count, 0);
         assert_eq!(snap.error_count, 0);
         assert_eq!(snap.last_latency_ms, 0);
@@ -3167,10 +2317,10 @@ mod tests {
                 &refused(message)
             ));
         }
-        assert_eq!(
-            initialize_refused_with(&refused("HTTP 401 Unauthorized: ")),
-            Some(401)
-        );
+        assert!(matches!(
+            Fault::of(&refused("HTTP 401 Unauthorized: ")),
+            Some(Fault::Refused { status: 401, .. })
+        ));
         assert!(initialize_needs_sign_in(refused("HTTP 401 Unauthorized: ")));
         assert!(!initialize_needs_sign_in(refused("HTTP 403 Forbidden: ")));
     }
@@ -3232,12 +2382,9 @@ mod tests {
             error.to_string(),
             "no secret named `start-absent` in keychain; run `plug secret set start-absent`"
         );
+        manager.start_failed("needs-key", &config, &error);
         assert_eq!(
-            manager
-                .last_errors
-                .get("needs-key")
-                .map(|error| error.clone())
-                .as_deref(),
+            manager.server_statuses()[0].error.as_deref(),
             Some("no secret named `start-absent` in keychain; run `plug secret set start-absent`")
         );
     }
@@ -3246,7 +2393,7 @@ mod tests {
     async fn a_resolved_secret_reaches_the_server_and_never_the_error() {
         use crate::secrets::SecretStore;
         let value = "resolved-secret-value-0123";
-        crate::secrets::memory::keychain()
+        crate::secrets::Keychain
             .set("start-present", &value.to_string().into())
             .unwrap();
         let mut config = test_server_config();
@@ -4045,16 +3192,8 @@ mod tests {
         .expect("upstream should be cancelled even with the map Arc held");
 
         assert!(
-            mgr.health.is_empty(),
-            "health must be cleared while the old map is held"
-        );
-        assert!(
-            mgr.metrics.is_empty(),
-            "metrics must be cleared while the old map is held"
-        );
-        assert!(
-            mgr.circuit_breakers.is_empty(),
-            "circuit breakers must be cleared while the old map is held"
+            mgr.states.is_empty(),
+            "server state must be cleared while the old map is held"
         );
     }
 
@@ -4070,9 +3209,7 @@ mod tests {
         mgr.shutdown_all().await;
 
         assert!(mgr.servers.load().is_empty());
-        assert!(mgr.health.is_empty());
-        assert!(mgr.metrics.is_empty());
-        assert!(mgr.circuit_breakers.is_empty());
+        assert!(mgr.states.is_empty());
     }
 
     #[tokio::test]
@@ -4309,7 +3446,7 @@ mod tests {
         )
         .context("failed to connect to HTTP upstream");
 
-        mgr.record_start_failure("supabase", &config, &err);
+        mgr.start_failed("supabase", &config, &err);
 
         let statuses = mgr.server_statuses();
         assert_eq!(statuses.len(), 1);
@@ -5296,8 +4433,8 @@ mod tests {
     async fn replace_server_installs_call_guards_for_a_server_that_failed_at_boot() {
         let mgr = ServerManager::new();
         mgr.mark_start_failure("recovered");
-        assert!(mgr.semaphores.get("recovered").is_none());
-        assert!(mgr.circuit_breakers.get("recovered").is_none());
+        assert!(mgr.call_slots("recovered").is_none());
+        assert!(mgr.circuit_breaker("recovered").is_none());
 
         let mut upstream = make_connected_test_upstream("recovered").await;
         upstream.config.max_concurrent = 3;
@@ -5305,13 +4442,11 @@ mod tests {
         mgr.replace_server("recovered", upstream).await;
 
         let semaphore = mgr
-            .semaphores
-            .get("recovered")
-            .map(|entry| Arc::clone(entry.value()))
+            .call_slots("recovered")
             .expect("a recovered server has a concurrency limit");
         assert_eq!(semaphore.available_permits(), 3);
         assert!(
-            mgr.circuit_breakers.get("recovered").is_some(),
+            mgr.circuit_breaker("recovered").is_some(),
             "a recovered server has a circuit breaker"
         );
 
@@ -5322,9 +4457,7 @@ mod tests {
         again.config.circuit_breaker_enabled = true;
         mgr.replace_server("recovered", again).await;
         let after = mgr
-            .semaphores
-            .get("recovered")
-            .map(|entry| Arc::clone(entry.value()))
+            .call_slots("recovered")
             .expect("semaphore survives reconnect");
         assert!(Arc::ptr_eq(&semaphore, &after));
     }
@@ -5455,14 +4588,19 @@ mod tests {
         }
     }
 
-    async fn silent_legacy_client() -> (McpClient, Arc<ArcSwap<Vec<Tool>>>, Arc<tokio::sync::Notify>)
-    {
+    fn silent_legacy_server() -> (tokio::io::DuplexStream, Arc<tokio::sync::Notify>) {
         let (server_transport, client_transport) = tokio::io::duplex(4096);
         let ping_received = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(serve_silent_legacy_upstream(
             server_transport,
             Arc::clone(&ping_received),
         ));
+        (client_transport, ping_received)
+    }
+
+    async fn silent_legacy_client() -> (McpClient, Arc<ArcSwap<Vec<Tool>>>, Arc<tokio::sync::Notify>)
+    {
+        let (client_transport, ping_received) = silent_legacy_server();
         let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
         let client: McpClient = Arc::new(UpstreamClientHandler::new_for_tests(
             Arc::from("silent"),
@@ -5521,21 +4659,22 @@ mod tests {
     /// ignores `tasks/list` failed to start at all.
     #[tokio::test]
     async fn legacy_server_ignoring_tasks_list_still_starts_promptly() {
-        let (client, tools, _) = silent_legacy_client().await;
+        let (transport, _) = silent_legacy_server();
 
         let mut config = test_server_config();
         config.call_timeout_secs = 300;
         let started = std::time::Instant::now();
-        let upstream = ServerManager::finish_upstream_connection(
+        let upstream = Connecting::new(
             "silent",
             &config,
-            client,
-            tools,
-            "test upstream",
-            discovery::Discovery::default(),
-            UpstreamProtocolMode::Legacy,
+            ServerManager::new().reporting(),
             ProtocolGate::default(),
-            ConnectionGeneration::new(),
+        )
+        .serve(
+            transport,
+            UpstreamProtocolMode::Legacy,
+            "test upstream",
+            "failed to initialize client",
         )
         .await
         .expect("a silent tasks/list probe is not a start failure");
@@ -5571,16 +4710,13 @@ mod tests {
     #[tokio::test]
     async fn failed_start_reports_why_in_status() {
         let mgr = ServerManager::new();
-        let mut config = Config::default();
-        config.servers.insert(
-            "broken".to_string(),
-            sh_server(
-                "echo \"missing module, key was $SECRET_KEY\" >&2; exit 3",
-                &[("SECRET_KEY", "hunter2hunter2")],
-            ),
+        let broken = sh_server(
+            "echo \"missing module, key was $SECRET_KEY\" >&2; exit 3",
+            &[("SECRET_KEY", "hunter2hunter2")],
         );
 
-        mgr.start_all(&config, |_| {}).await;
+        mgr.start_many(vec![("broken".to_string(), broken)], 1, |_, _, _| {})
+            .await;
 
         let statuses = mgr.server_statuses();
         assert_eq!(statuses.len(), 1);
@@ -5606,7 +4742,7 @@ mod tests {
             .await
             .err()
             .expect("the server exits before initializing");
-        mgr.record_start_failure("flaky", &config, &error);
+        mgr.start_failed("flaky", &config, &error);
         assert!(mgr.server_statuses()[0].error.is_some());
 
         mgr.replace_server("flaky", make_connected_test_upstream("flaky").await)
@@ -5621,16 +4757,13 @@ mod tests {
     fn status_hides_a_stale_reason_while_healthy() {
         let mgr = ServerManager::new();
         mgr.mark_start_failure("recovering");
-        mgr.last_errors
-            .insert("recovering".to_string(), "old failure".to_string());
+        mgr.states.get_mut("recovering").unwrap().last_error = Some("old failure".to_string());
         assert_eq!(
             mgr.server_statuses()[0].error.as_deref(),
             Some("old failure")
         );
 
-        if let Some(mut entry) = mgr.health.get_mut("recovering") {
-            *entry = HealthState::new();
-        }
+        mgr.states.get_mut("recovering").unwrap().health = HealthState::new();
         assert_eq!(mgr.server_statuses()[0].error, None);
     }
 }

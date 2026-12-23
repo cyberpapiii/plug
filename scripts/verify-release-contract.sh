@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 --tag <vX.Y.Z> --app <Plug.app> --appcast <appcast.xml> --cask <plug-app.rb> [--allow-no-history]" >&2
+  echo "usage: $0 --tag <vX.Y.Z> --app <Plug.app> --appcast <appcast.xml> --cask <plug-app.rb>" >&2
   exit 2
 }
 
@@ -10,14 +10,12 @@ TAG=""
 APP=""
 APPCAST=""
 CASK=""
-ALLOW_NO_HISTORY=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tag) TAG="${2:-}"; shift 2 ;;
     --app) APP="${2:-}"; shift 2 ;;
     --appcast) APPCAST="${2:-}"; shift 2 ;;
     --cask) CASK="${2:-}"; shift 2 ;;
-    --allow-no-history) ALLOW_NO_HISTORY=true; shift ;;
     *) usage ;;
   esac
 done
@@ -33,8 +31,9 @@ EMBEDDED_PLUG="$APP/Contents/Resources/plug"
 [[ -f "$APPCAST" ]] || { echo "release contract: appcast not found: $APPCAST" >&2; exit 1; }
 [[ -f "$CASK" ]] || { echo "release contract: Cask not found: $CASK" >&2; exit 1; }
 
-WORKSPACE_VERSION="$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --no-deps --format-version 1 \
-  | python3 -c 'import json,sys; data=json.load(sys.stdin); print(next(p["version"] for p in data["packages"] if p["name"] == "plug-mcp"))')"
+# shellcheck source=scripts/lib/version.sh
+source "$ROOT/scripts/lib/version.sh"
+WORKSPACE_VERSION="$(cd "$ROOT" && workspace_version)"
 TAG_VERSION="${TAG#v}"
 if [[ "$TAG" != v* || "$TAG_VERSION" != "$WORKSPACE_VERSION" ]]; then
   echo "release contract: tag version '$TAG_VERSION' does not match workspace version '$WORKSPACE_VERSION'" >&2
@@ -129,8 +128,8 @@ if [[ "$APPCAST_BUILD" != "$APP_BUILD" ]]; then
   echo "release contract: appcast build '$APPCAST_BUILD' does not match CFBundleVersion '$APP_BUILD'" >&2
   exit 1
 fi
-if (( PRIOR_MAX < 0 )) && [[ "$ALLOW_NO_HISTORY" != true ]]; then
-  echo "release contract: published predecessor history is required; use --allow-no-history only for the first release" >&2
+if (( PRIOR_MAX < 0 )); then
+  echo "release contract: published predecessor history is required" >&2
   exit 1
 fi
 if (( APP_BUILD <= PRIOR_MAX )); then

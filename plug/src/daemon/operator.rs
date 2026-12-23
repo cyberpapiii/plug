@@ -4,7 +4,7 @@ use plug_core::http::server::ClientRevocation;
 use plug_core::ipc::{IpcResponse, OperatorRequest};
 use plug_core::proxy::ToolRouter;
 
-use super::ConnectionContext;
+use super::Daemon;
 use super::auth_status::auth_status_from_statuses;
 
 /// How long reading an OpenAPI document for the app may take.
@@ -15,10 +15,7 @@ fn server_config(path: &std::path::Path, name: &str) -> IpcResponse {
     let config = match plug_core::config::load_editable_config(path) {
         Ok(config) => config,
         Err(error) => {
-            return IpcResponse::Error {
-                code: "CONFIG_READ_FAILED".to_string(),
-                message: error.to_string(),
-            };
+            return IpcResponse::error("CONFIG_READ_FAILED", error.to_string());
         }
     };
     match config.servers.get(name) {
@@ -29,10 +26,7 @@ fn server_config(path: &std::path::Path, name: &str) -> IpcResponse {
             name: name.to_owned(),
             server: Box::new(server.redacted()),
         },
-        None => IpcResponse::Error {
-            code: "UNKNOWN_SERVER".to_string(),
-            message: format!("unknown server `{name}`"),
-        },
+        None => IpcResponse::error("UNKNOWN_SERVER", format!("unknown server `{name}`")),
     }
 }
 
@@ -59,15 +53,16 @@ fn strip_upstream_icons(statuses: &mut [plug_core::types::ServerStatus]) {
 /// cover `disabled_tools`, which the operator tool list reads straight from the
 /// live configuration and which the CLI can edit without any catalog refresh,
 /// so hash that in as well.
-fn tool_catalog_revision(ctx: &ConnectionContext) -> u64 {
+fn tool_catalog_revision(daemon: &Daemon) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    ctx.engine
+    daemon
+        .engine
         .tool_router()
         .catalog_revision()
         .hash(&mut hasher);
-    ctx.engine.config().disabled_tools.hash(&mut hasher);
+    daemon.engine.config().disabled_tools.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -168,24 +163,15 @@ fn tool_loading(config: &plug_core::config::Config) -> Vec<plug_core::ipc::Clien
         clients: Default::default(),
     };
     ClientTarget::listed()
-        .map(|target| {
-            let setting = config
-                .lazy_tools
-                .clients
-                .iter()
-                .find(|(key, _)| key.parse::<ClientTarget>().ok() == Some(target))
-                .map(|(_, setting)| *setting)
-                .unwrap_or_default();
-            plug_core::ipc::ClientToolLoading {
-                target: target.slug().to_string(),
-                setting,
-                automatic: plug_core::clients::lazy_tool_policy(
-                    config.meta_tool_mode,
-                    &automatic,
-                    target.slug(),
-                )
-                .mode,
-            }
+        .map(|target| plug_core::ipc::ClientToolLoading {
+            target: target.slug().to_string(),
+            setting: config.lazy_tools.for_client(target),
+            automatic: plug_core::clients::lazy_tool_policy(
+                config.meta_tool_mode,
+                &automatic,
+                target.slug(),
+            )
+            .mode,
         })
         .collect()
 }
@@ -206,15 +192,15 @@ fn remote_access(http: &plug_core::config::HttpConfig) -> plug_core::ipc::Remote
     }
 }
 
-/// The answer to a passkey request while passkey sign-in is not running.
-async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
+/// Everything the app draws, in one answer.
+async fn snapshot(daemon: &Daemon) -> IpcResponse {
     // The configured servers come from the file, so the app can see a
     // server the daemon has not loaded. A file that does not parse,
     // often one saved mid-edit, must not blank the app while the
     // daemon keeps serving its last good config: list that instead.
-    let config = match plug_core::config::load_editable_config(&ctx.config_path) {
+    let config = match plug_core::config::load_editable_config(daemon.engine.config_path()) {
         Ok(config) => std::sync::Arc::new(config),
-        Err(_) => std::sync::Arc::clone(&ctx.engine.config()),
+        Err(_) => std::sync::Arc::clone(&daemon.engine.config()),
     };
     let mut configured_servers = config
         .servers
@@ -224,8 +210,10 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
         })
         .collect::<Vec<_>>();
     configured_servers.sort_by(|a, b| a.name.cmp(&b.name));
-    let live_sessions =
-        plug_core::ipc::live_sessions(ctx.client_registry.list_live_sessions(), &ctx.http.sessions);
+    let live_sessions = plug_core::ipc::live_sessions(
+        daemon.client_registry.list_live_sessions(),
+        &daemon.http.sessions,
+    );
     let client_names = config
         .clients
         .iter()
@@ -246,12 +234,12 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
             })
         })
         .collect();
-    let client_blocks = client_blocks(&config, &configured_servers, ctx.engine.tool_router());
-    let mut events = ctx.engine.event_statuses(&config).await;
-    let mut server_statuses = ctx.engine.server_manager().server_statuses();
+    let client_blocks = client_blocks(&config, &configured_servers, daemon.engine.tool_router());
+    let mut events = daemon.engine.event_statuses(&config).await;
+    let mut server_statuses = daemon.engine.server_manager().server_statuses();
     strip_upstream_icons(&mut server_statuses);
-    let upstream_auth = auth_status_from_statuses(ctx, &server_statuses).await;
-    let (downstream_clients, owner_passkeys) = match ctx.http.downstream_oauth() {
+    let upstream_auth = auth_status_from_statuses(daemon, &server_statuses).await;
+    let (downstream_clients, owner_passkeys) = match daemon.http.downstream_oauth() {
         Some(manager) => (
             manager.list_clients().await,
             manager.list_owner_credentials().await,
@@ -269,16 +257,17 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
     }
     // Compared as Plug loads it at start, so an environment override
     // or a `$NAME` in the file does not look like a pending change.
-    let restart_pending = plug_core::config::load_config(Some(&ctx.config_path))
+    let restart_pending = plug_core::config::load_config(Some(daemon.engine.config_path()))
         .map(|loaded| {
-            ctx.engine
+            daemon
+                .engine
                 .restart_pending(&loaded)
                 .into_iter()
                 .map(String::from)
                 .collect()
         })
         .unwrap_or_default();
-    let stores = ctx.engine.server_manager().secret_stores();
+    let stores = daemon.engine.server_manager().secret_stores();
     let mut keys_in_file: Vec<String> = config
         .servers
         .iter()
@@ -289,10 +278,10 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
     IpcResponse::OperatorSnapshot {
         snapshot: Box::new(plug_core::ipc::OperatorSnapshot {
             runtime_version: env!("CARGO_PKG_VERSION").to_string(),
-            uptime_secs: ctx.engine.uptime().as_secs(),
-            started_id: ctx.started_id,
-            tool_catalog_revision: tool_catalog_revision(ctx),
-            ownership: ctx.ownership,
+            uptime_secs: daemon.engine.uptime().as_secs(),
+            started_id: daemon.started_id,
+            tool_catalog_revision: tool_catalog_revision(daemon),
+            ownership: daemon.ownership,
             configured_servers,
             servers: server_statuses,
             live_sessions,
@@ -317,25 +306,23 @@ async fn snapshot(ctx: &ConnectionContext) -> IpcResponse {
     }
 }
 
+/// The answer to a passkey request while passkey sign-in is not running.
 fn passkeys_off() -> IpcResponse {
-    IpcResponse::Error {
-        code: "DOWNSTREAM_OAUTH_DISABLED".to_string(),
-        message: "Passkey sign-in is not on. Turn it on and restart Plug first.".to_string(),
-    }
+    IpcResponse::error(
+        "DOWNSTREAM_OAUTH_DISABLED",
+        "Passkey sign-in is not on. Turn it on and restart Plug first.",
+    )
 }
 
 /// Answer a request that came with the daemon token.
-pub(super) async fn dispatch_operator(
-    request: &OperatorRequest,
-    ctx: &ConnectionContext,
-) -> IpcResponse {
+pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon) -> IpcResponse {
     match request {
         OperatorRequest::Activity {
             after_sequence,
             limit,
             failures_only,
         } => IpcResponse::ActivitySnapshot {
-            events: ctx.engine.tool_router().activity_snapshot(
+            events: daemon.engine.tool_router().activity_snapshot(
                 &plug_core::activity::ActivityFilter {
                     after_sequence: *after_sequence,
                     failures_only: *failures_only,
@@ -343,19 +330,16 @@ pub(super) async fn dispatch_operator(
                 },
             ),
         },
-        OperatorRequest::Snapshot => snapshot(ctx).await,
-        OperatorRequest::GetServerConfig { name } => server_config(&ctx.config_path, name),
-        OperatorRequest::MoveKeysToKeychain => {
-            match ctx.engine.move_keys_to_keychain(&ctx.config_path).await {
-                Ok((moved, left)) => IpcResponse::KeysMoved { moved, left },
-                Err(error) => IpcResponse::Error {
-                    code: "KEY_MOVE_FAILED".to_string(),
-                    message: format!("{error:#}"),
-                },
-            }
+        OperatorRequest::Snapshot => snapshot(daemon).await,
+        OperatorRequest::GetServerConfig { name } => {
+            server_config(daemon.engine.config_path(), name)
         }
+        OperatorRequest::MoveKeysToKeychain => match daemon.engine.move_keys_to_keychain().await {
+            Ok((moved, left)) => IpcResponse::KeysMoved { moved, left },
+            Err(error) => IpcResponse::error("KEY_MOVE_FAILED", format!("{error:#}")),
+        },
         OperatorRequest::EnrollOwnerPasskey => {
-            let Some(manager) = ctx.http.downstream_oauth() else {
+            let Some(manager) = daemon.http.downstream_oauth() else {
                 return passkeys_off();
             };
             match manager.create_owner_bootstrap().await {
@@ -365,17 +349,14 @@ pub(super) async fn dispatch_operator(
                         manager.url(plug_core::downstream_oauth::paths::OWNER_ENROLL)
                     ),
                 },
-                Err(error) => IpcResponse::Error {
-                    code: "OWNER_ENROLL_FAILED".to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => IpcResponse::error("OWNER_ENROLL_FAILED", error.to_string()),
             }
         }
         OperatorRequest::RemoveOwnerPasskey {
             credential_id,
             allow_last,
         } => {
-            let Some(manager) = ctx.http.downstream_oauth() else {
+            let Some(manager) = daemon.http.downstream_oauth() else {
                 return passkeys_off();
             };
             use plug_core::downstream_oauth::RemoveOwnerCredentialOutcome as Outcome;
@@ -384,108 +365,79 @@ pub(super) async fn dispatch_operator(
                 .await
             {
                 Ok(Outcome::Removed) => IpcResponse::Ok,
-                Ok(Outcome::NotFound) => IpcResponse::Error {
-                    code: "UNKNOWN_OWNER_PASSKEY".to_string(),
-                    message: "That passkey is already gone.".to_string(),
-                },
-                Ok(Outcome::FinalCredentialConfirmationRequired) => IpcResponse::Error {
-                    code: "LAST_OWNER_PASSKEY".to_string(),
-                    message: "This is the last passkey. Without one, no other device can sign in."
-                        .to_string(),
-                },
-                Err(error) => IpcResponse::Error {
-                    code: "OWNER_PASSKEY_REMOVE_FAILED".to_string(),
-                    message: error.to_string(),
-                },
+                Ok(Outcome::NotFound) => {
+                    IpcResponse::error("UNKNOWN_OWNER_PASSKEY", "That passkey is already gone.")
+                }
+                Ok(Outcome::FinalCredentialConfirmationRequired) => IpcResponse::error(
+                    "LAST_OWNER_PASSKEY",
+                    "This is the last passkey. Without one, no other device can sign in.",
+                ),
+                Err(error) => IpcResponse::error("OWNER_PASSKEY_REMOVE_FAILED", error.to_string()),
             }
         }
         OperatorRequest::RevokeDownstreamClient { client_id } => {
-            match ctx.http.revoke_downstream_client(client_id).await {
+            match daemon.http.revoke_downstream_client(client_id).await {
                 ClientRevocation::Revoked => IpcResponse::DownstreamClientRevoked {
                     client_id: client_id.clone(),
                 },
-                ClientRevocation::UnknownClient => IpcResponse::Error {
-                    code: "UNKNOWN_DOWNSTREAM_CLIENT".to_string(),
-                    message: format!("registered client `{client_id}` was not found"),
-                },
-                ClientRevocation::OauthDisabled => IpcResponse::Error {
-                    code: "DOWNSTREAM_OAUTH_DISABLED".to_string(),
-                    message: "downstream OAuth is not enabled".to_string(),
-                },
-                ClientRevocation::SaveFailed(error) => IpcResponse::Error {
-                    code: "DOWNSTREAM_CLIENT_REVOKE_FAILED".to_string(),
-                    message: error.to_string(),
-                },
+                ClientRevocation::UnknownClient => IpcResponse::error(
+                    "UNKNOWN_DOWNSTREAM_CLIENT",
+                    format!("registered client `{client_id}` was not found"),
+                ),
+                ClientRevocation::OauthDisabled => IpcResponse::error(
+                    "DOWNSTREAM_OAUTH_DISABLED",
+                    "downstream OAuth is not enabled",
+                ),
+                ClientRevocation::SaveFailed(error) => {
+                    IpcResponse::error("DOWNSTREAM_CLIENT_REVOKE_FAILED", error.to_string())
+                }
             }
         }
         OperatorRequest::ValidateServer {
             name,
             server,
             replacing,
-        } => match ctx.engine.validate_server_draft(name, server, *replacing) {
+        } => match daemon
+            .engine
+            .validate_server_draft(name, server, *replacing)
+        {
             Ok(server) => IpcResponse::ServerValidated { server },
-            Err(error) => IpcResponse::Error {
-                code: plug_core::operator::NameTaken::code_or(&error, "INVALID_SERVER").to_string(),
-                message: error.to_string(),
-            },
+            Err(error) => IpcResponse::error(
+                plug_core::operator::NameTaken::code_or(&error, "INVALID_SERVER"),
+                error.to_string(),
+            ),
         },
         OperatorRequest::DescribeApi { spec } => {
             match plug_core::openapi::describe(spec, API_DESCRIBE_TIMEOUT).await {
                 Ok(api) => IpcResponse::ApiDescribed { api },
-                Err(error) => IpcResponse::Error {
-                    code: "API_UNREADABLE".to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => IpcResponse::error("API_UNREADABLE", error.to_string()),
             }
         }
         OperatorRequest::Mutate {
             mutation,
             secret_store,
         } => {
-            match ctx
+            match daemon
                 .engine
-                .apply_operator_mutation_keeping(
-                    &ctx.config_path,
-                    (**mutation).clone(),
-                    secret_store.as_deref(),
-                )
+                .apply_operator_mutation((**mutation).clone(), secret_store.as_deref())
                 .await
             {
                 Ok((result, reload)) => IpcResponse::OperatorMutation { result, reload },
-                Err(error) => IpcResponse::Error {
-                    code: plug_core::operator::NameTaken::code_or(
-                        &error,
-                        "OPERATOR_MUTATION_FAILED",
-                    )
-                    .to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => IpcResponse::error(
+                    plug_core::operator::NameTaken::code_or(&error, "OPERATOR_MUTATION_FAILED"),
+                    error.to_string(),
+                ),
             }
         }
         OperatorRequest::RestartServer { server_id } => {
-            match ctx.engine.restart_server(server_id).await {
+            match daemon.engine.restart_server(server_id).await {
                 Ok(()) => IpcResponse::Ok,
-                Err(e) => IpcResponse::Error {
-                    code: "RESTART_FAILED".to_string(),
-                    message: format!("{e:#}"),
-                },
+                Err(e) => IpcResponse::error("RESTART_FAILED", format!("{e:#}")),
             }
         }
-        OperatorRequest::Reload => match plug_core::config::load_config(Some(&ctx.config_path)) {
-            Ok(new_config) => {
-                let report = ctx.engine.reload_config(new_config).await;
-                tracing::info!(
-                    added = report.added.len(),
-                    removed = report.removed.len(),
-                    changed = report.changed.len(),
-                    "config reloaded via IPC"
-                );
-                IpcResponse::Reloaded { report }
-            }
-            Err(e) => IpcResponse::Error {
-                code: "CONFIG_LOAD_FAILED".to_string(),
-                message: e.to_string(),
-            },
+        OperatorRequest::Reload => match daemon.engine.reload_from_disk().await {
+            Ok(report) => IpcResponse::Reloaded { report },
+            Err(e) => IpcResponse::error("CONFIG_LOAD_FAILED", e.to_string()),
         },
         OperatorRequest::Shutdown => IpcResponse::Ok,
     }
@@ -494,6 +446,14 @@ pub(super) async fn dispatch_operator(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::dispatch;
+    use crate::daemon::test_support::*;
+    use plug_core::engine::Engine;
+    use plug_core::http::server::HttpState;
+    use plug_core::ipc::IpcRequest;
+    use plug_core::test_helpers::mock_server;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn a_device_signs_in_the_way_the_file_works_out() {
@@ -570,5 +530,191 @@ mod tests {
         let upstream = statuses[0].upstream.as_ref().expect("metadata is kept");
         assert!(upstream.icons.is_none(), "icons must not ride the snapshot");
         assert_eq!(upstream.title.as_deref(), Some("Branded"));
+    }
+
+    /// The snapshot says which servers each limited client gets nothing of,
+    /// as the router enforces its lists, so the app need not work it out.
+    #[tokio::test]
+    async fn operator_snapshot_says_what_each_client_is_kept_from() {
+        let config_path = temp_config_path("snapshot-client-blocks");
+        std::fs::write(
+            &config_path,
+            r#"
+[servers.git]
+command = "git-mcp"
+[servers.slack]
+command = "slack-mcp"
+[servers.notes]
+command = "notes-mcp"
+
+[clients.cursor]
+blocked_servers = ["git"]
+
+[clients.pi]
+allowed_servers = ["slack"]
+"#,
+        )
+        .unwrap();
+        let daemon = auth_status_test_daemon(config_path);
+
+        let response = dispatch(
+            &daemon,
+            None,
+            &IpcRequest::Operator {
+                auth_token: "test-token".to_string().into(),
+                request: OperatorRequest::Snapshot,
+            },
+        )
+        .await;
+        let IpcResponse::OperatorSnapshot { snapshot } = response else {
+            panic!("expected a snapshot, got {response:?}");
+        };
+
+        let off: Vec<(&str, Vec<&str>)> = snapshot
+            .client_blocks
+            .iter()
+            .map(|blocks| {
+                (
+                    blocks.key.as_str(),
+                    blocks.off_servers.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            off,
+            vec![("cursor", vec!["git"]), ("pi", vec!["git", "notes"])]
+        );
+    }
+
+    /// The app polls this snapshot every few seconds. A config.toml saved
+    /// mid-edit used to fail the whole snapshot and blank the app while the
+    /// daemon kept serving its last good config.
+    #[tokio::test]
+    async fn operator_snapshot_survives_an_unparsable_config_file() {
+        let config_path = temp_config_path("snapshot-bad-config");
+        let server_name = format!("oauth-snapshot-{}", std::process::id());
+        write_oauth_config(&config_path, &[server_name.as_str()]);
+        clear_store(&server_name).await;
+        let daemon = auth_status_test_daemon(config_path);
+        std::fs::write(
+            daemon.engine.config_path(),
+            "[servers.broken]\nauth_token = \"sk-secret-value\n",
+        )
+        .unwrap();
+
+        let response = dispatch(
+            &daemon,
+            None,
+            &IpcRequest::Operator {
+                auth_token: "test-token".to_string().into(),
+                request: OperatorRequest::Snapshot,
+            },
+        )
+        .await;
+        let IpcResponse::OperatorSnapshot { snapshot } = response else {
+            panic!("expected a snapshot, got {response:?}");
+        };
+
+        let configured: Vec<_> = snapshot
+            .configured_servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect();
+        assert_eq!(configured, vec![server_name.as_str()]);
+        assert_eq!(snapshot.upstream_auth.len(), 1);
+        assert_eq!(snapshot.upstream_auth[0].name, server_name);
+
+        clear_store(&server_name).await;
+    }
+
+    /// The app and `plug auth clients revoke` revoke over the socket. That
+    /// used to end the client's sessions but leave the tasks it owned.
+    #[tokio::test]
+    async fn revoking_a_client_over_ipc_ends_its_sessions_and_its_tasks() {
+        let mut config = plug_core::config::Config::default();
+        config
+            .servers
+            .insert("mock".to_string(), mock_server("echo"));
+        let engine = Engine::new(config);
+        engine.start().await;
+        let oauth_path = plug_core::paths::test::scratch("daemon-revoke").join("state.json");
+        let manager = plug_core::downstream_oauth::DownstreamOauthManager::new_with_state_path(
+            plug_core::downstream_oauth::DownstreamOauthConfig {
+                public_base_url: "https://plug.example.com".to_string(),
+                oauth_scopes: vec!["tools:read".to_string()],
+            },
+            oauth_path.clone(),
+        )
+        .expect("OAuth manager");
+        let client = manager
+            .register_client(
+                plug_core::downstream_oauth::ClientRegistrationRequest {
+                    redirect_uris: vec!["https://client.example/callback".to_string()],
+                    client_name: Some("revoked client".to_string()),
+                    token_endpoint_auth_method: Some("none".to_string()),
+                    grant_types: Some(vec!["authorization_code".to_string()]),
+                    response_types: Some(vec!["code".to_string()]),
+                    scope: None,
+                },
+                "daemon-revoke-test",
+            )
+            .await
+            .expect("register client");
+        let mut daemon = test_daemon(&engine);
+        daemon.http = Arc::new(
+            HttpState::new(
+                Arc::clone(engine.tool_router()),
+                Arc::new(plug_core::session::SessionStore::new(1800, 100)),
+                CancellationToken::new(),
+            )
+            .with_auth(plug_core::http::server::HttpAuth::Oauth(manager.clone())),
+        );
+        let session_id = daemon.http.sessions.create_session().expect("session");
+        daemon
+            .http
+            .sessions
+            .bind(
+                &session_id,
+                plug_core::session::SessionBinding {
+                    grant: Some(plug_core::session::GrantBinding {
+                        client_id: client.client_id.clone(),
+                        still_allowed: Arc::new(|| true),
+                    }),
+                    broadcast_audience: plug_core::session::BroadcastAudience::unrestricted(),
+                },
+            )
+            .expect("bind session");
+        let resource = manager.resource();
+        let owner = plug_core::downstream_identity::HttpCredential::Grant {
+            issuer: manager.base_url(),
+            client_id: &client.client_id,
+            resource: &resource,
+        }
+        .task_owner(None);
+        let router = Arc::clone(engine.tool_router());
+        router
+            .enqueue_tool_task("Mock__echo", None, None, owner.clone(), None, None)
+            .await
+            .expect("enqueue a task for the client");
+
+        let response = dispatch(
+            &daemon,
+            None,
+            &IpcRequest::Operator {
+                auth_token: "test-token".to_string().into(),
+                request: OperatorRequest::RevokeDownstreamClient {
+                    client_id: client.client_id.clone(),
+                },
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(response, IpcResponse::DownstreamClientRevoked { .. }),
+            "{response:?}"
+        );
+        assert!(daemon.http.sessions.validate(&session_id).is_err());
+        assert_eq!(router.task_count_for_owner(&owner).await, 0);
+        engine.shutdown().await;
     }
 }

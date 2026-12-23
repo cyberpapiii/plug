@@ -2,13 +2,16 @@
 
 use plug_core::ipc::IpcResponse;
 
-use super::ConnectionContext;
+use super::Daemon;
 
 /// Handle `AuthStatus` — return per-server OAuth state from config + credential stores.
-pub(super) async fn dispatch_auth_status(ctx: &ConnectionContext) -> IpcResponse {
+pub(super) async fn dispatch_auth_status(daemon: &Daemon) -> IpcResponse {
     IpcResponse::AuthStatus {
-        servers: auth_status_from_statuses(ctx, &ctx.engine.server_manager().server_statuses())
-            .await,
+        servers: auth_status_from_statuses(
+            daemon,
+            &daemon.engine.server_manager().server_statuses(),
+        )
+        .await,
     }
 }
 
@@ -23,12 +26,12 @@ pub(super) async fn dispatch_auth_status(ctx: &ConnectionContext) -> IpcResponse
 /// parse and a validation per poll, and failed the whole snapshot while the
 /// file was mid-edit. The config watcher keeps the running config current.
 pub(super) async fn auth_status_from_statuses(
-    ctx: &ConnectionContext,
+    daemon: &Daemon,
     statuses: &[plug_core::types::ServerStatus],
 ) -> Vec<plug_core::ipc::IpcAuthServerInfo> {
     use plug_core::oauth;
 
-    let config = std::sync::Arc::clone(&ctx.engine.config());
+    let config = std::sync::Arc::clone(&daemon.engine.config());
 
     let status_map: std::collections::HashMap<&str, &plug_core::types::ServerStatus> =
         statuses.iter().map(|s| (s.server_id.as_str(), s)).collect();
@@ -48,7 +51,7 @@ pub(super) async fn auth_status_from_statuses(
     let mut servers = Vec::new();
     for (name, sc) in &oauth_servers {
         let store = oauth::get_or_create_store(name);
-        let snapshot = store.runtime_auth_snapshot();
+        let snapshot = store.snapshot(oauth::KeychainRead::Never);
         let has_creds = snapshot.credentials.is_some();
 
         let health = status_map
@@ -79,11 +82,32 @@ pub(super) async fn auth_status_from_statuses(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::tests::{
-        auth_status_test_context, clear_store, seeded_credentials, temp_config_path,
-        write_oauth_config, write_oauth_config_with_enabled,
+    use crate::daemon::test_support::{
+        auth_status_test_daemon, clear_store, temp_config_path, write_oauth_config,
+        write_oauth_config_with_enabled,
     };
+    use oauth2::{AccessToken, RefreshToken, basic::BasicTokenType};
     use rmcp::transport::auth::CredentialStore;
+    use rmcp::transport::auth::{StoredCredentials, VendorExtraTokenFields};
+    use std::time::Duration;
+
+    fn seeded_credentials() -> StoredCredentials {
+        let mut token =
+            oauth2::StandardTokenResponse::<VendorExtraTokenFields, BasicTokenType>::new(
+                AccessToken::new("access-token".to_string()),
+                BasicTokenType::Bearer,
+                VendorExtraTokenFields::default(),
+            );
+        token.set_refresh_token(Some(RefreshToken::new("refresh-token".to_string())));
+        token.set_expires_in(Some(&Duration::from_secs(3600)));
+
+        StoredCredentials::new(
+            "test-client".to_string(),
+            Some(token),
+            vec!["read".to_string()],
+            Some(0),
+        )
+    }
 
     #[tokio::test]
     async fn auth_status_without_credentials_reports_auth_required() {
@@ -93,8 +117,8 @@ mod tests {
 
         clear_store(&server_name).await;
 
-        let ctx = auth_status_test_context(config_path);
-        let response = dispatch_auth_status(&ctx).await;
+        let daemon = auth_status_test_daemon(config_path);
+        let response = dispatch_auth_status(&daemon).await;
         let IpcResponse::AuthStatus { servers } = response else {
             panic!("expected auth status response");
         };
@@ -122,8 +146,8 @@ mod tests {
         clear_store(&server_name).await;
         store.save(seeded_credentials()).await.unwrap();
 
-        let ctx = auth_status_test_context(config_path);
-        let response = dispatch_auth_status(&ctx).await;
+        let daemon = auth_status_test_daemon(config_path);
+        let response = dispatch_auth_status(&daemon).await;
         let IpcResponse::AuthStatus { servers } = response else {
             panic!("expected auth status response");
         };
@@ -147,8 +171,8 @@ mod tests {
         clear_store(&server_name).await;
         plug_core::oauth::seed_test_keyring_credentials(&server_name, &seeded_credentials());
 
-        let ctx = auth_status_test_context(config_path);
-        let response = dispatch_auth_status(&ctx).await;
+        let daemon = auth_status_test_daemon(config_path);
+        let response = dispatch_auth_status(&daemon).await;
         let IpcResponse::AuthStatus { servers } = response else {
             panic!("expected auth status response");
         };
@@ -163,7 +187,8 @@ mod tests {
         assert!(servers[0].token_expires_in_secs.is_none());
         assert!(servers[0].warnings.is_empty());
 
-        let recovery = plug_core::oauth::get_or_create_store(&server_name).fallback_auth_snapshot();
+        let recovery = plug_core::oauth::get_or_create_store(&server_name)
+            .snapshot(plug_core::oauth::KeychainRead::IfNeeded);
         assert_eq!(recovery.source, Some("keyring"));
 
         clear_store(&server_name).await;
@@ -183,8 +208,8 @@ mod tests {
         clear_store(&server_name).await;
         store.save(seeded_credentials()).await.unwrap();
 
-        let ctx = auth_status_test_context(config_path);
-        let response = dispatch_auth_status(&ctx).await;
+        let daemon = auth_status_test_daemon(config_path);
+        let response = dispatch_auth_status(&daemon).await;
         let IpcResponse::AuthStatus { servers } = response else {
             panic!("expected auth status response");
         };
@@ -207,10 +232,13 @@ mod tests {
         clear_store(&server_name).await;
         store.save(seeded_credentials()).await.unwrap();
 
-        let ctx = auth_status_test_context(config_path);
-        ctx.engine.server_manager().mark_auth_required(&server_name);
+        let daemon = auth_status_test_daemon(config_path);
+        daemon
+            .engine
+            .server_manager()
+            .mark_auth_required(&server_name);
 
-        let response = dispatch_auth_status(&ctx).await;
+        let response = dispatch_auth_status(&daemon).await;
         let IpcResponse::AuthStatus { servers } = response else {
             panic!("expected auth status response");
         };

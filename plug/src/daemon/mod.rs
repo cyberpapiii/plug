@@ -2,17 +2,15 @@
 //! length-prefixed JSON requests here and receive replies and pushes.
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use rmcp::ErrorData as McpError;
 use rmcp::model::{
     CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams, ElicitResult,
 };
-use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use plug_core::engine::Engine;
@@ -26,19 +24,19 @@ use plug_core::proxy::{DownstreamBridge, ReverseRequest, ToolRouter};
 mod framing;
 use framing::FrameReader;
 
-use plug_core::paths::{log_dir, pid_path, socket_path, token_path};
-
 /// Create a directory, and any missing parents, readable by this user only.
 fn ensure_dir(path: &std::path::Path) -> anyhow::Result<()> {
     plug_core::fs_perm::ensure_dir_0700(path)
         .with_context(|| format!("failed to create directory: {}", path.display()))
 }
 
-fn set_file_permissions_0600(path: &std::path::Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to set permissions on {}", path.display()))
-}
+mod runtime_files;
+pub(crate) use runtime_files::{Endpoint, RuntimeLock};
+
+mod shutdown;
+#[cfg(test)]
+pub(crate) use shutdown::CALL_DRAIN_TIMEOUT;
+pub(crate) use shutdown::{CLOSE_GRACE, SHUTDOWN_LIMIT, shutdown_on, termination_signal};
 
 mod registry;
 use registry::ClientRegistry;
@@ -64,204 +62,51 @@ use mcp_dispatch::dispatch_mcp_request;
 /// Proxy connections (those that have called Register) are exempt from this timeout.
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-// ──────────────────────────────── Auth token ─────────────────────────────────
-
-use plug_core::auth::{generate_auth_token, verify_auth_token};
-
-fn restore_token_file(
-    token_file: &std::path::Path,
-    previous_token: Option<&str>,
-) -> anyhow::Result<()> {
-    match previous_token {
-        Some(token) => plug_core::auth::write_token_file(token_file, token)
-            .with_context(|| format!("failed to restore auth token: {}", token_file.display())),
-        None => match std::fs::remove_file(token_file) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error)
-                .with_context(|| format!("failed to remove auth token: {}", token_file.display())),
-        },
-    }
-}
-
-// ──────────────────────────── PID file locking ───────────────────────────────
-
-/// How long to keep retrying a contended PID-file lock before concluding that
-/// another daemon owns it.
-///
-/// `ipc_client::daemon_starting` probes the same lock by taking it and letting it go
-/// again, and every status surface calls that probe. A real daemon holds the
-/// lock for its whole life, so retrying cannot mistake one for a probe; without
-/// the retry, a `plug status` that happened to land in the same microsecond as
-/// a cold start would fail that start outright.
-const LOCK_CONTENTION_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// Take the singleton lock, tolerating the momentary contention a probe causes.
-///
-/// `WouldBlock` past the window means another daemon holds it; any other error
-/// is a real I/O failure and is surfaced as such.
-fn lock_with_retry(
-    file: &std::fs::File,
-    pid_path: &std::path::Path,
-    window: std::time::Duration,
-) -> anyhow::Result<()> {
-    let deadline = std::time::Instant::now() + window;
-    loop {
-        // Fully qualified: std's inherent `File::try_lock` (Rust 1.89+) would
-        // otherwise shadow the fs4 trait method depending on toolchain version.
-        match fs4::FileExt::try_lock(file) {
-            Ok(()) => return Ok(()),
-            Err(fs4::TryLockError::Error(e)) => {
-                return Err(e)
-                    .with_context(|| format!("failed to lock PID file: {}", pid_path.display()));
-            }
-            Err(fs4::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(anyhow::anyhow!(
-                        "another plug daemon is already running (PID file locked)"
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-    }
-}
-
-/// Acquire an exclusive lock on the PID file, returning the locked file handle.
-///
-/// The file handle MUST be held for the daemon's lifetime — dropping it releases the lock.
-fn acquire_pid_lock(pid_path: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .read(true)
-        .open(pid_path)
-        .with_context(|| format!("failed to open PID file: {}", pid_path.display()))?;
-
-    lock_with_retry(&file, pid_path, LOCK_CONTENTION_WINDOW)?;
-
-    use std::io::Write;
-    let mut f = &file;
-    f.set_len(0)?;
-    write!(f, "{}", std::process::id())?;
-    f.flush()?;
-
-    #[cfg(unix)]
-    set_file_permissions_0600(pid_path)?;
-
-    Ok(file)
-}
-
-pub(crate) struct DaemonRuntimeLock {
-    file: std::fs::File,
-    pid_file_path: PathBuf,
-}
-
-/// Claim singleton daemon ownership before any upstream initialization:
-/// only the holder of this lock loads OAuth credentials or spawns upstreams.
-pub(crate) fn acquire_runtime_lock() -> anyhow::Result<DaemonRuntimeLock> {
-    ensure_dir(&plug_core::paths::dir())?;
-    let pid_file_path = pid_path();
-    let file = acquire_pid_lock(&pid_file_path)?;
-    Ok(DaemonRuntimeLock {
-        file,
-        pid_file_path,
-    })
-}
-
 // ─────────────────────────── Daemon entry point ──────────────────────────────
 
-/// `run_daemon_with_lock` after taking the runtime lock, with HTTP sessions
-/// but no downstream OAuth.
+/// Claim the daemon's files and `serve`, with HTTP sessions but no
+/// downstream OAuth.
 #[cfg(test)]
-pub async fn run_daemon(engine: Arc<Engine>, config_path: PathBuf) -> anyhow::Result<()> {
-    let runtime_lock = acquire_runtime_lock()?;
+pub async fn run_daemon(engine: Arc<Engine>) -> anyhow::Result<()> {
+    let lock = RuntimeLock::acquire()?;
+    let endpoint = Endpoint::bind(&lock).await?;
     let http = Arc::new(HttpState::new(
         Arc::clone(engine.tool_router()),
         Arc::new(plug_core::session::SessionStore::new(1800, 100)),
         engine.cancel_token().clone(),
     ));
-    run_daemon_with_lock(
+    serve(
+        endpoint,
         engine,
-        config_path,
         http,
-        runtime_lock,
         ipc::DaemonOwnershipMode::Unknown,
+        CancellationToken::new(),
     )
-    .await
+    .await;
+    Ok(())
 }
 
-/// Serve local connectors on the daemon socket. `http` is the downstream
-/// HTTP state the same process serves, whose sessions the daemon lists and
-/// whose clients it revokes.
-pub(crate) async fn run_daemon_with_lock(
+/// Serve local connectors on the daemon socket until the engine is cancelled.
+/// `http` is the downstream HTTP state the same process serves, whose sessions
+/// the daemon lists and whose clients it revokes. An operator's `Shutdown`
+/// triggers `stop`.
+pub(crate) async fn serve(
+    endpoint: Endpoint,
     engine: Arc<Engine>,
-    config_path: PathBuf,
     http: Arc<HttpState>,
-    runtime_lock: DaemonRuntimeLock,
     ownership: ipc::DaemonOwnershipMode,
-) -> anyhow::Result<()> {
-    let rt_dir = plug_core::paths::dir();
-    let log_directory = log_dir();
-
-    ensure_dir(&rt_dir)?;
-    ensure_dir(&log_directory)?;
-
-    let DaemonRuntimeLock {
-        file: _pid_lock,
-        pid_file_path,
-    } = runtime_lock;
-
-    // Generate auth token only after we own the daemon runtime lock so a
-    // losing concurrent startup cannot overwrite the live daemon's control token.
-    let auth_token = generate_auth_token();
-    let token_file = token_path();
-    let previous_token = std::fs::read_to_string(&token_file).ok();
-    plug_core::auth::write_token_file(&token_file, &auth_token)
-        .with_context(|| format!("failed to write auth token: {}", token_file.display()))?;
-
-    let startup_result = async {
-        // Clean up stale socket if it exists (safe now — we hold the PID lock)
-        let sock_path = socket_path();
-        if std::fs::symlink_metadata(&sock_path).is_ok() {
-            if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
-                anyhow::bail!(
-                    "another plug daemon is already running on {}",
-                    sock_path.display()
-                );
-            }
-            std::fs::remove_file(&sock_path).ok();
-        }
-
-        let listener = UnixListener::bind(&sock_path)
-            .with_context(|| format!("failed to bind Unix socket: {}", sock_path.display()))?;
-
-        #[cfg(unix)]
-        set_file_permissions_0600(&sock_path)?;
-
-        Ok::<_, anyhow::Error>((sock_path, listener))
-    }
-    .await;
-
-    let (sock_path, listener) = match startup_result {
-        Ok(started) => started,
-        Err(error) => {
-            restore_token_file(&token_file, previous_token.as_deref())?;
-            return Err(error);
-        }
-    };
-
-    tracing::info!(
-        socket = %sock_path.display(),
-        pid_file = %pid_file_path.display(),
-        "daemon started"
-    );
-
+    stop: CancellationToken,
+) {
     let cancel = engine.cancel_token().clone();
-    let auth_token: Arc<str> = Arc::from(auth_token.as_str());
-    let started_id = uuid::Uuid::new_v4().as_u64_pair().0;
-    let client_registry = Arc::new(ClientRegistry::new());
+    let daemon = Arc::new(Daemon {
+        auth_token: Arc::from(endpoint.token()),
+        engine,
+        client_registry: Arc::new(ClientRegistry::new()),
+        http,
+        ownership,
+        started_id: uuid::Uuid::new_v4().as_u64_pair().0,
+        stop,
+    });
 
     #[cfg(target_os = "macos")]
     menu_bar::spawn(cancel.clone());
@@ -272,23 +117,12 @@ pub(crate) async fn run_daemon_with_lock(
 
             _ = cancel.cancelled() => break,
 
-            result = listener.accept() => {
+            result = endpoint.accept() => {
                 match result {
-                    Ok((stream, _addr)) => {
-                        let ctx = ConnectionContext {
-                            cancel: cancel.clone(),
-                            auth_token: Arc::clone(&auth_token),
-                            engine: Arc::clone(&engine),
-                            config_path: config_path.clone(),
-                            client_registry: Arc::clone(&client_registry),
-                            http: Arc::clone(&http),
-                            ownership,
-                            started_id,
-                            session_id: None,
-                            reverse_request_rx: None,
-                        };
+                    Ok(stream) => {
+                        let connection = Connection::new(Arc::clone(&daemon));
                         tokio::spawn(async move {
-                            if let Err(e) = handle_ipc_connection(stream, ctx).await {
+                            if let Err(e) = handle_ipc_connection(stream, connection).await {
                                 tracing::debug!(error = %e, "IPC connection ended");
                             }
                         });
@@ -304,12 +138,7 @@ pub(crate) async fn run_daemon_with_lock(
         }
     }
 
-    tracing::info!("daemon shutting down, cleaning up");
-    std::fs::remove_file(&sock_path).ok();
-    std::fs::remove_file(&pid_file_path).ok();
-    std::fs::remove_file(token_path()).ok();
-
-    Ok(())
+    tracing::info!("daemon shutting down, closing its socket");
 }
 
 // ──────────────────────── Daemon Bridge ────────────────────────────────────────
@@ -405,20 +234,25 @@ impl DownstreamBridge for DaemonBridge {
     }
 }
 
-// ──────────────────────── Connection Context ──────────────────────────────────
+// ──────────────────────── Daemon and connections ─────────────────────────────
 
-/// What one IPC connection's requests are answered from.
-struct ConnectionContext {
-    cancel: CancellationToken,
+/// What every request is answered from, whichever connection it came on.
+struct Daemon {
     auth_token: Arc<str>,
     engine: Arc<Engine>,
-    config_path: PathBuf,
     client_registry: Arc<ClientRegistry>,
     http: Arc<HttpState>,
     /// Who started this daemon, read once when it started.
     ownership: ipc::DaemonOwnershipMode,
     /// [`ipc::OperatorSnapshot::started_id`].
     started_id: u64,
+    /// Triggered to stop the daemon once running calls finish.
+    stop: CancellationToken,
+}
+
+/// One IPC connection. Only `Register` changes it.
+struct Connection {
+    daemon: Arc<Daemon>,
     /// Session ID assigned during Register (for auto-deregister on disconnect).
     session_id: Option<String>,
     /// Receiver for reverse requests from the daemon bridge. Created during
@@ -427,22 +261,102 @@ struct ConnectionContext {
     reverse_request_rx: Option<ReverseRequestRx>,
 }
 
-impl ConnectionContext {
-    /// A copy for one concurrently dispatched request. It sees the session as
-    /// it stood when the request arrived and owns no reverse-request receiver;
-    /// the connection loop keeps that.
-    fn fork(&self) -> Self {
+impl Connection {
+    fn new(daemon: Arc<Daemon>) -> Self {
         Self {
-            cancel: self.cancel.clone(),
-            auth_token: Arc::clone(&self.auth_token),
-            engine: Arc::clone(&self.engine),
-            config_path: self.config_path.clone(),
-            client_registry: Arc::clone(&self.client_registry),
-            http: Arc::clone(&self.http),
-            ownership: self.ownership,
-            started_id: self.started_id,
-            session_id: self.session_id.clone(),
+            daemon,
+            session_id: None,
             reverse_request_rx: None,
+        }
+    }
+
+    /// Register this connection's client, ending the session it had before.
+    async fn register(
+        &mut self,
+        protocol_version: u16,
+        client_id: &str,
+        client_info: &Option<String>,
+        adapter_version: &Option<String>,
+        host: &Option<plug_core::downstream_identity::ClientHost>,
+        link_target: &Option<String>,
+    ) -> IpcResponse {
+        let daemon = Arc::clone(&self.daemon);
+        if protocol_version != plug_core::ipc::IPC_PROTOCOL_VERSION {
+            return IpcResponse::error(
+                ipc::IpcErrorCode::ProtocolVersionUnsupported,
+                format!(
+                    "daemon supports IPC protocol v{}, got v{}",
+                    plug_core::ipc::IPC_PROTOCOL_VERSION,
+                    protocol_version
+                ),
+            );
+        }
+        let previous_session_id = self.session_id.take();
+        let registration = daemon.client_registry.register_hosted(
+            client_id.to_string(),
+            client_info.clone(),
+            adapter_version.clone(),
+            host.clone(),
+        );
+        daemon
+            .client_registry
+            .set_link_target(&registration.session_id, link_target.as_deref());
+        if let Some(ref replaced_session_id) = registration.replaced_session_id {
+            tracing::info!(
+                client_id = %client_id,
+                replaced_session_id = %replaced_session_id,
+                new_session_id = %registration.session_id,
+                "client transport session replaced"
+            );
+            daemon
+                .engine
+                .tool_router()
+                .end_downstream_session(EndedSession::Ipc {
+                    session_id: replaced_session_id,
+                    // The new registration holds the same client id.
+                    connector: ConnectorAfter::StillRegistered,
+                })
+                .await;
+        }
+        // One registration per connection: one this connection made
+        // earlier for another client id ends now.
+        if let Some(previous) = previous_session_id
+            && registration.replaced_session_id.as_ref() != Some(&previous)
+        {
+            end_ipc_session(&daemon, &previous).await;
+        }
+        let session_id = registration.session_id;
+        self.session_id = Some(session_id.clone());
+
+        // Create reverse-request channel and register the daemon bridge
+        // so upstream servers can forward elicitation/sampling requests
+        // to this IPC proxy client.
+        let (reverse_tx, reverse_rx) = tokio::sync::mpsc::channel(8);
+        let bridge = Arc::new(DaemonBridge {
+            session_id: Arc::from(session_id.as_str()),
+            reverse_request_tx: reverse_tx,
+            client_registry: Arc::clone(&daemon.client_registry),
+        });
+        daemon.engine.tool_router().register_downstream_bridge(
+            plug_core::notifications::NotificationTarget::Ipc {
+                client_id: Arc::from(session_id.as_str()),
+            },
+            bridge,
+        );
+        self.reverse_request_rx = Some(reverse_rx);
+
+        IpcResponse::Registered {
+            protocol_version: plug_core::ipc::IPC_PROTOCOL_VERSION,
+            client_id: client_id.to_string(),
+            session_id,
+            modern_downstream_enabled: daemon.engine.tool_router().modern_downstream_enabled(),
+            cancellation_capability: plug_core::ipc::IpcCancellationCapability::new(
+                registration.cancellation_capability,
+            ),
+            request_ceiling_ms: plug_core::ipc::proxy_request_ceiling(&daemon.engine.config())
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
         }
     }
 }
@@ -466,7 +380,7 @@ type PendingReverse =
 /// (clean EOF, error, or idle timeout).
 async fn handle_ipc_connection(
     stream: tokio::net::UnixStream,
-    mut ctx: ConnectionContext,
+    mut connection: Connection,
 ) -> anyhow::Result<()> {
     // Plug.app stops connectors with SIGSTOP while it swaps the daemon, so
     // a reply that finishes during the shutdown drain has to fit in the
@@ -477,8 +391,9 @@ async fn handle_ipc_connection(
     let (reader, mut writer) = stream.into_split();
     let mut reader = FrameReader::new(reader);
     let mut in_flight = InFlight::default();
+    let daemon = Arc::clone(&connection.daemon);
 
-    let result = handle_ipc_loop(&mut reader, &mut writer, &mut ctx, &mut in_flight).await;
+    let result = handle_ipc_loop(&mut reader, &mut writer, &mut connection, &mut in_flight).await;
 
     // Requests still dispatching have nowhere to send a reply. Cancel any
     // upstream calls owned by this session so dropping a local client stops
@@ -486,9 +401,9 @@ async fn handle_ipc_connection(
     // tasks before releasing the session. Dropping the reverse-request receiver
     // first makes any elicitation or sampling they start fail at once instead
     // of waiting on a proxy that is gone. On daemon shutdown they are aborted.
-    ctx.reverse_request_rx = None;
-    if let Some(session_id) = ctx.session_id.as_deref() {
-        ctx.engine.tool_router().cancel_calls_for_session(
+    connection.reverse_request_rx = None;
+    if let Some(session_id) = connection.session_id.as_deref() {
+        daemon.engine.tool_router().cancel_calls_for_session(
             session_id,
             Some("downstream IPC client disconnected".to_string()),
         );
@@ -496,7 +411,7 @@ async fn handle_ipc_connection(
     loop {
         tokio::select! {
             biased;
-            _ = ctx.cancel.cancelled() => {
+            _ = daemon.engine.cancel_token().cancelled() => {
                 in_flight.tasks.abort_all();
                 while in_flight.tasks.join_next().await.is_some() {}
                 break;
@@ -509,8 +424,8 @@ async fn handle_ipc_connection(
         }
     }
 
-    if let Some(session_id) = ctx.session_id.take() {
-        end_ipc_session(&ctx, &session_id).await;
+    if let Some(session_id) = connection.session_id.take() {
+        end_ipc_session(&daemon, &session_id).await;
     }
 
     result
@@ -519,13 +434,14 @@ async fn handle_ipc_connection(
 /// Take `session_id` out of the registry and release what the router holds
 /// for it. A session a newer registration already replaced was released
 /// then; what is released again here is only what it picked up since.
-async fn end_ipc_session(ctx: &ConnectionContext, session_id: &str) {
-    let last_of_client = ctx.client_registry.deregister(session_id);
+async fn end_ipc_session(daemon: &Daemon, session_id: &str) {
+    let last_of_client = daemon.client_registry.deregister(session_id);
     let connector = match last_of_client.as_deref() {
         Some(client_id) => ConnectorAfter::Gone { client_id },
         None => ConnectorAfter::StillRegistered,
     };
-    ctx.engine
+    daemon
+        .engine
         .tool_router()
         .end_downstream_session(EndedSession::Ipc {
             session_id,
@@ -633,7 +549,7 @@ impl Pushes {
         push: Push,
         writer: &mut tokio::net::unix::OwnedWriteHalf,
         in_flight_ids: &mut std::collections::HashMap<tokio::task::Id, u64>,
-        listener: (&Engine, &ClientRegistry, Option<&str>),
+        listener: Listener<'_>,
     ) -> anyhow::Result<()> {
         match push {
             Push::Reply(joined) => write_in_flight_reply(writer, in_flight_ids, joined).await,
@@ -641,7 +557,7 @@ impl Pushes {
                 send_ipc_logging_notification(writer, recv).await
             }
             Push::Control(recv) if may_tell(listener, &recv) => {
-                send_ipc_control_notification(writer, recv, listener.2).await
+                send_ipc_control_notification(writer, recv, listener.1).await
             }
             Push::Logging(_) | Push::Control(_) => Ok(()),
             Push::ModernGate => {
@@ -674,10 +590,12 @@ impl Pushes {
 async fn handle_ipc_loop(
     reader: &mut FrameReader,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
-    ctx: &mut ConnectionContext,
+    connection: &mut Connection,
     in_flight: &mut InFlight,
 ) -> anyhow::Result<()> {
-    let mut pushes = Pushes::new(ctx.engine.tool_router());
+    let daemon = Arc::clone(&connection.daemon);
+    let cancel = daemon.engine.cancel_token();
+    let mut pushes = Pushes::new(daemon.engine.tool_router());
     // Frames read while an inline request was dispatching, in arrival order.
     let mut deferred: std::collections::VecDeque<anyhow::Result<Option<Vec<u8>>>> =
         std::collections::VecDeque::new();
@@ -688,8 +606,8 @@ async fn handle_ipc_loop(
     loop {
         // After registration, subscribe to notification channels for push
         // delivery and move frame reads onto the cancellation-safe reader.
-        if ctx.session_id.is_some() && !pushes.subscribed() {
-            pushes.subscribe(ctx.engine.tool_router());
+        if connection.session_id.is_some() && !pushes.subscribed() {
+            pushes.subscribe(daemon.engine.tool_router());
             reader.ensure_multiplexed();
         }
 
@@ -702,19 +620,19 @@ async fn handle_ipc_loop(
             'select: loop {
                 tokio::select! {
                     biased;
-                    _ = ctx.cancel.cancelled() => {
+                    _ = cancel.cancelled() => {
                         flush_finished_replies(writer, in_flight).await;
                         return Ok(());
                     }
-                    push = pushes.next(in_flight, &mut ctx.reverse_request_rx) => {
-                        pushes.deliver(push, writer, &mut in_flight.ids, ctx.listener()).await?;
+                    push = pushes.next(in_flight, &mut connection.reverse_request_rx) => {
+                        pushes.deliver(push, writer, &mut in_flight.ids, connection.listener()).await?;
                     }
                     result = reader.next() => break 'select result,
                 }
             }
         } else {
             tokio::select! {
-                _ = ctx.cancel.cancelled() => break,
+                _ = cancel.cancelled() => break,
                 result = tokio::time::timeout(CONNECTION_IDLE_TIMEOUT, reader.next()) => {
                     match result {
                         Ok(result) => result,
@@ -732,10 +650,7 @@ async fn handle_ipc_loop(
             Ok(None) => break, // clean EOF
             Err(e) => {
                 tracing::debug!(error = %e, "IPC frame read error");
-                let resp = IpcResponse::Error {
-                    code: "FRAME_ERROR".to_string(),
-                    message: "malformed frame".to_string(),
-                };
+                let resp = IpcResponse::error("FRAME_ERROR", "malformed frame");
                 ipc::send_response(writer, &resp).await.ok();
                 break;
             }
@@ -762,18 +677,15 @@ async fn handle_ipc_loop(
         };
 
         if let Some(provided) = request.auth_token()
-            && !verify_auth_token(provided, &ctx.auth_token)
+            && !plug_core::auth::verify_auth_token(provided, &daemon.auth_token)
         {
-            let resp = IpcResponse::Error {
-                code: "AUTH_FAILED".to_string(),
-                message: "invalid auth token".to_string(),
-            };
+            let resp = IpcResponse::error("AUTH_FAILED", "invalid auth token");
             ipc::send_chunked_response_with_id(writer, ids.ipc_id, &resp).await?;
             continue;
         }
 
         if let Some(ipc_id) = ids.ipc_id
-            && ctx.session_id.is_some()
+            && connection.session_id.is_some()
             && !request.runs_inline()
         {
             let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
@@ -787,71 +699,70 @@ async fn handle_ipc_loop(
                 ipc::send_chunked_response_with_id(writer, Some(ipc_id), &busy).await?;
                 continue;
             };
-            let mut task_ctx = ctx.fork();
+            let daemon = Arc::clone(&daemon);
+            let session_id = connection.session_id.clone();
             let handle = in_flight.tasks.spawn(async move {
                 let _permit = permit;
-                dispatch_request(&request, &mut task_ctx).await
+                dispatch(&daemon, session_id.as_deref(), &request).await
             });
             in_flight.ids.insert(handle.id(), ipc_id);
             continue;
         }
 
-        // Dispatch inline. A tools/call may make the upstream send reverse
-        // requests (elicitation, sampling) through the DaemonBridge, which
-        // are serviced while it runs, so the receiver comes out of `ctx`,
-        // which `dispatch_request` borrows mutably.
-        let mut reverse_rx = ctx.reverse_request_rx.take();
-        let dispatch_session_id = ctx.session_id.clone();
-        // Keep reading while this request dispatches, once reads are
-        // cancellation-safe: replies to reverse requests are routed at once,
-        // everything else waits in `deferred` for its turn. Without this an
-        // inline request that triggers elicitation could never read its reply.
-        let mut read_ahead = pushes.subscribed();
-
-        let response = {
-            use std::pin::pin;
-
-            let (engine, registry) = (Arc::clone(&ctx.engine), Arc::clone(&ctx.client_registry));
-            let dispatch_fut = pin!(dispatch_request(&request, ctx));
-            let mut dispatch_fut = dispatch_fut;
-            let mut done = false;
-            let mut result = None;
-
-            while !done {
+        let response = if let IpcRequest::Register {
+            protocol_version,
+            client_id,
+            client_info,
+            adapter_version,
+            host,
+            link_target,
+        } = &request
+        {
+            connection
+                .register(
+                    *protocol_version,
+                    client_id,
+                    client_info,
+                    adapter_version,
+                    host,
+                    link_target,
+                )
+                .await
+        } else {
+            // A tools/call may make the upstream send reverse requests
+            // (elicitation, sampling) through the DaemonBridge, which are
+            // serviced while it runs. Keep reading too, once reads are
+            // cancellation-safe: replies to reverse requests are routed at
+            // once, everything else waits in `deferred` for its turn. Without
+            // this an inline request that triggers elicitation could never
+            // read its reply.
+            let mut read_ahead = pushes.subscribed();
+            let session_id = connection.session_id.as_deref();
+            let mut dispatching = std::pin::pin!(dispatch(&daemon, session_id, &request));
+            loop {
                 tokio::select! {
                     biased;
-                    resp = &mut dispatch_fut, if !done => {
-                        result = Some(resp);
-                        done = true;
+                    response = &mut dispatching => break response,
+                    push = pushes.next(in_flight, &mut connection.reverse_request_rx) => {
+                        pushes
+                            .deliver(push, writer, &mut in_flight.ids, (&daemon, session_id))
+                            .await?;
                     }
-                    push = pushes.next(in_flight, &mut reverse_rx) => {
-                        let listener = (&*engine, &*registry, dispatch_session_id.as_deref());
-                        pushes.deliver(push, writer, &mut in_flight.ids, listener).await?;
-                    }
-                    next = reader.next(), if read_ahead => {
-                        match next {
-                            Ok(Some(frame)) => match ipc::FrameIds::peek(&frame).reverse_id {
-                                Some(reverse_id) => {
-                                    deliver_reverse_reply(&mut pushes.pending_reverse, reverse_id, &frame);
-                                }
-                                None => deferred.push_back(Ok(Some(frame))),
-                            },
-                            end => {
-                                read_ahead = false;
-                                deferred.push_back(end);
+                    next = reader.next(), if read_ahead => match next {
+                        Ok(Some(frame)) => match ipc::FrameIds::peek(&frame).reverse_id {
+                            Some(reverse_id) => {
+                                deliver_reverse_reply(&mut pushes.pending_reverse, reverse_id, &frame);
                             }
+                            None => deferred.push_back(Ok(Some(frame))),
+                        },
+                        end => {
+                            read_ahead = false;
+                            deferred.push_back(end);
                         }
-                    }
+                    },
                 }
             }
-            result.unwrap()
         };
-
-        // The receiver belongs to the session it was taken out with. A
-        // Register made a new one, already in `ctx`, so the old one is dropped.
-        if ctx.reverse_request_rx.is_none() {
-            ctx.reverse_request_rx = reverse_rx;
-        }
 
         ipc::send_chunked_response_with_id(writer, ids.ipc_id, &response).await?;
 
@@ -862,14 +773,14 @@ async fn handle_ipc_loop(
                 ..
             }
         ) {
-            ctx.cancel.cancel();
-            break;
+            // This connection stays up, like every other, while calls drain.
+            daemon.stop.cancel();
         }
 
         // Send what queued while the request dispatched.
         while let Some(push) = pushes.queued() {
             pushes
-                .deliver(push, writer, &mut in_flight.ids, ctx.listener())
+                .deliver(push, writer, &mut in_flight.ids, connection.listener())
                 .await?;
         }
     }
@@ -916,10 +827,7 @@ async fn write_in_flight_reply(
             tracing::error!(error = %error, "IPC request task failed");
             (
                 error.id(),
-                IpcResponse::Error {
-                    code: "INTERNAL_ERROR".to_string(),
-                    message: "request handler failed".to_string(),
-                },
+                IpcResponse::error("INTERNAL_ERROR", "request handler failed"),
             )
         }
     };
@@ -971,29 +879,26 @@ fn queued<T: Clone>(
     }
 }
 
+/// Whose connection a push is written to: the daemon and the session.
+type Listener<'a> = (&'a Daemon, Option<&'a str>);
+
 /// Whether this connection's client may be sent what `recv` holds. See
 /// [`plug_core::proxy::ToolRouter::client_may_be_told`].
-fn may_tell(
-    (engine, registry, session_id): (&Engine, &ClientRegistry, Option<&str>),
-    recv: &BroadcastRecv,
-) -> bool {
+fn may_tell((daemon, session_id): Listener<'_>, recv: &BroadcastRecv) -> bool {
     let Ok(notification) = recv else {
         return true;
     };
-    let key = session_id.and_then(|session_id| registry.client_key(session_id));
-    engine
+    let key = session_id.and_then(|session_id| daemon.client_registry.client_key(session_id));
+    daemon
+        .engine
         .tool_router()
         .client_may_be_told(key.as_deref(), notification)
 }
 
-impl ConnectionContext {
+impl Connection {
     /// Who [`may_tell`] is asked about on this connection.
-    fn listener(&self) -> (&Engine, &ClientRegistry, Option<&str>) {
-        (
-            &self.engine,
-            &self.client_registry,
-            self.session_id.as_deref(),
-        )
+    fn listener(&self) -> Listener<'_> {
+        (&self.daemon, self.session_id.as_deref())
     }
 }
 
@@ -1082,121 +987,39 @@ fn current_daemon_executable() -> Option<std::path::PathBuf> {
         .and_then(|path| std::fs::canonicalize(path).ok())
 }
 
-async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> IpcResponse {
+/// Answer one request from `session`, the session its connection registered.
+async fn dispatch(daemon: &Daemon, session: Option<&str>, request: &IpcRequest) -> IpcResponse {
     if let Some(session_id) = request.connection_session_id()
-        && let Some(refusal) = reject_unowned_session(ctx, session_id)
+        && let Some(refusal) = reject_unowned_session(daemon, session, session_id)
     {
         return refusal;
     }
     match request {
         IpcRequest::Status => {
-            let servers = ctx.engine.server_manager().server_statuses();
+            let servers = daemon.engine.server_manager().server_statuses();
             IpcResponse::Status {
                 servers,
-                clients: ctx.client_registry.count(),
-                uptime_secs: ctx.engine.uptime().as_secs(),
+                clients: daemon.client_registry.count(),
+                uptime_secs: daemon.engine.uptime().as_secs(),
                 runtime_version: env!("CARGO_PKG_VERSION").to_string(),
-                resource_subscriptions: ctx.engine.tool_router().active_subscription_count(),
+                resource_subscriptions: daemon.engine.tool_router().active_subscription_count(),
             }
         }
         IpcRequest::OperatorHandshake { .. } => IpcResponse::OperatorHandshake {
             handshake: plug_core::ipc::OperatorHandshake::new(
                 env!("CARGO_PKG_VERSION").to_string(),
                 current_daemon_executable(),
-                ctx.ownership,
+                daemon.ownership,
             ),
         },
-        IpcRequest::Operator { request, .. } => dispatch_operator(request, ctx).await,
-        IpcRequest::Register {
-            protocol_version,
-            client_id,
-            client_info,
-            adapter_version,
-            host,
-            link_target,
-        } => {
-            if *protocol_version != plug_core::ipc::IPC_PROTOCOL_VERSION {
-                return IpcResponse::error(
-                    ipc::IpcErrorCode::ProtocolVersionUnsupported,
-                    format!(
-                        "daemon supports IPC protocol v{}, got v{}",
-                        plug_core::ipc::IPC_PROTOCOL_VERSION,
-                        protocol_version
-                    ),
-                );
-            }
-            let previous_session_id = ctx.session_id.take();
-            let registration = ctx.client_registry.register_hosted(
-                client_id.clone(),
-                client_info.clone(),
-                adapter_version.clone(),
-                host.clone(),
-            );
-            ctx.client_registry
-                .set_link_target(&registration.session_id, link_target.as_deref());
-            if let Some(ref replaced_session_id) = registration.replaced_session_id {
-                tracing::info!(
-                    client_id = %client_id,
-                    replaced_session_id = %replaced_session_id,
-                    new_session_id = %registration.session_id,
-                    "client transport session replaced"
-                );
-                ctx.engine
-                    .tool_router()
-                    .end_downstream_session(EndedSession::Ipc {
-                        session_id: replaced_session_id,
-                        // The new registration holds the same client id.
-                        connector: ConnectorAfter::StillRegistered,
-                    })
-                    .await;
-            }
-            // One registration per connection: one this connection made
-            // earlier for another client id ends now.
-            if let Some(previous) = previous_session_id
-                && registration.replaced_session_id.as_ref() != Some(&previous)
-            {
-                end_ipc_session(ctx, &previous).await;
-            }
-            let session_id = registration.session_id;
-            ctx.session_id = Some(session_id.clone());
-
-            // Create reverse-request channel and register the daemon bridge
-            // so upstream servers can forward elicitation/sampling requests
-            // to this IPC proxy client.
-            let (reverse_tx, reverse_rx) = tokio::sync::mpsc::channel(8);
-            let bridge = Arc::new(DaemonBridge {
-                session_id: Arc::from(session_id.as_str()),
-                reverse_request_tx: reverse_tx,
-                client_registry: Arc::clone(&ctx.client_registry),
-            });
-            ctx.engine.tool_router().register_downstream_bridge(
-                plug_core::notifications::NotificationTarget::Ipc {
-                    client_id: Arc::from(session_id.as_str()),
-                },
-                bridge,
-            );
-            ctx.reverse_request_rx = Some(reverse_rx);
-
-            IpcResponse::Registered {
-                protocol_version: plug_core::ipc::IPC_PROTOCOL_VERSION,
-                client_id: client_id.clone(),
-                session_id,
-                modern_downstream_enabled: ctx.engine.tool_router().modern_downstream_enabled(),
-                cancellation_capability: plug_core::ipc::IpcCancellationCapability::new(
-                    registration.cancellation_capability,
-                ),
-                request_ceiling_ms: plug_core::ipc::proxy_request_ceiling(&ctx.engine.config())
-                    .as_millis()
-                    .try_into()
-                    .unwrap_or(u64::MAX),
-            }
-        }
+        IpcRequest::Operator { request, .. } => dispatch_operator(request, daemon).await,
+        IpcRequest::Register { .. } => unreachable!("the connection answers its own Register"),
 
         IpcRequest::UpdateSession {
             session_id,
             client_info,
         } => {
-            if ctx
+            if daemon
                 .client_registry
                 .update_client_info(session_id, client_info.clone())
             {
@@ -1207,19 +1030,16 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
                 );
                 IpcResponse::Ok
             } else {
-                IpcResponse::Error {
-                    code: "UNKNOWN_SESSION".to_string(),
-                    message: "session not found".to_string(),
-                }
+                IpcResponse::error("UNKNOWN_SESSION", "session not found")
             }
         }
 
         IpcRequest::Ping { .. } => IpcResponse::Pong,
 
         IpcRequest::ListTools => {
-            let tool_router = ctx.engine.tool_router();
+            let tool_router = daemon.engine.tool_router();
             let tools = tool_router.list_all_tools_with_risk();
-            let config = ctx.engine.config();
+            let config = daemon.engine.config();
             let ipc_tools = tools
                 .into_iter()
                 .map(|routed| {
@@ -1265,8 +1085,8 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
         }
         IpcRequest::ListLiveSessions => IpcResponse::LiveSessions {
             sessions: plug_core::ipc::live_sessions(
-                ctx.client_registry.list_live_sessions(),
-                &ctx.http.sessions,
+                daemon.client_registry.list_live_sessions(),
+                &daemon.http.sessions,
             ),
         },
         IpcRequest::Capabilities { session_id } => {
@@ -1275,22 +1095,21 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             // would tell a client the daemon has no tools and leave it with no
             // way to learn otherwise. This is the one answer that must not be
             // partial.
-            ctx.engine.wait_until_ready().await;
+            daemon.engine.wait_until_ready().await;
             let caps = plug_core::dispatch::server_capabilities(
-                ctx.engine.tool_router(),
-                &mcp_dispatch::ipc_context(ctx, session_id, None),
+                daemon.engine.tool_router(),
+                &mcp_dispatch::ipc_context(daemon, session_id, None),
             );
             match serde_json::to_value(caps) {
                 Ok(capabilities) => IpcResponse::Capabilities { capabilities },
-                Err(error) => IpcResponse::Error {
-                    code: "SERIALIZE_ERROR".to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => {
+                    IpcResponse::error(ipc::IpcErrorCode::SerializeError, error.to_string())
+                }
             }
         }
 
         IpcRequest::ModernDownstreamGate { .. } => IpcResponse::ModernDownstreamGate {
-            enabled: ctx.engine.tool_router().modern_downstream_enabled(),
+            enabled: daemon.engine.tool_router().modern_downstream_enabled(),
         },
 
         IpcRequest::UpdateRoots { session_id, roots } => {
@@ -1299,22 +1118,20 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
                     let target = plug_core::notifications::NotificationTarget::Ipc {
                         client_id: std::sync::Arc::from(session_id.as_str()),
                     };
-                    if ctx
+                    if daemon
                         .engine
                         .tool_router()
                         .set_roots_for_target(target, parsed_roots)
                     {
-                        ctx.engine
+                        daemon
+                            .engine
                             .tool_router()
                             .forward_roots_list_changed_to_upstreams()
                             .await;
                     }
                     IpcResponse::Ok
                 }
-                Err(error) => IpcResponse::Error {
-                    code: "INVALID_ROOTS".to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => IpcResponse::error("INVALID_ROOTS", error.to_string()),
             }
         }
 
@@ -1322,7 +1139,7 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             session_id,
             capabilities,
         } => {
-            if ctx
+            if daemon
                 .client_registry
                 .update_capabilities(session_id, *capabilities.clone())
             {
@@ -1332,70 +1149,37 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
                 );
                 IpcResponse::Ok
             } else {
-                IpcResponse::Error {
-                    code: "UNKNOWN_SESSION".to_string(),
-                    message: "session not found".to_string(),
-                }
+                IpcResponse::error("UNKNOWN_SESSION", "session not found")
             }
         }
 
         IpcRequest::RestoreResourceSubscriptions { session_id, uris } => {
-            let target = plug_core::notifications::NotificationTarget::Ipc {
-                client_id: Arc::from(session_id.as_str()),
-            };
-            let tool_router = Arc::clone(ctx.engine.tool_router());
-            let client_key = ctx.client_registry.client_key(session_id);
-            let uris = uris.clone();
-            const MAX_RESTORE_URIS: usize = 256;
-            const MAX_RESTORE_IN_FLIGHT: usize = 8;
-            if uris.len() > MAX_RESTORE_URIS {
-                return IpcResponse::Error {
-                    code: "RESTORE_SUBSCRIPTIONS_TOO_LARGE".to_string(),
-                    message: format!(
-                        "refusing to restore {} subscriptions (max {MAX_RESTORE_URIS})",
-                        uris.len()
+            if uris.len() > ipc::MAX_RESTORED_SUBSCRIPTIONS {
+                return IpcResponse::error(
+                    "RESTORE_SUBSCRIPTIONS_TOO_LARGE",
+                    format!(
+                        "refusing to restore {} subscriptions (max {})",
+                        uris.len(),
+                        ipc::MAX_RESTORED_SUBSCRIPTIONS
                     ),
-                };
+                );
             }
-            let mut join_set = tokio::task::JoinSet::new();
-            let mut failures = Vec::new();
-            for uri in uris {
-                while join_set.len() >= MAX_RESTORE_IN_FLIGHT {
-                    match join_set.join_next().await {
-                        Some(Ok(Err(failure))) => failures.push(failure),
-                        Some(Err(join_error)) => {
-                            failures.push(format!("subscribe task failed: {join_error}"))
-                        }
-                        Some(Ok(Ok(()))) | None => {}
-                    }
-                }
-                let tool_router = Arc::clone(&tool_router);
-                let target = target.clone();
-                let client_key = client_key.clone();
-                join_set.spawn(async move {
-                    tool_router
-                        .subscribe_resource(&uri, target, client_key.as_deref())
-                        .await
-                        .map_err(|error| format!("{uri}: {error}"))
-                });
-            }
-            while let Some(joined) = join_set.join_next().await {
-                match joined {
-                    Ok(Err(failure)) => failures.push(failure),
-                    Err(join_error) => {
-                        failures.push(format!("subscribe task failed: {join_error}"))
-                    }
-                    Ok(Ok(())) => {}
-                }
-            }
+            let failures = daemon
+                .engine
+                .tool_router()
+                .restore_subscriptions(
+                    uris,
+                    &plug_core::notifications::NotificationTarget::Ipc {
+                        client_id: Arc::from(session_id.as_str()),
+                    },
+                    daemon.client_registry.client_key(session_id).as_deref(),
+                )
+                .await;
             if failures.is_empty() {
                 IpcResponse::Ok
             } else {
                 let preview: Vec<_> = failures.into_iter().take(8).collect();
-                IpcResponse::Error {
-                    code: "RESTORE_SUBSCRIPTIONS_PARTIAL".to_string(),
-                    message: preview.join("; "),
-                }
+                IpcResponse::error("RESTORE_SUBSCRIPTIONS_PARTIAL", preview.join("; "))
             }
         }
 
@@ -1404,7 +1188,16 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             method,
             params,
             context,
-        } => dispatch_mcp_request(ctx, session_id, method, params.as_ref(), context.as_ref()).await,
+        } => {
+            dispatch_mcp_request(
+                daemon,
+                session_id,
+                method,
+                params.as_ref(),
+                context.as_ref(),
+            )
+            .await
+        }
 
         IpcRequest::CancelMcpRequest {
             session_id,
@@ -1418,7 +1211,7 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             // being cancelled. Authorize it against the active registry
             // binding instead of this connection's session field.
             if let Some(response) = reject_invalid_cancellation_identity(
-                &ctx.client_registry,
+                &daemon.client_registry,
                 session_id,
                 client_id,
                 cancellation_capability,
@@ -1429,31 +1222,36 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             let downstream = plug_core::proxy::DownstreamCallContext::ipc(
                 session_id.as_str(),
                 request_id.clone(),
-                ctx.client_registry.client_type(session_id),
+                daemon.client_registry.client_type(session_id),
                 Some(client_id),
             )
-            .with_client_key(ctx.client_registry.client_key(session_id));
-            ctx.engine
+            .with_client_key(daemon.client_registry.client_key(session_id));
+            daemon
+                .engine
                 .tool_router()
                 .cancel_downstream_request(&downstream, reason.clone());
             IpcResponse::Ok
         }
 
-        IpcRequest::AuthStatus => dispatch_auth_status(ctx).await,
+        IpcRequest::AuthStatus => dispatch_auth_status(daemon).await,
     }
 }
 
 /// Reject a request naming a session this connection does not own
 /// (`SESSION_MISMATCH`) or one a newer registration has replaced
 /// (`SESSION_REPLACED`).
-fn reject_unowned_session(ctx: &ConnectionContext, session_id: &str) -> Option<IpcResponse> {
-    if ctx.session_id.as_deref() != Some(session_id) {
+fn reject_unowned_session(
+    daemon: &Daemon,
+    session: Option<&str>,
+    session_id: &str,
+) -> Option<IpcResponse> {
+    if session != Some(session_id) {
         return Some(IpcResponse::error(
             ipc::IpcErrorCode::SessionMismatch,
             "session_id does not match this connection",
         ));
     }
-    if !ctx.client_registry.session_exists(session_id) {
+    if !daemon.client_registry.session_exists(session_id) {
         return Some(IpcResponse::error(
             ipc::IpcErrorCode::SessionReplaced,
             "session is no longer active for this client",
@@ -1475,18 +1273,18 @@ fn reject_invalid_cancellation_identity(
         ));
     }
     if registry.client_id(session_id).as_deref() != Some(client_id) {
-        return Some(IpcResponse::Error {
-            code: "CLIENT_MISMATCH".to_string(),
-            message: "session_id is not owned by client_id".to_string(),
-        });
+        return Some(IpcResponse::error(
+            "CLIENT_MISMATCH",
+            "session_id is not owned by client_id",
+        ));
     }
     if !registry
         .cancellation_capability_matches(session_id, cancellation_capability.expose_secret())
     {
-        return Some(IpcResponse::Error {
-            code: "INVALID_CANCELLATION_CAPABILITY".to_string(),
-            message: "cancellation capability is invalid".to_string(),
-        });
+        return Some(IpcResponse::error(
+            "INVALID_CANCELLATION_CAPABILITY",
+            "cancellation capability is invalid",
+        ));
     }
     None
 }
@@ -1509,70 +1307,17 @@ fn protocol_parse_error_response(frame: &[u8]) -> Option<IpcResponse> {
     }
 }
 
-// ──────────────────────── Unix signal handling ───────────────────────────────
-
-/// How long a signalled daemon lets running tool calls finish before it tears
-/// down. It has to fit inside the plists' `ExitTimeOut`, which a service test
-/// checks.
-pub(crate) const CALL_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
-
-/// When `stop` resolves, let running tool calls finish, then cancel. Clients
-/// and transports stay up while the calls drain, so an update or a stop does
-/// not fail a call an agent is waiting on. Returns at once when something else
-/// cancels first.
-pub(crate) async fn shutdown_on(
-    stop: impl Future<Output = ()>,
-    cancel: CancellationToken,
-    router: Arc<ToolRouter>,
-) {
-    tokio::select! {
-        () = stop => drain_calls(&router).await,
-        () = cancel.cancelled() => {}
-    }
-    cancel.cancel();
-}
-
-/// SIGTERM, which launchd sends to stop the daemon, or SIGINT.
-pub(crate) async fn termination_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-    let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
-    tokio::select! {
-        _ = sigterm.recv() => tracing::info!("received SIGTERM"),
-        _ = sigint.recv() => tracing::info!("received SIGINT"),
-    }
-}
-
-async fn drain_calls(router: &ToolRouter) {
-    let started = Instant::now();
-    let remaining = router.drain_calls(CALL_DRAIN_TIMEOUT).await;
-    let waited_ms = started.elapsed().as_millis() as u64;
-    if remaining == 0 {
-        tracing::info!(waited_ms, "tool calls drained");
-    } else {
-        tracing::warn!(waited_ms, remaining, "tool calls still running at shutdown");
-    }
-}
+#[cfg(test)]
+mod parity_tests;
+#[cfg(test)]
+mod test_support;
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
-    use plug_core::test_helpers::mock_server;
-
-    use oauth2::{AccessToken, RefreshToken, basic::BasicTokenType};
-    use rmcp::transport::auth::{CredentialStore, StoredCredentials, VendorExtraTokenFields};
-    use std::collections::HashMap;
-    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
-
-    pub(super) fn temp_config_path(name: &str) -> std::path::PathBuf {
-        plug_core::paths::test::scratch(name).join("config.toml")
-    }
-
-    pub(super) async fn clear_store(server_name: &str) {
-        let store = plug_core::oauth::get_or_create_store(server_name);
-        store.clear().await.unwrap();
-    }
+    use tokio::net::UnixListener;
 
     #[test]
     fn reported_daemon_executable_is_canonical() {
@@ -1635,197 +1380,20 @@ mod tests {
         ));
     }
 
-    pub(super) fn write_oauth_config(path: &std::path::Path, servers: &[&str]) {
-        write_oauth_config_with_enabled(path, servers, true);
-    }
-
-    pub(super) fn write_oauth_config_with_enabled(
-        path: &std::path::Path,
-        servers: &[&str],
-        enabled: bool,
-    ) {
-        let mut config = plug_core::config::Config::default();
-        for name in servers {
-            config.servers.insert(
-                (*name).to_string(),
-                plug_core::config::ServerConfig {
-                    enabled,
-                    transport: plug_core::config::TransportType::Http,
-                    url: Some("https://example.com/mcp".to_string()),
-                    auth: Some("oauth".to_string()),
-                    oauth_client_id: Some("test-client".to_string()),
-                    oauth_scopes: Some(vec!["read".to_string()]),
-                    call_timeout_secs: 30,
-                    max_concurrent: 4,
-                    circuit_breaker_enabled: false,
-                    ..Default::default()
-                },
-            );
-        }
-        std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
-    }
-
-    pub(super) fn seeded_credentials() -> StoredCredentials {
-        let mut token =
-            oauth2::StandardTokenResponse::<VendorExtraTokenFields, BasicTokenType>::new(
-                AccessToken::new("access-token".to_string()),
-                BasicTokenType::Bearer,
-                VendorExtraTokenFields::default(),
-            );
-        token.set_refresh_token(Some(RefreshToken::new("refresh-token".to_string())));
-        token.set_expires_in(Some(&Duration::from_secs(3600)));
-
-        StoredCredentials::new(
-            "test-client".to_string(),
-            Some(token),
-            vec!["read".to_string()],
-            Some(0),
-        )
-    }
-
-    pub(super) fn auth_status_test_context(config_path: std::path::PathBuf) -> ConnectionContext {
-        let config = plug_core::config::load_config(Some(&config_path)).unwrap();
-        let engine = Engine::new(config);
-        let client_registry = ClientRegistry::new();
-        test_connection_context(
-            &engine,
-            CancellationToken::new(),
-            client_registry,
-            config_path,
-        )
-    }
-
-    /// A connection that has not registered yet, holding the token `test-token`.
-    fn test_connection_context(
-        engine: &Arc<Engine>,
-        cancel: CancellationToken,
-        client_registry: ClientRegistry,
-        config_path: impl Into<std::path::PathBuf>,
-    ) -> ConnectionContext {
-        ConnectionContext {
-            cancel,
-            auth_token: Arc::from("test-token"),
-            engine: Arc::clone(engine),
-            config_path: config_path.into(),
-            client_registry: Arc::new(client_registry),
-            ownership: ipc::DaemonOwnershipMode::Unknown,
-            started_id: 1,
-            http: Arc::new(HttpState::new(
-                Arc::clone(engine.tool_router()),
-                Arc::new(plug_core::session::SessionStore::new(1800, 100)),
-                CancellationToken::new(),
-            )),
-            session_id: None,
-            reverse_request_rx: None,
-        }
-    }
-
-    /// The snapshot says which servers each limited client gets nothing of,
-    /// as the router enforces its lists, so the app need not work it out.
-    #[tokio::test]
-    async fn operator_snapshot_says_what_each_client_is_kept_from() {
-        let config_path = temp_config_path("snapshot-client-blocks");
-        std::fs::write(
-            &config_path,
-            r#"
-[servers.git]
-command = "git-mcp"
-[servers.slack]
-command = "slack-mcp"
-[servers.notes]
-command = "notes-mcp"
-
-[clients.cursor]
-blocked_servers = ["git"]
-
-[clients.pi]
-allowed_servers = ["slack"]
-"#,
-        )
-        .unwrap();
-        let mut ctx = auth_status_test_context(config_path);
-
-        let response = dispatch_request(
-            &IpcRequest::Operator {
-                auth_token: "test-token".to_string().into(),
-                request: OperatorRequest::Snapshot,
-            },
-            &mut ctx,
-        )
-        .await;
-        let IpcResponse::OperatorSnapshot { snapshot } = response else {
-            panic!("expected a snapshot, got {response:?}");
-        };
-
-        let off: Vec<(&str, Vec<&str>)> = snapshot
-            .client_blocks
-            .iter()
-            .map(|blocks| {
-                (
-                    blocks.key.as_str(),
-                    blocks.off_servers.iter().map(String::as_str).collect(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            off,
-            vec![("cursor", vec!["git"]), ("pi", vec!["git", "notes"])]
-        );
-    }
-
-    /// The app polls this snapshot every few seconds. A config.toml saved
-    /// mid-edit used to fail the whole snapshot and blank the app while the
-    /// daemon kept serving its last good config.
-    #[tokio::test]
-    async fn operator_snapshot_survives_an_unparsable_config_file() {
-        let config_path = temp_config_path("snapshot-bad-config");
-        let server_name = format!("oauth-snapshot-{}", std::process::id());
-        write_oauth_config(&config_path, &[server_name.as_str()]);
-        clear_store(&server_name).await;
-        let mut ctx = auth_status_test_context(config_path);
-        std::fs::write(
-            &ctx.config_path,
-            "[servers.broken]\nauth_token = \"sk-secret-value\n",
-        )
-        .unwrap();
-
-        let response = dispatch_request(
-            &IpcRequest::Operator {
-                auth_token: "test-token".to_string().into(),
-                request: OperatorRequest::Snapshot,
-            },
-            &mut ctx,
-        )
-        .await;
-        let IpcResponse::OperatorSnapshot { snapshot } = response else {
-            panic!("expected a snapshot, got {response:?}");
-        };
-
-        let configured: Vec<_> = snapshot
-            .configured_servers
-            .iter()
-            .map(|server| server.name.as_str())
-            .collect();
-        assert_eq!(configured, vec![server_name.as_str()]);
-        assert_eq!(snapshot.upstream_auth.len(), 1);
-        assert_eq!(snapshot.upstream_auth[0].name, server_name);
-
-        clear_store(&server_name).await;
-    }
-
     #[tokio::test]
     async fn list_live_sessions_includes_http_sessions_when_daemon_owns_http() {
         let temp = plug_core::paths::test::scratch("daemon-test");
         let config_path = temp.join("config.toml");
         std::fs::write(&config_path, "").expect("write config");
-        let mut ctx = auth_status_test_context(config_path);
-        let session_id = ctx.http.sessions.create_session().expect("session");
-        ctx.http
+        let daemon = auth_status_test_daemon(config_path);
+        let session_id = daemon.http.sessions.create_session().expect("session");
+        daemon
+            .http
             .sessions
             .set_client_type(&session_id, plug_core::types::ClientType::ClaudeDesktop)
             .expect("set client type");
 
-        let response = dispatch_request(&IpcRequest::ListLiveSessions, &mut ctx).await;
+        let response = dispatch(&daemon, None, &IpcRequest::ListLiveSessions).await;
         let IpcResponse::LiveSessions { sessions } = response else {
             panic!("expected live sessions response");
         };
@@ -1839,322 +1407,6 @@ allowed_servers = ["slack"]
             sessions[0].client_type,
             plug_core::types::ClientType::ClaudeDesktop
         );
-    }
-
-    /// The app and `plug auth clients revoke` revoke over the socket. That
-    /// used to end the client's sessions but leave the tasks it owned.
-    #[tokio::test]
-    async fn revoking_a_client_over_ipc_ends_its_sessions_and_its_tasks() {
-        let mut config = plug_core::config::Config::default();
-        config
-            .servers
-            .insert("mock".to_string(), mock_server("echo"));
-        let engine = Engine::new(config);
-        engine.start().await;
-        let oauth_path = plug_core::paths::test::scratch("daemon-revoke").join("state.json");
-        let manager = plug_core::downstream_oauth::DownstreamOauthManager::new_with_state_path(
-            plug_core::downstream_oauth::DownstreamOauthConfig {
-                public_base_url: "https://plug.example.com".to_string(),
-                oauth_scopes: vec!["tools:read".to_string()],
-            },
-            oauth_path.clone(),
-        )
-        .expect("OAuth manager");
-        let client = manager
-            .register_client(
-                plug_core::downstream_oauth::ClientRegistrationRequest {
-                    redirect_uris: vec!["https://client.example/callback".to_string()],
-                    client_name: Some("revoked client".to_string()),
-                    token_endpoint_auth_method: Some("none".to_string()),
-                    grant_types: Some(vec!["authorization_code".to_string()]),
-                    response_types: Some(vec!["code".to_string()]),
-                    scope: None,
-                },
-                "daemon-revoke-test",
-            )
-            .await
-            .expect("register client");
-        let mut ctx = test_connection_context(
-            &engine,
-            CancellationToken::new(),
-            ClientRegistry::new(),
-            plug_core::paths::default_config_path(),
-        );
-        ctx.http = Arc::new(
-            HttpState::new(
-                Arc::clone(engine.tool_router()),
-                Arc::new(plug_core::session::SessionStore::new(1800, 100)),
-                CancellationToken::new(),
-            )
-            .with_auth(plug_core::http::server::HttpAuth::Oauth(manager.clone())),
-        );
-        let session_id = ctx.http.sessions.create_session().expect("session");
-        ctx.http
-            .sessions
-            .bind(
-                &session_id,
-                plug_core::session::SessionBinding {
-                    grant: Some(plug_core::session::GrantBinding {
-                        client_id: client.client_id.clone(),
-                        still_allowed: Arc::new(|| true),
-                    }),
-                    broadcast_audience: plug_core::session::BroadcastAudience::unrestricted(),
-                },
-            )
-            .expect("bind session");
-        let resource = manager.resource();
-        let owner = plug_core::downstream_identity::HttpCredential::Grant {
-            issuer: manager.base_url(),
-            client_id: &client.client_id,
-            resource: &resource,
-        }
-        .task_owner(None);
-        let router = Arc::clone(engine.tool_router());
-        router
-            .enqueue_tool_task("Mock__echo", None, None, owner.clone(), None, None)
-            .await
-            .expect("enqueue a task for the client");
-
-        let response = dispatch_request(
-            &IpcRequest::Operator {
-                auth_token: "test-token".to_string().into(),
-                request: OperatorRequest::RevokeDownstreamClient {
-                    client_id: client.client_id.clone(),
-                },
-            },
-            &mut ctx,
-        )
-        .await;
-
-        assert!(
-            matches!(response, IpcResponse::DownstreamClientRevoked { .. }),
-            "{response:?}"
-        );
-        assert!(ctx.http.sessions.validate(&session_id).is_err());
-        assert_eq!(router.task_count_for_owner(&owner).await, 0);
-        engine.shutdown().await;
-    }
-
-    #[test]
-    fn pid_lock_survives_the_momentary_hold_a_status_probe_takes() {
-        // `ipc_client::daemon_starting` takes the lock and lets it go again, and every
-        // status surface calls it. A start that collided with one used to fail
-        // outright. The window is passed explicitly so the assertion is about
-        // retrying at all, not about how a loaded machine schedules threads.
-        let temp = plug_core::paths::test::scratch("daemon-pid-lock-probe");
-        let pid_file = temp.join("plug.pid");
-
-        let held = acquire_pid_lock(&pid_file).expect("probe holds the lock");
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            drop(held);
-        });
-
-        let claiming = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&pid_file)
-            .expect("open pid file");
-        let claimed = lock_with_retry(&claiming, &pid_file, std::time::Duration::from_secs(10));
-        releaser.join().expect("probe thread");
-        assert!(
-            claimed.is_ok(),
-            "a start must outwait a probe-length hold: {:?}",
-            claimed.err()
-        );
-
-        drop(claiming);
-    }
-
-    #[test]
-    fn pid_lock_still_refuses_a_second_daemon_that_keeps_holding_it() {
-        let temp = plug_core::paths::test::scratch("daemon-pid-lock-held");
-        let pid_file = temp.join("plug.pid");
-
-        let _held = acquire_pid_lock(&pid_file).expect("first pid lock");
-        let error = acquire_pid_lock(&pid_file).expect_err("second pid lock must fail");
-        assert!(
-            error.to_string().contains("already running"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn acquire_pid_lock_does_not_truncate_existing_file_on_failed_relock() {
-        let temp = plug_core::paths::test::scratch("daemon-pid-lock");
-        let pid_file = temp.join("plug.pid");
-
-        let first_lock = acquire_pid_lock(&pid_file).expect("first pid lock");
-        let initial = std::fs::read_to_string(&pid_file).expect("read pid after first lock");
-        assert!(
-            !initial.trim().is_empty(),
-            "first lock should write the current pid"
-        );
-
-        let second = acquire_pid_lock(&pid_file);
-        assert!(second.is_err(), "second pid lock should fail");
-
-        let after_failed_relock =
-            std::fs::read_to_string(&pid_file).expect("read pid after failed relock");
-        assert_eq!(
-            after_failed_relock, initial,
-            "failed relock must not blank or rewrite the existing pid file"
-        );
-
-        drop(first_lock);
-    }
-
-    #[tokio::test]
-    async fn losing_daemon_start_does_not_boot_upstream_servers() {
-        let temp = plug_core::paths::test::scratch("plug-d");
-
-        std::fs::create_dir_all(plug_core::paths::dir()).expect("create daemon runtime dir");
-        let winning_lock = acquire_pid_lock(&pid_path()).expect("winning daemon lock");
-
-        let marker = temp.join("upstream-started");
-        let config_path = temp.join("config.toml");
-        let mut config = plug_core::config::Config::default();
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve HTTP port");
-        config.http.port = probe.local_addr().expect("HTTP address").port();
-        drop(probe);
-        config.servers.insert(
-            "marker".to_string(),
-            plug_core::config::ServerConfig {
-                command: Some("/bin/sh".to_string()),
-                args: vec!["-c".to_string(), "touch \"$MARKER\"".to_string()],
-                env: HashMap::from([("MARKER".to_string(), marker.display().to_string())]),
-                timeout_secs: 1,
-                call_timeout_secs: 1,
-                circuit_breaker_enabled: false,
-                ..Default::default()
-            },
-        );
-        std::fs::write(
-            &config_path,
-            toml::to_string(&config).expect("serialize config"),
-        )
-        .expect("write config");
-
-        let result = crate::runtime::serve_until(
-            Some(&config_path),
-            std::future::pending(),
-            plug_core::ipc::DaemonOwnershipMode::Unknown,
-        )
-        .await;
-        let error = result.expect_err("losing daemon should exit immediately");
-        assert!(
-            error.to_string().contains("PID file locked"),
-            "startup should reach the singleton lock: {error:#}"
-        );
-        assert!(
-            !marker.exists(),
-            "a daemon that loses the singleton lock must not start upstream servers"
-        );
-
-        drop(winning_lock);
-    }
-
-    /// `serve_until` binds the IPC socket while upstreams are still starting.
-    /// `Engine::start` waits on third-party server processes, so a socket bound
-    /// after it makes a healthy cold start look like an absent daemon for as
-    /// long as the slowest upstream takes.
-    #[tokio::test]
-    async fn ipc_socket_is_bound_while_upstream_startup_is_still_running() {
-        // `/bin/sleep` never completes an MCP handshake, so this start stays in
-        // flight for the five seconds it sleeps, far longer than the checks
-        // below take, and the child is gone soon after the test.
-        let mut server = mock_server("noop");
-        server.command = Some("/bin/sleep".to_string());
-        server.args = vec!["5".to_string()];
-        server.timeout_secs = 20;
-        let mut config = plug_core::config::Config::default();
-        config.servers.insert("slow".to_string(), server);
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve HTTP port");
-        let port = probe.local_addr().expect("HTTP address").port();
-        drop(probe);
-        config.http.port = port;
-
-        std::fs::create_dir_all(plug_core::paths::dir()).expect("create runtime dir");
-        let config_path = plug_core::paths::dir().join("config.toml");
-        std::fs::write(
-            &config_path,
-            toml::to_string(&config).expect("serialize config"),
-        )
-        .expect("write config");
-
-        let mut daemon = tokio::spawn(async move {
-            crate::runtime::serve_until(
-                Some(&config_path),
-                std::future::pending(),
-                plug_core::ipc::DaemonOwnershipMode::Unknown,
-            )
-            .await
-        });
-
-        crate::ipc_client::wait_for_daemon(&mut daemon).await;
-        // HTTP binds only once every upstream has started, so a closed port
-        // shows the slow start is still in flight.
-        assert!(
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err(),
-            "HTTP came up, so upstream startup finished first and this run proves nothing"
-        );
-
-        daemon.abort();
-    }
-
-    #[tokio::test]
-    async fn run_daemon_losing_start_does_not_rotate_existing_token() {
-        let temp = plug_core::paths::test::scratch("plug-d");
-
-        let rt_dir = plug_core::paths::dir();
-        std::fs::create_dir_all(&rt_dir).expect("create daemon runtime dir");
-        let token_file = token_path();
-        std::fs::write(&token_file, "stable-token").expect("write seed token");
-        let pid_file = pid_path();
-        let winning_lock = acquire_pid_lock(&pid_file).expect("winning pid lock");
-
-        let config_path = temp.join("config.toml");
-        std::fs::write(&config_path, "").expect("write config");
-        let engine = Engine::new(plug_core::config::Config::default());
-
-        let result = run_daemon(engine, config_path).await;
-        assert!(result.is_err(), "losing concurrent start should fail");
-
-        let token_after =
-            std::fs::read_to_string(&token_file).expect("read token after failed start");
-        assert_eq!(token_after, "stable-token");
-
-        drop(winning_lock);
-    }
-
-    #[tokio::test]
-    async fn run_daemon_restores_existing_token_when_startup_fails_after_token_write() {
-        let temp = plug_core::paths::test::scratch("plug-d");
-
-        let rt_dir = plug_core::paths::dir();
-        std::fs::create_dir_all(&rt_dir).expect("create daemon runtime dir");
-        let token_file = token_path();
-        std::fs::write(&token_file, "stable-token").expect("write seed token");
-        let sock_path = socket_path();
-        std::fs::create_dir_all(&sock_path).expect("create blocking socket directory");
-
-        let config_path = temp.join("config.toml");
-        std::fs::write(&config_path, "").expect("write config");
-        let engine = Engine::new(plug_core::config::Config::default());
-
-        let result = run_daemon(engine, config_path).await;
-        assert!(
-            result.is_err(),
-            "startup with a blocking socket directory should fail"
-        );
-
-        let token_after =
-            std::fs::read_to_string(&token_file).expect("read token after failed startup");
-        assert_eq!(token_after, "stable-token");
     }
 
     #[test]
@@ -2256,220 +1508,6 @@ allowed_servers = ["slack"]
         .expect("reverse requests should complete");
     }
 
-    // ── IPC end-to-end test harness ─────────────────────────────────────
-    //
-    // Boots a daemon-backed engine with a stdio mock upstream over a TEMPORARY
-    // Unix socket and drives real `tools/call` round-trips through the actual
-    // `handle_ipc_connection` server loop. This is the only end-to-end IPC test
-    // path in the workspace — daemon internals are private to this binary crate,
-    // so it (and the cross-transport parity matrix that builds on it) must live
-    // here rather than in plug-core's integration tests.
-    //
-    // Each harness binds a unique temp socket. The engine keeps its other files
-    // under the test thread's own Plug folder (`plug_core::paths::test`).
-
-    /// `mock_server` with extra mock-server flags appended (e.g. to enable
-    /// the resources / prompts / completions capability fixtures).
-    fn ipc_harness_mock_config_with(
-        tools: &str,
-        extra_args: &[&str],
-    ) -> plug_core::config::ServerConfig {
-        let mut server = mock_server(tools);
-        server.args.extend(extra_args.iter().map(|a| a.to_string()));
-        server
-    }
-
-    /// A connected, registered IPC client wired to a real daemon connection loop
-    /// over a temporary socket, with a mock upstream named `mock`.
-    struct IpcTestHarness {
-        engine: Arc<Engine>,
-        cancel: CancellationToken,
-        server_task: Option<tokio::task::JoinHandle<()>>,
-        stream: tokio::net::UnixStream,
-        session_id: String,
-    }
-
-    impl IpcTestHarness {
-        async fn start(tools: &str) -> Self {
-            Self::start_with_config(mock_server(tools)).await
-        }
-
-        /// Full-capability variant for the parity matrix: same upstream config as
-        /// the HTTP parity driver so every method family is comparable.
-        async fn start_full() -> Self {
-            Self::start_with_config(parity_mock_config()).await
-        }
-
-        async fn start_with_config(mock: plug_core::config::ServerConfig) -> Self {
-            Self::start_with_servers(vec![("mock", mock)]).await
-        }
-
-        async fn start_with_servers(servers: Vec<(&str, plug_core::config::ServerConfig)>) -> Self {
-            Self::start_registered(servers, plug_core::ipc::IPC_PROTOCOL_VERSION).await
-        }
-
-        /// Register at `protocol_version`, as a proxy of that version would.
-        async fn start_registered(
-            servers: Vec<(&str, plug_core::config::ServerConfig)>,
-            protocol_version: u16,
-        ) -> Self {
-            let mut config = plug_core::config::Config::default();
-            for (name, server) in servers {
-                config.servers.insert(name.to_string(), server);
-            }
-            let engine = Engine::new(config);
-            engine.start().await;
-
-            let socket_path = plug_core::paths::test::scratch("ipc").join("s.sock");
-
-            let listener = UnixListener::bind(&socket_path).expect("bind temp socket");
-            let cancel = CancellationToken::new();
-
-            // Server side: accept exactly one connection and run the real handler.
-            let client_registry = ClientRegistry::new();
-            let ctx = test_connection_context(
-                &engine,
-                cancel.clone(),
-                client_registry,
-                plug_core::paths::default_config_path(),
-            );
-            let server_task = tokio::spawn(async move {
-                if let Ok((stream, _addr)) = listener.accept().await {
-                    let _ = handle_ipc_connection(stream, ctx).await;
-                }
-            });
-
-            // Client side: connect and register to obtain a session id.
-            let mut stream = tokio::net::UnixStream::connect(&socket_path)
-                .await
-                .expect("client connect");
-            write_ipc(
-                &mut stream,
-                &IpcRequest::Register {
-                    protocol_version,
-                    client_id: uuid::Uuid::new_v4().to_string(),
-                    client_info: Some("plug-test".to_string()),
-                    adapter_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    host: None,
-                    link_target: None,
-                },
-            )
-            .await;
-            let session_id = match read_ipc_response(&mut stream).await {
-                IpcResponse::Registered {
-                    session_id,
-                    protocol_version: registered,
-                    ..
-                } => {
-                    assert_eq!(registered, protocol_version, "daemon echoes the version");
-                    session_id
-                }
-                other => panic!("expected Registered, got {other:?}"),
-            };
-
-            Self {
-                engine,
-                cancel,
-                server_task: Some(server_task),
-                stream,
-                session_id,
-            }
-        }
-
-        /// Issue an arbitrary MCP request over IPC and return the raw decoded
-        /// `IpcResponse`. The method-generic entry point used by the parity matrix.
-        async fn call(&mut self, method: &str, params: serde_json::Value) -> IpcResponse {
-            write_ipc(
-                &mut self.stream,
-                &IpcRequest::McpRequest {
-                    session_id: self.session_id.clone(),
-                    method: method.to_string(),
-                    params: Some(params),
-                    context: None,
-                },
-            )
-            .await;
-            read_ipc_response(&mut self.stream).await
-        }
-
-        /// Issue a `tools/call` and return the raw decoded `IpcResponse`.
-        async fn call_tool(&mut self, name: &str, arguments: serde_json::Value) -> IpcResponse {
-            self.call_tool_params(serde_json::json!({ "name": name, "arguments": arguments }))
-                .await
-        }
-
-        /// Issue a `tools/call` with caller-provided params (so a `task` field can
-        /// be included) and return the raw decoded `IpcResponse`.
-        async fn call_tool_params(&mut self, params: serde_json::Value) -> IpcResponse {
-            write_ipc(
-                &mut self.stream,
-                &IpcRequest::McpRequest {
-                    session_id: self.session_id.clone(),
-                    method: "tools/call".to_string(),
-                    params: Some(params),
-                    context: None,
-                },
-            )
-            .await;
-            read_ipc_response(&mut self.stream).await
-        }
-
-        /// Graceful async teardown: cancel the connection loop, join the server
-        /// task, and shut the engine down (killing the mock subprocess).
-        /// Idempotent with `Drop` so a test that asserts before calling this
-        /// still cleans up on panic (via `Drop`), just without the async engine
-        /// shutdown.
-        async fn shutdown(&mut self) {
-            self.cancel.cancel();
-            if let Some(task) = self.server_task.take() {
-                let _ = task.await;
-            }
-            self.engine.shutdown().await;
-        }
-    }
-
-    impl Drop for IpcTestHarness {
-        fn drop(&mut self) {
-            // Best-effort synchronous cleanup so a panicking test (e.g. a parity
-            // assertion that fires before `shutdown().await`) does not orphan the
-            // server task. The engine's async shutdown can only run in
-            // `shutdown()`; here we cancel + abort to release the task's engine
-            // handle.
-            self.cancel.cancel();
-            if let Some(task) = self.server_task.take() {
-                task.abort();
-            }
-        }
-    }
-
-    async fn write_ipc(stream: &mut tokio::net::UnixStream, req: &IpcRequest) {
-        let payload = serde_json::to_vec(req).expect("serialize ipc request");
-        plug_core::ipc::write_frame(stream, &payload)
-            .await
-            .expect("write frame");
-    }
-
-    /// Read the next non-push `IpcResponse`, skipping any interleaved
-    /// notification frames the daemon may push after registration. Bounded by a
-    /// timeout so a stalled or push-only stream fails the test fast instead of
-    /// hanging indefinitely.
-    async fn read_ipc_response(stream: &mut tokio::net::UnixStream) -> IpcResponse {
-        let deadline = std::time::Duration::from_secs(10);
-        loop {
-            let frame = tokio::time::timeout(deadline, plug_core::ipc::read_frame(stream))
-                .await
-                .expect("timed out waiting for an IPC response frame")
-                .expect("read frame")
-                .expect("unexpected EOF before response");
-            let resp: IpcResponse =
-                serde_json::from_slice(&frame).expect("decode ipc response frame");
-            if resp.is_push() {
-                continue;
-            }
-            return resp;
-        }
-    }
-
     #[tokio::test]
     async fn ipc_tools_call_echo_round_trips() {
         let mut harness = IpcTestHarness::start("echo").await;
@@ -2501,27 +1539,21 @@ allowed_servers = ["slack"]
 
         let socket_path = plug_core::paths::test::scratch("idle-reverse").join("s.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind temp socket");
-        let cancel = CancellationToken::new();
+        let cancel = engine.cancel_token().clone();
 
-        let client_registry = ClientRegistry::new();
         let session_id = "idle-reverse-session".to_string();
 
         // Pre-seed `session_id` and a hand-built reverse-request channel
         // directly on the initial context, bypassing a real `Register` call
         // (whose handler would create its own channel and discard ours).
         let (reverse_tx, reverse_rx) = tokio::sync::mpsc::channel(8);
-        let mut ctx = test_connection_context(
-            &engine,
-            cancel.clone(),
-            client_registry,
-            plug_core::paths::default_config_path(),
-        );
-        ctx.session_id = Some(session_id.clone());
-        ctx.reverse_request_rx = Some(reverse_rx);
+        let mut connection = test_connection(&engine);
+        connection.session_id = Some(session_id.clone());
+        connection.reverse_request_rx = Some(reverse_rx);
 
         let server_task = tokio::spawn(async move {
             if let Ok((stream, _addr)) = listener.accept().await {
-                let _ = handle_ipc_connection(stream, ctx).await;
+                let _ = handle_ipc_connection(stream, connection).await;
             }
         });
 
@@ -2530,7 +1562,7 @@ allowed_servers = ["slack"]
             .expect("client connect");
 
         // One throwaway request: `log_rx`/`ctrl_rx` only get subscribed right
-        // after a request completes while `ctx.session_id` is already
+        // after a request completes while `connection.session_id` is already
         // `Some`, which is what routes the connection into the labeled
         // select loop this bug lives in for subsequent idling.
         write_ipc(&mut stream, &IpcRequest::Status).await;
@@ -2615,18 +1647,12 @@ allowed_servers = ["slack"]
 
         let socket_path = plug_core::paths::test::scratch("gate-push").join("s.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind temp socket");
-        let cancel = CancellationToken::new();
-        let client_registry = ClientRegistry::new();
-        let mut ctx = test_connection_context(
-            &engine,
-            cancel.clone(),
-            client_registry,
-            plug_core::paths::default_config_path(),
-        );
-        ctx.session_id = Some("gate-push-session".to_string());
+        let cancel = engine.cancel_token().clone();
+        let mut connection = test_connection(&engine);
+        connection.session_id = Some("gate-push-session".to_string());
         let server_task = tokio::spawn(async move {
             if let Ok((stream, _addr)) = listener.accept().await {
-                let _ = handle_ipc_connection(stream, ctx).await;
+                let _ = handle_ipc_connection(stream, connection).await;
             }
         });
 
@@ -2803,647 +1829,6 @@ allowed_servers = ["slack"]
         );
     }
 
-    // ── Cross-transport parity matrix ────────────────────────────────────────
-    //
-    // Drives identical scenarios through the real HTTP and IPC downstream
-    // transports and asserts identical decoded results and error codes, so a
-    // change to one transport's adapter that the other does not share fails here.
-    //
-    // Each transport drives its own engine + mock upstream so the only variable is
-    // the downstream transport. Envelopes (HTTP 200-with-error-body, IPC
-    // McpResponse frame) are normalized to a transport-agnostic outcome first.
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum ParityOutcome {
-        Success { text: String, is_error: bool },
-        Error { code: i64 },
-    }
-
-    /// A `tools/call` result JSON is either a `CallToolResult` ({content, isError})
-    /// or a serialized `McpError`, decoded the way the proxy decodes it.
-    fn parity_from_result_json(payload: &serde_json::Value) -> ParityOutcome {
-        match plug_core::ipc::mcp_result(payload.clone()) {
-            Err(error) => ParityOutcome::Error {
-                code: i64::from(error.code.0),
-            },
-            Ok(result) => ParityOutcome::Success {
-                text: result["content"][0]["text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-                is_error: result["isError"].as_bool().unwrap_or(false),
-            },
-        }
-    }
-
-    /// Full-capability mock upstream for the cross-transport parity matrix: tools,
-    /// resources, resource templates, prompts, and completion, so every method
-    /// family has real routed content to compare across transports. Both
-    /// transport drivers build their engine from this identical config so the
-    /// only variable in a parity row is the downstream transport.
-    fn parity_mock_config() -> plug_core::config::ServerConfig {
-        ipc_harness_mock_config_with(
-            "echo",
-            &[
-                "--resources",
-                "--resource-templates",
-                "--prompts",
-                "--completions",
-            ],
-        )
-    }
-
-    fn parity_mock_engine() -> Arc<Engine> {
-        let mut config = plug_core::config::Config::default();
-        config
-            .servers
-            .insert("mock".to_string(), parity_mock_config());
-        Engine::new(config)
-    }
-
-    /// HTTP: drive a `tools/call` through the real axum router and return the raw
-    /// JSON-RPC response. Thin wrapper over `http_method_response` preserved for
-    /// the task-augmentation tests that pass a `task` field in `params`.
-    async fn http_tools_call_response(params: serde_json::Value) -> serde_json::Value {
-        http_method_response("tools/call", params).await
-    }
-
-    /// HTTP: drive an arbitrary MCP method through the real axum router (tower
-    /// oneshot, no real port) with the given `params` value and return the raw
-    /// JSON-RPC response. The method-generic driver used by the parity matrix.
-    async fn http_method_response(method: &str, params: serde_json::Value) -> serde_json::Value {
-        use tower::ServiceExt as _;
-
-        let engine = parity_mock_engine();
-        engine.start().await;
-        let state = Arc::new(plug_core::http::server::HttpState::new(
-            engine.tool_router().clone(),
-            Arc::new(plug_core::session::SessionStore::new(1800, 100)),
-            CancellationToken::new(),
-        ));
-        let app = plug_core::http::server::build_router(state);
-
-        let init_body = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": { "name": "parity", "version": "1.0" }
-            }
-        });
-        let init_req = axum::http::Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(axum::body::Body::from(
-                serde_json::to_vec(&init_body).unwrap(),
-            ))
-            .unwrap();
-        let init_resp = app.clone().oneshot(init_req).await.unwrap();
-        let session_id = init_resp
-            .headers()
-            .get("Mcp-Session-Id")
-            .expect("session id header")
-            .to_str()
-            .unwrap()
-            .to_string();
-
-        let call_body = serde_json::json!({
-            "jsonrpc": "2.0", "id": 2, "method": method,
-            "params": params
-        });
-        let call_req = axum::http::Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .header("Mcp-Session-Id", &session_id)
-            .header("MCP-Protocol-Version", "2025-11-25")
-            .body(axum::body::Body::from(
-                serde_json::to_vec(&call_body).unwrap(),
-            ))
-            .unwrap();
-        let call_resp = app.clone().oneshot(call_req).await.unwrap();
-        let bytes = axum::body::to_bytes(call_resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-
-        engine.shutdown().await;
-        json
-    }
-
-    /// HTTP: drive a plain (non-task) tools/call and normalize to a ParityOutcome.
-    async fn parity_http(tool: &str, arguments: serde_json::Value) -> ParityOutcome {
-        let json =
-            http_tools_call_response(serde_json::json!({ "name": tool, "arguments": arguments }))
-                .await;
-        if let Some(err) = json.get("error") {
-            ParityOutcome::Error {
-                code: err["code"].as_i64().unwrap_or(0),
-            }
-        } else {
-            parity_from_result_json(&json["result"])
-        }
-    }
-
-    /// IPC: drive tools/call through the real daemon socket loop.
-    async fn parity_ipc(tool: &str, arguments: serde_json::Value) -> ParityOutcome {
-        // The same full-capability upstream as `parity_mock_engine`, so the only
-        // variable in a parity row is the transport.
-        let mut harness = IpcTestHarness::start_full().await;
-        let resp = harness.call_tool(tool, arguments).await;
-        harness.shutdown().await;
-        match resp {
-            IpcResponse::McpResponse { payload } => parity_from_result_json(&payload),
-            other => panic!("unexpected IPC response: {other:?}"),
-        }
-    }
-
-    // ── Method-generic parity drivers ────────────────────────────────────────
-    //
-    // The `tools/call` drivers above stay as the characterization guard. These
-    // generic drivers extend the matrix to every other method family: each takes
-    // a JSON-RPC `method` + `params`, drives it through the real transport against
-    // the shared full-capability mock upstream, and normalizes to a transport-
-    // agnostic `MethodOutcome` (a result JSON, or an error code).
-
-    /// Normalized cross-transport outcome for any MCP method: either a result
-    /// object or an error code. JSON object equality ignores key order.
-    #[derive(Debug, Clone, PartialEq)]
-    enum MethodOutcome {
-        Result(serde_json::Value),
-        Error { code: i64 },
-    }
-
-    /// Normalize a bare result payload, which IPC uses for both a result and
-    /// a serialized `McpError`, the way the proxy decodes it.
-    fn method_outcome_from_payload(payload: &serde_json::Value) -> MethodOutcome {
-        match plug_core::ipc::mcp_result(payload.clone()) {
-            Ok(result) => MethodOutcome::Result(result),
-            Err(error) => MethodOutcome::Error {
-                code: i64::from(error.code.0),
-            },
-        }
-    }
-
-    /// HTTP: drive an arbitrary method through the real axum router and normalize.
-    async fn parity_http_call(method: &str, params: serde_json::Value) -> MethodOutcome {
-        let json = http_method_response(method, params).await;
-        if let Some(err) = json.get("error") {
-            MethodOutcome::Error {
-                code: err["code"].as_i64().unwrap_or(0),
-            }
-        } else {
-            MethodOutcome::Result(json["result"].clone())
-        }
-    }
-
-    /// IPC: drive an arbitrary method through the real daemon socket loop.
-    async fn parity_ipc_call(method: &str, params: serde_json::Value) -> MethodOutcome {
-        let mut harness = IpcTestHarness::start_full().await;
-        let resp = harness.call(method, params).await;
-        harness.shutdown().await;
-        match resp {
-            IpcResponse::McpResponse { payload } => method_outcome_from_payload(&payload),
-            other => panic!("unexpected IPC response: {other:?}"),
-        }
-    }
-
-    /// Drive `method`+`params` through both transports and assert the normalized
-    /// outcomes are identical, returning the agreed outcome for any further
-    /// method-specific assertions. The core parity gate for a method.
-    async fn assert_parity(method: &str, params: serde_json::Value) -> MethodOutcome {
-        let http = parity_http_call(method, params.clone()).await;
-        let ipc = parity_ipc_call(method, params.clone()).await;
-        assert_eq!(http, ipc, "{method}: http vs ipc divergence");
-        http
-    }
-
-    #[tokio::test]
-    async fn parity_tools_call_success_matches_across_transports() {
-        let args = serde_json::json!({ "input": "parity" });
-        let http = parity_http("Mock__echo", args.clone()).await;
-        let ipc = parity_ipc("Mock__echo", args.clone()).await;
-
-        assert_eq!(http, ipc, "http vs ipc success divergence");
-        // And it must actually be the echo success, not a coincidental match.
-        match &http {
-            ParityOutcome::Success { text, is_error } => {
-                assert!(!is_error, "echo should not be an error result");
-                assert!(
-                    text.contains("Called echo with") && text.contains("parity"),
-                    "unexpected echo text: {text}"
-                );
-            }
-            other => panic!("expected success, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_tools_call_unknown_tool_matches_across_transports() {
-        let args = serde_json::json!({});
-        let http = parity_http("Mock__missing", args.clone()).await;
-        let ipc = parity_ipc("Mock__missing", args.clone()).await;
-
-        // ToolNotFound -> METHOD_NOT_FOUND (-32601) on both.
-        assert_eq!(http, ParityOutcome::Error { code: -32601 }, "http");
-        assert_eq!(ipc, ParityOutcome::Error { code: -32601 }, "ipc");
-    }
-
-    /// An empty tool name is just another unknown tool.
-    #[tokio::test]
-    async fn parity_tools_call_empty_name_matches_across_transports() {
-        let args = serde_json::json!({});
-        let http = parity_http("", args.clone()).await;
-        let ipc = parity_ipc("", args.clone()).await;
-
-        assert_eq!(http, ParityOutcome::Error { code: -32601 }, "http");
-        assert_eq!(ipc, ParityOutcome::Error { code: -32601 }, "ipc");
-    }
-
-    /// A legacy task-augmented call to a tool creates a plug-side passthrough
-    /// task on both transports.
-    #[tokio::test]
-    async fn parity_task_augmented_call_creates_a_task_on_http_and_ipc() {
-        // HTTP: the direct path also creates a plug-side passthrough task.
-        let http_json = http_tools_call_response(serde_json::json!({
-            "name": "Mock__echo",
-            "arguments": {},
-            "task": {}
-        }))
-        .await;
-        // A CreateTaskResult is carried under result.task with a taskId.
-        assert!(
-            http_json["result"].get("task").is_some(),
-            "http task-augmented call should create a task, got {http_json}"
-        );
-
-        // IPC: the direct path creates a plug-side passthrough task.
-        let mut harness = IpcTestHarness::start("echo").await;
-        let ipc_resp = harness
-            .call_tool_params(serde_json::json!({
-                "name": "Mock__echo",
-                "arguments": {},
-                "task": {}
-            }))
-            .await;
-        harness.shutdown().await;
-        let IpcResponse::McpResponse { payload } = ipc_resp else {
-            panic!("expected IPC McpResponse, got {ipc_resp:?}");
-        };
-        // CreateTaskResult carries a `task` object with a taskId.
-        assert!(
-            payload.get("task").is_some(),
-            "ipc task-augmented call should create a task, got {payload}"
-        );
-    }
-
-    // ── Method-family parity rows ────────────────────────────────────────────
-    //
-    // Each row drives one method through HTTP and IPC against the shared
-    // full-capability mock and asserts the decoded results agree, plus a light
-    // content check so a coincidental error on both can't pass as success.
-    // Routed names use the "Mock" server prefix (server "mock" -> "Mock__name").
-    // The fixtures fit in one page (PAGE_SIZE = 500), so list results carry no
-    // cursor; first-page parity still asserts nextCursor agreement.
-
-    /// Collect `name`-field values from a result array at `key`.
-    fn result_names(json: &serde_json::Value, key: &str) -> Vec<String> {
-        json[key]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item["name"].as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// A downstream client's `ping` is answered by RMCP inside `plug connect`
-    /// and reaches the daemon only from a raw IPC speaker or the `plug/legacy/`
-    /// escape hatch; it still answers like HTTP.
-    #[tokio::test]
-    async fn parity_ping_matches_across_transports() {
-        match assert_parity("ping", serde_json::json!({})).await {
-            MethodOutcome::Result(json) => {
-                assert!(
-                    json.as_object().is_some_and(|obj| obj.is_empty()),
-                    "ping must return an empty result, got {json}"
-                );
-            }
-            other => panic!("expected empty ping result, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_tools_list_matches_across_transports() {
-        match assert_parity("tools/list", serde_json::json!({})).await {
-            MethodOutcome::Result(json) => {
-                let names = result_names(&json, "tools");
-                assert!(
-                    names.iter().any(|n| n == "Mock__echo"),
-                    "expected Mock__echo in tools/list, got {names:?}"
-                );
-                assert!(
-                    json.get("nextCursor").is_none() || json["nextCursor"].is_null(),
-                    "single-page fixture should carry no cursor: {json}"
-                );
-            }
-            other => panic!("expected tools/list result, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_resources_list_matches_across_transports() {
-        match assert_parity("resources/list", serde_json::json!({})).await {
-            MethodOutcome::Result(json) => {
-                let names = result_names(&json, "resources");
-                assert!(
-                    names.iter().any(|n| n == "Mock__mock-resource.txt"),
-                    "expected routed mock resource, got {names:?}"
-                );
-            }
-            other => panic!("expected resources/list result, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_resource_templates_list_matches_across_transports() {
-        match assert_parity("resources/templates/list", serde_json::json!({})).await {
-            MethodOutcome::Result(json) => {
-                let names = result_names(&json, "resourceTemplates");
-                assert!(
-                    names.iter().any(|n| n == "Mock__mock_template"),
-                    "expected routed mock template, got {names:?}"
-                );
-            }
-            other => panic!("expected templates result, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_resources_read_matches_across_transports() {
-        let params = serde_json::json!({ "uri": "file:///tmp/mock-resource.txt" });
-        match assert_parity("resources/read", params).await {
-            MethodOutcome::Result(json) => {
-                let text = json["contents"][0]["text"].as_str().unwrap_or_default();
-                assert!(
-                    text.contains("mock resource contents"),
-                    "unexpected resource contents: {json}"
-                );
-            }
-            other => panic!("expected resources/read result, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_resources_read_unknown_uri_matches_across_transports() {
-        // Unknown URI is rejected by the shared router before any upstream call,
-        // so both transports must surface the identical error code.
-        let params = serde_json::json!({ "uri": "file:///does/not/exist" });
-        // assert_parity already proves the transports agree on the code;
-        // pin the absolute value too (InvalidRequest -> -32600) so a uniform
-        // drift to a different-but-equal code can't pass silently.
-        match assert_parity("resources/read", params).await {
-            MethodOutcome::Error { code } => assert_eq!(code, -32600, "unknown-uri error code"),
-            other => panic!("expected resources/read error, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_prompts_list_matches_across_transports() {
-        match assert_parity("prompts/list", serde_json::json!({})).await {
-            MethodOutcome::Result(json) => {
-                let names = result_names(&json, "prompts");
-                assert!(
-                    names.iter().any(|n| n == "Mock__mock_prompt"),
-                    "expected routed mock prompt, got {names:?}"
-                );
-            }
-            other => panic!("expected prompts/list result, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_prompts_get_matches_across_transports() {
-        let params = serde_json::json!({ "name": "Mock__mock_prompt" });
-        match assert_parity("prompts/get", params).await {
-            MethodOutcome::Result(json) => {
-                let text = json["messages"][0]["content"]["text"]
-                    .as_str()
-                    .unwrap_or_default();
-                assert!(
-                    text.contains("mock prompt body"),
-                    "unexpected prompt body: {json}"
-                );
-            }
-            other => panic!("expected prompts/get result, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_prompts_get_unknown_matches_across_transports() {
-        let params = serde_json::json!({ "name": "Mock__nonexistent" });
-        // Pin the absolute code (InvalidRequest -> -32600) in addition to the
-        // cross-transport agreement assert_parity enforces.
-        match assert_parity("prompts/get", params).await {
-            MethodOutcome::Error { code } => assert_eq!(code, -32600, "unknown-prompt error code"),
-            other => panic!("expected prompts/get error, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_completion_complete_matches_across_transports() {
-        let params = serde_json::json!({
-            "ref": { "type": "ref/prompt", "name": "Mock__mock_prompt" },
-            "argument": { "name": "topic", "value": "mo" }
-        });
-        match assert_parity("completion/complete", params).await {
-            MethodOutcome::Result(json) => {
-                let values = json["completion"]["values"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                assert!(
-                    values.iter().any(|v| v == "mock_completion"),
-                    "unexpected completion values: {json}"
-                );
-            }
-            other => panic!("expected completion result, got {other:?}"),
-        }
-    }
-
-    // ── Subscribe/unsubscribe lifecycle parity ───────────────────────────────
-    //
-    // Each call is a fresh session, so the unsubscribe row also exercises the
-    // idempotent (not-currently-subscribed) path.
-
-    fn assert_empty_ok(outcome: MethodOutcome, label: &str) {
-        match outcome {
-            MethodOutcome::Result(json) => assert!(
-                json.as_object().is_some_and(|o| o.is_empty()),
-                "{label} should be empty-ok ({{}}), got {json}"
-            ),
-            other => panic!("{label} expected empty-ok, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parity_resources_subscribe_matches_across_transports() {
-        let params = serde_json::json!({ "uri": "file:///tmp/mock-resource.txt" });
-        let outcome = assert_parity("resources/subscribe", params).await;
-        assert_empty_ok(outcome, "subscribe");
-    }
-
-    #[tokio::test]
-    async fn parity_resources_unsubscribe_matches_across_transports() {
-        let params = serde_json::json!({ "uri": "file:///tmp/mock-resource.txt" });
-        let outcome = assert_parity("resources/unsubscribe", params).await;
-        assert_empty_ok(outcome, "unsubscribe");
-    }
-
-    /// Send `request` tagged with `ipc_id`, as the proxy does.
-    async fn write_tagged_ipc(stream: &mut tokio::net::UnixStream, ipc_id: u64, req: &IpcRequest) {
-        let payload = plug_core::ipc::encode_tagged(Some(ipc_id), req).expect("encode request");
-        plug_core::ipc::write_frame(stream, &payload)
-            .await
-            .expect("write frame");
-    }
-
-    /// Read the next reply that carries an `ipc_id`, reassembling a chunked
-    /// one. Fails if another frame lands between the chunks of a response.
-    async fn read_tagged_reply(stream: &mut tokio::net::UnixStream) -> (u64, IpcResponse) {
-        let mut decoder = plug_core::ipc::DaemonFrameDecoder::default();
-        loop {
-            let frame = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                plug_core::ipc::read_frame(stream),
-            )
-            .await
-            .expect("timed out waiting for a tagged reply")
-            .expect("read frame")
-            .expect("unexpected EOF before reply");
-            match decoder.decode(&frame).expect("decode frame") {
-                None => {}
-                Some(plug_core::ipc::DaemonFrame::Reply { response, .. }) if response.is_push() => {
-                }
-                Some(plug_core::ipc::DaemonFrame::Reply { ipc_id, response }) => {
-                    let ipc_id = ipc_id.expect("a tagged request gets a tagged reply");
-                    return (ipc_id, response);
-                }
-                Some(other) => panic!("unexpected frame {other:?}"),
-            }
-        }
-    }
-
-    fn slow_and_fast_servers() -> Vec<(&'static str, plug_core::config::ServerConfig)> {
-        vec![
-            (
-                "slow",
-                ipc_harness_mock_config_with("echo", &["--delay-ms", "1500"]),
-            ),
-            ("fast", mock_server("echo,chunked_text")),
-        ]
-    }
-
-    async fn wait_for_a_running_call(router: &ToolRouter) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while router.calls_running() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the call never started");
-    }
-
-    fn tool_call_request(session_id: &str, name: &str) -> IpcRequest {
-        IpcRequest::McpRequest {
-            session_id: session_id.to_string(),
-            method: "tools/call".to_string(),
-            params: Some(serde_json::json!({ "name": name, "arguments": { "input": name } })),
-            context: None,
-        }
-    }
-
-    /// Shutdown waits for running tool calls, then cancels. A call that
-    /// finished in that wait must still get its reply to the proxy before the
-    /// connection closes.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_call_that_finishes_during_the_shutdown_drain_still_gets_its_reply() {
-        let mut harness = IpcTestHarness::start_with_servers(slow_and_fast_servers()).await;
-        let session_id = harness.session_id.clone();
-        write_tagged_ipc(
-            &mut harness.stream,
-            1,
-            &tool_call_request(&session_id, "Slow__echo"),
-        )
-        .await;
-        wait_for_a_running_call(harness.engine.tool_router()).await;
-        let remaining = harness
-            .engine
-            .tool_router()
-            .drain_calls(Duration::from_secs(5))
-            .await;
-        assert_eq!(remaining, 0);
-        harness.cancel.cancel();
-
-        let (ipc_id, response) = read_tagged_reply(&mut harness.stream).await;
-        assert_eq!(ipc_id, 1);
-        assert!(
-            matches!(response, IpcResponse::McpResponse { .. }),
-            "{response:?}"
-        );
-        harness.shutdown().await;
-    }
-
-    /// Plug.app stops every connector with SIGSTOP while it swaps the
-    /// daemon, so a proxy reads nothing during the drain. A reply larger
-    /// than the 8 KB macOS default socket buffer must still be written in
-    /// full before the connection closes, for the proxy to read on resume.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_drained_reply_reaches_a_proxy_that_is_not_reading() {
-        let mut harness = IpcTestHarness::start_with_servers(slow_and_fast_servers()).await;
-        let session_id = harness.session_id.clone();
-        let input = "x".repeat(256 * 1024);
-        let request = IpcRequest::McpRequest {
-            session_id: session_id.clone(),
-            method: "tools/call".to_string(),
-            params: Some(serde_json::json!({
-                "name": "Slow__echo",
-                "arguments": { "input": input },
-            })),
-            context: None,
-        };
-        write_tagged_ipc(&mut harness.stream, 1, &request).await;
-        wait_for_a_running_call(harness.engine.tool_router()).await;
-        let remaining = harness
-            .engine
-            .tool_router()
-            .drain_calls(Duration::from_secs(5))
-            .await;
-        assert_eq!(remaining, 0);
-        harness.cancel.cancel();
-        // The proxy stays stopped well past the daemon's flush window.
-        tokio::time::sleep(REPLY_FLUSH_WINDOW * 4).await;
-
-        let (ipc_id, response) = read_tagged_reply(&mut harness.stream).await;
-        assert_eq!(ipc_id, 1);
-        let IpcResponse::McpResponse { payload } = response else {
-            panic!("{response:?}");
-        };
-        let text = payload["content"][0]["text"].as_str().expect("text");
-        assert!(
-            text.contains(&input),
-            "reply truncated to {} bytes",
-            text.len()
-        );
-        harness.shutdown().await;
-    }
-
     #[tokio::test]
     async fn tagged_requests_on_one_connection_run_concurrently() {
         let mut harness = IpcTestHarness::start_with_servers(slow_and_fast_servers()).await;
@@ -3538,26 +1923,11 @@ allowed_servers = ["slack"]
             plug_core::ipc::IPC_PROTOCOL_VERSION - 1,
             plug_core::ipc::IPC_PROTOCOL_VERSION + 1,
         ] {
-            let client_registry = ClientRegistry::new();
             let engine = Engine::new(plug_core::config::Config::default());
-            let mut ctx = test_connection_context(
-                &engine,
-                CancellationToken::new(),
-                client_registry,
-                plug_core::paths::default_config_path(),
-            );
-            let response = dispatch_request(
-                &IpcRequest::Register {
-                    protocol_version: version,
-                    client_id: "client".to_string(),
-                    client_info: None,
-                    adapter_version: None,
-                    host: None,
-                    link_target: None,
-                },
-                &mut ctx,
-            )
-            .await;
+            let mut connection = test_connection(&engine);
+            let response = connection
+                .register(version, "client", &None, &None, &None, &None)
+                .await;
             assert!(
                 matches!(response, IpcResponse::Error { ref code, .. } if code == "PROTOCOL_VERSION_UNSUPPORTED"),
                 "v{version}: {response:?}"

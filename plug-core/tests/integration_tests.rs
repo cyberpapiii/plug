@@ -1715,7 +1715,8 @@ async fn concurrent_agents_share_a_server_without_crossing_replies() {
     }
 }
 
-/// Opt-in because the pinned external test runner requires npm and network access.
+/// Runs the pinned official suite through Plug to the reference server that
+/// `scripts/mcp-reference.py` starts. Opt-in because it needs npm and network.
 #[tokio::test]
 #[ignore = "external MCP conformance runner"]
 async fn official_mcp_server_suites() {
@@ -1724,9 +1725,9 @@ async fn official_mcp_server_suites() {
         .parse()
         .unwrap();
     let mut failures = Vec::new();
-    for (mode, protocol_mode) in [
-        ("official-legacy-server", UpstreamProtocolMode::Legacy),
-        ("official-modern-server", UpstreamProtocolMode::Modern),
+    for (spec_version, protocol_mode) in [
+        ("2025-11-25", UpstreamProtocolMode::Legacy),
+        ("2026-07-28", UpstreamProtocolMode::Modern),
     ] {
         let mut config = Config {
             enable_prefix: false,
@@ -1751,7 +1752,7 @@ async fn official_mcp_server_suites() {
                 .server_manager()
                 .get_upstream("fixture")
                 .is_some(),
-            "reference fixture failed to connect in {mode}"
+            "reference fixture failed to connect for {spec_version}"
         );
         let state = Arc::new(HttpState::new(
             engine.tool_router().clone(),
@@ -1763,15 +1764,23 @@ async fn official_mcp_server_suites() {
         let server = tokio::spawn(async move {
             axum::serve(listener, build_router(state)).await.unwrap();
         });
-        let status = tokio::process::Command::new("../scripts/check-mcp-conformance.sh")
-            .arg(mode)
-            .env("PLUG_MCP_CONFORMANCE_URL", &url)
+        let results = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("mcp-conformance")
+            .join(spec_version);
+        std::fs::create_dir_all(&results).unwrap();
+        println!("{spec_version} results: {}", results.display());
+        let status = tokio::process::Command::new("npx")
+            .args(["--yes", "@modelcontextprotocol/conformance@0.2.0", "server"])
+            .args(["--url", &url, "--suite", "active"])
+            .args(["--spec-version", spec_version, "--output-dir"])
+            .arg(&results)
+            .current_dir(&results)
             .kill_on_drop(true)
             .status()
             .await
             .unwrap();
         if !status.success() {
-            failures.push(mode);
+            failures.push(spec_version);
         }
         server.abort();
         engine.shutdown().await;
