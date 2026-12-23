@@ -365,10 +365,10 @@ final class InstallationCoordinatorTests: XCTestCase {
 
         await coordinator.reconcile(trigger: .applicationLaunch)
 
-        guard case let .blocked(failure) = coordinator.state else {
+        guard case let .blocked(detail) = coordinator.state else {
             return XCTFail("Unknown handshake ownership must block, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.detail, "Plug could not confirm that the running copy belongs to this app.")
+        XCTAssertEqual(detail, "Plug could not confirm that the running copy belongs to this app.")
         let eventValues = await events.values
         XCTAssertFalse(eventValues.contains("legacy.removeCargo"))
     }
@@ -495,12 +495,11 @@ final class InstallationCoordinatorTests: XCTestCase {
             await retry.value
         }
 
-        guard case let .blocked(failure) = coordinator.state else {
+        guard case let .blocked(detail) = coordinator.state else {
             return XCTFail("Expected blocked state, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.logURL, logURL)
-        XCTAssertEqual(failure.detail, "Plug is taking too long to check itself. Try again in a minute.")
-        XCTAssertFalse(failure.detail.contains("timedOut"), "raw case name must not reach the panel")
+        XCTAssertEqual(detail, "Plug is taking too long to check itself. Try again in a minute.")
+        XCTAssertFalse(detail.contains("timedOut"), "raw case name must not reach the panel")
         let calls = await app.calls
         XCTAssertEqual(calls, 3)
         let log = try String(contentsOf: logURL, encoding: .utf8)
@@ -614,10 +613,10 @@ final class InstallationCoordinatorTests: XCTestCase {
 
         await coordinator.reconcile(trigger: .applicationLaunch)
 
-        guard case let .blocked(failure) = coordinator.state else {
+        guard case let .blocked(detail) = coordinator.state else {
             return XCTFail("Expected blocked state, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.detail, DescribedFailure().errorDescription)
+        XCTAssertEqual(detail, DescribedFailure().errorDescription)
     }
 
     func testBlockedStateDoesNotSelfRetryUntilExplicitRetry() async {
@@ -667,10 +666,10 @@ final class InstallationCoordinatorTests: XCTestCase {
 
         await coordinator.reconcile(trigger: .applicationLaunch)
 
-        guard case let .repairableDrift(drift) = coordinator.state else {
+        guard case let .repairableDrift(detail) = coordinator.state else {
             return XCTFail("Expected repairable drift, got \(coordinator.state)")
         }
-        XCTAssertTrue(drift.detail.contains(unrelated.path))
+        XCTAssertTrue(detail.contains(unrelated.path))
         let eventValues = await events.values
         XCTAssertFalse(eventValues.contains("legacy.repairShell"))
         XCTAssertFalse(eventValues.contains("daemon.inspect"))
@@ -778,11 +777,11 @@ final class InstallationCoordinatorTests: XCTestCase {
 
         await coordinator.reconcile(trigger: .applicationLaunch)
 
-        guard case let .repairableDrift(drift) = coordinator.state else {
+        guard case let .repairableDrift(detail) = coordinator.state else {
             return XCTFail("Unrepaired shell link must not report healthy, got \(coordinator.state)")
         }
         // The person reads one plain sentence; the path goes to the log.
-        XCTAssertEqual(drift.detail, "Plug's parts are out of step with each other. Repair puts them back in line.")
+        XCTAssertEqual(detail, "Plug's parts are out of step with each other. Repair puts them back in line.")
         XCTAssertTrue(log.text.contains(shellLink.path), log.text)
     }
 
@@ -816,11 +815,11 @@ final class InstallationCoordinatorTests: XCTestCase {
 
         await coordinator.reconcile(trigger: .applicationLaunch)
 
-        guard case let .repairableDrift(drift) = coordinator.state else {
+        guard case let .repairableDrift(detail) = coordinator.state else {
             return XCTFail("Expected repairable drift, got \(coordinator.state)")
         }
         // The person reads one plain sentence; the failed check goes to the log.
-        XCTAssertEqual(drift.detail, "Plug's parts are out of step with each other. Repair puts them back in line.")
+        XCTAssertEqual(detail, "Plug's parts are out of step with each other. Repair puts them back in line.")
         XCTAssertTrue(log.text.contains("not owned by this app build"), log.text)
         XCTAssertTrue(log.text.contains("0.0.1"), log.text)
         XCTAssertFalse(log.text.contains("shell command"), log.text)
@@ -888,10 +887,10 @@ final class InstallationCoordinatorTests: XCTestCase {
 
         await coordinator.reconcile(trigger: .applicationLaunch)
 
-        guard case let .blocked(failure) = coordinator.state else {
+        guard case let .blocked(detail) = coordinator.state else {
             return XCTFail("Unknown final ownership must block, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.detail, "Plug could not confirm that the running copy belongs to this app.")
+        XCTAssertEqual(detail, "Plug could not confirm that the running copy belongs to this app.")
     }
 
     func testLaunchWithHomebrewDaemonOffersAdoptWithoutStoppingItOrUninstalling() async {
@@ -977,10 +976,10 @@ final class InstallationCoordinatorTests: XCTestCase {
 
         await coordinator.reconcile(trigger: .applicationLaunch)
 
-        guard case let .blocked(failure) = coordinator.state else {
+        guard case let .blocked(detail) = coordinator.state else {
             return XCTFail("Unknown leftover must stay blocked, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.detail, "Plug could not confirm that the running copy belongs to this app.")
+        XCTAssertEqual(detail, "Plug could not confirm that the running copy belongs to this app.")
         let eventValues = await events.values
         XCTAssertFalse(eventValues.contains("daemon.adopt"))
         XCTAssertFalse(eventValues.contains("daemon.bootOutLegacy"))
@@ -1143,10 +1142,10 @@ final class InstallationCoordinatorTests: XCTestCase {
 
         await coordinator.reconcile(trigger: .applicationLaunch)
 
-        guard case let .blocked(failure) = coordinator.state else {
+        guard case let .blocked(detail) = coordinator.state else {
             return XCTFail("Bootout failure must stay blocked, got \(coordinator.state)")
         }
-        XCTAssertTrue(failure.detail.contains("bootout denied"), failure.detail)
+        XCTAssertTrue(detail.contains("bootout denied"), detail)
         let eventValues = await events.values
         XCTAssertTrue(eventValues.contains("daemon.bootOutLegacy"))
         XCTAssertFalse(eventValues.contains("legacy.removeFormula"))

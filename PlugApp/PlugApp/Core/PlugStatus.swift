@@ -175,7 +175,7 @@ struct PlugSituation: Equatable, Sendable {
         case needsPermission
         case settingUp
         case needsRepair(detail: String)
-        case blocked(detail: String, hasLog: Bool)
+        case blocked(detail: String)
     }
 
     /// Whether the background runtime is reachable and speaking our version.

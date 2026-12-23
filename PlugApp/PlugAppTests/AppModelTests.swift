@@ -212,8 +212,8 @@ final class AppModelTests: XCTestCase {
         let nonHealthyStates: [InstallationState] = [
             .adoptionRequired(makeInstallationSnapshot()),
             .reconcilingUpdate(.verifying),
-            .repairableDrift(InstallationDrift(detail: "detail")),
-            .blocked(InstallationFailure(detail: "detail", logURL: nil)),
+            .repairableDrift(detail: "detail"),
+            .blocked(detail: "detail"),
         ]
         for state in nonHealthyStates {
             coordinator.state = state
@@ -537,12 +537,8 @@ final class AppModelTests: XCTestCase {
 
     @MainActor
     func testBlockedStateOffersRetryAndViewLogThroughCoordinator() async {
-        let logURL = URL(fileURLWithPath: "/tmp/plug-reconciliation.log")
         let coordinator = RecordingInstallationCoordinator(
-            state: .blocked(InstallationFailure(
-                detail: "daemon skew",
-                logURL: logURL
-            )),
+            state: .blocked(detail: "daemon skew"),
             events: LockedEvents()
         )
         let model = AppModel(
@@ -551,7 +547,7 @@ final class AppModelTests: XCTestCase {
             coordinator: coordinator
         )
 
-        XCTAssertEqual(model.situation.setup, .blocked(detail: "daemon skew", hasLog: true))
+        XCTAssertEqual(model.situation.setup, .blocked(detail: "daemon skew"))
         await model.retry()
         model.openLog()
 

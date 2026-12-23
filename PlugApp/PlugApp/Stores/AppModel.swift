@@ -196,8 +196,8 @@ final class AppModel {
         // change the installation, and those are worth a word.
         case .reconcilingUpdate(.inspecting), .reconcilingUpdate(.waitingToRetry): return .ready
         case .reconcilingUpdate: return .settingUp
-        case let .repairableDrift(drift): return .needsRepair(detail: drift.detail)
-        case let .blocked(failure): return .blocked(detail: failure.detail, hasLog: failure.logURL != nil)
+        case let .repairableDrift(detail): return .needsRepair(detail: detail)
+        case let .blocked(detail): return .blocked(detail: detail)
         }
     }
 

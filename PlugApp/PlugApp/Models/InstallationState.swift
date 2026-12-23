@@ -5,8 +5,8 @@ enum InstallationState: Equatable {
     case healthy(InstallationSnapshot)
     case adoptionRequired(InstallationSnapshot)
     case reconcilingUpdate(ReconciliationPhase)
-    case repairableDrift(InstallationDrift)
-    case blocked(InstallationFailure)
+    case repairableDrift(detail: String)
+    case blocked(detail: String)
 }
 
 enum ReconciliationPhase: Equatable {
@@ -36,15 +36,6 @@ struct InstallationSnapshot: Equatable, Sendable {
     let clientRepairNeeded: Bool
     /// Other copies of Plug still on this Mac.
     let shadowInstalls: [URL]
-}
-
-struct InstallationDrift: Equatable, Sendable {
-    let detail: String
-}
-
-struct InstallationFailure: Equatable, Sendable {
-    let detail: String
-    let logURL: URL?
 }
 
 /// This app's bundle, signed by Plug's team, and the daemon binary inside it,

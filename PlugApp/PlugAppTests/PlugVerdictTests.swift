@@ -41,7 +41,7 @@ final class PlugVerdictTests: XCTestCase {
     func testBlockedSetupOutranksEverythingElse() {
         let verdict = PlugVerdict.verdict(
             for: PlugSituation(
-                setup: .blocked(detail: "Shell command points somewhere else.", hasLog: true),
+                setup: .blocked(detail: "Shell command points somewhere else."),
                 runtime: .stopped,
                 servers: [server("a", health: .down)]
             )
@@ -50,13 +50,6 @@ final class PlugVerdictTests: XCTestCase {
         XCTAssertEqual(verdict.primary?.intent, .repairInstallation)
         XCTAssertEqual(verdict.secondary?.intent, .showRepairLog)
         XCTAssertEqual(verdict.detail, "Shell command points somewhere else.")
-    }
-
-    func testMissingLogHidesTheLogButton() {
-        let verdict = PlugVerdict.verdict(
-            for: PlugSituation(setup: .blocked(detail: "No log.", hasLog: false), runtime: .stopped)
-        )
-        XCTAssertNil(verdict.secondary)
     }
 
     func testPermissionRequestOutranksAStoppedRuntime() {

@@ -113,14 +113,14 @@ enum PlugVerdict {
                 detail: detail,
                 primary: .init("Repair", .repairInstallation)
             )
-        case let .blocked(detail, hasLog):
+        case let .blocked(detail):
             return Verdict(
                 tone: .blocked,
                 cause: .installation,
                 title: "Setup incomplete",
                 detail: detail,
                 primary: .init("Try Again", .repairInstallation),
-                secondary: hasLog ? .init("Show Logs", .showRepairLog) : nil
+                secondary: .init("Show Logs", .showRepairLog)
             )
         }
     }

@@ -10,11 +10,11 @@ struct LegacyBinaryIdentity: Equatable, Sendable {
 }
 
 struct LegacyInstallSnapshot: Equatable, Sendable {
-    let formulaInstalled: Bool
+    var formulaInstalled: Bool
     let cargoBinary: URL?
     let cargoBinaryIdentity: LegacyBinaryIdentity?
-    let shellLink: ShellLinkState
-    let recognizedPaths: Set<URL>
+    var shellLink: ShellLinkState
+    var recognizedPaths: Set<URL>
     let unknownPaths: Set<URL>
 
     init(
