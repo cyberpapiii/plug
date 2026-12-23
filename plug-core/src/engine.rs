@@ -22,6 +22,7 @@ use crate::proxy::{RouterConfig, ToolRouter};
 use crate::reload::{ReloadReport, ServerChange, server_change};
 use crate::server::{ServerManager, UpstreamEvents, UpstreamServer, retire_upstream_owned};
 use crate::supervision::Supervision;
+use crate::tool_naming::ServerNaming;
 use crate::types::ServerStatus;
 
 const ARTIFACT_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -72,15 +73,12 @@ impl crate::operator::Live for Engine {
     fn tools_of(&self, server: &str) -> Option<Vec<String>> {
         let upstream = self.server_manager.get_upstream(server)?;
         let settings = self.server_manager.settings(server)?;
+        let naming = ServerNaming::new(server, Some(&settings), None);
         let tools = upstream.tools.load();
         Some(
             tools
                 .iter()
-                .map(|tool| {
-                    let own = tool.name.as_ref();
-                    let name = settings.tool_renames.get(own).map_or(own, String::as_str);
-                    crate::tool_naming::sanitize_tool_name(name)
-                })
+                .map(|tool| naming.tidy_name(&tool.name))
                 .collect(),
         )
     }

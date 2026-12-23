@@ -1,11 +1,13 @@
 //! Daemon-owned operator mutations and atomic configuration persistence.
 
+mod server_names;
+
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Config, Known, RESERVED_NAME, ServerConfig, ToolBlock, TransportType, load_editable_config,
+    Config, RESERVED_NAME, ServerConfig, ToolBlock, TransportType, load_editable_config,
     validate_as_written,
 };
 use crate::tool_patterns::is_disabled_tool;
@@ -795,14 +797,7 @@ fn rename_server(
     config
         .http
         .refuse_plug_itself(new_name, &config.servers[old_name])?;
-    config.rename_server(
-        old_name,
-        new_name,
-        &Known {
-            reported: &|server| live.reported_name(server),
-            tools: live.tools_of(old_name),
-        },
-    );
+    config.rename_server(old_name, new_name, live);
     Ok(OperatorServerSummary::from_config(
         new_name.to_string(),
         &config.servers[new_name],

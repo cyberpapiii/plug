@@ -2,24 +2,13 @@
 //! forgetting a removed one both have to visit them, so they live together:
 //! a new setting that names a server belongs in both.
 
-use super::{Config, ServerConfig, ToolBlock};
+use super::Live;
+use crate::config::{Config, RESERVED_NAME, ServerConfig, ToolBlock};
 use crate::tool_naming::{
     default_workspace_rules, format_server_prefix, group_rules, prefix_for_server,
     sanitize_tool_name, server_prefixes, without_server_name,
 };
 use crate::tool_patterns::{is_disabled_tool, wildcard_match};
-
-/// The name Plug's own tools are listed under, which no server may take.
-pub const RESERVED_NAME: &str = "plug";
-
-/// What the running servers know that the config does not. Offline, nothing.
-pub(crate) struct Known<'a> {
-    /// The name a server reports for itself.
-    pub reported: &'a dyn Fn(&str) -> Option<String>,
-    /// The renamed server's tools, by the names Plug would list them under
-    /// before a prefix is added.
-    pub tools: Option<Vec<String>>,
-}
 
 impl Config {
     /// Give the server `old` the name `new`, here and in every reference.
@@ -27,23 +16,15 @@ impl Config {
     ///
     /// A tool that was off, or kept from a client, stays so: a pattern that
     /// may also cover another server's tools is kept beside the new one.
-    pub(crate) fn rename_server(&mut self, old: &str, new: &str, known: &Known<'_>) -> bool {
+    pub(crate) fn rename_server(&mut self, old: &str, new: &str, live: &dyn Live) -> bool {
         let Some(server) = self.servers.remove(old) else {
             return false;
         };
         self.servers.insert(new.to_string(), server);
-        let patterns = PatternRename::new(self, old, new, known);
+        let patterns = PatternRename::new(self, old, new, live);
 
-        let mut disabled = Vec::new();
-        for pattern in &self.disabled_tools {
-            patterns.push_renamed(pattern, &mut disabled);
-        }
-        self.disabled_tools = disabled;
-        let mut priority = Vec::new();
-        for pattern in &self.priority_tools {
-            patterns.push_renamed(pattern, &mut priority);
-        }
-        self.priority_tools = priority;
+        self.disabled_tools = patterns.renamed(&self.disabled_tools);
+        self.priority_tools = patterns.renamed(&self.priority_tools);
 
         let rename = |server: &mut String| {
             if server == old {
@@ -71,10 +52,10 @@ impl Config {
                         rename(&mut server);
                         blocks.push(ToolBlock::Of { server, tool });
                     }
-                    ToolBlock::Named(pattern) => patterns.push_renamed(&pattern, &mut named),
+                    ToolBlock::Named(pattern) => named.push(pattern),
                 }
             }
-            blocks.extend(named.into_iter().map(ToolBlock::Named));
+            blocks.extend(patterns.renamed(&named).into_iter().map(ToolBlock::Named));
             blocks.sort();
             blocks.dedup();
             settings.blocked_tools = blocks;
@@ -121,6 +102,16 @@ fn group_prefixes(name: &str, server: &ServerConfig, reported: Option<&str>) -> 
         .collect()
 }
 
+/// Whether `prefix` is `shared`, or `shared` with the number that tells apart
+/// servers whose names read the same.
+fn is_shared(prefix: &str, shared: &str) -> bool {
+    prefix
+        .split_at_checked(shared.len())
+        .is_some_and(|(start, number)| {
+            start.eq_ignore_ascii_case(shared) && number.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 /// Moves patterns over listed tool names from one server name to another.
 struct PatternRename<'a> {
     old: &'a str,
@@ -133,26 +124,18 @@ struct PatternRename<'a> {
     still_shared: Vec<String>,
     /// Whether the server's name is left out of its tools' own names.
     drops_own_name: bool,
-    tools: Option<&'a [String]>,
+    tools: Option<Vec<String>>,
 }
 
 impl<'a> PatternRename<'a> {
     /// `config` already holds the server under `new`.
-    fn new(config: &Config, old: &'a str, new: &'a str, known: &'a Known<'_>) -> Self {
+    fn new(config: &Config, old: &'a str, new: &'a str, live: &dyn Live) -> Self {
         let server = &config.servers[new];
-        let reported = (known.reported)(old);
+        let reported = live.reported_name(old);
         let reported = reported.as_deref();
-        let mut shared: Vec<_> = group_prefixes(old, server, reported)
-            .iter()
-            .map(|group| (prefix_for_server(group, old), prefix_for_server(group, new)))
-            .collect();
-        shared.push((
-            prefix_for_server(&format_server_prefix(old), old),
-            prefix_for_server(&format_server_prefix(new), new),
-        ));
         let (mut still_plain, mut still_shared) = (vec![RESERVED_NAME.to_string()], Vec::new());
         for (name, server) in &config.servers {
-            let reported = (known.reported)(if name == new { old } else { name });
+            let reported = live.reported_name(if name == new { old } else { name });
             let plain = server_prefixes(name, server, reported.as_deref());
             still_shared.extend(
                 plain
@@ -166,47 +149,72 @@ impl<'a> PatternRename<'a> {
             old,
             new,
             delimiter: config.prefix_delimiter.clone(),
-            shared,
+            shared: group_prefixes(old, server, reported)
+                .into_iter()
+                .map(|group| (group.clone(), group))
+                .chain([(format_server_prefix(old), format_server_prefix(new))])
+                .map(|(from, to)| (prefix_for_server(&from, old), prefix_for_server(&to, new)))
+                .collect(),
             still_plain,
             still_shared,
             drops_own_name: group_rules(old, server, reported).is_none(),
-            tools: known.tools.as_deref().filter(|tools| !tools.is_empty()),
+            tools: live.tools_of(old).filter(|tools| !tools.is_empty()),
         }
     }
 
-    /// Add to `out` what `pattern` has to say once the server is renamed.
-    fn push_renamed(&self, pattern: &str, out: &mut Vec<String>) {
+    /// What `patterns` have to say once the server is renamed.
+    fn renamed(&self, patterns: &[String]) -> Vec<String> {
+        let mut renamed = Vec::new();
+        for entry in patterns.iter().flat_map(|pattern| self.entries(pattern)) {
+            if !renamed.contains(&entry) {
+                renamed.push(entry);
+            }
+        }
+        renamed
+    }
+
+    fn entries(&self, pattern: &str) -> Vec<String> {
         let own = format_server_prefix(self.old);
-        // Written by hand with the name as the config has it.
-        let by_hand = own != self.old
-            && pattern
-                .strip_prefix(self.old)
-                .is_some_and(|rest| rest.starts_with(&self.delimiter));
+        // One written by hand may have the name as the config has it.
+        let by_hand = own != self.old && pattern.starts_with(self.old);
         let new_own = if by_hand {
             self.new.to_string()
         } else {
             format_server_prefix(self.new)
         };
-        let moves: Vec<(String, &str)> = std::iter::once((own, new_own.as_str()))
-            .chain(
-                self.shared
-                    .iter()
-                    .map(|(from, to)| (self.numbered(pattern, from), to.as_str())),
-            )
-            .map(|(from, to)| (format!("{from}{}", self.delimiter), to))
-            .collect();
+        // Empty for a pattern that may cover more than one prefix.
+        let prefix = pattern
+            .split_once(&self.delimiter)
+            .map(|(prefix, _)| prefix)
+            .filter(|prefix| !prefix.contains('*'))
+            .unwrap_or_default();
+        let mut moves = vec![(own.as_str(), new_own.as_str())];
+        moves.extend(self.shared.iter().map(|(from, to)| {
+            let from = if is_shared(prefix, from) {
+                prefix
+            } else {
+                from
+            };
+            (from, to.as_str())
+        }));
 
-        let was_only_its = moves.iter().any(|(from, _)| {
-            pattern
-                .get(..from.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(from))
-        }) && !self.still_covers(pattern);
+        let only_its = moves
+            .iter()
+            .any(|(from, _)| from.eq_ignore_ascii_case(prefix))
+            && !self
+                .still_plain
+                .iter()
+                .any(|still| still.eq_ignore_ascii_case(prefix))
+            && !self
+                .still_shared
+                .iter()
+                .any(|still| is_shared(prefix, still));
         let mut entries = Vec::new();
-        if !was_only_its {
+        if !only_its {
             entries.push(pattern.to_string());
         }
-        for (from, to) in &moves {
-            for rest in remainders(pattern, from) {
+        for (from, to) in moves {
+            for rest in remainders(pattern, &format!("{from}{}", self.delimiter)) {
                 for rest in self.tool_patterns(rest) {
                     let entry = format!("{to}{}{rest}", self.delimiter);
                     if !is_disabled_tool(&entries, &entry) {
@@ -215,36 +223,7 @@ impl<'a> PatternRename<'a> {
                 }
             }
         }
-        for entry in entries {
-            if !out.contains(&entry) {
-                out.push(entry);
-            }
-        }
-    }
-
-    /// `shared` with the number `pattern` has after it. Servers whose names
-    /// read the same are told apart by one.
-    fn numbered(&self, pattern: &str, shared: &str) -> String {
-        let digits = pattern
-            .get(..shared.len())
-            .filter(|start| start.eq_ignore_ascii_case(shared))
-            .map(|_| &pattern[shared.len()..])
-            .and_then(|rest| rest.split_once(&self.delimiter))
-            .map(|(digits, _)| digits)
-            .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
-            .unwrap_or_default();
-        format!("{shared}{digits}")
-    }
-
-    /// Whether `pattern` may cover a tool now that the server is renamed.
-    fn still_covers(&self, pattern: &str) -> bool {
-        let covers =
-            |prefix: &str| !remainders(pattern, &format!("{prefix}{}", self.delimiter)).is_empty();
-        self.still_plain.iter().any(|prefix| covers(prefix))
-            || self
-                .still_shared
-                .iter()
-                .any(|prefix| covers(&self.numbered(pattern, prefix)))
+        entries
     }
 
     /// What `rest`, the part of a pattern after the prefix, becomes.
@@ -259,7 +238,7 @@ impl<'a> PatternRename<'a> {
         }
         let (old, new) = (self.old, self.new);
         let is_rule = rest.contains('*');
-        let own_names: Vec<String> = match self.tools {
+        let own_names: Vec<String> = match &self.tools {
             Some(tools) => {
                 let rest = rest.to_ascii_lowercase();
                 tools
@@ -291,29 +270,25 @@ impl<'a> PatternRename<'a> {
     }
 }
 
-/// What is left of `pattern` to match once it has matched `text`: one
-/// pattern for each way it can, none when it cannot.
+/// What is left of `pattern` to match once it has matched `text`: one pattern
+/// for each way it can, none when it cannot.
 fn remainders<'a>(pattern: &'a str, text: &str) -> Vec<&'a str> {
-    let bytes = pattern.as_bytes();
-    let mut at = std::collections::BTreeSet::from([0]);
-    for byte in text.bytes() {
-        let mut next = std::collections::BTreeSet::new();
-        for mut i in at {
-            while bytes.get(i) == Some(&b'*') {
-                next.insert(i);
-                i += 1;
-            }
-            if bytes.get(i).is_some_and(|b| b.eq_ignore_ascii_case(&byte)) {
-                next.insert(i + 1);
-            }
+    let text = text.to_ascii_lowercase();
+    let mut found = Vec::new();
+    for (at, c) in pattern.char_indices().rev() {
+        let end = at + c.len_utf8();
+        if !wildcard_match(&pattern[..end].to_ascii_lowercase(), &text) {
+            continue;
         }
-        at = next;
+        if c == '*' {
+            // It may match more than `text`, and so all an earlier one could.
+            found.push(&pattern[at..]);
+            break;
+        }
+        if end < pattern.len() {
+            found.push(&pattern[end..]);
+        }
     }
-    // Whatever an earlier `*` could still match, the last one reached can.
-    let last_star = at.iter().rev().find(|i| bytes.get(**i) == Some(&b'*'));
-    let from = last_star.copied().unwrap_or(0);
-    at.range(from..)
-        .map(|i| &pattern[*i..])
-        .filter(|rest| !rest.is_empty())
-        .collect()
+    found.reverse();
+    found
 }

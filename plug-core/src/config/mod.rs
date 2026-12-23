@@ -2,7 +2,6 @@ mod credentials;
 pub mod env;
 mod events;
 pub mod secrets;
-mod server_names;
 mod token_place;
 
 use std::collections::HashMap;
@@ -19,9 +18,10 @@ pub use events::{
 };
 pub(crate) use events::{Lifetime, is_valid_slack_id};
 pub use secrets::{CommandStoreConfig, FILE, KEYCHAIN, OP, SecretsConfig};
-pub(crate) use server_names::Known;
-pub use server_names::RESERVED_NAME;
 pub use token_place::TokenPlace;
+
+/// The name Plug's own tools are listed under, which no server may take.
+pub const RESERVED_NAME: &str = "plug";
 
 /// Top-level configuration for plug.
 #[derive(Debug, Clone, Serialize, Deserialize)]

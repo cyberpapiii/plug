@@ -413,6 +413,13 @@ pub fn server_prefixes(
     prefixes
 }
 
+/// A tool as [`server_tool_patterns`] needs it.
+#[derive(Debug, Clone, Copy)]
+pub struct ListedTool<'a> {
+    pub name: &'a str,
+    pub server: &'a str,
+}
+
 /// The `disabled_tools` patterns that switch every tool of `server` off or
 /// on, in the order to change them.
 ///
@@ -425,7 +432,7 @@ pub fn server_prefixes(
 pub fn server_tool_patterns(
     config: &crate::config::Config,
     server_name: &str,
-    listed: Option<&[crate::ipc::IpcToolInfo]>,
+    listed: Option<&[ListedTool<'_>]>,
     enabling: bool,
 ) -> Vec<String> {
     let delimiter = config.prefix_delimiter.as_str();
@@ -438,17 +445,17 @@ pub fn server_tool_patterns(
             };
             let shared: std::collections::HashSet<String> = tools
                 .iter()
-                .filter(|tool| tool.server_id != server_name)
-                .filter_map(|tool| prefix_of(&tool.name))
+                .filter(|tool| tool.server != server_name)
+                .filter_map(|tool| prefix_of(tool.name))
                 .collect();
             let mut patterns: Vec<String> = tools
                 .iter()
-                .filter(|tool| tool.server_id == server_name)
+                .filter(|tool| tool.server == server_name)
                 .map(|tool| match tool.name.split_once(delimiter) {
                     Some((prefix, _)) if !shared.contains(&prefix.to_ascii_lowercase()) => {
                         format!("{prefix}{delimiter}*")
                     }
-                    _ => tool.name.clone(),
+                    _ => tool.name.to_string(),
                 })
                 .collect();
             patterns.sort();
@@ -586,14 +593,19 @@ impl<'a> ServerNaming<'a> {
         }
     }
 
-    /// The names the tool this server calls `own` may be listed by: renamed
-    /// by the owner, made snake_case, and put in its group.
-    pub fn choice(&self, own: &str) -> NameChoice {
+    /// The tool this server calls `own`, renamed by the owner and made
+    /// snake_case.
+    pub(crate) fn tidy_name(&self, own: &str) -> String {
         let renamed = self
             .settings
             .and_then(|settings| settings.tool_renames.get(own))
             .map_or(own, String::as_str);
-        let full = sanitize_tool_name(renamed);
+        sanitize_tool_name(renamed)
+    }
+
+    /// The names the tool this server calls `own` may be listed by.
+    pub fn choice(&self, own: &str) -> NameChoice {
+        let full = self.tidy_name(own);
         let choice = |prefix, short, full| NameChoice {
             server: self.server.to_string(),
             prefix,
@@ -702,14 +714,8 @@ pub fn other_names(wire_name: &str, server_name: &str, delimiter: &str) -> Vec<S
 mod tests {
     use super::*;
 
-    fn tool(name: &str, server_id: &str) -> crate::ipc::IpcToolInfo {
-        serde_json::from_value(serde_json::json!({
-            "name": name,
-            "server_id": server_id,
-            "description": null,
-            "title": null,
-        }))
-        .expect("tool info")
+    fn tool<'a>(name: &'a str, server: &'a str) -> ListedTool<'a> {
+        ListedTool { name, server }
     }
 
     /// A server's tools are the ones the router routes to it, whatever
@@ -719,7 +725,7 @@ mod tests {
     #[test]
     fn a_servers_tools_are_the_ones_routed_to_it() {
         let config = crate::config::Config::default();
-        let patterns = |tools: &[crate::ipc::IpcToolInfo], server: &str| {
+        let patterns = |tools: &[ListedTool], server: &str| {
             server_tool_patterns(&config, server, Some(tools), false)
         };
         let tools = [
