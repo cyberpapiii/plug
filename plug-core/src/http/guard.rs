@@ -1,7 +1,8 @@
-use super::error::HttpError;
-use super::identity::AuthStatus;
+use super::error::{Challenge, HttpError};
+use super::identity::Caller;
 use super::server::{HttpAuth, HttpState};
-use crate::downstream_oauth::{paths, resource_scopes};
+use super::session_binding::{extract_session_id, session_is_the_callers};
+use crate::downstream_oauth::Resource;
 use axum::extract::Request;
 use axum::extract::State;
 use axum::http::{HeaderMap, header};
@@ -20,62 +21,53 @@ pub(super) fn check_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
     bearer_token(headers).is_some_and(|token| crate::auth::verify_auth_token(token, expected))
 }
 
-/// Settle who the caller is under the listener's [`HttpAuth`] and record it
-/// on the request as an [`AuthStatus`], or refuse the request.
+/// Settle who the caller is under the listener's [`HttpAuth`], and that the
+/// session it names, if any, is its own and belongs to this address. Record
+/// the [`Caller`] and the [`Resource`] on the request, or refuse it.
 pub(super) async fn validate_bearer_auth(
     State(state): State<Arc<HttpState>>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, HttpError> {
-    let segment = req.uri().path().strip_prefix("/mcp/").map(str::to_owned);
-    let selected = match segment.as_deref() {
-        Some(part) => {
-            Some(crate::config::server_from_segment(part).ok_or(HttpError::SessionNotFound)?)
-        }
-        None => None,
-    };
-    let auth_status = match &state.auth {
-        HttpAuth::Open => AuthStatus::NoAuthRequired,
+    let resource = Resource::from_route(req.uri().path()).ok_or(HttpError::SessionNotFound)?;
+    let caller = match &state.auth {
+        HttpAuth::Open => Caller::Loopback,
         HttpAuth::Bearer(expected) => {
             if !check_bearer_token(req.headers(), expected) {
                 tracing::warn!("bearer auth failed from downstream client");
-                return Err(HttpError::Unauthorized);
+                return Err(HttpError::Unauthorized { challenge: None });
             }
-            AuthStatus::Authenticated(None)
+            Caller::SharedBearer
         }
         HttpAuth::Oauth(manager) => {
-            let resource = match &segment {
-                Some(server) => format!("{}/{server}", manager.resource()),
-                None => manager.resource(),
-            };
             let claims = match bearer_token(req.headers()) {
-                Some(token) => manager.validate_access_token_for(token, &resource).await,
+                Some(token) => {
+                    let audience = manager.resource_url(&resource);
+                    manager.validate_access_token_for(token, &audience).await
+                }
                 None => None,
             };
             let Some(claims) = claims else {
-                let advertised_scopes = resource_scopes(manager.scopes());
-                return Err(HttpError::UnauthorizedWithMetadata {
-                    metadata_url: match &segment {
-                        Some(server) => format!(
-                            "{}/{server}",
-                            manager.url(paths::PROTECTED_RESOURCE_METADATA_FOR_MCP)
-                        ),
-                        None => manager.url(paths::PROTECTED_RESOURCE_METADATA),
-                    },
+                let advertised_scopes = manager.resource_scopes();
+                let challenge = Challenge {
+                    metadata_url: manager.metadata_url(&resource),
                     scope: (!advertised_scopes.is_empty()).then(|| advertised_scopes.join(" ")),
+                };
+                return Err(HttpError::Unauthorized {
+                    challenge: Some(challenge),
                 });
             };
-            AuthStatus::Authenticated(Some(claims))
+            Caller::grant(manager, claims)
         }
     };
-    if let Ok(id) = super::session_binding::extract_session_id(req.headers())
-        && !state.sessions.matches_server(&id, selected.as_deref())
+    if let Ok(id) = extract_session_id(req.headers())
+        && !state.sessions.matches_server(&id, resource.server())
     {
         return Err(HttpError::SessionNotFound);
     }
-    req.extensions_mut()
-        .insert(super::server::SelectedServer(selected));
-    req.extensions_mut().insert(auth_status);
+    session_is_the_callers(req.headers(), &state.sessions, &caller)?;
+    req.extensions_mut().insert(resource);
+    req.extensions_mut().insert(caller);
     Ok(next.run(req).await)
 }
 
@@ -88,9 +80,9 @@ pub(super) async fn validate_origin(
     req: Request,
     next: Next,
 ) -> Result<Response, HttpError> {
-    if !matches!(
-        req.extensions().get::<AuthStatus>(),
-        Some(AuthStatus::Authenticated(_))
+    if matches!(
+        req.extensions().get::<Caller>(),
+        None | Some(Caller::Loopback)
     ) {
         check_origin(req.headers(), &state)?;
     }

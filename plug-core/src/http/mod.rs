@@ -13,3 +13,5 @@ mod session_binding;
 pub(crate) mod sse;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod wire_tests;

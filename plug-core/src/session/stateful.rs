@@ -6,7 +6,12 @@ use dashmap::DashMap;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{DownstreamSessionSnapshot, SessionError, SseEvent, SseMessage, SseReplayKey};
+use rmcp::model::ClientCapabilities;
+
+use super::{
+    DownstreamSessionSnapshot, OpenSession, SessionCaller, SessionError, SseEvent, SseMessage,
+    SseReplayKey,
+};
 
 /// The in-memory store of downstream HTTP sessions.
 pub struct SessionStore {
@@ -17,17 +22,33 @@ pub struct SessionStore {
     /// Where sessions that lapse inside the store are reported, so what the
     /// daemon holds for them is released. See [`SessionEnd::Lapsed`].
     lapsed_tx: OnceLock<mpsc::UnboundedSender<String>>,
-    /// Sessions their own client closed, newest last. These stay closed; any
-    /// other session Plug no longer has may be reopened.
-    closed: std::sync::Mutex<VecDeque<String>>,
-    /// The grant behind each session that left for any other reason, newest
-    /// last. Only that grant may open it again.
-    left_grants: std::sync::Mutex<VecDeque<(String, String)>>,
+    /// Sessions that left, newest last.
+    departed: std::sync::Mutex<VecDeque<Departed>>,
 }
 
-/// How many closed sessions, and how many grants of sessions that left, are
-/// remembered.
-const CLOSED_SESSIONS_KEPT: usize = 512;
+/// How many departed sessions of each [`Departed::kind`] are remembered.
+const DEPARTED_KEPT: usize = 512;
+
+/// A session that left the store, for a client that goes on using it.
+#[derive(Clone)]
+struct Departed {
+    session_id: String,
+    /// Its own client closed it, so it stays closed.
+    closed: bool,
+    /// The grant that opened it. Only that grant may open it again.
+    grant: Option<String>,
+    server: Option<String>,
+    client_type: crate::types::ClientType,
+    capabilities: ClientCapabilities,
+}
+
+impl Departed {
+    /// Each kind is forgotten on its own, so many of one never push out what
+    /// keeps another shut.
+    fn kind(&self) -> (bool, bool) {
+        (self.closed, self.grant.is_some())
+    }
+}
 
 /// Why a session left the store. What each one implies is decided in
 /// [`SessionStore::forget`] and nowhere else.
@@ -50,8 +71,9 @@ struct SessionState {
     pending_notifications: VecDeque<SseEvent>,
     replay_events: VecDeque<SseEvent>,
     next_event_id: u64,
-    selected_server: Option<String>,
+    server: Option<String>,
     client_type: crate::types::ClientType,
+    capabilities: ClientCapabilities,
     grant: Option<String>,
     still_allowed: Option<crate::session::AccessCheck>,
     broadcast_audience: crate::session::BroadcastAudience,
@@ -68,15 +90,6 @@ enum Liveness {
     Expired,
     /// The sign-in it was opened under no longer holds.
     AccessEnded,
-}
-
-/// Keep `item`, dropping the oldest once [`CLOSED_SESSIONS_KEPT`] are kept.
-fn remember<T>(kept: &std::sync::Mutex<VecDeque<T>>, item: T) {
-    let mut kept = kept.lock().expect("remembered sessions mutex poisoned");
-    if kept.len() == CLOSED_SESSIONS_KEPT {
-        kept.pop_front();
-    }
-    kept.push_back(item);
 }
 
 impl SessionState {
@@ -125,13 +138,17 @@ impl SessionStore {
             max_sessions,
             timeout: Duration::from_secs(timeout_secs),
             lapsed_tx: OnceLock::new(),
-            closed: std::sync::Mutex::new(VecDeque::new()),
-            left_grants: std::sync::Mutex::new(VecDeque::new()),
+            departed: std::sync::Mutex::default(),
         }
     }
 
-    fn insert_new(&self, session_id: String) {
+    fn insert(&self, session_id: String, session: OpenSession, reopened: bool) {
         let now = Instant::now();
+        let (grant, still_allowed) = session
+            .caller
+            .grant
+            .map(|grant| (grant.client_id, grant.still_allowed))
+            .unzip();
         self.sessions.insert(
             session_id,
             SessionState {
@@ -141,14 +158,19 @@ impl SessionStore {
                 pending_notifications: VecDeque::new(),
                 replay_events: VecDeque::new(),
                 next_event_id: 1,
-                selected_server: None,
-                client_type: crate::types::ClientType::Unknown,
-                grant: None,
-                still_allowed: None,
-                broadcast_audience: crate::session::BroadcastAudience::default(),
-                reopened: false,
+                server: session.server,
+                client_type: session.client_type,
+                capabilities: session.capabilities,
+                grant,
+                still_allowed,
+                broadcast_audience: session.caller.broadcast_audience,
+                reopened,
             },
         );
+    }
+
+    fn departed(&self) -> std::sync::MutexGuard<'_, VecDeque<Departed>> {
+        self.departed.lock().expect("departed mutex poisoned")
     }
 
     /// Report every session that lapses from now on to `tx`. A store has
@@ -166,21 +188,35 @@ impl SessionStore {
         let removed = self.sessions.remove(session_id);
         let ended = removed.is_some();
         if let Some((_, state)) = removed {
-            self.forget(session_id, why, state.grant);
+            self.forget(session_id, why, state);
         }
         ended
     }
 
     /// What a session's leaving implies, once it has left.
-    fn forget(&self, session_id: &str, why: SessionEnd, grant: Option<String>) {
+    fn forget(&self, session_id: &str, why: SessionEnd, state: SessionState) {
         tracing::debug!(session_id = %session_id, ?why, "session ended");
-        if why == SessionEnd::ClosedByClient {
-            remember(&self.closed, session_id.to_owned());
-            return;
+        let gone = Departed {
+            session_id: session_id.to_owned(),
+            closed: why == SessionEnd::ClosedByClient,
+            grant: state.grant,
+            server: state.server,
+            client_type: state.client_type,
+            capabilities: state.capabilities,
+        };
+        let mut departed = self.departed();
+        let mut alike = departed
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| other.kind() == gone.kind())
+            .map(|(index, _)| index);
+        if let Some(oldest) = alike.next()
+            && alike.count() + 1 >= DEPARTED_KEPT
+        {
+            departed.remove(oldest);
         }
-        if let Some(grant) = grant {
-            remember(&self.left_grants, (session_id.to_owned(), grant));
-        }
+        departed.push_back(gone);
+        drop(departed);
         if why == SessionEnd::Lapsed
             && let Some(tx) = self.lapsed_tx.get()
         {
@@ -209,7 +245,7 @@ impl SessionStore {
         });
         let ended = removed.is_some();
         if let Some((_, state)) = removed {
-            self.forget(session_id, SessionEnd::Lapsed, state.grant);
+            self.forget(session_id, SessionEnd::Lapsed, state);
         }
         ended
     }
@@ -260,7 +296,7 @@ impl SessionStore {
             .remove_if(&session_id, |_, state| state.last_activity == seen)
         {
             tracing::info!(session = %session_id, "dropped the quietest session to make room");
-            self.forget(&session_id, SessionEnd::Lapsed, state.grant);
+            self.forget(&session_id, SessionEnd::Lapsed, state);
         }
         self.sessions.len() < self.max_sessions
     }
@@ -331,119 +367,34 @@ impl SessionStore {
     /// Deliver `message` to the session's stream, or queue it for the next
     /// stream. Returns whether the session was there to take it.
     pub fn send_to_live_session(&self, session_id: &str, message: SseMessage) -> bool {
-        let mut failed_sender: Option<mpsc::Sender<SseEvent>> = None;
-        let event;
-        {
-            let Some(mut entry) = self.sessions.get_mut(session_id) else {
-                return false;
-            };
-            let liveness = entry.liveness(self.timeout);
-            if liveness != Liveness::Live {
-                drop(entry);
-                self.retire(session_id, liveness);
-                return false;
-            }
-            let next = Self::next_event(&mut entry, message);
-            if let Some(sender) = entry.sse_sender.clone() {
-                match sender.try_send(next.clone()) {
-                    Ok(()) => {
-                        entry.last_activity = Instant::now();
-                        return true;
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            "dropping slow SSE client from targeted notification delivery"
-                        );
-                    }
-                }
-                failed_sender = Some(sender);
-            }
-            event = next;
-        }
-        if failed_sender.is_some() {
-            self.clear_sender_if_matching(session_id, failed_sender.as_ref(), Some(event));
-        } else {
-            self.enqueue_or_deliver_racy(session_id, event);
-        }
-        true
+        self.with_live_session_mut(session_id, |entry| {
+            Self::deliver(session_id, entry, message.clone());
+        })
+        .is_ok()
     }
 
-    /// Second phase of `send_to_live_session`'s no-live-sender-at-first-check
-    /// path. A reconnecting client may install a fresh sender in the window
-    /// between the initial `None` check (phase 1, where no sender was found)
-    /// and re-acquiring this entry's guard here (phase 2); blindly enqueuing
-    /// would strand the event in `pending_notifications` until the next
-    /// reconnect even though a live sender now exists. Mirrors
-    /// `clear_sender_if_matching`'s raced-new-sender handling: try live
-    /// delivery on the current sender before falling back to the queue.
-    ///
-    /// Returns `true` if the event was delivered live, `false` if it was
-    /// queued (or the session vanished in the interim).
-    fn enqueue_or_deliver_racy(&self, session_id: &str, event: SseEvent) -> bool {
-        let Some(mut entry) = self.sessions.get_mut(session_id) else {
-            return false;
+    /// Give `message` an id and send it down the session's stream. One that
+    /// is gone or not keeping up is dropped, and the message waits for the
+    /// next. The caller holds the entry throughout, so a client that
+    /// reconnects meanwhile finds the message sent or waiting.
+    fn deliver(session_id: &str, entry: &mut SessionState, message: SseMessage) {
+        let event = Self::next_event(entry, message);
+        let Some(sender) = &entry.sse_sender else {
+            return Self::enqueue_pending(entry, event);
         };
-        match entry.sse_sender.clone() {
-            Some(sender) => match sender.try_send(event.clone()) {
+        let (mpsc::error::TrySendError::Closed(event) | mpsc::error::TrySendError::Full(event)) =
+            match sender.try_send(event) {
                 Ok(()) => {
                     entry.last_activity = Instant::now();
-                    true
+                    return;
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(event))
-                | Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
-                    Self::enqueue_pending(&mut entry, event);
-                    false
-                }
-            },
-            None => {
-                Self::enqueue_pending(&mut entry, event);
-                false
-            }
-        }
-    }
-
-    /// Second phase of `send_to_live_session`'s clear path. Only nulls the entry's
-    /// `sse_sender` if it is still the same channel that failed delivery; a
-    /// reconnecting client may have installed a fresh, live sender in the window
-    /// between `send_to_live_session` releasing and re-acquiring this entry's guard,
-    /// and wiping that out would silently break the new connection.
-    fn clear_sender_if_matching(
-        &self,
-        session_id: &str,
-        failed_sender: Option<&mpsc::Sender<SseEvent>>,
-        queue_event: Option<SseEvent>,
-    ) {
-        if let Some(mut entry) = self.sessions.get_mut(session_id) {
-            let same = match (&entry.sse_sender, failed_sender) {
-                (Some(current), Some(failed)) => current.same_channel(failed),
-                _ => false,
+                Err(error) => error,
             };
-            if same {
-                entry.sse_sender = None;
-                if let Some(event) = queue_event {
-                    Self::enqueue_pending(&mut entry, event);
-                }
-            } else if let Some(event) = queue_event {
-                // A new sender raced in while the old one failed; the event was
-                // never delivered to it, so try delivering it live before falling
-                // back to the pending queue (which is only flushed on the next
-                // reconnect without a Last-Event-Id).
-                match entry.sse_sender.clone() {
-                    Some(new_sender) => match new_sender.try_send(event.clone()) {
-                        Ok(()) => {
-                            entry.last_activity = Instant::now();
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(event))
-                        | Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
-                            Self::enqueue_pending(&mut entry, event);
-                        }
-                    },
-                    None => Self::enqueue_pending(&mut entry, event),
-                }
-            }
+        if !sender.is_closed() {
+            tracing::warn!(session_id = %session_id, "dropping an SSE stream that is not keeping up");
         }
+        entry.sse_sender = None;
+        Self::enqueue_pending(entry, event);
     }
 
     fn send_replay_events(
@@ -504,7 +455,8 @@ impl SessionStore {
 }
 
 impl SessionStore {
-    pub fn create_session(&self) -> Result<String, SessionError> {
+    /// Open a session and return the id its client is to use.
+    pub fn open(&self, session: OpenSession) -> Result<String, SessionError> {
         let _guard = self
             .admission_lock
             .lock()
@@ -514,7 +466,7 @@ impl SessionStore {
         }
 
         let session_id = uuid::Uuid::new_v4().to_string();
-        self.insert_new(session_id.clone());
+        self.insert(session_id.clone(), session, false);
 
         tracing::debug!(session_id = %session_id, "session created");
         Ok(session_id)
@@ -523,12 +475,14 @@ impl SessionStore {
     /// Open a session again under the id its client still holds, after Plug
     /// restarted or the session timed out. `Ok(true)` when this call opened
     /// it, `Ok(false)` when it was open already. A session its client closed
-    /// is not reopened, and one opened under a grant is reopened only for
-    /// that grant.
-    pub fn reopen_session(
+    /// is not reopened, and one Plug remembers is reopened only on the server
+    /// and for the grant it was opened with. What its client said at
+    /// `initialize` is known again unless Plug restarted.
+    pub fn reopen(
         &self,
         session_id: &str,
-        grant: Option<&str>,
+        server: Option<&str>,
+        caller: SessionCaller,
     ) -> Result<bool, SessionError> {
         // Plug only ever hands out UUIDs, so nothing else can be one it lost.
         if uuid::Uuid::parse_str(session_id).is_err() {
@@ -542,35 +496,34 @@ impl SessionStore {
         if self.sessions.contains_key(session_id) {
             return Ok(false);
         }
-        if self
-            .closed
-            .lock()
-            .expect("closed sessions mutex poisoned")
+        let departed = self
+            .departed()
             .iter()
-            .any(|closed| closed == session_id)
-        {
-            return Err(SessionError::NotFound);
-        }
-        if self
-            .left_grants
-            .lock()
-            .expect("left grants mutex poisoned")
-            .iter()
-            .any(|(id, left_grant)| id == session_id && grant != Some(left_grant.as_str()))
-        {
-            return Err(SessionError::NotFound);
+            .rfind(|gone| gone.session_id == session_id)
+            .cloned();
+        if let Some(gone) = &departed {
+            let grant = caller.grant.as_ref().map(|grant| grant.client_id.as_str());
+            if gone.closed
+                || gone.server.as_deref() != server
+                || (gone.grant.is_some() && gone.grant.as_deref() != grant)
+            {
+                return Err(SessionError::NotFound);
+            }
         }
         if !self.make_room() {
             return Err(SessionError::TooMany);
         }
-        self.left_grants
-            .lock()
-            .expect("left grants mutex poisoned")
-            .retain(|(id, _)| id != session_id);
-        self.insert_new(session_id.to_owned());
-        if let Some(mut entry) = self.sessions.get_mut(session_id) {
-            entry.reopened = true;
-        }
+        self.departed().retain(|gone| gone.session_id != session_id);
+        let (client_type, capabilities) = departed
+            .map(|gone| (gone.client_type, gone.capabilities))
+            .unwrap_or_default();
+        let session = OpenSession {
+            server: server.map(str::to_owned),
+            client_type,
+            capabilities,
+            caller,
+        };
+        self.insert(session_id.to_owned(), session, true);
         Ok(true)
     }
 
@@ -638,51 +591,21 @@ impl SessionStore {
         Ok(seen_through)
     }
 
-    pub(crate) fn select_server(&self, id: &str, server: &str) -> Result<(), SessionError> {
-        self.sessions
-            .get_mut(id)
-            .ok_or(SessionError::NotFound)?
-            .selected_server = Some(server.to_owned());
-        Ok(())
-    }
-
+    /// Whether `id` may be used at the address of `server`. An id Plug knows
+    /// nothing of may be: reopening it decides.
     pub(crate) fn matches_server(&self, id: &str, server: Option<&str>) -> bool {
-        self.sessions
-            .get(id)
-            .map_or(server.is_none(), |s| s.selected_server.as_deref() == server)
+        if let Some(session) = self.sessions.get(id) {
+            return session.server.as_deref() == server;
+        }
+        self.departed()
+            .iter()
+            .rfind(|gone| gone.session_id == id)
+            .is_none_or(|gone| gone.server.as_deref() == server)
     }
 
-    pub fn set_client_type(
-        &self,
-        session_id: &str,
-        client_type: crate::types::ClientType,
-    ) -> Result<(), SessionError> {
-        let mut entry = self
-            .sessions
-            .get_mut(session_id)
-            .ok_or(SessionError::NotFound)?;
-        entry.client_type = client_type;
-        Ok(())
-    }
-
-    /// Tie `session_id` to the caller that opened it.
-    pub fn bind(
-        &self,
-        session_id: &str,
-        binding: crate::session::SessionBinding,
-    ) -> Result<(), SessionError> {
-        let mut entry = self
-            .sessions
-            .get_mut(session_id)
-            .ok_or(SessionError::NotFound)?;
-        let (grant, still_allowed) = binding
-            .grant
-            .map(|grant| (grant.client_id, grant.still_allowed))
-            .unzip();
-        entry.grant = grant;
-        entry.still_allowed = still_allowed;
-        entry.broadcast_audience = binding.broadcast_audience;
-        Ok(())
+    /// What the session's client declared at `initialize`.
+    pub fn capabilities(&self, session_id: &str) -> Option<ClientCapabilities> {
+        Some(self.sessions.get(session_id)?.capabilities.clone())
     }
 
     pub fn get_client_type(
@@ -731,19 +654,7 @@ impl SessionStore {
             if !entry.broadcast_audience.admits(kind) || !allowed(entry.grant.as_deref()) {
                 continue;
             }
-            let event = Self::next_event(&mut entry, message.clone());
-            if let Some(sender) = entry.sse_sender.clone() {
-                match sender.try_send(event) {
-                    Ok(()) => entry.last_activity = Instant::now(),
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(event))
-                    | Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
-                        entry.sse_sender = None;
-                        Self::enqueue_pending(&mut entry, event);
-                    }
-                }
-            } else {
-                Self::enqueue_pending(&mut entry, event);
-            }
+            Self::deliver(&session_id, &mut entry, message.clone());
         }
         for (session_id, why) in retired {
             self.retire(&session_id, why);
@@ -791,10 +702,6 @@ impl SessionStore {
         });
     }
 
-    pub fn session_count(&self) -> usize {
-        self.sessions.len()
-    }
-
     /// The OAuth client whose token opened `session_id`, when one did.
     pub fn grant_of(&self, session_id: &str) -> Option<String> {
         self.sessions.get(session_id)?.grant.clone()
@@ -813,22 +720,29 @@ impl SessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{AccessCheck, BroadcastAudience, GrantBinding, SessionBinding};
+    use crate::session::{AccessCheck, BroadcastAudience, GrantBinding};
 
-    /// Bind `id` with the full audience, under `grant` when one is given.
-    fn bind(store: &SessionStore, id: &str, grant: Option<(&str, AccessCheck)>) {
-        store
-            .bind(
-                id,
-                SessionBinding {
-                    grant: grant.map(|(client_id, still_allowed)| GrantBinding {
-                        client_id: client_id.to_string(),
-                        still_allowed,
-                    }),
-                    broadcast_audience: BroadcastAudience::unrestricted(),
-                },
-            )
-            .unwrap();
+    /// A session with the full audience, under `grant` when one is given.
+    fn session(grant: Option<(&str, AccessCheck)>) -> OpenSession {
+        OpenSession {
+            caller: caller(grant),
+            ..Default::default()
+        }
+    }
+
+    fn caller(grant: Option<(&str, AccessCheck)>) -> SessionCaller {
+        SessionCaller {
+            grant: grant.map(|(client_id, still_allowed)| GrantBinding {
+                client_id: client_id.to_string(),
+                still_allowed,
+            }),
+            broadcast_audience: BroadcastAudience::unrestricted(),
+        }
+    }
+
+    /// Reopen `id` on the combined address, for `grant` when one is given.
+    fn reopen(store: &SessionStore, id: &str, grant: Option<&str>) -> Result<bool, SessionError> {
+        store.reopen(id, None, caller(grant.map(|grant| (grant, always()))))
     }
 
     fn always() -> AccessCheck {
@@ -849,7 +763,7 @@ mod tests {
     fn expiry_rechecks_at_removal_so_a_refreshed_session_survives() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let store = store_reporting_to(60, 100, tx);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         store.backdate_for_tests(&id);
 
         // The sweep saw it expired, then a request refreshed it before the
@@ -868,8 +782,8 @@ mod tests {
     fn prune_removes_and_reports_each_expired_session_once() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let store = store_reporting_to(60, 100, tx);
-        let expired = store.create_session().unwrap();
-        let live = store.create_session().unwrap();
+        let expired = store.open(OpenSession::default()).unwrap();
+        let live = store.open(OpenSession::default()).unwrap();
         store.backdate_for_tests(&expired);
 
         assert_eq!(store.prune_expired_sessions(), 1);
@@ -885,18 +799,18 @@ mod tests {
         let store = SessionStore::new(1800, 10);
         let lost = uuid::Uuid::new_v4().to_string();
 
-        assert!(store.reopen_session(&lost, None).unwrap());
+        assert!(reopen(&store, &lost, None).unwrap());
         assert!(store.validate(&lost).is_ok());
         // Already open: nothing to do, and nothing is replaced.
-        assert!(!store.reopen_session(&lost, None).unwrap());
-        assert_eq!(store.session_count(), 1);
+        assert!(!reopen(&store, &lost, None).unwrap());
+        assert_eq!(store.sessions.len(), 1);
     }
 
     #[test]
     fn a_reopened_session_ignores_event_ids_it_never_issued() {
         let store = SessionStore::new(1800, 10);
         let lost = uuid::Uuid::new_v4().to_string();
-        assert!(store.reopen_session(&lost, None).unwrap());
+        assert!(reopen(&store, &lost, None).unwrap());
         let message = || SseMessage::from_json_value(serde_json::json!({"n": 1})).unwrap();
         store.send_to_live_session(&lost, message());
         store.send_to_live_session(&lost, message());
@@ -917,7 +831,7 @@ mod tests {
     #[test]
     fn an_event_id_from_the_future_is_treated_as_none() {
         let store = SessionStore::new(1800, 10);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         store.send_to_live_session(
             &id,
             SseMessage::from_json_value(serde_json::json!({"n": 1})).unwrap(),
@@ -934,7 +848,7 @@ mod tests {
     #[test]
     fn a_stream_opens_with_the_last_event_its_client_has() {
         let store = SessionStore::new(1800, 10);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         let message = || SseMessage::from_json_value(serde_json::json!({"n": 1})).unwrap();
         let (tx, _rx) = mpsc::channel(8);
         assert_eq!(store.set_sse_sender(&id, tx, None).unwrap(), 0);
@@ -961,58 +875,102 @@ mod tests {
     #[test]
     fn a_session_that_timed_out_reopens() {
         let store = SessionStore::new(60, 10);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         store.backdate_for_tests(&id);
 
-        assert!(store.reopen_session(&id, None).unwrap());
+        assert!(reopen(&store, &id, None).unwrap());
         assert!(store.validate(&id).is_ok());
     }
 
     #[test]
     fn a_session_that_left_reopens_only_for_its_own_grant() {
         let store = SessionStore::new(60, 10);
-        let id = store.create_session().unwrap();
-        bind(&store, &id, Some(("client-abc", always())));
+        let id = store.open(session(Some(("client-abc", always())))).unwrap();
         // Expired but still in the store: the reopen is what finds it.
         store.backdate_for_tests(&id);
 
         for stranger in [None, Some("client-xyz")] {
             assert!(matches!(
-                store.reopen_session(&id, stranger),
+                reopen(&store, &id, stranger),
                 Err(SessionError::NotFound)
             ));
         }
-        assert!(store.reopen_session(&id, Some("client-abc")).unwrap());
+        assert!(reopen(&store, &id, Some("client-abc")).unwrap());
+    }
+
+    #[test]
+    fn a_session_that_left_reopens_only_on_its_own_server_with_what_it_was_given() {
+        let store = SessionStore::new(60, 10);
+        let id = store
+            .open(OpenSession {
+                server: Some("mail".to_string()),
+                client_type: crate::types::ClientType::Cursor,
+                capabilities: serde_json::from_value(serde_json::json!({"roots": {}})).unwrap(),
+                ..session(None)
+            })
+            .unwrap();
+        store.backdate_for_tests(&id);
+        assert!(store.validate(&id).is_err());
+
+        for other in [None, Some("docs")] {
+            assert!(!store.matches_server(&id, other));
+            assert!(store.reopen(&id, other, caller(None)).is_err());
+        }
+        assert!(store.matches_server(&id, Some("mail")));
+        assert!(store.reopen(&id, Some("mail"), caller(None)).unwrap());
+        assert!(store.matches_server(&id, Some("mail")));
+        assert!(!store.matches_server(&id, None));
+        assert_eq!(
+            store.get_client_type(&id),
+            Ok(crate::types::ClientType::Cursor)
+        );
+        assert!(store.capabilities(&id).unwrap().roots.is_some());
+    }
+
+    #[test]
+    fn many_lapses_do_not_let_a_closed_or_granted_session_be_forgotten() {
+        let store = SessionStore::new(1800, 10);
+        let closed = store.open(session(None)).unwrap();
+        store.end(&closed, SessionEnd::ClosedByClient);
+        let granted = store.open(session(Some(("client-abc", always())))).unwrap();
+        store.end(&granted, SessionEnd::Lapsed);
+        for _ in 0..DEPARTED_KEPT + 1 {
+            let id = store.open(session(None)).unwrap();
+            store.end(&id, SessionEnd::Lapsed);
+        }
+
+        assert_eq!(store.departed().len(), DEPARTED_KEPT + 2);
+        assert!(reopen(&store, &closed, None).is_err());
+        assert!(reopen(&store, &granted, None).is_err());
     }
 
     #[test]
     fn a_reopen_refused_for_room_keeps_the_session_tied_to_its_grant() {
         let store = SessionStore::new(60, 1);
-        let id = store.create_session().unwrap();
-        bind(&store, &id, Some(("client-abc", always())));
+        let id = store.open(session(Some(("client-abc", always())))).unwrap();
         store.backdate_for_tests(&id);
-        let other = store.create_session().unwrap();
+        let other = store.open(OpenSession::default()).unwrap();
 
         assert!(matches!(
-            store.reopen_session(&id, Some("client-abc")),
+            reopen(&store, &id, Some("client-abc")),
             Err(SessionError::TooMany)
         ));
         assert!(store.end(&other, SessionEnd::ClosedByClient));
         assert!(matches!(
-            store.reopen_session(&id, None),
+            reopen(&store, &id, None),
             Err(SessionError::NotFound)
         ));
-        assert!(store.reopen_session(&id, Some("client-abc")).unwrap());
+        assert!(reopen(&store, &id, Some("client-abc")).unwrap());
     }
 
     #[test]
     fn a_session_its_client_closed_stays_closed() {
         let store = SessionStore::new(1800, 10);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         assert!(store.end(&id, SessionEnd::ClosedByClient));
 
         assert!(matches!(
-            store.reopen_session(&id, None),
+            reopen(&store, &id, None),
             Err(SessionError::NotFound)
         ));
     }
@@ -1021,7 +979,7 @@ mod tests {
     fn only_an_id_plug_could_have_issued_reopens() {
         let store = SessionStore::new(1800, 10);
         assert!(matches!(
-            store.reopen_session("not-a-session", None),
+            reopen(&store, "not-a-session", None),
             Err(SessionError::NotFound)
         ));
     }
@@ -1029,9 +987,9 @@ mod tests {
     #[test]
     fn reopening_respects_the_session_cap() {
         let store = SessionStore::new(1800, 1);
-        store.create_session().unwrap();
+        store.open(OpenSession::default()).unwrap();
         assert!(matches!(
-            store.reopen_session(&uuid::Uuid::new_v4().to_string(), None),
+            reopen(&store, &uuid::Uuid::new_v4().to_string(), None),
             Err(SessionError::TooMany)
         ));
     }
@@ -1043,31 +1001,34 @@ mod tests {
             store.sessions.get_mut(id).unwrap().last_activity =
                 Instant::now() - Duration::from_secs(secs);
         };
-        let quiet = store.create_session().unwrap();
-        let streaming = store.create_session().unwrap();
+        let quiet = store.open(OpenSession::default()).unwrap();
+        let streaming = store.open(OpenSession::default()).unwrap();
         let (tx, _rx) = mpsc::channel(1);
         store.set_sse_sender(&streaming, tx, None).unwrap();
         quiet_since(&quiet, 90);
         quiet_since(&streaming, 600);
 
         // Full. The quiet one goes; the one with a stream open stays.
-        let newcomer = store.create_session().unwrap();
+        let newcomer = store.open(OpenSession::default()).unwrap();
         assert!(store.validate(&quiet).is_err());
         assert!(store.validate(&streaming).is_ok());
 
         // Nothing quiet enough is left, so the store is honestly full.
-        assert!(matches!(store.create_session(), Err(SessionError::TooMany)));
+        assert!(matches!(
+            store.open(OpenSession::default()),
+            Err(SessionError::TooMany)
+        ));
 
         // The dropped client calls again and gets its session back.
         quiet_since(&newcomer, 90);
-        assert!(store.reopen_session(&quiet, None).unwrap());
+        assert!(reopen(&store, &quiet, None).unwrap());
         assert!(store.validate(&newcomer).is_err());
     }
 
     #[test]
-    fn create_session_returns_uuid() {
+    fn open_returns_uuid() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         assert!(!id.is_empty());
         assert!(uuid::Uuid::parse_str(&id).is_ok());
     }
@@ -1075,14 +1036,14 @@ mod tests {
     #[test]
     fn validate_existing_session() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         assert!(store.validate(&id).is_ok());
     }
 
     #[test]
     fn live_sse_sender_reports_presence() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         assert!(!store.has_live_sse_sender(&id).unwrap());
         let (tx, _rx) = mpsc::channel(1);
         store.set_sse_sender(&id, tx, None).unwrap();
@@ -1098,7 +1059,7 @@ mod tests {
     #[test]
     fn remove_session() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         assert!(store.end(&id, SessionEnd::ClosedByClient));
         assert!(store.validate(&id).is_err());
     }
@@ -1106,27 +1067,27 @@ mod tests {
     #[test]
     fn max_sessions_cap() {
         let store = SessionStore::new(1800, 2);
-        store.create_session().unwrap();
-        store.create_session().unwrap();
-        assert!(store.create_session().is_err());
+        store.open(OpenSession::default()).unwrap();
+        store.open(OpenSession::default()).unwrap();
+        assert!(store.open(OpenSession::default()).is_err());
     }
 
     #[test]
-    fn create_session_prunes_expired_sessions_before_enforcing_cap() {
+    fn open_prunes_expired_sessions_before_enforcing_cap() {
         let store = SessionStore::new(60, 1);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         store.backdate_for_tests(&id);
-        assert!(store.create_session().is_ok());
+        assert!(store.open(OpenSession::default()).is_ok());
     }
 
     #[test]
     fn session_count() {
         let store = SessionStore::new(1800, 100);
-        assert_eq!(store.session_count(), 0);
-        let id = store.create_session().unwrap();
-        assert_eq!(store.session_count(), 1);
+        assert_eq!(store.sessions.len(), 0);
+        let id = store.open(OpenSession::default()).unwrap();
+        assert_eq!(store.sessions.len(), 1);
         store.end(&id, SessionEnd::ClosedByClient);
-        assert_eq!(store.session_count(), 0);
+        assert_eq!(store.sessions.len(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1147,8 +1108,8 @@ mod tests {
         let cancel = CancellationToken::new();
         store.spawn_cleanup_task(cancel.clone());
 
-        store.create_session().unwrap();
-        assert_eq!(store.session_count(), 1);
+        store.open(OpenSession::default()).unwrap();
+        assert_eq!(store.sessions.len(), 1);
 
         // First tick: the interval fires immediately on its first poll, and
         // the session is already expired (0s timeout) by the time it's
@@ -1156,20 +1117,20 @@ mod tests {
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
         assert_eq!(
-            store.session_count(),
+            store.sessions.len(),
             0,
             "cleanup task should have purged the expired session on its first tick"
         );
 
-        store.create_session().unwrap();
-        assert_eq!(store.session_count(), 1);
+        store.open(OpenSession::default()).unwrap();
+        assert_eq!(store.sessions.len(), 1);
 
         // Second expiry cycle — proves the task is still alive and ticking
         // rather than having silently died on the first pass.
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
         assert_eq!(
-            store.session_count(),
+            store.sessions.len(),
             0,
             "cleanup task must still be running for a second expiry cycle"
         );
@@ -1180,9 +1141,11 @@ mod tests {
     #[test]
     fn snapshots_report_client_type() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
-        store
-            .set_client_type(&id, crate::types::ClientType::Cursor)
+        let id = store
+            .open(OpenSession {
+                client_type: crate::types::ClientType::Cursor,
+                ..Default::default()
+            })
             .unwrap();
 
         let snapshots = store.snapshots();
@@ -1202,37 +1165,26 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (tx, mut rx) = mpsc::unbounded_channel();
         let store = store_reporting_to(60, 100, tx);
-        let used = store.create_session().unwrap();
-        let idle = store.create_session().unwrap();
-        let other = store.create_session().unwrap();
         let allowed = Arc::new(AtomicBool::new(true));
-        for id in [&used, &idle] {
+        let theirs = || {
             let allowed = Arc::clone(&allowed);
-            bind(
-                &store,
-                id,
-                Some(("client", Arc::new(move || allowed.load(Ordering::SeqCst)))),
-            );
-        }
-        bind(&store, &other, None);
+            session(Some((
+                "client",
+                Arc::new(move || allowed.load(Ordering::SeqCst)),
+            )))
+        };
+        let used = store.open(theirs()).unwrap();
+        let idle = store.open(theirs()).unwrap();
+        let sent_to = store.open(theirs()).unwrap();
+        let (stream, mut events) = mpsc::channel(4);
+        store.set_sse_sender(&sent_to, stream, None).unwrap();
+        let other = store.open(session(None)).unwrap();
         assert!(store.validate(&used).is_ok());
 
         // Nobody ended these sessions by name. Access went away underneath.
         allowed.store(false, Ordering::SeqCst);
         assert!(store.validate(&used).is_err(), "ended when next used");
         // A message meant for one session alone is held back as well.
-        let sent_to = store.create_session().unwrap();
-        let (stream, mut events) = mpsc::channel(4);
-        store.set_sse_sender(&sent_to, stream, None).unwrap();
-        let allowed_too = Arc::clone(&allowed);
-        bind(
-            &store,
-            &sent_to,
-            Some((
-                "client",
-                Arc::new(move || allowed_too.load(Ordering::SeqCst)),
-            )),
-        );
         let message = crate::session::SseMessage::from_json_value(serde_json::json!({})).unwrap();
         assert!(!store.send_to_live_session(&sent_to, message));
         assert!(matches!(
@@ -1245,7 +1197,7 @@ mod tests {
             crate::session::BroadcastKind::ToolList,
         );
         assert_eq!(
-            store.session_count(),
+            store.sessions.len(),
             1,
             "the idle one ended at the next send"
         );
@@ -1260,10 +1212,8 @@ mod tests {
     #[test]
     fn a_message_goes_only_to_the_sessions_allowed_when_it_is_sent() {
         let store = SessionStore::new(60, 100);
-        let theirs = store.create_session().unwrap();
-        let shared = store.create_session().unwrap();
-        bind(&store, &theirs, Some(("client-abc", always())));
-        bind(&store, &shared, None);
+        let theirs = store.open(session(Some(("client-abc", always())))).unwrap();
+        let shared = store.open(session(None)).unwrap();
         let mut streams = Vec::new();
         for id in [&theirs, &shared] {
             let (stream, events) = mpsc::channel(4);
@@ -1290,11 +1240,9 @@ mod tests {
     fn a_revoked_session_ends_unreported_and_may_reopen() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let store = store_reporting_to(60, 100, tx);
-        let theirs = store.create_session().unwrap();
-        let other = store.create_session().unwrap();
-        let unowned = store.create_session().unwrap();
-        bind(&store, &theirs, Some(("client-abc", always())));
-        bind(&store, &other, Some(("client-xyz", always())));
+        let theirs = store.open(session(Some(("client-abc", always())))).unwrap();
+        let other = store.open(session(Some(("client-xyz", always())))).unwrap();
+        let unowned = store.open(session(None)).unwrap();
         let (stream, mut events) = mpsc::channel(4);
         store.set_sse_sender(&theirs, stream, None).unwrap();
         assert_eq!(store.grant_of(&theirs).as_deref(), Some("client-abc"));
@@ -1313,32 +1261,21 @@ mod tests {
         // The caller that revoked it releases it, so the listener hears
         // nothing, and the id is not remembered as closed by its client.
         assert!(rx.try_recv().is_err());
-        assert!(store.reopen_session(&theirs, Some("client-abc")).unwrap());
+        assert!(reopen(&store, &theirs, Some("client-abc")).unwrap());
     }
 
     #[test]
     fn a_session_opened_with_a_grant_reports_that_grant() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
-        bind(&store, &id, Some(("client-abc", always())));
+        store.open(session(Some(("client-abc", always())))).unwrap();
 
         assert_eq!(store.snapshots()[0].grant.as_deref(), Some("client-abc"));
-        assert_eq!(
-            store.bind(
-                "missing",
-                SessionBinding {
-                    grant: None,
-                    broadcast_audience: BroadcastAudience::unrestricted(),
-                },
-            ),
-            Err(SessionError::NotFound)
-        );
     }
 
     #[test]
     fn snapshots_filter_expired_sessions() {
         let store = SessionStore::new(60, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         store.backdate_for_tests(&id);
 
         assert!(
@@ -1347,7 +1284,7 @@ mod tests {
                 .iter()
                 .all(|snapshot| snapshot.session_id != id)
         );
-        assert_eq!(store.session_count(), 1);
+        assert_eq!(store.sessions.len(), 1);
     }
 
     #[test]
@@ -1355,16 +1292,15 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (tx, mut rx) = mpsc::unbounded_channel();
         let store = store_reporting_to(60, 100, tx);
-        let ended = store.create_session().unwrap();
-        let kept = store.create_session().unwrap();
         let allowed = Arc::new(AtomicBool::new(true));
         let check = Arc::clone(&allowed);
-        bind(
-            &store,
-            &ended,
-            Some(("client", Arc::new(move || check.load(Ordering::SeqCst)))),
-        );
-        bind(&store, &kept, None);
+        let ended = store
+            .open(session(Some((
+                "client",
+                Arc::new(move || check.load(Ordering::SeqCst)),
+            ))))
+            .unwrap();
+        let kept = store.open(session(None)).unwrap();
         allowed.store(false, Ordering::SeqCst);
 
         let listed: Vec<String> = store
@@ -1382,7 +1318,7 @@ mod tests {
     #[test]
     fn expired_session_fails_validation() {
         let store = SessionStore::new(60, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
         store.backdate_for_tests(&id);
         assert!(store.validate(&id).is_err());
     }
@@ -1390,11 +1326,10 @@ mod tests {
     #[tokio::test]
     async fn broadcast_prunes_expired_sessions_before_delivery() {
         let store = SessionStore::new(60, 100);
-        let id = store.create_session().unwrap();
+        // Admit the kind, so expiry is the only thing that can stop delivery.
+        let id = store.open(session(None)).unwrap();
         let (tx, mut rx) = mpsc::channel(1);
         store.set_sse_sender(&id, tx, None).unwrap();
-        // Admit the kind, so expiry is the only thing that can stop delivery.
-        bind(&store, &id, None);
         store.backdate_for_tests(&id);
         store.broadcast(
             crate::session::SseMessage::from_json_value(serde_json::json!({"type": "test"}))
@@ -1409,8 +1344,9 @@ mod tests {
     #[tokio::test]
     async fn broadcast_skips_full_senders_without_blocking_other_sessions() {
         let store = SessionStore::new(1800, 100);
-        let slow_id = store.create_session().unwrap();
-        let fast_id = store.create_session().unwrap();
+        // Admit the kind on both, so a full sender is the only obstacle.
+        let slow_id = store.open(session(None)).unwrap();
+        let fast_id = store.open(session(None)).unwrap();
 
         let (slow_tx, _slow_rx) = mpsc::channel(1);
         let (fast_tx, mut fast_rx) = mpsc::channel(1);
@@ -1418,11 +1354,6 @@ mod tests {
             .set_sse_sender(&slow_id, slow_tx.clone(), None)
             .unwrap();
         store.set_sse_sender(&fast_id, fast_tx, None).unwrap();
-        // Admit the kind on both, so a full sender is the only obstacle.
-        for id in [&slow_id, &fast_id] {
-            bind(&store, id, None);
-        }
-
         slow_tx
             .try_send(crate::session::SseEvent {
                 id: 999,
@@ -1449,11 +1380,17 @@ mod tests {
     #[tokio::test]
     async fn broadcast_skips_sessions_whose_audience_denies_the_kind() {
         let store = SessionStore::new(1800, 100);
-        let narrow_id = store.create_session().unwrap();
-        let wide_id = store.create_session().unwrap();
-        // Never given an audience: stands in for the window between
-        // `create_session` and initialize recording the real one.
-        let unresolved_id = store.create_session().unwrap();
+        let mut narrow = session(None);
+        narrow.caller.broadcast_audience = BroadcastAudience {
+            tools: true,
+            resources: false,
+            prompts: false,
+            logging: false,
+        };
+        let narrow_id = store.open(narrow).unwrap();
+        let wide_id = store.open(session(None)).unwrap();
+        // Never given an audience.
+        let unresolved_id = store.open(OpenSession::default()).unwrap();
 
         let (narrow_tx, mut narrow_rx) = mpsc::channel(4);
         let (wide_tx, mut wide_rx) = mpsc::channel(4);
@@ -1463,22 +1400,6 @@ mod tests {
         store
             .set_sse_sender(&unresolved_id, unresolved_tx, None)
             .unwrap();
-
-        store
-            .bind(
-                &narrow_id,
-                SessionBinding {
-                    grant: None,
-                    broadcast_audience: BroadcastAudience {
-                        tools: true,
-                        resources: false,
-                        prompts: false,
-                        logging: false,
-                    },
-                },
-            )
-            .unwrap();
-        bind(&store, &wide_id, None);
 
         store.broadcast(
             crate::session::SseMessage::from_json_value(serde_json::json!({"type": "resources"}))
@@ -1525,7 +1446,7 @@ mod tests {
     #[tokio::test]
     async fn targeted_message_is_requeued_when_sender_is_full() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
 
         let (tx, _rx) = mpsc::channel(1);
         store.set_sse_sender(&id, tx.clone(), None).unwrap();
@@ -1559,7 +1480,7 @@ mod tests {
         // Baseline: preserves the pre-fix behavior when nothing installs a new
         // sender in the window between clear detection and clearing.
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
 
         let (tx_a, rx_a) = mpsc::channel(1);
         store.set_sse_sender(&id, tx_a.clone(), None).unwrap();
@@ -1575,53 +1496,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn racing_reconnect_sender_is_not_clobbered_by_stale_clear() {
-        // Reproduces the fix directly: `clear_sender_if_matching` is the exact
-        // second-phase decision `send_to_live_session` makes after releasing and
-        // re-acquiring the session guard. Here we drive it with a failed sender
-        // (A) while the entry's live sender has already moved on to a
-        // reconnected sender (B) -- simulating a client reconnect racing into
-        // the window between phase 1 (detecting A failed) and phase 2 (clearing
-        // it). B must survive and receive the event that failed to reach A.
-        let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
-
-        // Install A and make it fail (closed receiver), as phase 1 of
-        // try_send_to_session would observe.
-        let (tx_a, rx_a) = mpsc::channel(1);
-        store.set_sse_sender(&id, tx_a.clone(), None).unwrap();
-        drop(rx_a);
-
-        // A reconnecting client installs a fresh, live sender B before phase 2 runs.
-        let (tx_b, mut rx_b) = mpsc::channel(4);
-        store.set_sse_sender(&id, tx_b, None).unwrap();
-        assert!(store.has_live_sse_sender(&id).unwrap());
-
-        // Now run phase 2 directly with the stale failed sender A.
-        let event = crate::session::SseEvent {
-            id: 1,
-            message: crate::session::SseMessage::from_json_value(
-                serde_json::json!({"type": "raced"}),
-            )
-            .unwrap(),
-        };
-        store.clear_sender_if_matching(&id, Some(&tx_a), Some(event));
-
-        // B must still be installed -- it was never the sender that failed.
-        assert!(store.has_live_sse_sender(&id).unwrap());
-
-        // And it should have received the event live rather than only queuing it.
-        let received = tokio::time::timeout(Duration::from_secs(1), rx_b.recv())
-            .await
-            .expect("live sender should receive the raced event")
-            .expect("event present");
-        assert_eq!(received.message.to_json_value()["type"], "raced");
-    }
-
-    #[tokio::test]
     async fn reconnect_replays_events_after_last_event_id() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
 
         let (first_tx, mut first_rx) = mpsc::channel(8);
         store.set_sse_sender(&id, first_tx, None).unwrap();
@@ -1653,7 +1530,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_without_last_event_id_drains_pending_only() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
 
         store.send_to_live_session(
             &id,
@@ -1671,7 +1548,7 @@ mod tests {
     #[tokio::test]
     async fn reverse_request_replay_events_are_removed_by_key() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
 
         store.send_to_live_session(
             &id,
@@ -1694,7 +1571,7 @@ mod tests {
         // A `try_send` failure partway through the drain keeps every event
         // not yet sent, not only the one that failed.
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
 
         for seq in 1..=5u64 {
             store.send_to_live_session(
@@ -1740,62 +1617,9 @@ mod tests {
     // `requeue_front`) is therefore order-preserving by construction.
 
     #[tokio::test]
-    async fn enqueue_recheck_flushes_to_new_sender() {
-        // Reproduces the fix directly: `enqueue_or_deliver_racy` is the exact
-        // second-phase decision `send_to_live_session` makes after releasing
-        // and re-acquiring the session guard when phase 1 found no sender.
-        // Here a live sender is installed AFTER the point where phase 1 would
-        // have observed `None`, simulating a client reconnect racing into the
-        // window between phase 1 and phase 2. The racing event must reach
-        // the new sender live rather than being stranded in the pending
-        // queue until the next reconnect.
-        let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
-
-        // No sender yet -- this is what phase 1 of `send_to_live_session`
-        // would have seen.
-        assert!(!store.has_live_sse_sender(&id).unwrap());
-
-        // A reconnecting client installs a live sender before phase 2 runs.
-        let (tx, mut rx) = mpsc::channel(4);
-        store.set_sse_sender(&id, tx, None).unwrap();
-        assert!(store.has_live_sse_sender(&id).unwrap());
-
-        // Now run phase 2 directly with the event phase 1 would have queued.
-        let event = crate::session::SseEvent {
-            id: 1,
-            message: crate::session::SseMessage::from_json_value(
-                serde_json::json!({"type": "raced"}),
-            )
-            .unwrap(),
-        };
-        let delivered = store.enqueue_or_deliver_racy(&id, event);
-
-        assert!(
-            delivered,
-            "the racing event should be delivered live, not queued"
-        );
-        let received = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("live sender should receive the raced event")
-            .expect("event present");
-        assert_eq!(received.message.to_json_value()["type"], "raced");
-
-        // It must not also be stranded in the pending queue.
-        assert!(
-            store
-                .sessions
-                .get(&id)
-                .unwrap()
-                .pending_notifications
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
     async fn replay_empty_queue_is_noop() {
         let store = SessionStore::new(1800, 100);
-        let id = store.create_session().unwrap();
+        let id = store.open(OpenSession::default()).unwrap();
 
         let (tx, mut rx) = mpsc::channel(4);
         store.set_sse_sender(&id, tx, None).unwrap();

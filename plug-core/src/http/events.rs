@@ -1,10 +1,9 @@
 use super::error::HttpError;
-use super::identity::AuthStatus;
+use super::identity::Caller;
 use super::response::json_response_for_era;
 use super::server::HttpState;
 use crate::downstream_oauth::AccessTokenClaims;
-use crate::downstream_oauth::paths;
-use crate::events::{EVENT_SCOPE, EventSource};
+use crate::events::{EVENT_SCOPE, EventError, EventSource};
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderMap;
@@ -45,145 +44,176 @@ pub(super) fn ingest_router(sources: &[Arc<dyn EventSource>]) -> Router {
     router
 }
 
-fn audience_server(state: &HttpState, claims: &AccessTokenClaims) -> Option<String> {
-    let base = state.downstream_oauth()?.resource();
-    claims
-        .resource
-        .strip_prefix(&format!("{base}/"))
-        .and_then(crate::config::server_from_segment)
+/// A method of MCP Events, an HTTP-only, modern-only surface whose callers are
+/// OAuth grants. See `crate::events`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EventMethod {
+    List,
+    Subscribe,
+    Unsubscribe,
 }
 
-/// The asking client and the event sources it can see, when there are any.
-pub(super) fn event_sources_for<'a>(
-    state: &'a HttpState,
-    auth: &'a AuthStatus,
-) -> Option<(&'a AccessTokenClaims, Vec<&'a Arc<dyn EventSource>>)> {
-    let AuthStatus::Authenticated(Some(claims)) = auth else {
-        return None;
-    };
-    if !claims.principal_lifecycle.is_active() {
-        return None;
+impl EventMethod {
+    pub(super) fn parse(method: &str) -> Option<Self> {
+        [Self::List, Self::Subscribe, Self::Unsubscribe]
+            .into_iter()
+            .find(|known| known.name() == method)
     }
-    let server = audience_server(state, claims);
-    let sources: Vec<_> = state
-        .event_sources
-        .iter()
-        .filter(|source| {
-            source.discoverable_to(&claims.client_id)
-                && server.as_deref().is_none_or(|server| {
-                    source.catalog(&claims.client_id).iter().any(|item| {
-                        item["name"]
-                            .as_str()
-                            .is_some_and(|name| source.belongs_to(name, server))
-                    })
-                })
-        })
-        .collect();
-    (!sources.is_empty()).then_some((claims, sources))
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::List => "events/list",
+            Self::Subscribe => "events/subscribe",
+            Self::Unsubscribe => "events/unsubscribe",
+        }
+    }
 }
 
-pub(super) fn events_discoverable(state: &HttpState, auth: &AuthStatus) -> bool {
-    event_sources_for(state, auth).is_some()
+/// The events one client can see at the address its token is for.
+struct EventView<'a> {
+    claims: &'a AccessTokenClaims,
+    /// The sources that let this client know of them.
+    sources: Vec<&'a Arc<dyn EventSource>>,
 }
 
-/// MCP Events: an HTTP-only, modern-only surface whose callers are OAuth
-/// grants. See `crate::events`.
-pub(super) async fn event_request(
-    state: &Arc<HttpState>,
-    auth_status: &AuthStatus,
-    custom: &CustomRequest,
-    request_id: RequestId,
-) -> Result<Response, HttpError> {
-    let subscription_method = match custom.method.as_str() {
-        "events/subscribe" => Some("events/subscribe"),
-        "events/unsubscribe" => Some("events/unsubscribe"),
-        _ => None,
-    };
-    if let Some(method) = subscription_method {
-        tracing::debug!(method, "MCP Events subscription request");
+impl<'a> EventView<'a> {
+    /// `None` when there is nothing the caller may know of.
+    fn of(state: &'a HttpState, caller: &'a Caller) -> Option<Self> {
+        let claims = caller.claims()?;
+        if !claims.principal_lifecycle.is_active() {
+            return None;
+        }
+        let mut view = Self {
+            claims,
+            sources: Vec::new(),
+        };
+        let combined = claims.audience.server().is_none();
+        view.sources = state
+            .event_sources
+            .iter()
+            .filter(|source| {
+                source.discoverable_to(&claims.client_id)
+                    && (combined || !view.catalog_of(source).is_empty())
+            })
+            .collect();
+        (!view.sources.is_empty()).then_some(view)
     }
-    let sources = event_sources_for(state, auth_status);
-    let server = sources
-        .as_ref()
-        .and_then(|(claims, _)| audience_server(state, claims));
-    let has_scope = sources
-        .as_ref()
-        .is_some_and(|(claims, _)| claims.scopes.iter().any(|s| s == EVENT_SCOPE));
-    // Advertise a scope challenge only to an active client that can see
-    // events. This is incremental consent, never a grant or an event
-    // subscription.
-    if let Some(method) = subscription_method
-        && sources.is_some()
-        && !has_scope
-        && let Some(manager) = state.downstream_oauth()
-    {
-        tracing::debug!(
-            method,
-            missing_scope = EVENT_SCOPE,
-            "MCP Events subscription refused"
-        );
-        return Err(HttpError::InsufficientScopeWithMetadata {
-            metadata_url: server
-                .as_deref()
-                .and_then(crate::config::server_segment)
-                .map(|part| {
-                    format!(
-                        "{}/{part}",
-                        manager.url(paths::PROTECTED_RESOURCE_METADATA_FOR_MCP)
-                    )
-                })
-                .unwrap_or_else(|| manager.url(paths::PROTECTED_RESOURCE_METADATA)),
-            scope: EVENT_SCOPE.to_string(),
-        });
+
+    /// Whether `source`'s event `name` is served at this address.
+    fn serves(&self, source: &Arc<dyn EventSource>, name: &str) -> bool {
+        self.claims
+            .audience
+            .server()
+            .is_none_or(|server| source.belongs_to(name, server))
     }
-    let params = custom.params.clone().unwrap_or_else(|| json!({}));
-    // Static catalog discovery must precede incremental subscription consent.
-    let result = match sources.filter(|_| subscription_method.is_none() || has_scope) {
-        None => Err(crate::events::denied()),
-        Some((claims, sources)) => match custom.method.as_str() {
-            "events/list" => {
+
+    fn catalog_of(&self, source: &Arc<dyn EventSource>) -> Vec<serde_json::Value> {
+        let mut events = source.catalog(&self.claims.client_id);
+        if self.claims.audience.server().is_some() {
+            events.retain(|event| {
+                event["name"]
+                    .as_str()
+                    .is_some_and(|name| self.serves(source, name))
+            });
+        }
+        events
+    }
+
+    fn catalog(&self) -> Vec<serde_json::Value> {
+        self.sources
+            .iter()
+            .flat_map(|source| self.catalog_of(source))
+            .collect()
+    }
+
+    fn source_of(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<&'a Arc<dyn EventSource>, EventError> {
+        params["name"]
+            .as_str()
+            .and_then(|name| {
+                self.sources
+                    .iter()
+                    .copied()
+                    .find(|source| source.owns(name) && self.serves(source, name))
+            })
+            .ok_or_else(|| crate::events::invalid("unsupported event"))
+    }
+
+    async fn answer(
+        &self,
+        method: EventMethod,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, EventError> {
+        let client_id = &self.claims.client_id;
+        match method {
+            EventMethod::List => {
                 if params
                     .as_object()
                     .is_none_or(|p| p.keys().any(|k| k != "_meta" && k != "cursor"))
                     || params.get("cursor").is_some_and(|v| !v.is_null())
                 {
-                    Err(crate::events::invalid("invalid event list parameters"))
-                } else {
-                    let events: Vec<_> = sources
-                        .iter()
-                        .flat_map(|source| {
-                            source
-                                .catalog(&claims.client_id)
-                                .into_iter()
-                                .filter(|item| {
-                                    server.as_deref().is_none_or(|s| {
-                                        item["name"]
-                                            .as_str()
-                                            .is_some_and(|name| source.belongs_to(name, s))
-                                    })
-                                })
-                        })
-                        .collect();
-                    Ok(json!({ "events": events }))
+                    return Err(crate::events::invalid("invalid event list parameters"));
                 }
+                Ok(json!({ "events": self.catalog() }))
             }
-            method => match params["name"].as_str().and_then(|name| {
-                sources.iter().find(|source| {
-                    source.owns(name)
-                        && server.as_deref().is_none_or(|s| source.belongs_to(name, s))
-                })
-            }) {
-                None => Err(crate::events::invalid("unsupported event")),
-                Some(source) if method == "events/subscribe" => {
-                    source.subscribe(&claims.client_id, &params).await
-                }
-                Some(source) => source.unsubscribe(&claims.client_id, &params).await,
-            },
-        },
-    };
-    if let Some(method) = subscription_method {
+            EventMethod::Subscribe => self.source_of(params)?.subscribe(client_id, params).await,
+            EventMethod::Unsubscribe => {
+                self.source_of(params)?.unsubscribe(client_id, params).await
+            }
+        }
+    }
+}
+
+pub(super) fn events_discoverable(state: &HttpState, caller: &Caller) -> bool {
+    EventView::of(state, caller).is_some()
+}
+
+/// Answer one MCP Events request.
+pub(super) async fn event_request(
+    state: &Arc<HttpState>,
+    caller: &Caller,
+    method: EventMethod,
+    params: Option<&serde_json::Value>,
+    request_id: RequestId,
+) -> Result<Response, HttpError> {
+    // The catalog can be read before the owner consents to subscriptions.
+    let subscription = method != EventMethod::List;
+    if subscription {
+        tracing::debug!(method = method.name(), "MCP Events subscription request");
+    }
+    let view = EventView::of(state, caller);
+    let may_subscribe = view
+        .as_ref()
+        .is_some_and(|view| view.claims.scopes.iter().any(|scope| scope == EVENT_SCOPE));
+    // Advertise a scope challenge only to an active client that can see
+    // events. This is incremental consent, never a grant or an event
+    // subscription.
+    if let Some(view) = &view
+        && subscription
+        && !may_subscribe
+        && let Some(manager) = state.downstream_oauth()
+    {
         tracing::debug!(
-            method,
+            method = method.name(),
+            missing_scope = EVENT_SCOPE,
+            "MCP Events subscription refused"
+        );
+        return Err(HttpError::InsufficientScope {
+            metadata_url: manager.metadata_url(&view.claims.audience),
+            scope: EVENT_SCOPE.to_string(),
+        });
+    }
+    let result = match &view {
+        Some(view) if !subscription || may_subscribe => {
+            view.answer(method, params.unwrap_or(&json!({}))).await
+        }
+        _ => Err(crate::events::denied()),
+    };
+    if subscription {
+        tracing::debug!(
+            method = method.name(),
             ok = result.is_ok(),
             "MCP Events subscription outcome"
         );

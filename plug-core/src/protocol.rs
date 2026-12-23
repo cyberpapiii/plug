@@ -47,17 +47,61 @@ impl<'a> DeclaredVersions<'a> {
     }
 }
 
+/// Why the versions an HTTP request declares do not settle its era.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EraRefusal {
+    /// A JSON-RPC error, for a request while the modern era is served.
+    Rpc(McpError),
+    /// Plain text, for anything else.
+    Text(String),
+}
+
 /// Classify an HTTP JSON-RPC envelope before any era-specific rewriting or
-/// typed deserialization occurs.
+/// typed deserialization occurs. `modern_enabled` is whether this listener
+/// serves the modern era.
 pub fn classify_http_request_era(
     value: &serde_json::Value,
     header_version: Option<&str>,
-) -> Result<ProtocolEra, String> {
+    modern_enabled: bool,
+) -> Result<ProtocolEra, EraRefusal> {
+    const DISAGREE: &str = "MCP protocol version header and body metadata disagree";
     let method = value.get("method").and_then(serde_json::Value::as_str);
     let DeclaredVersions {
         meta: meta_version,
         initialize: initialize_version,
     } = DeclaredVersions::of(value);
+
+    if modern_enabled
+        && value.get("id").is_some()
+        && let Some(header) = header_version
+    {
+        if meta_version.is_some_and(|meta| meta != header) {
+            return Err(EraRefusal::Rpc(McpError::new(
+                rmcp::model::ErrorCode::HEADER_MISMATCH,
+                DISAGREE,
+                None,
+            )));
+        }
+        if meta_version.is_some()
+            && header != SUPPORTED_PROTOCOL_VERSION
+            && header != MODERN_PROTOCOL_VERSION
+        {
+            let requested = serde_json::from_value(serde_json::json!(header))
+                .map_err(|_| EraRefusal::Text("invalid protocol version".to_string()))?;
+            return Err(EraRefusal::Rpc(McpError::unsupported_protocol_version(
+                requested,
+                &supported_downstream_protocol_versions(true),
+            )));
+        }
+        if header == MODERN_PROTOCOL_VERSION
+            && (meta_version.is_none() || !has_modern_metadata(value))
+        {
+            return Err(EraRefusal::Rpc(McpError::invalid_params(
+                "missing or invalid modern request metadata",
+                None,
+            )));
+        }
+    }
 
     let declared = [header_version, meta_version, initialize_version]
         .into_iter()
@@ -66,7 +110,7 @@ pub fn classify_http_request_era(
     if let Some(first) = declared.first()
         && declared.iter().any(|version| version != first)
     {
-        return Err("MCP protocol version header and body metadata disagree".to_string());
+        return Err(EraRefusal::Text(DISAGREE.to_string()));
     }
 
     let modern = method == Some("server/discover")
@@ -75,16 +119,31 @@ pub fn classify_http_request_era(
             .is_some_and(|version| *version == MODERN_PROTOCOL_VERSION);
     if modern {
         if header_version != Some(MODERN_PROTOCOL_VERSION) {
-            return Err("modern requests require MCP-Protocol-Version: 2026-07-28".to_string());
+            return Err(EraRefusal::Text(
+                "modern requests require MCP-Protocol-Version: 2026-07-28".to_string(),
+            ));
         }
         if value.get("id").is_some() && meta_version != Some(MODERN_PROTOCOL_VERSION) {
-            return Err(
+            return Err(EraRefusal::Text(
                 "modern requests require matching protocolVersion in params._meta".to_string(),
-            );
+            ));
         }
         return Ok(ProtocolEra::Modern);
     }
     Ok(ProtocolEra::Legacy)
+}
+
+/// Whether `params._meta` has every key a modern request must carry.
+fn has_modern_metadata(value: &serde_json::Value) -> bool {
+    value
+        .pointer("/params/_meta")
+        .and_then(|meta| {
+            serde_json::from_value::<rmcp::model::RequestMetaObject>(meta.clone()).ok()
+        })
+        .is_some_and(|meta| {
+            meta.missing_required_keys(&ProtocolEra::Modern.version())
+                .is_empty()
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -426,14 +485,13 @@ mod tests {
             }
         });
         assert_eq!(
-            classify_http_request_era(&modern, Some("2026-07-28")),
+            classify_http_request_era(&modern, Some("2026-07-28"), false),
             Ok(ProtocolEra::Modern)
         );
-        assert!(
-            classify_http_request_era(&modern, Some("2025-11-25"))
-                .unwrap_err()
-                .contains("disagree")
-        );
+        assert!(matches!(
+            classify_http_request_era(&modern, Some("2025-11-25"), false),
+            Err(EraRefusal::Text(reason)) if reason.contains("disagree")
+        ));
     }
 
     #[test]
@@ -445,7 +503,7 @@ mod tests {
             "params": {}
         });
         assert_eq!(
-            classify_http_request_era(&legacy, Some(SUPPORTED_PROTOCOL_VERSION)),
+            classify_http_request_era(&legacy, Some(SUPPORTED_PROTOCOL_VERSION), false),
             Ok(ProtocolEra::Legacy)
         );
     }
@@ -458,7 +516,7 @@ mod tests {
             "params": { "requestId": 7 }
         });
         assert_eq!(
-            classify_http_request_era(&notification, Some(MODERN_PROTOCOL_VERSION)),
+            classify_http_request_era(&notification, Some(MODERN_PROTOCOL_VERSION), false),
             Ok(ProtocolEra::Modern)
         );
     }

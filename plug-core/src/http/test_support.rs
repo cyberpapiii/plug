@@ -3,7 +3,7 @@
 #![allow(unused_imports)]
 
 pub(super) use crate::downstream_identity::HttpCredential;
-pub(super) use crate::downstream_oauth::{AccessTokenClaims, resource_scopes};
+pub(super) use crate::downstream_oauth::AccessTokenClaims;
 pub(super) use crate::events::{EVENT_SCOPE, EventSource};
 pub(super) use crate::http::discovery::*;
 pub(super) use crate::http::error::HttpError;
@@ -384,19 +384,20 @@ pub(crate) fn bare_router() -> Arc<ToolRouter> {
     Arc::new(ToolRouter::new(sm, crate::proxy::RouterConfig::default()))
 }
 
-/// Bind `session_id` the way `initialize` would, under `grant`'s client when
-/// one is given, with every broadcast admitted.
-pub(crate) fn bind_for_tests(sessions: &SessionStore, session_id: &str, grant: Option<&str>) {
+/// Open a session the way `initialize` would, under `grant`'s client when one
+/// is given, with every broadcast admitted.
+pub(crate) fn open_for_tests(sessions: &SessionStore, grant: Option<&str>) -> String {
+    let grant = grant.map(|client_id| crate::session::GrantBinding {
+        client_id: client_id.to_string(),
+        still_allowed: Arc::new(|| true),
+    });
     sessions
-        .bind(
-            session_id,
-            crate::session::SessionBinding {
-                grant: grant.map(|client_id| crate::session::GrantBinding {
-                    client_id: client_id.to_string(),
-                    still_allowed: Arc::new(|| true),
-                }),
+        .open(crate::session::OpenSession {
+            caller: crate::session::SessionCaller {
+                grant,
                 broadcast_audience: crate::session::BroadcastAudience::unrestricted(),
             },
-        )
-        .expect("bind test session");
+            ..Default::default()
+        })
+        .expect("open test session")
 }

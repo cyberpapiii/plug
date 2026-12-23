@@ -186,8 +186,8 @@ pub(super) async fn handle_client_response(
 /// and cache the result.
 pub(super) fn maybe_request_http_roots(state: Arc<HttpState>, session_id: String) {
     if !state
-        .client_capabilities
-        .get(&session_id)
+        .sessions
+        .capabilities(&session_id)
         .is_some_and(|capabilities| capabilities.roots.is_some())
     {
         return;
@@ -234,7 +234,7 @@ mod tests {
     #[tokio::test]
     async fn reverse_request_fails_fast_without_live_sse_sender() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
 
         let result = send_http_client_request(
             &state,
@@ -254,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_reverse_request_releases_pending_entry_and_replay_copy() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let (tx, mut rx) = mpsc::channel(4);
         state
             .sessions
@@ -300,7 +300,7 @@ mod tests {
     #[tokio::test]
     async fn reverse_request_succeeds_with_live_sse_sender() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let (tx, mut rx) = mpsc::channel(1);
         state
             .sessions
@@ -353,7 +353,7 @@ mod tests {
     #[tokio::test]
     async fn queued_reverse_request_replays_on_reconnect() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let (blocked_tx, _blocked_rx) = mpsc::channel(1);
         blocked_tx
             .try_send(crate::session::SseEvent {

@@ -669,21 +669,20 @@ allowed_servers = ["slack"]
             )
             .with_auth(plug_core::http::server::HttpAuth::Oauth(manager.clone())),
         );
-        let session_id = daemon.http.sessions.create_session().expect("session");
-        daemon
+        let session_id = daemon
             .http
             .sessions
-            .bind(
-                &session_id,
-                plug_core::session::SessionBinding {
+            .open(plug_core::session::OpenSession {
+                caller: plug_core::session::SessionCaller {
                     grant: Some(plug_core::session::GrantBinding {
                         client_id: client.client_id.clone(),
                         still_allowed: Arc::new(|| true),
                     }),
                     broadcast_audience: plug_core::session::BroadcastAudience::unrestricted(),
                 },
-            )
-            .expect("bind session");
+                ..Default::default()
+            })
+            .expect("session");
         let resource = manager.resource();
         let owner = plug_core::downstream_identity::HttpCredential::Grant {
             issuer: manager.base_url(),

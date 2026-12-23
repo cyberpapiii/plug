@@ -262,7 +262,7 @@ mod tests {
 }
 
 /// Known AI client types that connect to plug.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClientType {
     ClaudeCode,
     ClaudeDesktop,
@@ -284,6 +284,7 @@ pub enum ClientType {
     GrokBot,
     OpenCode,
     Zed,
+    #[default]
     Unknown,
 }
 

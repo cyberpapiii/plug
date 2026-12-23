@@ -1386,12 +1386,14 @@ mod tests {
         let config_path = temp.join("config.toml");
         std::fs::write(&config_path, "").expect("write config");
         let daemon = auth_status_test_daemon(config_path);
-        let session_id = daemon.http.sessions.create_session().expect("session");
         daemon
             .http
             .sessions
-            .set_client_type(&session_id, plug_core::types::ClientType::ClaudeDesktop)
-            .expect("set client type");
+            .open(plug_core::session::OpenSession {
+                client_type: plug_core::types::ClientType::ClaudeDesktop,
+                ..Default::default()
+            })
+            .expect("session");
 
         let response = dispatch(&daemon, None, &IpcRequest::ListLiveSessions).await;
         let IpcResponse::LiveSessions { sessions } = response else {

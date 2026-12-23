@@ -1,17 +1,16 @@
 use super::discovery::discovery_router;
-use super::events::{event_request, events_discoverable, ingest_router};
+use super::events::{EventMethod, event_request, events_discoverable, ingest_router};
 use super::guard::{validate_bearer_auth, validate_modern_request, validate_origin};
 use super::identity::{
-    AuthStatus, HttpDownstreamContext, HttpRequestCancellationGuard, grant_task_owner,
+    Caller, HttpDownstreamContext, HttpRequestCancellationGuard, grant_task_owner,
 };
 use super::response::{
-    LONG_CALL_AFTER, answer_or_keep_open, header_mismatch_response, json_response_for_era,
-    json_response_with_session, mark_private, request_stream_response,
+    LONG_CALL_AFTER, answer_or_keep_open, finish, header_mismatch_response, json_response_for_era,
+    json_response_with_session, request_stream_response,
 };
 use super::reverse::{handle_client_response, maybe_request_http_roots};
 use super::session_binding::{
-    bind_session_to_caller, extract_session_id, reopen_lost_session, session_is_the_callers,
-    validate_session_header, wire_session,
+    extract_session_id, open_session, reopen_lost_session, session_caller, wire_session,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -33,20 +32,24 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use super::error::HttpError;
 use super::sse::sse_stream_with_heartbeat;
+use crate::dispatch::DownstreamContext as _;
+use crate::downstream_oauth::Resource;
 use crate::events::EventSource;
 use crate::mcp_http_headers::{
     TRACEPARENT_HEADER, inject_trace_context, validate_mirrored_headers,
     validate_required_mirrored_headers,
 };
 use crate::proxy::ToolRouter;
-use crate::session::{SessionEnd, SessionStore};
+use crate::session::{OpenSession, SessionEnd, SessionStore};
 
 pub(super) const SESSION_ID_HEADER: &str = "Mcp-Session-Id";
 
 pub(super) const PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
 pub(super) const PLUG_TRACE_ID_HEADER: &str = "x-plug-trace-id";
 
-use crate::protocol::SUPPORTED_PROTOCOL_VERSION;
+use crate::protocol::{
+    EraRefusal, ProtocolEra, SUPPORTED_PROTOCOL_VERSION, classify_http_request_era,
+};
 
 /// How callers of `/mcp` prove who they are.
 pub enum HttpAuth {
@@ -77,9 +80,6 @@ pub struct HttpState {
     /// Reverse requests waiting for the client's answer, by session and id.
     pub(crate) pending_client_requests: Arc<PendingClientRequests>,
     pub(crate) reverse_request_counter: AtomicU64,
-    /// What each session's client declared at `initialize`.
-    pub(crate) client_capabilities: Arc<DashMap<String, ClientCapabilities>>,
-    pub(crate) lapsed_capabilities: Arc<LapsedCapabilities>,
     /// Held while a lapsed session's teardown runs and while a session is
     /// reopened, so the one never undoes the other.
     pub(super) session_turnover: Arc<tokio::sync::Mutex<()>>,
@@ -87,50 +87,15 @@ pub struct HttpState {
 
 pub(super) type PendingClientRequests = DashMap<(String, i64), oneshot::Sender<ClientResult>>;
 
-/// The capabilities of sessions that timed out, newest last, for clients
-/// that go on using their session. A client that never returns is forgotten
-/// once this many others have lapsed after it.
-#[derive(Default)]
-pub(crate) struct LapsedCapabilities(
-    std::sync::Mutex<std::collections::VecDeque<(String, ClientCapabilities)>>,
-);
-
-impl LapsedCapabilities {
-    const KEPT: usize = 256;
-
-    fn keep(&self, session_id: &str, capabilities: ClientCapabilities) {
-        let mut kept = self.0.lock().expect("lapsed capabilities mutex poisoned");
-        if kept.len() == Self::KEPT {
-            kept.pop_front();
-        }
-        kept.push_back((session_id.to_string(), capabilities));
-    }
-
-    pub(super) fn take(&self, session_id: &str) -> Option<ClientCapabilities> {
-        let mut kept = self.0.lock().expect("lapsed capabilities mutex poisoned");
-        let index = kept.iter().position(|(id, _)| id == session_id)?;
-        kept.remove(index).map(|(_, capabilities)| capabilities)
-    }
-}
-
 /// What HTTP holds for its sessions outside the session store.
 pub(super) struct HeldForSessions {
     router: Arc<ToolRouter>,
     pending_client_requests: Arc<PendingClientRequests>,
-    client_capabilities: Arc<DashMap<String, ClientCapabilities>>,
-    lapsed_capabilities: Arc<LapsedCapabilities>,
 }
 
 impl HeldForSessions {
-    /// Release what is held for a session that has left the store. What the
-    /// client of a session that timed out said at `initialize` is kept, so
-    /// the session works as before if the client comes back to it.
-    async fn release(&self, session_id: &str, lapsed: bool) {
-        if let Some((_, capabilities)) = self.client_capabilities.remove(session_id)
-            && lapsed
-        {
-            self.lapsed_capabilities.keep(session_id, capabilities);
-        }
+    /// Release what is held for a session that has left the store.
+    async fn release(&self, session_id: &str) {
         // Dropping pending reverse-request senders wakes their receivers with
         // RecvError instead of leaving them to time out.
         self.pending_client_requests
@@ -177,8 +142,6 @@ impl HttpState {
             notification_task_started: AtomicBool::new(false),
             pending_client_requests: Arc::default(),
             reverse_request_counter: AtomicU64::new(1),
-            client_capabilities: Arc::default(),
-            lapsed_capabilities: Arc::default(),
             session_turnover: Arc::default(),
         };
         let (lapsed_tx, mut lapsed_rx) = mpsc::unbounded_channel::<String>();
@@ -197,7 +160,7 @@ impl HttpState {
                 if sessions.is_open(&session_id) {
                     continue;
                 }
-                held.release(&session_id, true).await;
+                held.release(&session_id).await;
             }
         });
         state
@@ -207,8 +170,6 @@ impl HttpState {
         HeldForSessions {
             router: Arc::clone(&self.router),
             pending_client_requests: Arc::clone(&self.pending_client_requests),
-            client_capabilities: Arc::clone(&self.client_capabilities),
-            lapsed_capabilities: Arc::clone(&self.lapsed_capabilities),
         }
     }
 
@@ -258,7 +219,7 @@ impl HttpState {
         if !self.sessions.end(session_id, why) {
             return false;
         }
-        self.held_for_sessions().release(session_id, false).await;
+        self.held_for_sessions().release(session_id).await;
         true
     }
 
@@ -268,6 +229,9 @@ impl HttpState {
         let Some(manager) = self.downstream_oauth() else {
             return ClientRevocation::OauthDisabled;
         };
+        // Read first: a revoked client holds none.
+        let mut resources = manager.resources_held_by(client_id).await;
+        resources.insert(manager.resource());
         let revoked = manager.revoke_client(client_id).await;
         if matches!(revoked, Ok(false)) {
             return ClientRevocation::UnknownClient;
@@ -278,18 +242,17 @@ impl HttpState {
         for session_id in self.sessions.sessions_of(client_id) {
             self.end_session(&session_id, SessionEnd::Revoked).await;
         }
-        self.router
-            .cleanup_tasks_for_owner(&grant_task_owner(manager, client_id))
-            .await;
+        for resource in &resources {
+            self.router
+                .cleanup_tasks_for_owner(&grant_task_owner(manager, client_id, resource))
+                .await;
+        }
         match revoked {
             Ok(_) => ClientRevocation::Revoked,
             Err(error) => ClientRevocation::SaveFailed(error),
         }
     }
 }
-
-#[derive(Clone)]
-pub(super) struct SelectedServer(pub(super) Option<String>);
 
 pub fn build_router(state: Arc<HttpState>) -> Router {
     state.spawn_notification_fanout();
@@ -343,12 +306,13 @@ fn validate_routing_headers(headers: &HeaderMap) -> Result<(), HttpError> {
 }
 
 pub(super) async fn post_mcp(
-    axum::Extension(SelectedServer(server)): axum::Extension<SelectedServer>,
+    axum::Extension(resource): axum::Extension<Resource>,
     State(state): State<Arc<HttpState>>,
-    axum::Extension(auth_status): axum::Extension<AuthStatus>,
+    axum::Extension(caller): axum::Extension<Caller>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, HttpError> {
+    let server = resource.server().map(str::to_owned);
     validate_routing_headers(&headers)?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -357,7 +321,6 @@ pub(super) async fn post_mcp(
     if !content_type.starts_with("application/json") {
         return Err(HttpError::InvalidContentType);
     }
-    session_is_the_callers(&headers, state.sessions.as_ref(), &auth_status)?;
 
     let mut raw_message: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
         tracing::debug!(error = %e, "invalid JSON-RPC message from client");
@@ -369,51 +332,26 @@ pub(super) async fn post_mcp(
     let header_version = headers
         .get(PROTOCOL_VERSION_HEADER)
         .and_then(|value| value.to_str().ok());
-    let modern_error = |error: McpError| {
-        let id = raw_message
-            .get("id")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok());
-        json_response_for_era(
-            &ServerJsonRpcMessage::error(error, id),
-            crate::protocol::ProtocolEra::Modern,
-        )
+    let era = match classify_http_request_era(
+        &raw_message,
+        header_version,
+        state.router.modern_downstream_enabled(),
+    ) {
+        Ok(era) => era,
+        Err(EraRefusal::Text(reason)) => return Err(HttpError::BadRequest(reason)),
+        Err(EraRefusal::Rpc(error)) => {
+            let id = raw_message
+                .get("id")
+                .and_then(|id| serde_json::from_value(id.clone()).ok());
+            return json_response_for_era(
+                &ServerJsonRpcMessage::error(error, id),
+                ProtocolEra::Modern,
+            );
+        }
     };
-    if state.router.modern_downstream_enabled() && raw_message.get("id").is_some() {
-        let version = crate::protocol::DeclaredVersions::of(&raw_message).meta;
-        if let (Some(header), Some(body)) = (header_version, version) {
-            if header != body {
-                return modern_error(McpError::new(
-                    ErrorCode::HEADER_MISMATCH,
-                    "MCP protocol version header and body metadata disagree",
-                    None,
-                ));
-            }
-            if header != SUPPORTED_PROTOCOL_VERSION
-                && header != crate::protocol::MODERN_PROTOCOL_VERSION
-            {
-                let requested = serde_json::from_value(serde_json::json!(header))
-                    .map_err(|_| HttpError::BadRequest("invalid protocol version".into()))?;
-                return modern_error(McpError::unsupported_protocol_version(
-                    requested,
-                    &crate::protocol::supported_downstream_protocol_versions(true),
-                ));
-            }
-        }
-        if header_version == Some(crate::protocol::MODERN_PROTOCOL_VERSION)
-            && (version.is_none() || validate_modern_request_metadata(&raw_message).is_err())
-        {
-            return modern_error(McpError::invalid_params(
-                "missing or invalid modern request metadata",
-                None,
-            ));
-        }
-    }
-    let era = crate::protocol::classify_http_request_era(&raw_message, header_version)
-        .map_err(HttpError::BadRequest)?;
     inject_trace_context(&headers, &mut raw_message)
         .map_err(|error| HttpError::BadRequest(error.message))?;
-    if era == crate::protocol::ProtocolEra::Modern {
+    if era == ProtocolEra::Modern {
         if !state.router.modern_downstream_enabled() {
             return Err(HttpError::UnsupportedProtocolVersion(
                 crate::protocol::MODERN_PROTOCOL_VERSION.to_string(),
@@ -429,7 +367,7 @@ pub(super) async fn post_mcp(
         crate::protocol::rewrite_legacy_request(&mut raw_message);
         // `initialize` opens a session of its own.
         if raw_message.get("method").and_then(|method| method.as_str()) != Some("initialize") {
-            reopen_lost_session(&state, &headers, &auth_status).await?;
+            reopen_lost_session(&state, &headers, resource.server(), &caller).await?;
         }
     }
     let method = raw_message
@@ -445,7 +383,7 @@ pub(super) async fn post_mcp(
         }
     })?;
 
-    let mirrored = if era == crate::protocol::ProtocolEra::Modern {
+    let mirrored = if era == ProtocolEra::Modern {
         validate_required_mirrored_headers(&headers, &message)
     } else {
         validate_legacy_protocol_version(&headers)?;
@@ -454,14 +392,13 @@ pub(super) async fn post_mcp(
     if let Err(err) = mirrored {
         return Ok(header_mismatch_response(&message, err, era));
     }
-    if era == crate::protocol::ProtocolEra::Modern
+    if era == ProtocolEra::Modern
         && let Some(call) = params
             .as_ref()
             .filter(|_| method.as_deref() == Some("tools/call"))
         && let Some(name) = call.get("name").and_then(serde_json::Value::as_str)
     {
-        let issuer = state.downstream_oauth().map(|manager| manager.base_url());
-        let key = super::identity::http_credential(&auth_status, issuer).client_key();
+        let key = caller.credential().client_key();
         let listed = server
             .as_deref()
             .and_then(|server| state.router.listed_name(server, name));
@@ -481,46 +418,28 @@ pub(super) async fn post_mcp(
 
     match message {
         JsonRpcMessage::Request(req) => {
-            let method = method.unwrap_or_default();
-            handle_request(
+            let request = McpRequest {
                 server,
-                req,
-                method,
+                request: req.request,
+                id: req.id,
+                method: method.unwrap_or_default(),
                 params,
-                &headers,
-                &state,
+                headers: &headers,
                 trace_id,
-                auth_status,
+                caller,
                 era,
-            )
-            .await
+            };
+            handle_request(&state, request).await
         }
-        JsonRpcMessage::Response(response) if era == crate::protocol::ProtocolEra::Legacy => {
-            let session_id = extract_session_id(&headers)?;
-            validate_session_header(&headers, state.sessions.as_ref())?;
+        JsonRpcMessage::Response(response) if era == ProtocolEra::Legacy => {
+            let session_id = open_session(&headers, &state.sessions)?;
             handle_client_response(response, &session_id, &state).await?;
             Ok(StatusCode::ACCEPTED.into_response())
         }
-        JsonRpcMessage::Notification(notification)
-            if era == crate::protocol::ProtocolEra::Modern =>
-        {
+        JsonRpcMessage::Notification(notification) if era == ProtocolEra::Modern => {
             match notification.notification {
                 ClientNotification::CancelledNotification(cancelled) => {
-                    if let Some(request_id) = cancelled.params.request_id.clone() {
-                        let context = crate::dispatch::DownstreamContext::downstream_call_context(
-                            &HttpDownstreamContext::new(
-                                &state,
-                                auth_status,
-                                None,
-                                request_id,
-                                trace_id,
-                                None,
-                            ),
-                        );
-                        state
-                            .router
-                            .cancel_downstream_request(&context, cancelled.params.reason);
-                    }
+                    cancel_call(&state, caller, None, trace_id, cancelled.params);
                     Ok(StatusCode::ACCEPTED.into_response())
                 }
                 _ => Err(HttpError::BadRequest(
@@ -528,30 +447,12 @@ pub(super) async fn post_mcp(
                 )),
             }
         }
-        JsonRpcMessage::Notification(notification)
-            if era == crate::protocol::ProtocolEra::Legacy =>
-        {
-            let session_id = extract_session_id(&headers)?;
-            validate_session_header(&headers, state.sessions.as_ref())?;
+        JsonRpcMessage::Notification(notification) if era == ProtocolEra::Legacy => {
+            let session_id = open_session(&headers, &state.sessions)?;
             match notification.notification {
                 ClientNotification::CancelledNotification(cancelled) => {
-                    if let Some(request_id) = cancelled.params.request_id.clone() {
-                        // Built as the call it cancels was, so both name the
-                        // same downstream call.
-                        let context = crate::dispatch::DownstreamContext::downstream_call_context(
-                            &HttpDownstreamContext::new(
-                                &state,
-                                auth_status,
-                                Some(&session_id),
-                                request_id,
-                                trace_id,
-                                None,
-                            ),
-                        );
-                        state
-                            .router
-                            .cancel_downstream_request(&context, cancelled.params.reason);
-                    }
+                    let session = Some(session_id.as_str());
+                    cancel_call(&state, caller, session, trace_id, cancelled.params);
                 }
                 ClientNotification::InitializedNotification(_) => {
                     wire_session(&state, &session_id);
@@ -572,6 +473,23 @@ pub(super) async fn post_mcp(
     }
 }
 
+/// Cancel the call a notification names. The context is built as that call's
+/// was, so both name the same downstream call.
+fn cancel_call(
+    state: &HttpState,
+    caller: Caller,
+    session: Option<&str>,
+    trace_id: Arc<str>,
+    cancelled: CancelledNotificationParam,
+) {
+    if let Some(request_id) = cancelled.request_id {
+        let call = HttpDownstreamContext::new(state, caller, session, request_id, trace_id, None);
+        state
+            .router
+            .cancel_downstream_request(&call.downstream_call_context(), cancelled.reason);
+    }
+}
+
 fn validate_legacy_protocol_version(headers: &HeaderMap) -> Result<(), HttpError> {
     match headers.get(PROTOCOL_VERSION_HEADER) {
         Some(value) => {
@@ -587,24 +505,6 @@ fn validate_legacy_protocol_version(headers: &HeaderMap) -> Result<(), HttpError
         // settled at `initialize`. Some clients never send it.
         None => Ok(()),
     }
-}
-
-pub(super) fn validate_modern_request_metadata(value: &serde_json::Value) -> Result<(), HttpError> {
-    let meta = value
-        .get("params")
-        .and_then(|params| params.get("_meta"))
-        .cloned()
-        .ok_or_else(|| HttpError::BadRequest("modern request metadata is required".into()))?;
-    let meta: RequestMetaObject = serde_json::from_value(meta)
-        .map_err(|_| HttpError::BadRequest("modern request metadata is malformed".into()))?;
-    let missing = meta.missing_required_keys(&crate::protocol::ProtocolEra::Modern.version());
-    if !missing.is_empty() {
-        return Err(HttpError::BadRequest(format!(
-            "modern request metadata is missing: {}",
-            missing.join(", ")
-        )));
-    }
-    Ok(())
 }
 
 /// The trace a request belongs to: the W3C `traceparent` it carries, else
@@ -626,14 +526,14 @@ pub(super) fn extract_trace_id(headers: &HeaderMap) -> String {
 }
 
 pub(super) async fn get_mcp(
+    axum::Extension(resource): axum::Extension<Resource>,
     State(state): State<Arc<HttpState>>,
-    axum::Extension(auth_status): axum::Extension<AuthStatus>,
+    axum::Extension(caller): axum::Extension<Caller>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     validate_routing_headers(&headers)?;
-    let session_id = extract_session_id(&headers)?;
-    reopen_lost_session(&state, &headers, &auth_status).await?;
-    state.sessions.validate(&session_id)?;
+    reopen_lost_session(&state, &headers, resource.server(), &caller).await?;
+    let session_id = open_session(&headers, &state.sessions)?;
 
     let accept = headers
         .get(header::ACCEPT)
@@ -657,19 +557,15 @@ pub(super) async fn get_mcp(
     let sse = sse_stream_with_heartbeat(rx, seen_through, state.cancel.clone(), move || {
         let _ = session_store.validate(&keepalive_session_id);
     });
-    let mut response = sse.into_response();
-    mark_private(&mut response, true);
-    Ok(response)
+    Ok(finish(sse.into_response(), ProtocolEra::Legacy, true))
 }
 
 pub(super) async fn delete_mcp(
     State(state): State<Arc<HttpState>>,
-    axum::Extension(auth_status): axum::Extension<AuthStatus>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     validate_routing_headers(&headers)?;
     let session_id = extract_session_id(&headers)?;
-    session_is_the_callers(&headers, state.sessions.as_ref(), &auth_status)?;
 
     if state
         .end_session(&session_id, SessionEnd::ClosedByClient)
@@ -689,7 +585,6 @@ fn listen_response(
     ctx: &HttpDownstreamContext,
     requested: &SubscriptionFilter,
 ) -> Result<Response, HttpError> {
-    use crate::dispatch::DownstreamContext;
     use crate::notifications::{ListsChanged, ProtocolNotification};
     use axum::response::sse::{Event, KeepAlive, Sse};
     use tokio::sync::broadcast::error::RecvError;
@@ -700,7 +595,7 @@ fn listen_response(
         Err(error) => {
             return json_response_for_era(
                 &ServerJsonRpcMessage::error(error, Some(ctx.request_id.clone())),
-                crate::protocol::ProtocolEra::Modern,
+                ProtocolEra::Modern,
             );
         }
     };
@@ -750,75 +645,83 @@ fn listen_response(
             "jsonrpc":"2.0", "id":id,"result":{"resultType":"complete","_meta":meta}
         }));
     };
-    let mut response = Sse::new(stream)
+    let response = Sse::new(stream)
         .keep_alive(KeepAlive::new())
         .into_response();
-    mark_private(&mut response, true);
-    response.headers_mut().insert(
-        PROTOCOL_VERSION_HEADER,
-        axum::http::HeaderValue::from_static(crate::protocol::MODERN_PROTOCOL_VERSION),
-    );
-    Ok(response)
+    Ok(finish(response, ProtocolEra::Modern, true))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_request(
+/// A JSON-RPC request that passed every check `post_mcp` makes.
+struct McpRequest<'a> {
+    /// The one server its address is for.
     server: Option<String>,
-    req: JsonRpcRequest<ClientRequest>,
+    request: ClientRequest,
+    id: RequestId,
     method: String,
     params: Option<serde_json::Value>,
-    headers: &HeaderMap,
-    state: &Arc<HttpState>,
+    headers: &'a HeaderMap,
     trace_id: Arc<str>,
-    auth_status: AuthStatus,
-    era: crate::protocol::ProtocolEra,
+    caller: Caller,
+    era: ProtocolEra,
+}
+
+async fn handle_request(
+    state: &Arc<HttpState>,
+    request: McpRequest<'_>,
 ) -> Result<Response, HttpError> {
-    let request_id = req.id.clone();
-    let modern = era == crate::protocol::ProtocolEra::Modern;
+    let McpRequest {
+        server,
+        request,
+        id: request_id,
+        method,
+        params,
+        headers,
+        trace_id,
+        caller,
+        era,
+    } = request;
+    let modern = era == ProtocolEra::Modern;
     if let Some(name) = &server {
-        let issuer = state.downstream_oauth().map(|manager| manager.base_url());
-        let key = super::identity::http_credential(&auth_status, issuer).client_key();
+        let key = caller.credential().client_key();
         if !state.router.client_may_use_server(Some(&key), name) {
             return Err(HttpError::SessionNotFound);
         }
     }
     // Fixed protocol metadata only: never log credentials, identifiers or parameters.
-    let discovery_method = match &req.request {
+    let discovery_method = match &request {
         ClientRequest::InitializeRequest(_) => Some("initialize"),
         ClientRequest::DiscoverRequest(_) => Some("server/discover"),
-        ClientRequest::CustomRequest(custom) if custom.method == "events/list" => {
-            Some("events/list")
-        }
+        ClientRequest::CustomRequest(custom) => EventMethod::parse(&custom.method)
+            .filter(|method| *method == EventMethod::List)
+            .map(EventMethod::name),
         _ => None,
     };
     if let Some(method) = discovery_method {
         tracing::debug!(
             method,
             protocol_era = if modern { "modern" } else { "legacy" },
-            selected_event_client = events_discoverable(state, &auth_status),
+            selected_event_client = events_discoverable(state, &caller),
             "MCP Events discovery request"
         );
     }
-    let request_meta = modern.then(|| rmcp::model::GetMeta::get_meta(&req.request).clone());
+    let request_meta = modern.then(|| rmcp::model::GetMeta::get_meta(&request).clone());
 
-    if let ClientRequest::CustomRequest(custom) = &req.request
+    if let ClientRequest::CustomRequest(custom) = &request
         && modern
-        && matches!(
-            custom.method.as_str(),
-            "events/list" | "events/subscribe" | "events/unsubscribe"
-        )
+        && let Some(method) = EventMethod::parse(&custom.method)
     {
         let policy_context = HttpDownstreamContext::new(
             state,
-            auth_status.clone(),
+            caller.clone(),
             None,
             request_id.clone(),
             Arc::clone(&trace_id),
             request_meta.as_ref(),
         );
-        let _modern_request_lease = match state.router.admit_modern_request(
-            &crate::dispatch::DownstreamContext::downstream_call_context(&policy_context),
-        ) {
+        let _modern_request_lease = match state
+            .router
+            .admit_modern_request(&policy_context.downstream_call_context())
+        {
             Ok(lease) => lease,
             Err(error) => {
                 return json_response_for_era(
@@ -827,11 +730,11 @@ pub(super) async fn handle_request(
                 );
             }
         };
-        return event_request(state, &auth_status, custom, request_id).await;
+        return event_request(state, &caller, method, custom.params.as_ref(), request_id).await;
     }
 
     // A legacy request belongs to a session, which only `initialize` opens.
-    let session_id = match &req.request {
+    let session_id = match &request {
         _ if modern => None,
         ClientRequest::InitializeRequest(init_req) => {
             if let Some(name) = &server
@@ -839,12 +742,14 @@ pub(super) async fn handle_request(
             {
                 return Err(HttpError::SessionNotFound);
             }
-            let session_id = state.sessions.create_session()?;
-            if let Some(name) = &server {
-                state.sessions.select_server(&session_id, name)?;
-            }
             let client_name = &init_req.params.client_info.name;
             let client_type = crate::client_detect::detect_client(client_name);
+            let session_id = state.sessions.open(OpenSession {
+                server: server.clone(),
+                client_type,
+                capabilities: init_req.params.capabilities.clone(),
+                caller: session_caller(server.as_deref(), &caller),
+            })?;
             tracing::info!(
                 client = %client_name,
                 detected = %client_type,
@@ -854,22 +759,13 @@ pub(super) async fn handle_request(
                 selected_protocol = crate::protocol::SUPPORTED_PROTOCOL_VERSION,
                 "HTTP client connected"
             );
-            state.sessions.set_client_type(&session_id, client_type)?;
-            bind_session_to_caller(state, &session_id, &auth_status)?;
-            state
-                .client_capabilities
-                .insert(session_id.clone(), init_req.params.capabilities.clone());
             Some(session_id)
         }
-        _ => {
-            let session_id = extract_session_id(headers)?;
-            state.sessions.validate(&session_id)?;
-            Some(session_id)
-        }
+        _ => Some(open_session(headers, &state.sessions)?),
     };
     let ctx = HttpDownstreamContext::new(
         state,
-        auth_status,
+        caller,
         session_id.as_deref(),
         request_id.clone(),
         trace_id,
@@ -877,7 +773,7 @@ pub(super) async fn handle_request(
     )
     .in_own_exchange();
 
-    if modern && let ClientRequest::SubscriptionsListenRequest(listen) = &req.request {
+    if modern && let ClientRequest::SubscriptionsListenRequest(listen) = &request {
         let mut filter = listen.params.notifications.clone();
         if server.is_some() {
             filter.prompts_list_changed = None;
@@ -887,7 +783,7 @@ pub(super) async fn handle_request(
         return listen_response(state, &ctx, &filter);
     }
 
-    if matches!(req.request, ClientRequest::CallToolRequest(_)) {
+    if matches!(request, ClientRequest::CallToolRequest(_)) {
         let accepts_stream = headers.get_all(header::ACCEPT).iter().any(|value| {
             value
                 .to_str()
@@ -904,7 +800,7 @@ pub(super) async fn handle_request(
         } else {
             ctx
         };
-        let downstream = crate::dispatch::DownstreamContext::downstream_call_context(&ctx);
+        let downstream = ctx.downstream_call_context();
         let target = downstream.progress_target();
         let router = Arc::clone(&state.router);
         let call = async move {
@@ -939,7 +835,7 @@ pub(super) async fn handle_request(
         .await
         .and_then(crate::dispatch::Reply::into_value);
     let message = dispatch_message(outcome, request_id);
-    match (&req.request, session_id) {
+    match (&request, session_id) {
         (ClientRequest::InitializeRequest(_), Some(session_id)) => {
             json_response_with_session(&session_id, &message)
         }
@@ -1126,7 +1022,7 @@ mod tests {
         let context = crate::dispatch::DownstreamContext::downstream_call_context(
             &HttpDownstreamContext::new(
                 &state,
-                AuthStatus::Authenticated(Some(claims)),
+                Caller::grant(&manager, claims),
                 Some("legacy-oauth-scope-gate"),
                 RequestId::Number(91),
                 Arc::from("legacy-oauth-scope-gate"),
@@ -1994,7 +1890,7 @@ mod tests {
     #[tokio::test]
     async fn delete_with_valid_session_returns_200() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let app = build_router(state);
 
         let req = HttpRequest::builder()
@@ -2014,10 +1910,10 @@ mod tests {
     #[tokio::test]
     async fn the_task_owner_probe_sees_a_deleted_session_closed() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let context = HttpDownstreamContext::new(
             &state,
-            AuthStatus::Authenticated(None),
+            Caller::SharedBearer,
             Some(&session_id),
             RequestId::Number(1),
             Arc::from("trace"),
@@ -2045,7 +1941,7 @@ mod tests {
     #[tokio::test]
     async fn delete_mcp_cleans_up_session_tasks() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
 
         // Give the router a routable tool so `enqueue_tool_task` can create a
         // task record for this session without needing a live upstream.
@@ -2093,7 +1989,7 @@ mod tests {
             Arc::new(crate::session::SessionStore::new(60, 100)),
             CancellationToken::new(),
         );
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         router.set_client_log_level(&session_id, LoggingLevel::Debug);
         let owner = crate::downstream_identity::http_session_task_owner(&session_id);
         router
@@ -2127,10 +2023,9 @@ mod tests {
                 CancellationToken::new(),
             )
             .with_auth(crate::http::server::HttpAuth::Oauth(manager.clone()));
-            let theirs = state.sessions.create_session().unwrap();
-            bind_for_tests(&state.sessions, &theirs, Some(&client_id));
-            let other = state.sessions.create_session().unwrap();
-            let owner = grant_task_owner(&manager, &client_id);
+            let theirs = open_for_tests(&state.sessions, Some(&client_id));
+            let other = open_for_tests(&state.sessions, None);
+            let owner = grant_task_owner(&manager, &client_id, &manager.resource());
             router
                 .enqueue_tool_task("Mock__echo", None, None, owner.clone(), None, None)
                 .await
@@ -2157,6 +2052,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn revoking_a_client_signed_in_to_one_server_ends_its_tasks() {
+        let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
+        let resource = format!("{}/mail", manager.resource());
+        let (client_id, _tokens) = issue_grant_for(&manager, "tools:read", &resource).await;
+        let owner = HttpCredential::Grant {
+            issuer: manager.base_url(),
+            client_id: &client_id,
+            resource: &resource,
+        }
+        .task_owner(None);
+        let state = oauth_test_state_with_manager(manager);
+        enable_test_task_surface(&state.router);
+        state
+            .router
+            .enqueue_tool_task("Mock__echo", None, None, owner.clone(), None, None)
+            .await
+            .expect("enqueue a task for the client");
+
+        let revocation = state.revoke_downstream_client(&client_id).await;
+        assert!(matches!(revocation, ClientRevocation::Revoked));
+        assert_eq!(state.router.task_count_for_owner(&owner).await, 0);
+    }
+
     /// Drop guard that flips a flag when the future holding it stops
     /// running. Proves teardown actually stops execution, not just that the
     /// task's store record disappears — a bare `retain` that drops a
@@ -2173,7 +2092,7 @@ mod tests {
     #[tokio::test]
     async fn delete_mcp_aborts_still_running_session_task() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let owner = crate::downstream_identity::http_session_task_owner(&session_id);
 
         let dropped = Arc::new(AtomicBool::new(false));
@@ -2229,7 +2148,7 @@ mod tests {
     #[tokio::test]
     async fn get_without_accept_header_returns_406() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let app = build_router(state);
 
         let req = HttpRequest::builder()
@@ -2348,7 +2267,7 @@ mod tests {
     #[tokio::test]
     async fn routed_http_error_preserves_request_id() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let app = build_router(state);
 
         let body = serde_json::json!({
@@ -2408,7 +2327,7 @@ mod tests {
         });
 
         let app = build_router(state.clone());
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -2466,7 +2385,7 @@ mod tests {
     #[tokio::test]
     async fn notification_with_valid_session_returns_202() {
         let state = test_state();
-        let session_id = state.sessions.create_session().unwrap();
+        let session_id = open_for_tests(&state.sessions, None);
         let app = build_router(state);
 
         let body = serde_json::json!({

@@ -7,6 +7,7 @@
 mod ceremonies;
 pub mod owner;
 pub mod paths;
+mod resource;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_owner;
 
@@ -16,6 +17,8 @@ use owner::{
     OwnerAuthenticationCeremony, OwnerBootstrap, OwnerCredential, OwnerRegistrationCeremony,
     OwnerSecurity,
 };
+pub use resource::Resource;
+pub(crate) use resource::described_at;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -127,7 +130,10 @@ pub struct DownstreamOauthManager {
     config: DownstreamOauthConfig,
     pub owner_security: Arc<OwnerSecurity>,
     state: Arc<Mutex<DownstreamOauthState>>,
-    principal_lifecycles: Arc<dashmap::DashMap<String, Arc<PrincipalLifecycleState>>>,
+    /// Whether each registered client is still let in. A flag that is lowered
+    /// is never raised again: a client that comes back gets a new one. Only
+    /// `commit_state` changes this and `family_ended`.
+    principal_lifecycles: Arc<dashmap::DashMap<String, Arc<AtomicBool>>>,
     /// One flag per sign-in a token has been checked under, set when that
     /// sign-in is revoked so work admitted under it stops.
     family_ended: Arc<dashmap::DashMap<String, Arc<SignIn>>>,
@@ -227,6 +233,8 @@ pub struct ConsentRequest {
     pub redirect_host: String,
     pub scopes: Vec<String>,
     pub resource: String,
+    /// The one server asked for, or `None` for all of them.
+    pub server: Option<String>,
     pub csrf_token: String,
     pub expires_at: u64,
 }
@@ -261,35 +269,14 @@ pub struct TokenResponsePayload {
     pub scope: Option<String>,
 }
 
-#[derive(Debug)]
-struct PrincipalLifecycleState {
-    generation: AtomicU64,
-    active: AtomicBool,
-}
-
-impl PrincipalLifecycleState {
-    fn active() -> Self {
-        Self {
-            generation: AtomicU64::new(1),
-            active: AtomicBool::new(true),
-        }
-    }
-
-    fn deactivate(&self) {
-        self.active.store(false, Ordering::SeqCst);
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 /// Validation-time lease for a downstream OAuth principal.
 ///
 /// The access token proves who the caller was when middleware validated it;
-/// this lease additionally proves that the same client generation is still
-/// active when durable work is admitted later in the request.
+/// this lease additionally proves that the client has stayed registered, and
+/// its sign-in has lasted, when durable work is admitted later in the request.
 #[derive(Clone)]
 pub struct PrincipalLifecycleLease {
-    state: Arc<PrincipalLifecycleState>,
-    generation: u64,
+    client_active: Arc<AtomicBool>,
     /// The sign-in this token descends from, which can end while the client
     /// itself stays registered.
     family_ended: Arc<SignIn>,
@@ -302,7 +289,7 @@ struct SignIn {
     ended: AtomicBool,
     /// When its last token stops working, in seconds since the epoch. Each
     /// refresh moves it on; a sign-in nobody refreshes runs out here.
-    until: std::sync::atomic::AtomicU64,
+    until: AtomicU64,
 }
 
 impl SignIn {
@@ -317,9 +304,7 @@ impl SignIn {
 
 impl PrincipalLifecycleLease {
     pub fn is_active(&self) -> bool {
-        self.state.active.load(Ordering::SeqCst)
-            && self.state.generation.load(Ordering::SeqCst) == self.generation
-            && !self.family_ended.is_over()
+        self.client_active.load(Ordering::SeqCst) && !self.family_ended.is_over()
     }
 
     #[cfg(test)]
@@ -327,15 +312,14 @@ impl PrincipalLifecycleLease {
         let sign_in = SignIn::default();
         sign_in.lasts_until(u64::MAX);
         Self {
-            state: Arc::new(PrincipalLifecycleState::active()),
-            generation: 1,
+            client_active: Arc::new(AtomicBool::new(true)),
             family_ended: Arc::new(sign_in),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn deactivate_for_tests(&self) {
-        self.state.deactivate();
+        self.client_active.store(false, Ordering::SeqCst);
     }
 }
 
@@ -343,7 +327,6 @@ impl std::fmt::Debug for PrincipalLifecycleLease {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PrincipalLifecycleLease")
-            .field("generation", &self.generation)
             .field("active", &self.is_active())
             .finish()
     }
@@ -351,7 +334,7 @@ impl std::fmt::Debug for PrincipalLifecycleLease {
 
 impl PartialEq for PrincipalLifecycleLease {
     fn eq(&self, other: &Self) -> bool {
-        self.generation == other.generation && Arc::ptr_eq(&self.state, &other.state)
+        Arc::ptr_eq(&self.client_active, &other.client_active)
     }
 }
 
@@ -361,7 +344,10 @@ impl Eq for PrincipalLifecycleLease {}
 pub struct AccessTokenClaims {
     pub client_id: String,
     pub scopes: Vec<String>,
+    /// The resource exactly as the token was issued for it: principals and
+    /// task owners are derived from this string.
     pub resource: String,
+    pub audience: Resource,
     pub principal_lifecycle: PrincipalLifecycleLease,
 }
 
@@ -642,7 +628,7 @@ impl DownstreamOauthState {
         debug_assert!(self.owner_authentication_ceremonies.len() <= MAX_PENDING_CONSENTS);
     }
 
-    fn evict_expired(&mut self, now: u64) -> HashSet<String> {
+    fn evict_expired(&mut self, now: u64) {
         let expired: HashSet<String> = self
             .clients
             .iter()
@@ -660,7 +646,6 @@ impl DownstreamOauthState {
         self.refresh_tokens
             .retain(|_, item| item.expires_at > now && !expired.contains(&item.client_id));
         self.evict_expired_owner_records(now);
-        expired
     }
 
     /// Every access and refresh token issued.
@@ -741,12 +726,7 @@ impl DownstreamOauthManager {
         let principal_lifecycles = state
             .clients
             .keys()
-            .map(|client_id| {
-                (
-                    client_id.clone(),
-                    Arc::new(PrincipalLifecycleState::active()),
-                )
-            })
+            .map(|client_id| (client_id.clone(), Arc::new(AtomicBool::new(true))))
             .collect();
         Ok(Self {
             config,
@@ -788,13 +768,59 @@ impl DownstreamOauthManager {
         }
     }
 
+    /// Save `next` and make it the live state. What was opened by a client or
+    /// a sign-in that `next` leaves out ends first, so it ends even when the
+    /// save fails; whatever tokens a failed save leaves behind then open
+    /// nothing new.
     fn commit_state(
         &self,
         live: &mut DownstreamOauthState,
         next: DownstreamOauthState,
     ) -> Result<(), DownstreamOauthError> {
+        let now = epoch_secs();
+        let stays = |id: &String| {
+            next.clients.contains_key(id)
+                && live
+                    .clients
+                    .get(id)
+                    .is_some_and(|client| client.expires_at > now)
+        };
+        let mut gone = Vec::new();
+        for client in self.principal_lifecycles.iter() {
+            if !stays(client.key()) {
+                client.value().store(false, Ordering::SeqCst);
+                gone.push(client.key().clone());
+            }
+        }
+        let kept: HashSet<&str> = next.grants().map(|grant| grant.family_id).collect();
+        for grant in live.grants() {
+            if !kept.contains(grant.family_id) {
+                self.family_ended
+                    .entry(grant.family_id.to_string())
+                    .or_default()
+                    .ended
+                    .store(true, Ordering::SeqCst);
+            }
+        }
+
         self.ensure_durable()?;
         let outcome = persist_state(&self.state_path, &next)?;
+        for client_id in &gone {
+            self.principal_lifecycles.remove(client_id);
+        }
+        for client_id in next.clients.keys() {
+            self.principal_lifecycles
+                .entry(client_id.clone())
+                .or_insert_with(|| Arc::new(AtomicBool::new(true)));
+        }
+        self.family_ended
+            .retain(|family_id, _| kept.contains(family_id.as_str()));
+        // What is open under a sign-in lasts as long as its newest token.
+        for grant in next.grants() {
+            if let Some(sign_in) = self.family_ended.get(grant.family_id) {
+                sign_in.lasts_until(grant.expires_at);
+            }
+        }
         *live = next;
         match outcome {
             crate::fs_perm::Durability::Durable => Ok(()),
@@ -820,20 +846,6 @@ impl DownstreamOauthManager {
     /// This issuer's address for `path`, one of [`paths`].
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url())
-    }
-
-    /// The protected resource tokens from this issuer are bound to.
-    pub fn resource(&self) -> String {
-        self.url(paths::MCP)
-    }
-
-    fn accepts_resource(&self, resource: &str) -> bool {
-        let base = self.resource();
-        resource == base
-            || resource
-                .strip_prefix(&format!("{base}/"))
-                .and_then(crate::config::server_from_segment)
-                .is_some()
     }
 
     pub(crate) async fn refresh_resource(&self, client: &str, token: &str) -> Option<String> {
@@ -900,7 +912,7 @@ impl DownstreamOauthManager {
         let now = epoch_secs();
         let mut guard = self.state.lock().await;
         let mut next = guard.clone();
-        let expired = next.evict_expired(now);
+        next.evict_expired(now);
         if next.clients.len() >= MAX_REGISTRATIONS {
             return Err(DownstreamOauthError::RegistrationQuotaExceeded);
         }
@@ -917,13 +929,7 @@ impl DownstreamOauthManager {
             expires_at: now + UNACTIVATED_REGISTRATION_LIFETIME_SECS,
         };
         next.clients.insert(client_id.clone(), client);
-        self.deactivate_principal_lifecycles(&expired);
         self.commit_state(&mut guard, next)?;
-        self.principal_lifecycles.insert(
-            client_id.clone(),
-            Arc::new(PrincipalLifecycleState::active()),
-        );
-        self.remove_principal_lifecycles(&expired);
 
         Ok(ClientRegistrationResponse {
             client_id,
@@ -956,10 +962,7 @@ impl DownstreamOauthManager {
                 summary.signed_in = !resources.is_empty();
                 let servers: Vec<_> = resources
                     .iter()
-                    .filter_map(|url| {
-                        url.rsplit_once("/mcp/")
-                            .and_then(|(_, name)| crate::config::server_from_segment(name))
-                    })
+                    .filter_map(|url| Some(self.parse_resource(url)?.server()?.to_owned()))
                     .collect();
                 if !servers.is_empty() && servers.len() == resources.len() {
                     summary.client_name =
@@ -994,13 +997,13 @@ impl DownstreamOauthManager {
         }
         let guard = self.state.lock().await;
         let now = epoch_secs();
-        let resource = self.resource();
+        let combined = self.resource();
         let named = server
-            .and_then(crate::config::server_segment)
-            .map(|s| format!("{resource}/{s}"));
+            .and_then(Resource::for_server)
+            .map(|resource| self.resource_url(&resource));
         guard.grants().any(|grant| {
             grant.client_id == client_id
-                && (grant.resource == resource || named.as_deref() == Some(grant.resource))
+                && (grant.resource == combined || named.as_deref() == Some(grant.resource))
                 && grant.scopes.iter().any(|s| s == scope)
                 && self.grant_is_live(&guard, &grant, now)
         })
@@ -1021,11 +1024,22 @@ impl DownstreamOauthManager {
             && self
                 .principal_lifecycles
                 .get(grant.client_id)
-                .is_some_and(|lifecycle| lifecycle.active.load(Ordering::SeqCst))
+                .is_some_and(|active| active.load(Ordering::SeqCst))
             && !self
                 .family_ended
                 .get(grant.family_id)
                 .is_some_and(|sign_in| sign_in.is_over())
+    }
+
+    /// The resources `client_id` holds tokens for.
+    pub(crate) async fn resources_held_by(&self, client_id: &str) -> HashSet<String> {
+        self.state
+            .lock()
+            .await
+            .grants()
+            .filter(|grant| grant.client_id == client_id)
+            .map(|grant| grant.resource.to_owned())
+            .collect()
     }
 
     /// Revoke `client_id`'s grant. `Ok(false)` when there is no such client.
@@ -1036,15 +1050,10 @@ impl DownstreamOauthManager {
         if !guard.clients.contains_key(client_id) {
             return Ok(false);
         }
-        if let Some(lifecycle) = self.principal_lifecycles.get(client_id) {
-            lifecycle.deactivate();
-        }
-        self.ensure_durable()?;
         let mut next = guard.clone();
         next.remove_client_material(client_id);
         next.revoked_client_ids.insert(client_id.to_string());
         self.commit_state(&mut guard, next)?;
-        self.principal_lifecycles.remove(client_id);
         Ok(true)
     }
 
@@ -1064,7 +1073,7 @@ impl DownstreamOauthManager {
         let now = epoch_secs();
         let mut guard = self.state.lock().await;
         let mut next = guard.clone();
-        let expired = next.evict_expired(now);
+        next.evict_expired(now);
         let client = next
             .clients
             .get(request.client_id)
@@ -1073,9 +1082,9 @@ impl DownstreamOauthManager {
         if !client.allows_redirect(request.redirect_uri) {
             return Err(DownstreamOauthError::InvalidRedirectUri);
         }
-        if !self.accepts_resource(request.resource) {
-            return Err(DownstreamOauthError::InvalidResource);
-        }
+        let audience = self
+            .parse_resource(request.resource)
+            .ok_or(DownstreamOauthError::InvalidResource)?;
         let scopes = self.validate_scopes(request.scope)?;
         if next
             .pending_consents
@@ -1117,9 +1126,7 @@ impl DownstreamOauthManager {
                 expires_at,
             },
         );
-        self.deactivate_principal_lifecycles(&expired);
         self.commit_state(&mut guard, next)?;
-        self.remove_principal_lifecycles(&expired);
         Ok(ConsentRequest {
             consent_id,
             client_id: request.client_id.to_string(),
@@ -1129,6 +1136,7 @@ impl DownstreamOauthManager {
             redirect_host,
             scopes,
             resource: request.resource.to_string(),
+            server: audience.server().map(str::to_owned),
             csrf_token,
             expires_at,
         })
@@ -1144,7 +1152,7 @@ impl DownstreamOauthManager {
     ) -> Result<TokenResponsePayload, DownstreamOauthError> {
         self.ensure_durable()?;
         self.validate_public_client(client_id).await?;
-        if !self.accepts_resource(resource) {
+        if self.parse_resource(resource).is_none() {
             return Err(DownstreamOauthError::InvalidResource);
         }
         let mut guard = self.state.lock().await;
@@ -1187,7 +1195,7 @@ impl DownstreamOauthManager {
     ) -> Result<TokenResponsePayload, DownstreamOauthError> {
         self.ensure_durable()?;
         self.validate_public_client(client_id).await?;
-        if !self.accepts_resource(resource) {
+        if self.parse_resource(resource).is_none() {
             return Err(DownstreamOauthError::InvalidResource);
         }
         let mut guard = self.state.lock().await;
@@ -1223,13 +1231,6 @@ impl DownstreamOauthManager {
                     );
                     self.commit_state(&mut guard, next)?;
                     return Ok(token);
-                }
-                // Before the save, as for a removed client: if the save
-                // fails, what is already open under this sign-in still ends.
-                // The entry stays, so a token the failed save left behind
-                // opens nothing new either.
-                if let Some(sign_in) = self.family_ended.get(&consumed.family_id) {
-                    sign_in.ended.store(true, Ordering::SeqCst);
                 }
                 let mut next = guard.clone();
                 let revoked = revoke_token_family(&mut next, &consumed.family_id);
@@ -1277,10 +1278,6 @@ impl DownstreamOauthManager {
             client.expires_at = now + REGISTRATION_LIFETIME_SECS;
         }
         self.commit_state(&mut guard, next)?;
-        // What is open under this sign-in lasts as long as the new pair.
-        if let Some(sign_in) = self.family_ended.get(&refresh.family_id) {
-            sign_in.lasts_until(epoch_secs() + REFRESH_TOKEN_LIFETIME_SECS);
-        }
         Ok(token)
     }
 
@@ -1303,12 +1300,11 @@ impl DownstreamOauthManager {
             client_id: record.client_id.clone(),
             scopes: record.scopes.clone(),
             resource: record.resource.clone(),
+            audience: self.parse_resource(&record.resource)?,
             principal_lifecycle: {
-                let lifecycle = self.principal_lifecycles.get(&record.client_id)?;
-                let generation = lifecycle.generation.load(Ordering::SeqCst);
+                let active = self.principal_lifecycles.get(&record.client_id)?;
                 let lease = PrincipalLifecycleLease {
-                    state: Arc::clone(lifecycle.value()),
-                    generation,
+                    client_active: Arc::clone(active.value()),
                     family_ended: {
                         let sign_in = Arc::clone(
                             self.family_ended
@@ -1453,7 +1449,7 @@ impl DownstreamOauthManager {
             return Err(DownstreamOauthError::InvalidClient);
         }
         let mut next = guard.clone();
-        let expired = next.evict_expired(now);
+        next.evict_expired(now);
         if !next.clients.contains_key(client_id) && next.clients.len() >= MAX_REGISTRATIONS {
             return Err(DownstreamOauthError::RegistrationQuotaExceeded);
         }
@@ -1471,27 +1467,7 @@ impl DownstreamOauthManager {
             expires_at: now + REGISTRATION_LIFETIME_SECS,
         };
         next.clients.insert(client_id.to_string(), client);
-        self.deactivate_principal_lifecycles(&expired);
-        self.commit_state(&mut guard, next)?;
-        self.remove_principal_lifecycles(&expired);
-        self.principal_lifecycles
-            .entry(client_id.to_string())
-            .or_insert_with(|| Arc::new(PrincipalLifecycleState::active()));
-        Ok(())
-    }
-
-    fn deactivate_principal_lifecycles(&self, client_ids: &HashSet<String>) {
-        for client_id in client_ids {
-            if let Some(lifecycle) = self.principal_lifecycles.get(client_id) {
-                lifecycle.deactivate();
-            }
-        }
-    }
-
-    fn remove_principal_lifecycles(&self, client_ids: &HashSet<String>) {
-        for client_id in client_ids {
-            self.principal_lifecycles.remove(client_id);
-        }
+        self.commit_state(&mut guard, next)
     }
 }
 
@@ -1769,8 +1745,8 @@ fn forbidden_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Drop a consent that outlived its window, with any approval ceremony tied
-/// to it, and return the error that sends the user back to the client.
+/// Issue an access and a refresh token to `client_id` in one family. A client
+/// at its limit loses its oldest access tokens.
 fn issue_token_pair(
     state: &mut DownstreamOauthState,
     client_id: &str,
@@ -1875,14 +1851,6 @@ fn opaque_value() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn resource_scopes(scopes: &[String]) -> Vec<String> {
-    scopes
-        .iter()
-        .filter(|scope| scope.as_str() != "offline_access")
-        .cloned()
-        .collect()
-}
-
 fn state_file_path_in_dir(
     config: &DownstreamOauthConfig,
     state_dir: &std::path::Path,
@@ -1956,7 +1924,7 @@ fn load_persisted_state(
             return Err(DownstreamOauthError::Persistence(detail));
         }
     };
-    let _ = state.evict_expired(epoch_secs());
+    state.evict_expired(epoch_secs());
     state
         .access_tokens
         .retain(|_, token| !token.family_id.is_empty());
@@ -3739,18 +3707,21 @@ mod tests {
         assert!(!open.principal_lifecycle.is_active());
 
         // A refresh in time moves the end on for what is already open.
-        sign_in.until.store(epoch_secs() + 5, Ordering::SeqCst);
-        manager
-            .exchange_refresh_token(
-                &client.client_id,
-                &tokens.refresh_token.expect("refresh token"),
-                resource,
-            )
-            .await
-            .expect("refresh");
-        assert!(
-            sign_in.until.load(Ordering::SeqCst) >= epoch_secs() + REFRESH_TOKEN_LIFETIME_SECS - 5
-        );
+        // So does another process of the client that still holds the token
+        // that refresh spent.
+        let refresh_token = tokens.refresh_token.expect("refresh token");
+        for refresh in ["first", "second process"] {
+            sign_in.until.store(epoch_secs() + 5, Ordering::SeqCst);
+            manager
+                .exchange_refresh_token(&client.client_id, &refresh_token, resource)
+                .await
+                .expect(refresh);
+            assert!(
+                sign_in.until.load(Ordering::SeqCst)
+                    >= epoch_secs() + REFRESH_TOKEN_LIFETIME_SECS - 5,
+                "{refresh}"
+            );
+        }
         assert!(open.principal_lifecycle.is_active());
     }
 
