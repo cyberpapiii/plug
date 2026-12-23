@@ -655,10 +655,7 @@ async fn handle_ipc_loop(
             Ok(None) => break, // clean EOF
             Err(e) => {
                 tracing::debug!(error = %e, "IPC frame read error");
-                let resp = IpcResponse::Error {
-                    code: "FRAME_ERROR".to_string(),
-                    message: "malformed frame".to_string(),
-                };
+                let resp = IpcResponse::error("FRAME_ERROR", "malformed frame");
                 ipc::send_response(writer, &resp).await.ok();
                 break;
             }
@@ -687,10 +684,7 @@ async fn handle_ipc_loop(
         if let Some(provided) = request.auth_token()
             && !plug_core::auth::verify_auth_token(provided, &daemon.auth_token)
         {
-            let resp = IpcResponse::Error {
-                code: "AUTH_FAILED".to_string(),
-                message: "invalid auth token".to_string(),
-            };
+            let resp = IpcResponse::error("AUTH_FAILED", "invalid auth token");
             ipc::send_chunked_response_with_id(writer, ids.ipc_id, &resp).await?;
             continue;
         }
@@ -838,10 +832,7 @@ async fn write_in_flight_reply(
             tracing::error!(error = %error, "IPC request task failed");
             (
                 error.id(),
-                IpcResponse::Error {
-                    code: "INTERNAL_ERROR".to_string(),
-                    message: "request handler failed".to_string(),
-                },
+                IpcResponse::error("INTERNAL_ERROR", "request handler failed"),
             )
         }
     };
@@ -1044,10 +1035,7 @@ async fn dispatch(daemon: &Daemon, session: Option<&str>, request: &IpcRequest) 
                 );
                 IpcResponse::Ok
             } else {
-                IpcResponse::Error {
-                    code: "UNKNOWN_SESSION".to_string(),
-                    message: "session not found".to_string(),
-                }
+                IpcResponse::error("UNKNOWN_SESSION", "session not found")
             }
         }
 
@@ -1118,10 +1106,9 @@ async fn dispatch(daemon: &Daemon, session: Option<&str>, request: &IpcRequest) 
             );
             match serde_json::to_value(caps) {
                 Ok(capabilities) => IpcResponse::Capabilities { capabilities },
-                Err(error) => IpcResponse::Error {
-                    code: "SERIALIZE_ERROR".to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => {
+                    IpcResponse::error(ipc::IpcErrorCode::SerializeError, error.to_string())
+                }
             }
         }
 
@@ -1148,10 +1135,7 @@ async fn dispatch(daemon: &Daemon, session: Option<&str>, request: &IpcRequest) 
                     }
                     IpcResponse::Ok
                 }
-                Err(error) => IpcResponse::Error {
-                    code: "INVALID_ROOTS".to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => IpcResponse::error("INVALID_ROOTS", error.to_string()),
             }
         }
 
@@ -1169,23 +1153,20 @@ async fn dispatch(daemon: &Daemon, session: Option<&str>, request: &IpcRequest) 
                 );
                 IpcResponse::Ok
             } else {
-                IpcResponse::Error {
-                    code: "UNKNOWN_SESSION".to_string(),
-                    message: "session not found".to_string(),
-                }
+                IpcResponse::error("UNKNOWN_SESSION", "session not found")
             }
         }
 
         IpcRequest::RestoreResourceSubscriptions { session_id, uris } => {
             if uris.len() > ipc::MAX_RESTORED_SUBSCRIPTIONS {
-                return IpcResponse::Error {
-                    code: "RESTORE_SUBSCRIPTIONS_TOO_LARGE".to_string(),
-                    message: format!(
+                return IpcResponse::error(
+                    "RESTORE_SUBSCRIPTIONS_TOO_LARGE",
+                    format!(
                         "refusing to restore {} subscriptions (max {})",
                         uris.len(),
                         ipc::MAX_RESTORED_SUBSCRIPTIONS
                     ),
-                };
+                );
             }
             let failures = daemon
                 .engine
@@ -1202,10 +1183,7 @@ async fn dispatch(daemon: &Daemon, session: Option<&str>, request: &IpcRequest) 
                 IpcResponse::Ok
             } else {
                 let preview: Vec<_> = failures.into_iter().take(8).collect();
-                IpcResponse::Error {
-                    code: "RESTORE_SUBSCRIPTIONS_PARTIAL".to_string(),
-                    message: preview.join("; "),
-                }
+                IpcResponse::error("RESTORE_SUBSCRIPTIONS_PARTIAL", preview.join("; "))
             }
         }
 
@@ -1299,18 +1277,18 @@ fn reject_invalid_cancellation_identity(
         ));
     }
     if registry.client_id(session_id).as_deref() != Some(client_id) {
-        return Some(IpcResponse::Error {
-            code: "CLIENT_MISMATCH".to_string(),
-            message: "session_id is not owned by client_id".to_string(),
-        });
+        return Some(IpcResponse::error(
+            "CLIENT_MISMATCH",
+            "session_id is not owned by client_id",
+        ));
     }
     if !registry
         .cancellation_capability_matches(session_id, cancellation_capability.expose_secret())
     {
-        return Some(IpcResponse::Error {
-            code: "INVALID_CANCELLATION_CAPABILITY".to_string(),
-            message: "cancellation capability is invalid".to_string(),
-        });
+        return Some(IpcResponse::error(
+            "INVALID_CANCELLATION_CAPABILITY",
+            "cancellation capability is invalid",
+        ));
     }
     None
 }

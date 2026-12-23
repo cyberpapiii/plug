@@ -15,10 +15,7 @@ fn server_config(path: &std::path::Path, name: &str) -> IpcResponse {
     let config = match plug_core::config::load_editable_config(path) {
         Ok(config) => config,
         Err(error) => {
-            return IpcResponse::Error {
-                code: "CONFIG_READ_FAILED".to_string(),
-                message: error.to_string(),
-            };
+            return IpcResponse::error("CONFIG_READ_FAILED", error.to_string());
         }
     };
     match config.servers.get(name) {
@@ -29,10 +26,7 @@ fn server_config(path: &std::path::Path, name: &str) -> IpcResponse {
             name: name.to_owned(),
             server: Box::new(server.redacted()),
         },
-        None => IpcResponse::Error {
-            code: "UNKNOWN_SERVER".to_string(),
-            message: format!("unknown server `{name}`"),
-        },
+        None => IpcResponse::error("UNKNOWN_SERVER", format!("unknown server `{name}`")),
     }
 }
 
@@ -207,7 +201,6 @@ fn remote_access(http: &plug_core::config::HttpConfig) -> plug_core::ipc::Remote
     }
 }
 
-/// The answer to a passkey request while passkey sign-in is not running.
 async fn snapshot(daemon: &Daemon) -> IpcResponse {
     // The configured servers come from the file, so the app can see a
     // server the daemon has not loaded. A file that does not parse,
@@ -321,11 +314,12 @@ async fn snapshot(daemon: &Daemon) -> IpcResponse {
     }
 }
 
+/// The answer to a passkey request while passkey sign-in is not running.
 fn passkeys_off() -> IpcResponse {
-    IpcResponse::Error {
-        code: "DOWNSTREAM_OAUTH_DISABLED".to_string(),
-        message: "Passkey sign-in is not on. Turn it on and restart Plug first.".to_string(),
-    }
+    IpcResponse::error(
+        "DOWNSTREAM_OAUTH_DISABLED",
+        "Passkey sign-in is not on. Turn it on and restart Plug first.",
+    )
 }
 
 /// Answer a request that came with the daemon token.
@@ -353,10 +347,7 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
                 .await
             {
                 Ok((moved, left)) => IpcResponse::KeysMoved { moved, left },
-                Err(error) => IpcResponse::Error {
-                    code: "KEY_MOVE_FAILED".to_string(),
-                    message: format!("{error:#}"),
-                },
+                Err(error) => IpcResponse::error("KEY_MOVE_FAILED", format!("{error:#}")),
             }
         }
         OperatorRequest::EnrollOwnerPasskey => {
@@ -370,10 +361,7 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
                         manager.url(plug_core::downstream_oauth::paths::OWNER_ENROLL)
                     ),
                 },
-                Err(error) => IpcResponse::Error {
-                    code: "OWNER_ENROLL_FAILED".to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => IpcResponse::error("OWNER_ENROLL_FAILED", error.to_string()),
             }
         }
         OperatorRequest::RemoveOwnerPasskey {
@@ -389,19 +377,14 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
                 .await
             {
                 Ok(Outcome::Removed) => IpcResponse::Ok,
-                Ok(Outcome::NotFound) => IpcResponse::Error {
-                    code: "UNKNOWN_OWNER_PASSKEY".to_string(),
-                    message: "That passkey is already gone.".to_string(),
-                },
-                Ok(Outcome::FinalCredentialConfirmationRequired) => IpcResponse::Error {
-                    code: "LAST_OWNER_PASSKEY".to_string(),
-                    message: "This is the last passkey. Without one, no other device can sign in."
-                        .to_string(),
-                },
-                Err(error) => IpcResponse::Error {
-                    code: "OWNER_PASSKEY_REMOVE_FAILED".to_string(),
-                    message: error.to_string(),
-                },
+                Ok(Outcome::NotFound) => {
+                    IpcResponse::error("UNKNOWN_OWNER_PASSKEY", "That passkey is already gone.")
+                }
+                Ok(Outcome::FinalCredentialConfirmationRequired) => IpcResponse::error(
+                    "LAST_OWNER_PASSKEY",
+                    "This is the last passkey. Without one, no other device can sign in.",
+                ),
+                Err(error) => IpcResponse::error("OWNER_PASSKEY_REMOVE_FAILED", error.to_string()),
             }
         }
         OperatorRequest::RevokeDownstreamClient { client_id } => {
@@ -409,18 +392,17 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
                 ClientRevocation::Revoked => IpcResponse::DownstreamClientRevoked {
                     client_id: client_id.clone(),
                 },
-                ClientRevocation::UnknownClient => IpcResponse::Error {
-                    code: "UNKNOWN_DOWNSTREAM_CLIENT".to_string(),
-                    message: format!("registered client `{client_id}` was not found"),
-                },
-                ClientRevocation::OauthDisabled => IpcResponse::Error {
-                    code: "DOWNSTREAM_OAUTH_DISABLED".to_string(),
-                    message: "downstream OAuth is not enabled".to_string(),
-                },
-                ClientRevocation::SaveFailed(error) => IpcResponse::Error {
-                    code: "DOWNSTREAM_CLIENT_REVOKE_FAILED".to_string(),
-                    message: error.to_string(),
-                },
+                ClientRevocation::UnknownClient => IpcResponse::error(
+                    "UNKNOWN_DOWNSTREAM_CLIENT",
+                    format!("registered client `{client_id}` was not found"),
+                ),
+                ClientRevocation::OauthDisabled => IpcResponse::error(
+                    "DOWNSTREAM_OAUTH_DISABLED",
+                    "downstream OAuth is not enabled",
+                ),
+                ClientRevocation::SaveFailed(error) => {
+                    IpcResponse::error("DOWNSTREAM_CLIENT_REVOKE_FAILED", error.to_string())
+                }
             }
         }
         OperatorRequest::ValidateServer {
@@ -432,18 +414,15 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
             .validate_server_draft(name, server, *replacing)
         {
             Ok(server) => IpcResponse::ServerValidated { server },
-            Err(error) => IpcResponse::Error {
-                code: plug_core::operator::NameTaken::code_or(&error, "INVALID_SERVER").to_string(),
-                message: error.to_string(),
-            },
+            Err(error) => IpcResponse::error(
+                plug_core::operator::NameTaken::code_or(&error, "INVALID_SERVER"),
+                error.to_string(),
+            ),
         },
         OperatorRequest::DescribeApi { spec } => {
             match plug_core::openapi::describe(spec, API_DESCRIBE_TIMEOUT).await {
                 Ok(api) => IpcResponse::ApiDescribed { api },
-                Err(error) => IpcResponse::Error {
-                    code: "API_UNREADABLE".to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => IpcResponse::error("API_UNREADABLE", error.to_string()),
             }
         }
         OperatorRequest::Mutate {
@@ -460,23 +439,16 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
                 .await
             {
                 Ok((result, reload)) => IpcResponse::OperatorMutation { result, reload },
-                Err(error) => IpcResponse::Error {
-                    code: plug_core::operator::NameTaken::code_or(
-                        &error,
-                        "OPERATOR_MUTATION_FAILED",
-                    )
-                    .to_string(),
-                    message: error.to_string(),
-                },
+                Err(error) => IpcResponse::error(
+                    plug_core::operator::NameTaken::code_or(&error, "OPERATOR_MUTATION_FAILED"),
+                    error.to_string(),
+                ),
             }
         }
         OperatorRequest::RestartServer { server_id } => {
             match daemon.engine.restart_server(server_id).await {
                 Ok(()) => IpcResponse::Ok,
-                Err(e) => IpcResponse::Error {
-                    code: "RESTART_FAILED".to_string(),
-                    message: format!("{e:#}"),
-                },
+                Err(e) => IpcResponse::error("RESTART_FAILED", format!("{e:#}")),
             }
         }
         OperatorRequest::Reload => {
@@ -491,10 +463,7 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
                     );
                     IpcResponse::Reloaded { report }
                 }
-                Err(e) => IpcResponse::Error {
-                    code: "CONFIG_LOAD_FAILED".to_string(),
-                    message: e.to_string(),
-                },
+                Err(e) => IpcResponse::error("CONFIG_LOAD_FAILED", e.to_string()),
             }
         }
         OperatorRequest::Shutdown => IpcResponse::Ok,

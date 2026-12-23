@@ -1080,9 +1080,10 @@ impl IpcResponse {
         }
     }
 
-    pub fn error(code: IpcErrorCode, message: impl Into<String>) -> Self {
+    /// `code` is an [`IpcErrorCode`], or plain text when no client acts on it.
+    pub fn error(code: impl fmt::Display, message: impl Into<String>) -> Self {
         IpcResponse::Error {
-            code: code.as_str().to_string(),
+            code: code.to_string(),
             message: message.into(),
         }
     }
