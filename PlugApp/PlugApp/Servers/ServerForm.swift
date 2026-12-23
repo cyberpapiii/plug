@@ -61,12 +61,11 @@ struct ServerForm: Equatable, Sendable {
     }
 
     var isComplete: Bool {
-        guard settingsProblem == nil else { return false }
         // An API server may leave the address to its document.
         if isAPI, isRemote { return true }
         return isRemote
             ? !address.trimmingCharacters(in: .whitespaces).isEmpty
-            : !command.trimmingCharacters(in: .whitespaces).isEmpty
+            : !command.trimmingCharacters(in: .whitespaces).isEmpty && settingsProblem == nil
     }
 
     var config: ServerConfig {
@@ -74,7 +73,13 @@ struct ServerForm: Equatable, Sendable {
         if isRemote {
             // A server that was already remote keeps its kind: saving must not
             // turn an SSE server or an API server into a plain HTTP one.
-            if config.transport == .stdio { config.transport = .http }
+            if config.transport == .stdio {
+                config.transport = .http
+                // Only a local server has these, and the daemon refuses a
+                // sandbox on any other. `plug server edit` drops them too.
+                config.env = [:]
+                config.sandbox = nil
+            }
             config.command = nil
             config.args = []
             let trimmed = address.trimmingCharacters(in: .whitespaces)
@@ -94,8 +99,8 @@ struct ServerForm: Equatable, Sendable {
             config.auth = nil
             config.oauthClientID = nil
             config.oauthScopes = nil
+            config.env = Self.parseSettings(settings)
         }
-        config.env = Self.parseSettings(settings)
         return config
     }
 
@@ -194,19 +199,21 @@ struct ServerFormFields<Extra: View>: View {
                 }
             }
 
-            Section {
-                TextField(
-                    "Variables",
-                    text: $form.settings,
-                    prompt: Text("NAME=value, one per line"),
-                    axis: .vertical
-                )
-                .lineLimit(2...5)
-            } footer: {
-                if let problem = form.settingsProblem {
-                    InlineWarning(problem)
-                } else {
-                    Text("Values the server asks for, like API_KEY. Keys stay out of the settings file.")
+            if !form.isRemote {
+                Section {
+                    TextField(
+                        "Variables",
+                        text: $form.settings,
+                        prompt: Text("NAME=value, one per line"),
+                        axis: .vertical
+                    )
+                    .lineLimit(2...5)
+                } footer: {
+                    if let problem = form.settingsProblem {
+                        InlineWarning(problem)
+                    } else {
+                        Text("Values the server asks for, like API_KEY. Keys stay out of the settings file.")
+                    }
                 }
             }
 

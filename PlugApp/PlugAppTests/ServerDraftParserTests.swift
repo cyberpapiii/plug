@@ -269,6 +269,23 @@ final class ServerFormTests: XCTestCase {
         XCTAssertNil(saved.authToken)
     }
 
+    /// The daemon refuses a sandbox on a network server, which reads no
+    /// variables either.
+    func testMovingAServerToTheNetworkDropsWhatOnlyALocalServerHas() throws {
+        var config = ServerConfig.command("npx", args: ["-y", "linear-mcp"])
+        config.env = ["API_KEY": "abc"]
+        config.sandbox = try JSONDecoder().decode(StdioSandboxConfig.self, from: Data(#"{"enabled":true,"allowNetwork":false,"allowRead":[],"allowWrite":[]}"#.utf8))
+        config.callTimeoutSecs = 45
+        var form = ServerForm(config: config)
+        form.isRemote = true
+        form.address = "https://example.com/mcp"
+        form.settings += "\nnonsense"
+        XCTAssertTrue(form.isComplete, "a field that is not shown cannot block saving")
+        var expected = ServerConfig.remote("https://example.com/mcp")
+        expected.callTimeoutSecs = 45
+        XCTAssertEqual(form.config, expected)
+    }
+
     func testVariablesMustBeNameEqualsValueLines() {
         var form = ServerForm(config: .command("npx", args: []))
         XCTAssertNil(form.settingsProblem)
