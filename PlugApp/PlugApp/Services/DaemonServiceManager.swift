@@ -233,8 +233,8 @@ final class DaemonServiceManager {
             canonical: canonical, recognizedLegacyPaths: legacyPaths
         )
         switch ownership {
-        case .appManagedCurrent, .appManagedStale:
-            try await backend.unregisterAgent()
+        case let .appManagedCurrent(record), let .appManagedStale(record):
+            try await removeAppService(record)
             guard !backend.enabled else { throw DaemonServiceError.commandFailed("Plug could not turn off. Try again.") }
         case .unmanaged where !backend.enabled:
             return
@@ -327,12 +327,8 @@ final class DaemonServiceManager {
         defer { backend.resumeConnectors(paused) }
 
         switch replaced {
-        case .appOwned:
-            // Unregister app-managed jobs while the service still knows the old
-            // registration. Booting the launchd job out first can flip `status` while
-            // Background Task Management stays tied to the previous bundle build, which
-            // then fails every new spawn.
-            try await backend.unregisterAgent()
+        case let .appOwned(record):
+            try await removeAppService(record)
         case let .leftover(_, loaded):
             for record in loaded { try await backend.bootOut(record) }
             if backend.enabled { try await backend.unregisterAgent() }
@@ -363,6 +359,25 @@ final class DaemonServiceManager {
             expectedVersion: canonical.appVersion,
             actualVersion: actualVersion
         )
+    }
+
+    /// Takes this app's own job out of launchd.
+    ///
+    /// Unregistering comes first, while the service still knows the old
+    /// registration. Booting the launchd job out first can flip `status` while
+    /// Background Task Management stays tied to the previous bundle build, which
+    /// then fails every new spawn.
+    ///
+    /// macOS can lose its record of the job while launchd still runs it, as
+    /// when another copy of Plug.app was opened. It then refuses to
+    /// unregister, every time, and only booting the job out removes it.
+    private func removeAppService(_ record: LaunchdJobRecord) async throws {
+        do {
+            try await backend.unregisterAgent()
+        } catch {
+            guard !backend.enabled else { throw error }
+            try await backend.bootOut(record)
+        }
     }
 
     /// Gives the running daemon the startup budget the CLI gives it to prove

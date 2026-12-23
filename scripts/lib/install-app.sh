@@ -49,6 +49,8 @@ install_app_bundle() {
   if [[ -d "$app" ]]; then
     mkdir -p "$attic"
     mv "$app" "$retired"
+    # Moving keeps the build's date, and the cleanup below goes by date.
+    touch "$retired"
   fi
   mv "$incoming" "$app"
 

@@ -297,6 +297,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - `plug doctor --config <path>` reads that config for every check. One check read the default config.
 - Linking or unlinking from the `plug clients` menu uses the config given with `--config`.
 - `plug tools -v` no longer crashes on a tool description with accented or other non-ASCII letters near the cut-off.
+- Plug.app can replace, restart and turn off its service after macOS has lost its login-item record, as when a second copy of Plug.app was opened. It used to fail with "Operation not permitted" every time.
 - `plug clients rename`, `place`, `block`, `unblock` and `only` give the daemon's own error when it does not answer. They used to say no connected client has that name.
 - Reading the summary of an oversized tool result labels it `text/markdown`, as the link to it does. It used to be labelled `application/json`.
 - The sidebar slides all the way back in. It used to slide about halfway and then jump to its place.
