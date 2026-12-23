@@ -332,7 +332,7 @@ impl Monitor {
                     if failures == 1 {
                         tracing::warn!(
                             server = %server_name,
-                            error = %error,
+                            error = %format_args!("{error:#}"),
                             retry_in_secs = delay.as_secs(),
                             "recovery attempt failed; retrying with backoff"
                         );
@@ -340,7 +340,7 @@ impl Monitor {
                         tracing::warn!(
                             server = %server_name,
                             attempts = failures,
-                            error = %error,
+                            error = %format_args!("{error:#}"),
                             retry_every_secs = backoff.max.as_secs(),
                             "server still down; retrying at the slowest rate"
                         );
@@ -348,7 +348,7 @@ impl Monitor {
                         tracing::debug!(
                             server = %server_name,
                             attempts = failures,
-                            error = %error,
+                            error = %format_args!("{error:#}"),
                             retry_in_secs = delay.as_secs(),
                             "recovery attempt failed"
                         );

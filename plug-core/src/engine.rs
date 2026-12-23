@@ -476,7 +476,7 @@ impl Engine {
                 "server '{server_id}' was removed or reconfigured by a concurrent config reload; restart abandoned"
             )),
             Err(e) => {
-                tracing::warn!(server = %server_id, error = %e, "restart failed");
+                tracing::warn!(server = %server_id, error = %format_args!("{e:#}"), "restart failed");
                 Err(e)
             }
         }
@@ -1200,7 +1200,7 @@ async fn run_refresh_loop(engine: &Arc<Engine>, server_name: &str, generation: u
                 // a connection carries it.
                 tracing::warn!(
                     server = %server_name,
-                    error = %e,
+                    error = %format_args!("{e:#}"),
                     "reconnect after token refresh failed; recovering"
                 );
                 engine.recover_server(server_name);

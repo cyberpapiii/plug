@@ -1,4 +1,3 @@
-mod discovery;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::future::Future;
@@ -36,10 +35,13 @@ use crate::config::{Config, ServerConfig, TransportType, UpstreamProtocolMode};
 use crate::transport::sse_client::{LegacySseClientTransport, LegacySseTransportConfig};
 use crate::types::{Availability, HealthState, ServerHealth, ServerStatus, UpstreamServerMetadata};
 
+mod connect;
+mod discovery;
 mod failure;
 mod fault;
 pub(crate) mod path;
 mod promotion;
+use connect::Connecting;
 use failure::StderrTail;
 pub(crate) use fault::Fault;
 use fault::refused_with;
@@ -1472,7 +1474,7 @@ impl ServerManager {
                 Ok((name, Err(e))) => {
                     // A warning: recovery retries it straight away, and at
                     // boot a local upstream is often just not listening yet.
-                    tracing::warn!(server = %name, error = %e, "server failed to start");
+                    tracing::warn!(server = %name, error = %format_args!("{e:#}"), "server failed to start");
                     if let Some(server_config) = config.servers.get(&name) {
                         self.record_error(&name, server_config, &e);
                         self.record_start_failure(&name, server_config, &e);
@@ -1548,7 +1550,9 @@ impl ServerManager {
             None
         };
         let resolved = stores.resolve_server(config, path).await?;
-        let result = Self::start_resolved(name, &resolved, reporting, protocol_gate).await;
+        let result = Connecting::new(name, &resolved, reporting, protocol_gate)
+            .run()
+            .await;
         if matches!(resolved, std::borrow::Cow::Borrowed(_)) {
             return result;
         }
@@ -1572,430 +1576,6 @@ impl ServerManager {
                 }
             }
         }
-    }
-
-    async fn start_resolved(
-        name: &str,
-        config: &ServerConfig,
-        reporting: Reporting,
-        protocol_gate: ProtocolGate,
-    ) -> Result<UpstreamServer, anyhow::Error> {
-        let Reporting { events, check_now } = reporting;
-
-        let timeout_duration = Duration::from_secs(config.timeout_secs);
-        let discovery = discovery::Discovery::default();
-        let effective_protocol_mode =
-            effective_upstream_protocol_mode(config.protocol_mode, protocol_gate.enabled());
-
-        // Set once a stdio server is spawned, so a start that fails or times
-        // out afterwards can say what the server wrote to stderr.
-        let stderr_slot: std::sync::OnceLock<Arc<StderrTail>> = std::sync::OnceLock::new();
-
-        let result = tokio::time::timeout(timeout_duration, async {
-            match config.transport {
-                TransportType::Stdio => {
-                    let command = config
-                        .command
-                        .as_deref()
-                        .ok_or_else(|| anyhow::anyhow!("stdio transport requires a command"))?;
-
-                    let (login_path, path_source) = stdio_path().await;
-                    let mut cmd = build_stdio_command(command, &config.args, config, login_path)?;
-
-                    for (key, value) in &config.env {
-                        cmd.env(key, value);
-                    }
-
-                    // Args are not logged: some servers take their API token
-                    // as a command-line argument.
-                    tracing::info!(
-                        server = %name,
-                        command = %command,
-                        arg_count = config.args.len(),
-                        sandbox = config.sandbox.as_ref().is_some_and(|sandbox| sandbox.enabled),
-                        "spawning server process"
-                    );
-
-                    let (transport, stderr) =
-                        rmcp::transport::child_process::TokioChildProcess::builder(cmd)
-                            // Local tools return large artifacts before Plug spills them to disk.
-                            .max_line_length(32 * 1024 * 1024)
-                            .stderr(std::process::Stdio::piped())
-                            .spawn()
-                            .map_err(|e| spawn_error(command, &e, path_source))?;
-                    let child_pid = transport.id();
-                    let stderr_tail = stderr.map(|stderr| {
-                        StderrTail::capture(
-                            name,
-                            stderr,
-                            failure::config_secrets(config),
-                            check_now,
-                        )
-                    });
-                    if let Some(tail) = &stderr_tail {
-                        let _ = stderr_slot.set(Arc::clone(tail));
-                    }
-
-                    let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
-                    let handler = Arc::new(UpstreamClientHandler::new(
-                        name,
-                        Arc::clone(&tools),
-                        events.clone(),
-                        Duration::from_secs(config.call_timeout_secs),
-                    ));
-
-                    let client: McpClient = handler
-                        .serve_with_lifecycle(
-                            discovery.observe(transport),
-                            client_lifecycle_mode(effective_protocol_mode),
-                        )
-                        .await
-                        .map_err(|e| anyhow::anyhow!("failed to initialize client: {e}"))?;
-
-                    Self::finish_upstream_connection(
-                        name,
-                        config,
-                        client,
-                        tools,
-                        "stdio upstream",
-                        discovery,
-                        effective_protocol_mode,
-                        protocol_gate,
-                        ConnectionGeneration::new(),
-                    )
-                    .await
-                    .map(|upstream| UpstreamServer {
-                        child_pid,
-                        stderr_tail,
-                        ..upstream
-                    })
-                }
-                TransportType::Http => {
-                    let url = config
-                        .url
-                        .as_deref()
-                        .ok_or_else(|| anyhow::anyhow!("HTTP transport requires a URL"))?;
-
-                    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url);
-                    transport_config.retry_config = Arc::new(crate::backoff::Backoff::STREAM);
-
-                    // RMCP's auth_header accepts a raw token and adds the Bearer prefix.
-                    if let Some(token) = resolve_upstream_auth(name, url, config).await? {
-                        transport_config = transport_config.auth_header(token);
-                    }
-
-                    tracing::info!(
-                        server = %name,
-                        url = %url,
-                        "connecting to HTTP upstream"
-                    );
-
-                    // Created before the transport so the client wrapper and
-                    // the eventual `UpstreamServer` share one identity: the
-                    // wrapper is the only thing that ever sees rmcp swap the
-                    // upstream session, and it has to be able to say so.
-                    let connection = ConnectionGeneration::new();
-                    let transport = StreamableHttpClientTransport::with_client(
-                        InitializedNotificationCompatHttpClient::new(
-                            Arc::from(name),
-                            connection.clone(),
-                            events.clone(),
-                        )?,
-                        transport_config,
-                    );
-
-                    let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
-                    let handler = Arc::new(UpstreamClientHandler::new(
-                        name,
-                        Arc::clone(&tools),
-                        events.clone(),
-                        Duration::from_secs(config.call_timeout_secs),
-                    ));
-
-                    match handler
-                        .serve_with_lifecycle(
-                            discovery.observe(transport),
-                            client_lifecycle_mode(effective_protocol_mode),
-                        )
-                        .await
-                    {
-                        Ok(client) => {
-                            Self::finish_upstream_connection(
-                                name,
-                                config,
-                                client,
-                                tools,
-                                "HTTP upstream",
-                                discovery,
-                                effective_protocol_mode,
-                                protocol_gate,
-                                connection,
-                            )
-                            .await
-                        }
-                        Err(e) => {
-                            let fall_back =
-                                should_fallback_to_legacy_sse(effective_protocol_mode, &e);
-                            let error = anyhow::Error::new(e)
-                                .context("failed to connect to HTTP upstream");
-                            if fall_back {
-                                tracing::info!(
-                                    server = %name,
-                                    error = %error,
-                                    "HTTP upstream looks legacy-SSE compatible; falling back"
-                                );
-                                Self::connect_sse_upstream(
-                                    name,
-                                    config,
-                                    events,
-                                    protocol_gate,
-                                )
-                                .await
-                            } else {
-                                Err(error)
-                            }
-                        }
-                    }
-                }
-                TransportType::Sse => {
-                    if effective_protocol_mode != UpstreamProtocolMode::Legacy {
-                        anyhow::bail!(
-                            "legacy SSE transport does not support {:?} MCP lifecycle negotiation",
-                            effective_protocol_mode
-                        );
-                    }
-                    Self::connect_sse_upstream(name, config, events, protocol_gate)
-                        .await
-                }
-                TransportType::OpenApi => {
-                    let document = crate::openapi::load(name, config).await?;
-
-                    // The adapter is a real MCP server on the far end of an
-                    // in-process pipe. It stops when the client side drops.
-                    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-                    let adapter = crate::openapi::OpenApiServer::new(document, config)?;
-                    let server_name = name.to_string();
-                    tokio::spawn(async move {
-                        let ended = match adapter.serve(server_io).await {
-                            Ok(service) => service.waiting().await.map(|_| ()).map_err(|e| e.to_string()),
-                            Err(error) => Err(error.to_string()),
-                        };
-                        if let Err(error) = ended {
-                            tracing::debug!(server = %server_name, %error, "OpenAPI adapter stopped");
-                        }
-                    });
-
-                    let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
-                    let handler = Arc::new(UpstreamClientHandler::new(
-                        name,
-                        Arc::clone(&tools),
-                        events.clone(),
-                        Duration::from_secs(config.call_timeout_secs),
-                    ));
-                    let client: McpClient = handler
-                        .serve(client_io)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("failed to initialize client: {e}"))?;
-
-                    Self::finish_upstream_connection(
-                        name,
-                        config,
-                        client,
-                        tools,
-                        "OpenAPI upstream",
-                        discovery::Discovery::default(),
-                        UpstreamProtocolMode::Legacy,
-                        protocol_gate,
-                        ConnectionGeneration::new(),
-                    )
-                    .await
-                }
-            }
-        })
-        .await;
-
-        // Not logged here: every caller logs a failure once, with the server
-        // name and what it will do next, or returns it to the operator.
-        match result {
-            Ok(Ok(server)) => {
-                if let Some(tail) = &server.stderr_tail {
-                    tail.mark_running();
-                }
-                Ok(server)
-            }
-            Ok(Err(e)) => Err(match stderr_slot.get() {
-                Some(tail) => tail.explain(name, e).await,
-                None => e,
-            }),
-            Err(_) => {
-                let e = anyhow::anyhow!(
-                    "server '{name}' timed out after {}s during startup",
-                    config.timeout_secs
-                );
-                Err(match stderr_slot.get() {
-                    Some(tail) => tail.explain(name, e).await,
-                    None => e,
-                })
-            }
-        }
-    }
-
-    async fn connect_sse_upstream(
-        name: &str,
-        config: &ServerConfig,
-        events: Weak<dyn UpstreamEvents>,
-        protocol_gate: ProtocolGate,
-    ) -> Result<UpstreamServer, anyhow::Error> {
-        let url = config
-            .url
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("SSE transport requires a URL"))?;
-
-        let auth_token = resolve_upstream_auth(name, url, config).await?;
-        let mut transport_config = LegacySseTransportConfig::with_uri(url)
-            .endpoint_wait_timeout(Duration::from_secs(config.timeout_secs))
-            .post_timeout(Duration::from_secs(config.timeout_secs));
-        if let Some(token) = auth_token {
-            transport_config = transport_config.auth_token(token.as_str());
-        }
-
-        tracing::info!(
-            server = %name,
-            url = %url,
-            "connecting to legacy SSE upstream"
-        );
-
-        // Created before the transport so the retry loop and the eventual
-        // `UpstreamServer` share one identity: the loop reconnects underneath
-        // without anything above it being rebuilt, and advancing the shared
-        // value is the only way that reaches the subscription registry.
-        let connection = ConnectionGeneration::new();
-        let transport_config = transport_config.session_observer({
-            let connection = connection.clone();
-            let events = events.clone();
-            Arc::new(move || on_upstream_session_replaced(&connection, &events))
-        });
-
-        let transport = LegacySseClientTransport::connect(transport_config)
-            .await
-            .context("failed to connect to legacy SSE upstream")?;
-
-        let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
-        let handler = Arc::new(UpstreamClientHandler::new(
-            name,
-            Arc::clone(&tools),
-            events,
-            Duration::from_secs(config.call_timeout_secs),
-        ));
-
-        let client: McpClient = handler
-            .serve(transport)
-            .await
-            .context("failed to connect to legacy SSE upstream")?;
-
-        Self::finish_upstream_connection(
-            name,
-            config,
-            client,
-            tools,
-            "legacy SSE upstream",
-            discovery::Discovery::default(),
-            UpstreamProtocolMode::Legacy,
-            protocol_gate,
-            connection,
-        )
-        .await
-    }
-
-    /// Every transport ends here, so the start paths cannot drift apart.
-    #[allow(clippy::too_many_arguments)]
-    async fn finish_upstream_connection(
-        name: &str,
-        config: &ServerConfig,
-        client: McpClient,
-        tools: Arc<ArcSwap<Vec<Tool>>>,
-        transport_label: &str,
-        discovery: discovery::Discovery,
-        effective_protocol_mode: UpstreamProtocolMode,
-        protocol_gate: ProtocolGate,
-        connection: ConnectionGeneration,
-    ) -> Result<UpstreamServer, anyhow::Error> {
-        let server_info = client.peer().peer_info();
-        let selected_protocol_version = server_info
-            .as_ref()
-            .map(|info| info.protocol_version.to_string())
-            .unwrap_or_else(|| crate::protocol::SUPPORTED_PROTOCOL_VERSION.to_string());
-        let protocol_era = crate::protocol::ProtocolEra::from_version(
-            &server_info
-                .as_ref()
-                .map(|info| info.protocol_version.clone())
-                .unwrap_or(rmcp::model::ProtocolVersion::V_2025_11_25),
-        );
-        let upstream = server_info.as_ref().and_then(|info| {
-            info.server_info.as_ref().and_then(|implementation| {
-                upstream_metadata_from_implementation(implementation, &selected_protocol_version)
-            })
-        });
-        if let Some(info) = server_info.as_ref() {
-            let implementation = info.server_info.as_ref();
-            tracing::info!(
-                server = %name,
-                server_name = implementation.map(|value| value.name.as_ref()).unwrap_or("unknown"),
-                server_version = implementation.map(|value| value.version.as_ref()).unwrap_or("unknown"),
-                configured_protocol = ?config.protocol_mode,
-                effective_protocol = ?effective_protocol_mode,
-                selected_protocol = %info.protocol_version,
-                "connected to {transport_label}"
-            );
-        }
-
-        let mut capabilities = server_info
-            .map(|info| info.capabilities.clone())
-            .unwrap_or_default();
-        let legacy = protocol_era == crate::protocol::ProtocolEra::Legacy;
-        if !legacy {
-            capabilities.extensions = None;
-            capabilities.experimental = None;
-        }
-
-        // The legacy task probe runs beside the tool listing rather than after
-        // it, and on its own short bound, so a legacy server that ignores
-        // `tasks/list` costs at most the probe bound instead of its whole
-        // start timeout.
-        let probe_timeout =
-            LEGACY_TASKS_PROBE_TIMEOUT.min(Duration::from_secs(config.call_timeout_secs));
-        let (tools_result, ()) = tokio::join!(client.peer().list_all_tools(), async {
-            if legacy {
-                restore_legacy_task_capability(client.peer(), &mut capabilities, probe_timeout)
-                    .await;
-            }
-        });
-        let tools_result = tools_result.context("failed to list tools")?;
-        tools.store(Arc::new(tools_result));
-
-        Ok(UpstreamServer {
-            name: name.to_string(),
-            config: config.clone(),
-            client,
-            tools,
-            capabilities,
-            upstream,
-            protocol_era,
-            selected_protocol_version,
-            protocol_note: if !legacy {
-                None
-            } else if config.protocol_mode == UpstreamProtocolMode::Legacy {
-                Some("Configured for legacy MCP".into())
-            } else if !protocol_gate.enabled() {
-                Some("Modern upstream negotiation is disabled".into())
-            } else {
-                discovery.explanation()
-            },
-            protocol_gate,
-            connection,
-            child_pid: None,
-            stderr_tail: None,
-        })
     }
 
     /// Whether calls may be routed to `name`. A server not checked yet may.
@@ -2636,42 +2216,6 @@ async fn terminate_process(pid: u32) {
 impl Default for ServerManager {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Resolve the bearer token to send to a remote upstream: the verified OAuth
-/// token for `auth = "oauth"`, the static `auth_token` otherwise. Shared by
-/// the HTTP and legacy SSE paths.
-async fn resolve_upstream_auth(
-    name: &str,
-    url: &str,
-    config: &ServerConfig,
-) -> Result<Option<String>, anyhow::Error> {
-    reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("invalid URL '{url}': {e}"))?;
-
-    if !config.is_oauth() {
-        return Ok(config.auth_token.as_ref().map(|t| t.as_str().to_string()));
-    }
-    match crate::oauth::verified_access_token_for_resource(
-        name,
-        url,
-        Duration::from_secs(config.timeout_secs),
-    )
-    .await
-    {
-        Ok(Some(token)) => Ok(Some(token)),
-        Err(error) => Err(anyhow::anyhow!(
-            "OAuth authority verification failed for server '{name}': {error}"
-        )),
-        Ok(None) => {
-            tracing::info!(
-                server = %name,
-                "OAuth server has no available token, marking AuthRequired"
-            );
-            Err(anyhow::Error::new(crate::oauth::AuthRejected(format!(
-                "OAuth authorization required for server '{name}'. Run `plug auth login --server {name}` to authenticate."
-            ))))
-        }
     }
 }
 
@@ -5381,14 +4925,19 @@ mod tests {
         }
     }
 
-    async fn silent_legacy_client() -> (McpClient, Arc<ArcSwap<Vec<Tool>>>, Arc<tokio::sync::Notify>)
-    {
+    fn silent_legacy_server() -> (tokio::io::DuplexStream, Arc<tokio::sync::Notify>) {
         let (server_transport, client_transport) = tokio::io::duplex(4096);
         let ping_received = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(serve_silent_legacy_upstream(
             server_transport,
             Arc::clone(&ping_received),
         ));
+        (client_transport, ping_received)
+    }
+
+    async fn silent_legacy_client() -> (McpClient, Arc<ArcSwap<Vec<Tool>>>, Arc<tokio::sync::Notify>)
+    {
+        let (client_transport, ping_received) = silent_legacy_server();
         let tools = Arc::new(ArcSwap::from_pointee(Vec::<Tool>::new()));
         let client: McpClient = Arc::new(UpstreamClientHandler::new_for_tests(
             Arc::from("silent"),
@@ -5447,21 +4996,22 @@ mod tests {
     /// ignores `tasks/list` failed to start at all.
     #[tokio::test]
     async fn legacy_server_ignoring_tasks_list_still_starts_promptly() {
-        let (client, tools, _) = silent_legacy_client().await;
+        let (transport, _) = silent_legacy_server();
 
         let mut config = test_server_config();
         config.call_timeout_secs = 300;
         let started = std::time::Instant::now();
-        let upstream = ServerManager::finish_upstream_connection(
+        let upstream = Connecting::new(
             "silent",
             &config,
-            client,
-            tools,
-            "test upstream",
-            discovery::Discovery::default(),
-            UpstreamProtocolMode::Legacy,
+            ServerManager::new().reporting(),
             ProtocolGate::default(),
-            ConnectionGeneration::new(),
+        )
+        .serve(
+            transport,
+            UpstreamProtocolMode::Legacy,
+            "test upstream",
+            "failed to initialize client",
         )
         .await
         .expect("a silent tasks/list probe is not a start failure");
