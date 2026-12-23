@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::rejection::{FormRejection, JsonRejection, QueryRejection};
-use axum::extract::{Form, Query, State};
+use axum::extract::{Form, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
@@ -15,7 +16,7 @@ use crate::downstream_oauth::{
 };
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use passkey_auth::{AuthenticationResponse, RegistrationResponse};
 
 #[derive(Debug, serde::Deserialize)]
@@ -196,82 +197,15 @@ async fn oauth_authorize(
     }
 }
 
-async fn oauth_consent_javascript(
-    State(manager): State<DownstreamOauthManager>,
-    headers: HeaderMap,
-) -> Response {
-    browser_asset(
-        &manager,
-        &headers,
-        super::oauth_ui::CONSENT_JAVASCRIPT,
-        super::oauth_ui::JAVASCRIPT_TYPE,
-    )
-}
-
-async fn oauth_enroll_javascript(
-    State(manager): State<DownstreamOauthManager>,
-    headers: HeaderMap,
-) -> Response {
-    browser_asset(
-        &manager,
-        &headers,
-        super::oauth_ui::ENROLL_JAVASCRIPT,
-        super::oauth_ui::JAVASCRIPT_TYPE,
-    )
-}
-
-async fn oauth_stylesheet(
-    State(manager): State<DownstreamOauthManager>,
-    headers: HeaderMap,
-) -> Response {
-    browser_asset(
-        &manager,
-        &headers,
-        super::oauth_ui::STYLESHEET,
-        super::oauth_ui::STYLESHEET_TYPE,
-    )
-}
-
-async fn oauth_icon(State(manager): State<DownstreamOauthManager>, headers: HeaderMap) -> Response {
-    browser_asset(
-        &manager,
-        &headers,
-        super::oauth_ui::ICON,
-        super::oauth_ui::ICON_TYPE,
-    )
-}
-
-/// A file the sign-in pages load, served only where those pages are.
-fn browser_asset(
-    manager: &DownstreamOauthManager,
-    headers: &HeaderMap,
-    source: &'static str,
-    content_type: &'static str,
-) -> Response {
-    if !public_browser_request_allowed(manager, headers, false) {
-        return oauth_forbidden_response();
-    }
-    super::oauth_ui::asset(source, content_type)
-}
-
-async fn oauth_owner_enroll(
-    State(manager): State<DownstreamOauthManager>,
-    headers: HeaderMap,
-) -> Response {
-    if !public_browser_request_allowed(&manager, &headers, false) {
-        return oauth_forbidden_response();
-    }
-    super::oauth_ui::enrollment_page()
+/// A file the sign-in pages load.
+fn asset(source: &'static str, content_type: &'static str) -> MethodRouter<DownstreamOauthManager> {
+    get(move || async move { super::oauth_ui::asset(source, content_type) })
 }
 
 async fn oauth_consent_challenge(
     State(manager): State<DownstreamOauthManager>,
-    headers: HeaderMap,
     request: Result<Json<OAuthConsentChallengeRequest>, JsonRejection>,
 ) -> Response {
-    if !public_browser_request_allowed(&manager, &headers, true) {
-        return oauth_forbidden_response();
-    }
     let Json(request) = match request {
         Ok(request) => request,
         Err(_) => return oauth_error_response(&DownstreamOauthError::InvalidAuthorizationRequest),
@@ -285,12 +219,8 @@ async fn oauth_consent_challenge(
 
 async fn oauth_consent_decision(
     State(manager): State<DownstreamOauthManager>,
-    headers: HeaderMap,
     decision: Result<Json<OAuthConsentDecision>, JsonRejection>,
 ) -> Response {
-    if !public_browser_request_allowed(&manager, &headers, true) {
-        return oauth_forbidden_response();
-    }
     let Json(decision) = match decision {
         Ok(decision) => decision,
         Err(_) => return oauth_error_response(&DownstreamOauthError::InvalidAuthorizationRequest),
@@ -320,12 +250,8 @@ async fn oauth_consent_decision(
 
 async fn oauth_owner_enroll_challenge(
     State(manager): State<DownstreamOauthManager>,
-    headers: HeaderMap,
     request: Result<Json<OAuthOwnerEnrollmentChallengeRequest>, JsonRejection>,
 ) -> Response {
-    if !public_browser_request_allowed(&manager, &headers, true) {
-        return oauth_forbidden_response();
-    }
     let Json(request) = match request {
         Ok(request) => request,
         Err(_) => return oauth_error_response(&DownstreamOauthError::InvalidOwnerBootstrap),
@@ -338,12 +264,8 @@ async fn oauth_owner_enroll_challenge(
 
 async fn oauth_owner_enroll_complete(
     State(manager): State<DownstreamOauthManager>,
-    headers: HeaderMap,
     request: Result<Json<OAuthOwnerEnrollmentCompleteRequest>, JsonRejection>,
 ) -> Response {
-    if !public_browser_request_allowed(&manager, &headers, true) {
-        return oauth_forbidden_response();
-    }
     let Json(request) = match request {
         Ok(request) => request,
         Err(_) => return oauth_error_response(&DownstreamOauthError::InvalidOwnerAssertion),
@@ -443,9 +365,6 @@ async fn oauth_token(
 
 fn oauth_credential_response<T: serde::Serialize>(payload: T) -> Response {
     let mut response = oauth_json_response(StatusCode::OK, payload);
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
         .headers_mut()
         .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
@@ -623,45 +542,55 @@ fn oauth_authorization_error_response(error: &DownstreamOauthError) -> Response 
     super::oauth_ui::authorization_error_page(status, code, description)
 }
 
-fn oauth_forbidden_response() -> Response {
+/// Which requests a group of browser routes answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserRoutes {
+    /// Pages and the files they load. Typing the address sends no Origin.
+    Pages,
+    /// What the pages' scripts post, which always carries their Origin.
+    Ceremonies,
+}
+
+/// Serve the browser routes only at the issuer's own address, only to its
+/// own pages, and only while saved sign-ins can be trusted.
+async fn guard_browser_routes(
+    State((manager, routes)): State<(DownstreamOauthManager, BrowserRoutes)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if browser_request_allowed(&manager, request.headers(), routes) {
+        return next.run(request).await;
+    }
     let mut response = StatusCode::FORBIDDEN.into_response();
     super::oauth_ui::apply_oauth_security_headers(&mut response);
     response
 }
 
-fn public_browser_request_allowed(
+fn browser_request_allowed(
     manager: &DownstreamOauthManager,
     headers: &HeaderMap,
-    require_origin: bool,
+    routes: BrowserRoutes,
 ) -> bool {
     if manager.durability_degraded() {
         return false;
     }
-    let Ok(base_url) = url::Url::parse(manager.base_url()) else {
-        return false;
-    };
-    let Some(host) = base_url.host_str() else {
-        return false;
-    };
-    let expected_host = match base_url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_string(),
-    };
+    let issuer = &manager.owner_security.origin;
     let mut hosts = headers.get_all(header::HOST).iter();
-    if hosts.next().and_then(|value| value.to_str().ok()) != Some(expected_host.as_str())
+    if hosts.next().and_then(|value| value.to_str().ok())
+        != Some(&issuer[url::Position::BeforeHost..url::Position::AfterPort])
         || hosts.next().is_some()
     {
         return false;
     }
     let mut origins = headers.get_all(header::ORIGIN).iter();
-    let origin = origins.next().and_then(|value| value.to_str().ok());
+    let origin = origins.next();
     if origins.next().is_some() {
         return false;
     }
-    if !require_origin && origin.is_none() {
-        return true;
+    match origin {
+        None => routes == BrowserRoutes::Pages,
+        Some(origin) => origin.as_bytes() == issuer.origin().ascii_serialization().as_bytes(),
     }
-    origin == Some(base_url.origin().ascii_serialization().as_str())
 }
 
 /// Bucket a registration attempt by caller.
@@ -725,6 +654,40 @@ fn oauth_authorization_error_redirect(
 /// The authorization server and sign-in pages. Served only when the
 /// listener signs clients in with OAuth.
 pub(super) fn router(manager: DownstreamOauthManager) -> Router {
+    use super::oauth_ui;
+    let guarded =
+        |routes| middleware::from_fn_with_state((manager.clone(), routes), guard_browser_routes);
+    let pages = Router::new()
+        .route(
+            paths::OWNER_ENROLL,
+            get(|| async { oauth_ui::enrollment_page() }),
+        )
+        .route(
+            paths::CONSENT_SCRIPT,
+            asset(oauth_ui::CONSENT_JAVASCRIPT, oauth_ui::JAVASCRIPT_TYPE),
+        )
+        .route(
+            paths::ENROLL_SCRIPT,
+            asset(oauth_ui::ENROLL_JAVASCRIPT, oauth_ui::JAVASCRIPT_TYPE),
+        )
+        .route(
+            paths::STYLESHEET,
+            asset(oauth_ui::STYLESHEET, oauth_ui::STYLESHEET_TYPE),
+        )
+        .route(paths::ICON, asset(oauth_ui::ICON, oauth_ui::ICON_TYPE))
+        .route_layer(guarded(BrowserRoutes::Pages));
+    let ceremonies = Router::new()
+        .route(paths::CONSENT_CHALLENGE, post(oauth_consent_challenge))
+        .route(paths::CONSENT_DECISION, post(oauth_consent_decision))
+        .route(
+            paths::OWNER_ENROLL_CHALLENGE,
+            post(oauth_owner_enroll_challenge),
+        )
+        .route(
+            paths::OWNER_ENROLL_COMPLETE,
+            post(oauth_owner_enroll_complete),
+        )
+        .route_layer(guarded(BrowserRoutes::Ceremonies));
     Router::new()
         .route(
             paths::AUTHORIZATION_SERVER_METADATA,
@@ -744,23 +707,10 @@ pub(super) fn router(manager: DownstreamOauthManager) -> Router {
         )
         .route(paths::REGISTER, post(oauth_register))
         .route(paths::AUTHORIZE, get(oauth_authorize))
-        .route(paths::CONSENT_SCRIPT, get(oauth_consent_javascript))
-        .route(paths::CONSENT_CHALLENGE, post(oauth_consent_challenge))
-        .route(paths::CONSENT_DECISION, post(oauth_consent_decision))
-        .route(paths::OWNER_ENROLL, get(oauth_owner_enroll))
-        .route(paths::ENROLL_SCRIPT, get(oauth_enroll_javascript))
-        .route(paths::STYLESHEET, get(oauth_stylesheet))
-        .route(paths::ICON, get(oauth_icon))
-        .route(
-            paths::OWNER_ENROLL_CHALLENGE,
-            post(oauth_owner_enroll_challenge),
-        )
-        .route(
-            paths::OWNER_ENROLL_COMPLETE,
-            post(oauth_owner_enroll_complete),
-        )
         .route(paths::TOKEN, post(oauth_token))
         .route(paths::ASSUMED_TOKEN, post(oauth_token))
+        .merge(pages)
+        .merge(ceremonies)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(manager)
 }
@@ -1373,6 +1323,48 @@ mod tests {
                 .await
                 .expect("challenge response");
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_browser_route_answers_only_the_issuers_own_address_and_pages() {
+        let manager = isolated_oauth_manager(vec!["tools:read".to_string()]);
+        let app = build_router(oauth_test_state_with_manager(manager));
+        let status = async |method: &str, path: &str, host: &str, origin: Option<&str>| {
+            let mut request = HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, host)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            app.clone()
+                .oneshot(request.body(Body::from("{}")).unwrap())
+                .await
+                .unwrap()
+                .status()
+        };
+        let (own, other) = ("plug.example.com", "other.example.com");
+        let own_page = Some("https://plug.example.com");
+        for (method, path) in [
+            ("GET", paths::OWNER_ENROLL),
+            ("GET", paths::CONSENT_SCRIPT),
+            ("GET", paths::ENROLL_SCRIPT),
+            ("GET", paths::STYLESHEET),
+            ("GET", paths::ICON),
+            ("POST", paths::CONSENT_CHALLENGE),
+            ("POST", paths::CONSENT_DECISION),
+            ("POST", paths::OWNER_ENROLL_CHALLENGE),
+            ("POST", paths::OWNER_ENROLL_COMPLETE),
+        ] {
+            let refused = StatusCode::FORBIDDEN;
+            assert_eq!(status(method, path, other, own_page).await, refused);
+            let foreign = Some("https://other.example.com");
+            assert_eq!(status(method, path, own, foreign).await, refused);
+            assert_ne!(status(method, path, own, own_page).await, refused, "{path}");
+            let no_origin = status(method, path, own, None).await;
+            assert_eq!(no_origin == refused, method == "POST", "{path}");
         }
     }
 
