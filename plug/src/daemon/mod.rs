@@ -1643,7 +1643,7 @@ mod tests {
     /// An operator connection reads one reply per request, so a gate push
     /// before the reply would be taken for it. Only a registered connection
     /// is told.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn only_a_registered_connection_is_pushed_gate_changes() {
         let engine = Engine::new(plug_core::config::Config::default());
         let router = engine.tool_router();
