@@ -109,11 +109,9 @@ impl Monitor {
         let monitor = self.clone();
         let name = name.to_string();
         self.tracker.spawn(async move {
-            // A server that is already missing an upstream is known-bad before the
-            // loop begins -- typically a local upstream still binding its port
-            // after a reboot -- so it skips both the stagger and the consumed first
-            // tick and goes straight to recovery. Only servers that started healthy
-            // were just contacted and need neither an immediate ping nor a herd.
+            // A server that failed to start, often a local one still binding
+            // its port after a reboot, goes straight to recovery. Only servers
+            // that were just reached wait out the stagger.
             let started_healthy = monitor.servers.get_upstream(&name).is_some();
             if started_healthy {
                 let stagger = Duration::from_millis(rand::random_range(0..10_000));
@@ -126,10 +124,8 @@ impl Monitor {
 
             let mut tick = tokio::time::interval(Duration::from_secs(interval_secs));
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            // `interval` yields its first tick immediately. For a server that
-            // started healthy that tick would be a redundant ping, so it is
-            // consumed here. Consuming it unconditionally used to leave a failed
-            // server down for a whole interval after login even once it was ready.
+            // The first tick is immediate, and a server that just started needs
+            // no ping.
             if started_healthy {
                 tick.tick().await;
             }
@@ -217,8 +213,6 @@ impl Monitor {
         }
     }
 
-    /// Have `server_name` reconnected until it works, even while it looks
-    /// healthy: someone saw its connection go bad.
     pub(crate) fn recover(&self, server_name: &str) {
         self.supervision.want_reconnect(server_name);
         self.start_recovery(server_name, false);
@@ -419,9 +413,7 @@ fn network_changed(before: Option<std::net::IpAddr>, now: Option<std::net::IpAdd
     now.is_some() && now != before
 }
 
-/// Ping a single upstream server and update its health state.
-///
-/// Returns `Some((old, new))` if the health state changed, `None` if not.
+/// Returns the old and new health when it changed.
 async fn health_check_server(
     mgr: &ServerManager,
     name: &str,
@@ -431,8 +423,7 @@ async fn health_check_server(
         None => return None,
     };
 
-    // Use the first list_tools page as a lightweight liveness probe rather than
-    // enumerating the full merged surface on every health cycle.
+    // The first page of tools is a light liveness probe.
     let result = tokio::time::timeout(PROBE_TIMEOUT, upstream.client.peer().list_tools(None)).await;
 
     let success = matches!(result, Ok(Ok(_)));
@@ -486,9 +477,8 @@ mod tests {
         assert!(!super::network_changed(None, None));
     }
 
-    /// The 0-10s start stagger exists to spread pings to servers that are up.
-    /// A server that failed at boot has nothing to ping and should go straight
-    /// to recovery, not sit out a random share of the stagger first.
+    /// The stagger spreads out pings, and a server that failed at boot has
+    /// nothing to ping.
     #[tokio::test(start_paused = true)]
     async fn startup_failure_skips_the_health_start_jitter() {
         let mut config = Config::default();
@@ -523,10 +513,7 @@ mod tests {
             .filter(move |event| event.fields.contains(&field))
     }
 
-    /// A server that stays down used to be retried about six times a minute
-    /// forever: each health tick started a fresh round of five retries from
-    /// 1s, and each round logged a warning per attempt plus an error. Now one
-    /// episode backs off to once a minute and logs a handful of lines.
+    /// One episode backs off to once a minute and logs a handful of lines.
     #[tokio::test(start_paused = true)]
     async fn a_server_that_stays_down_backs_off_and_stays_quiet() {
         let capture = crate::test_log::EventCapture::default();
@@ -546,8 +533,8 @@ mod tests {
         let spawns = events_for(&events, "dead")
             .filter(|event| event.fields.contains("spawning server process"))
             .count();
-        // 1s, 2s, ... 32s reach the cap after about a minute, then one attempt
-        // per 60s (plus up to 10% jitter) fills the rest of the hour.
+        // The waits reach the cap after about a minute; then one attempt per 60
+        // s plus up to 10% jitter.
         assert!(
             (50..=70).contains(&spawns),
             "expected about 60 start attempts in an hour, got {spawns}"
@@ -565,9 +552,8 @@ mod tests {
         );
     }
 
-    /// A recovery that finds another start of its server running waits it
-    /// out and tries again. It used to end there, and a server whose other
-    /// start then failed was left down with nothing bringing it back.
+    /// The other start may fail too, and then nothing else brings the server
+    /// back.
     #[tokio::test(start_paused = true)]
     async fn recovery_outlasts_another_start_of_the_same_server() {
         let capture = crate::test_log::EventCapture::default();
@@ -593,10 +579,8 @@ mod tests {
         assert!(spawns >= 1, "recovery gave up while another start ran");
     }
 
-    /// Recovery reports success once, with how many attempts it took.
-    ///
-    /// Real time: the upstream is a real process, and a paused clock would
-    /// fire its start timeout while the runtime waits on the child's pipes.
+    /// Real time: a paused clock would fire the start timeout while the runtime
+    /// waits on the child's pipes.
     #[tokio::test]
     async fn recovery_logs_once_when_the_server_comes_back() {
         let mock = plug_test_harness::mock_server_bin();
@@ -615,7 +599,6 @@ mod tests {
         engine.start().await;
         let mut notifications = engine.tool_router().subscribe_notifications();
 
-        // The upstream appears once the first recovery attempt has failed.
         tokio::time::timeout(Duration::from_secs(15), async {
             while !events_for(&capture.events(), "late")
                 .any(|event| event.fields.contains("recovery attempt failed"))

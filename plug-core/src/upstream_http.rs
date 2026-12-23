@@ -9,13 +9,8 @@ use rmcp::transport::auth::{
     OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
 };
 
-/// How long an upstream HTTP connect may take before it is abandoned.
-///
-/// DNS, TCP and TLS to a reachable host settle well inside a second even
-/// across an ocean, so a connect still running after this is not slow, it is
-/// not happening. Without a bound it runs until the per-server start timeout
-/// expires — thirty seconds by default — and startup readiness waits on it,
-/// which is how one unreachable remote server delays every other one.
+/// DNS, TCP and TLS to a reachable host take well under a second. Unbounded, a
+/// connect runs until the server's start timeout, and startup waits on it.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which redirects an upstream client follows. None of them follows a

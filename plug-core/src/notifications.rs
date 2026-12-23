@@ -8,7 +8,6 @@ use rmcp::model::{
     ToolListChangedNotification,
 };
 
-/// Internal protocol notifications used for downstream transport fan-out.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProtocolNotification {
     ToolListChanged,
@@ -164,7 +163,6 @@ impl ProtocolNotification {
         }
     }
 
-    /// Convert the internal notification to a server-to-client JSON-RPC message.
     pub fn to_server_jsonrpc_message(&self) -> ServerJsonRpcMessage {
         match self {
             ProtocolNotification::ToolListChanged
@@ -207,7 +205,6 @@ impl ProtocolNotification {
         }
     }
 
-    /// Convert the internal notification to a JSON value suitable for SSE.
     pub fn to_json_value(&self) -> serde_json::Value {
         match serde_json::to_value(self.to_server_jsonrpc_message()) {
             Ok(value) => value,

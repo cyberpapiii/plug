@@ -1,12 +1,9 @@
 #![forbid(unsafe_code)]
-// Exercise the complete MCP 2025-11-25 surface even where RMCP 3.1 marks
-// features deprecated toward future SEP-2577.
+// rmcp marks features of MCP 2025-11-25 deprecated; the mock serves them all.
 #![allow(deprecated)]
 
-//! Mock MCP server for integration testing.
-//!
-//! A real MCP server binary that exposes configurable tools via stdio transport.
-//! Each tool returns a text response echoing the arguments it was called with.
+//! An MCP server for tests, over stdio. Each tool answers with the arguments it
+//! was called with.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -505,14 +502,10 @@ impl ServerHandler for MockServer {
     ) -> impl Future<Output = Result<ListResourcesResult, McpError>> + Send + '_ {
         async move {
             let _ = append_request_log(self.request_log_file.as_deref(), "resources/list").await;
-            // Hang on resource listing so tests can exercise the per-server
-            // listing timeout in refresh_tools (a connected-but-stalled
-            // upstream must not block the whole catalog refresh).
             if self.fail_mode == "timeout" {
                 eprintln!("mock-mcp-server: timeout mode, hanging on list_resources");
                 std::future::pending::<()>().await;
             }
-            // Test-driven transient failure: error while the flag file exists.
             if let Some(path) = &self.list_fail_flag_file
                 && std::path::Path::new(path).exists()
             {
@@ -522,7 +515,6 @@ impl ServerHandler for MockServer {
                     None,
                 ));
             }
-            // Test-driven genuine removal: empty success while the flag exists.
             if let Some(path) = &self.list_empty_flag_file
                 && std::path::Path::new(path).exists()
             {
@@ -672,9 +664,6 @@ impl ServerHandler for MockServer {
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CompleteResult, McpError>> + Send + '_ {
         async move {
-            // Gate on the capability flag, consistent with list_prompts /
-            // get_prompt / list_resource_templates — so an upstream that did not
-            // advertise completions does not silently answer completion requests.
             if !self.completions {
                 return Err(McpError::invalid_request(
                     "completions capability not enabled",

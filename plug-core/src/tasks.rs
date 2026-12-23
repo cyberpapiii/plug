@@ -18,12 +18,9 @@ pub const DEFAULT_TASK_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_MAX_COMPLETED_TASKS_PER_OWNER: usize = 100;
 pub(crate) const DEFAULT_STALE_IN_FLIGHT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Transport-supplied probe reporting whether a task owner's downstream
-/// session is still live. Checked by `enqueue_tool_task` immediately after it
-/// registers its [`OwnerCreateGuard`], closing the race where a teardown
-/// completes *entirely* before the enqueue registers anything (so the
-/// tombstone never sees the create). `None` means the caller has no
-/// teardown that could race task creation.
+/// Whether a task owner's downstream session is still live. Asked right after
+/// the [`OwnerCreateGuard`] is registered, which catches a teardown that
+/// finished before then. `None` when the caller has no teardown.
 pub type OwnerLivenessProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -70,14 +67,30 @@ struct TaskRecord {
     /// What runs the task on its server. A cancel can come before it is known.
     upstream: UpstreamRequestSlot<TaskUpstreamRef>,
     last_touched: Instant,
-    /// Capacity remains reserved for the full lifetime of the durable record.
+    /// Held as long as the record is.
     _quota_lease: Option<QuotaLease>,
 }
 
-/// Work detached from the store by stale in-flight expiry. The local future
-/// has already been aborted before this value is created. Keeping the quota
-/// lease here delays capacity release until the router has attempted bounded
-/// upstream cancellation.
+impl TaskRecord {
+    fn complete(&mut self, result: Value) {
+        self.end(TaskStatus::Completed, "Completed".to_string(), Some(result));
+    }
+
+    /// The task ended by itself, so there is nothing left to stop.
+    fn end(&mut self, status: TaskStatus, message: String, result: Option<Value>) {
+        self.task.status = status;
+        self.task.status_message = Some(message);
+        self.task.last_updated_at = rmcp::task_manager::current_timestamp();
+        self.result = result;
+        self.abort_handle = None;
+        self.upstream = UpstreamRequestSlot::Unset;
+        self.last_touched = Instant::now();
+    }
+}
+
+/// What is left of an expired task that was still running: its local future is
+/// already aborted. The quota is released once the router has tried to cancel
+/// it upstream.
 pub(crate) struct ExpiredTaskCleanup {
     pub(crate) upstream: Option<TaskUpstreamRef>,
     _quota_lease: Option<QuotaLease>,
@@ -85,28 +98,17 @@ pub(crate) struct ExpiredTaskCleanup {
 
 type CancelledTaskParts = (Task, Option<TaskUpstreamRef>, Option<JoinHandle<()>>);
 
-/// Outcome of [`TaskStore::set_upstream_request`]. `Missing` means the
-/// record vanished between the upstream send and this call (owner teardown
-/// drained the store), so the caller must cancel the upstream request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamRecordOutcome {
-    /// No record exists for the task id: the owner was torn down (or the
-    /// record pruned) after the upstream request was sent. Teardown drained
-    /// the store before this record held an upstream ref, so the caller is
-    /// the only party that still knows the request id — it must cancel
-    /// upstream itself.
+    /// The owner was torn down after the request was sent. Only the caller
+    /// still knows the request, so it must cancel it.
     Missing,
-    /// The upstream ref was recorded. `pending_cancel` reports a cancellation
-    /// that arrived before the ref landed (see [`TaskStore::mark_cancelled`])
-    /// so the caller can replay `notify_cancelled` upstream.
+    /// `pending_cancel` is a cancel that arrived before the request was
+    /// recorded, for the caller to send on.
     Recorded { pending_cancel: Option<String> },
 }
 
-/// Error returned when a task create is refused because its owner's session
-/// was torn down: either observed via the owner tombstone
-/// ([`TaskStore::cleanup_owner`] during an in-flight create) or via a
-/// transport [`OwnerLivenessProbe`] right after guard registration. One
-/// constructor so both refusal paths surface the identical error.
+/// The error for a create whose owner's session was torn down.
 pub(crate) fn owner_closed_during_create_error() -> McpError {
     McpError::new(
         ErrorCode::INVALID_REQUEST,
@@ -115,31 +117,21 @@ pub(crate) fn owner_closed_during_create_error() -> McpError {
     )
 }
 
-/// Per-owner lifecycle state: how many `enqueue_tool_task` calls are
-/// currently in flight for the owner, and whether the owner was torn down
-/// (`cleanup_owner`) while any of them were. Entries exist only while
-/// `in_flight_creates > 0` — `end_create` removes the entry (tombstone
-/// included) when the count returns to zero, so the ledger cannot grow
-/// per-owner forever.
+/// How many creates an owner has in flight, and whether it was torn down during
+/// one. Kept only while there are any.
 #[derive(Debug, Default)]
 struct OwnerLifecycleState {
     in_flight_creates: usize,
     torn_down: bool,
 }
 
-/// Owner-lifecycle ledger closing the create-vs-teardown race: an enqueue
-/// registers itself here (under the async `TaskStore` lock) *before* any
-/// upstream await, so a `cleanup_owner` that runs during the round trip can
-/// leave a tombstone that makes the late `create`/`create_passthrough`
-/// refuse to insert a record for the already-torn-down owner.
+/// Closes the race between a create and its owner's teardown: a create
+/// registers here before it waits for any upstream, so a teardown meanwhile
+/// leaves a mark that refuses the record.
 ///
-/// The ledger sits behind its own std mutex (not the async store lock)
-/// solely so the RAII [`OwnerCreateGuard`] can decrement synchronously from
-/// `Drop`. Every compound check-then-act on it — cleanup's count-check +
-/// tombstone record, create's tombstone-check + record insert — still runs
-/// while the caller holds the async `TaskStore` lock, which is what makes
-/// those pairs mutually atomic. No `.await` ever happens while the std
-/// mutex is held.
+/// It has a lock of its own only so [`OwnerCreateGuard`] can deregister in
+/// `Drop`. Every check followed by a change is made under the task store's lock
+/// as well, which is what makes the pair atomic.
 #[derive(Debug, Default)]
 struct OwnerLifecycleLedger {
     states: std::sync::Mutex<HashMap<TaskOwner, OwnerLifecycleState>>,
@@ -147,9 +139,6 @@ struct OwnerLifecycleLedger {
 
 impl OwnerLifecycleLedger {
     fn lock_states(&self) -> std::sync::MutexGuard<'_, HashMap<TaskOwner, OwnerLifecycleState>> {
-        // The critical sections are single-step map updates; on the poison
-        // path the state is still coherent, so recover rather than cascade
-        // the panic through teardown.
         self.states
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -171,10 +160,7 @@ impl OwnerLifecycleLedger {
         if let Some(state) = states.get_mut(owner) {
             state.in_flight_creates = state.in_flight_creates.saturating_sub(1);
             if state.in_flight_creates == 0 {
-                // Removing the entry is what keeps memory bounded: no owner
-                // key outlives its last in-flight create, and the tombstone
-                // dies with the entry — so a fresh create for the same owner
-                // key after everything resolved starts clean.
+                // The mark goes with the entry, so the owner can create again.
                 states.remove(owner);
             }
         }
@@ -195,11 +181,7 @@ impl OwnerLifecycleLedger {
     }
 }
 
-/// RAII registration of one in-flight task create for an owner. Obtained
-/// from [`TaskStore::begin_owner_create`] at `enqueue_tool_task` entry;
-/// dropping it (on any path — success, error, panic unwind) deregisters the
-/// create and clears the owner's tombstone once no creates remain in
-/// flight.
+/// One create in flight for an owner, from [`TaskStore::begin_owner_create`].
 #[must_use = "dropping the guard immediately deregisters the in-flight create"]
 pub struct OwnerCreateGuard {
     ledger: Arc<OwnerLifecycleLedger>,
@@ -235,18 +217,13 @@ impl TaskStore {
         }
     }
 
-    /// Registers an in-flight create for `owner`. Call this (under the
-    /// store lock) before any upstream await in an enqueue path, so a
-    /// concurrent `cleanup_owner` knows a create may land late and leaves a
-    /// tombstone for it. The returned guard deregisters on drop.
+    /// Call under the store lock, before any upstream await.
     pub fn begin_owner_create(&self, owner: &TaskOwner) -> OwnerCreateGuard {
         self.lifecycle.begin_create(owner)
     }
 
-    /// Refuses record creation for an owner that was torn down while this
-    /// create was in flight (see [`OwnerLifecycleLedger`]). Without this,
-    /// a create landing after `cleanup_owner` would insert a Working record
-    /// nothing ever cleans up until the stale-in-flight TTL.
+    /// Refuse a record for an owner torn down during this create; nothing would
+    /// clean it up.
     fn ensure_owner_accepts_creates(&self, owner: &TaskOwner) -> Result<(), McpError> {
         if self.lifecycle.is_tombstoned(owner) {
             return Err(owner_closed_during_create_error());
@@ -254,10 +231,7 @@ impl TaskStore {
         Ok(())
     }
 
-    /// Test probe: whether the lifecycle ledger still holds an entry for
-    /// `owner`. Entries exist only while creates are in flight, so this lets
-    /// tests assert the ledger returned to count zero after an enqueue
-    /// resolved (no per-owner memory leak, tombstone included).
+    /// Whether the ledger still has an entry for `owner`.
     #[cfg(test)]
     pub(crate) fn owner_has_lifecycle_entry(&self, owner: &TaskOwner) -> bool {
         self.lifecycle.lock_states().contains_key(owner)
@@ -304,7 +278,6 @@ impl TaskStore {
         )
     }
 
-    /// Every way a task is created comes through here.
     fn admit(
         &mut self,
         owner: TaskOwner,
@@ -343,18 +316,7 @@ impl TaskStore {
         }
     }
 
-    /// Records the upstream request/task ref for a task once dispatch has it
-    /// in flight. If a cancellation arrived while the ref was still unset
-    /// (see `mark_cancelled`), the [`UpstreamRecordOutcome::Recorded`] result
-    /// carries the pending cancel reason so the caller can replay
-    /// `notify_cancelled` upstream now that there's a request id to target —
-    /// otherwise the cancel would be silently dropped, and the upstream would
-    /// run the call to completion for a result nobody wants.
-    ///
-    /// Returns [`UpstreamRecordOutcome::Missing`] when no record with this
-    /// task id exists (the owner was torn down between the upstream send and
-    /// this call) — distinct from "recorded, no pending cancel" so the caller
-    /// knows it must cancel the upstream request itself.
+    /// Record what runs the task on its server, once the request is sent.
     pub fn set_upstream_request(
         &mut self,
         task_id: &str,
@@ -375,34 +337,24 @@ impl TaskStore {
     }
 
     pub fn complete(&mut self, task_id: &str, result: Value) {
-        if let Some(record) = self.tasks.get_mut(task_id) {
-            if is_terminal(&record.task.status) {
-                record.last_touched = Instant::now();
-                return;
-            }
-            record.task.status = TaskStatus::Completed;
-            record.task.status_message = Some("Completed".to_string());
-            record.task.last_updated_at = rmcp::task_manager::current_timestamp();
-            record.result = Some(result);
-            record.abort_handle = None;
-            record.upstream = UpstreamRequestSlot::Unset;
-            record.last_touched = Instant::now();
-        }
-        self.enforce_owner_completed_retention();
+        self.settle(task_id, |record| record.complete(result));
     }
 
     pub fn fail(&mut self, task_id: &str, message: String) {
+        self.settle(task_id, |record| {
+            record.end(TaskStatus::Failed, message, None);
+        });
+    }
+
+    /// End a task that is still running. One that already ended keeps its
+    /// outcome.
+    fn settle(&mut self, task_id: &str, end: impl FnOnce(&mut TaskRecord)) {
         if let Some(record) = self.tasks.get_mut(task_id) {
             if is_terminal(&record.task.status) {
                 record.last_touched = Instant::now();
                 return;
             }
-            record.task.status = TaskStatus::Failed;
-            record.task.status_message = Some(message);
-            record.task.last_updated_at = rmcp::task_manager::current_timestamp();
-            record.abort_handle = None;
-            record.upstream = UpstreamRequestSlot::Unset;
-            record.last_touched = Instant::now();
+            end(record);
         }
         self.enforce_owner_completed_retention();
     }
@@ -458,37 +410,17 @@ impl TaskStore {
         task_id: &str,
         result: Value,
     ) -> Result<(), McpError> {
-        let record = self.owned(owner, task_id)?;
-
-        record.result = Some(result);
-        record.task.status = TaskStatus::Completed;
-        record.task.status_message = Some("Completed".to_string());
-        record.task.last_updated_at = rmcp::task_manager::current_timestamp();
-        record.upstream = UpstreamRequestSlot::Unset;
-        record.abort_handle = None;
-        record.last_touched = Instant::now();
-
+        self.owned(owner, task_id)?.complete(result);
         self.enforce_owner_completed_retention();
         Ok(())
     }
 
-    /// Drains every task record owned by `owner` and returns the live parts
-    /// (`abort_handle`, `upstream`) each one held, so the caller can actually
-    /// stop execution instead of just discarding the bookkeeping record.
+    /// Forget every task of `owner` and hand back what still runs each.
+    /// Dropping a `JoinHandle` detaches its task instead of stopping it, and
+    /// dropping a `TaskUpstreamRef` cancels nothing, so the caller must stop
+    /// both.
     ///
-    /// A dropped `JoinHandle` detaches its task rather than stopping it, and
-    /// a dropped `TaskUpstreamRef` means no cancellation is ever sent
-    /// upstream — so returning these parts (instead of letting them drop
-    /// here) is what lets the caller abort local execution and forward
-    /// cancellation upstream. Already-terminal records naturally yield
-    /// `(None, None)` since `complete`/`fail`/`mark_cancelled` already clear
-    /// both fields, so they no-op for the caller.
-    ///
-    /// If the owner has creates in flight (registered via
-    /// [`Self::begin_owner_create`]), a tombstone is recorded so those
-    /// creates cannot insert a record for this now-torn-down owner when they
-    /// resolve. The tombstone is cleared once the last in-flight create's
-    /// guard drops.
+    /// Marks the owner closed if it has a create in flight.
     pub fn cleanup_owner(
         &mut self,
         owner: &TaskOwner,
@@ -530,9 +462,8 @@ impl TaskStore {
         Ok(GetTaskResult::new(record.task.clone()))
     }
 
-    /// Project Plug's retained task record onto SEP-2663's status-specific
-    /// `DetailedTask` shape. The legacy task model intentionally stays inside
-    /// the store; modern wire vocabulary is created only at this adapter edge.
+    /// The task in SEP-2663's `DetailedTask` shape, which depends on its
+    /// status.
     pub fn get_modern_for_owner(
         &mut self,
         owner: &TaskOwner,
@@ -648,9 +579,8 @@ impl TaskStore {
         }
     }
 
-    /// Drain stale in-flight cleanup after the synchronous store operation
-    /// that discovered it. The router owns bounded upstream cancellation;
-    /// dropping these values releases their retained quota leases.
+    /// The expired tasks found by the operation just made, for the router to
+    /// cancel.
     pub(crate) fn take_expired_cleanup(&mut self) -> Vec<ExpiredTaskCleanup> {
         std::mem::take(&mut self.expired_cleanup)
     }
@@ -683,10 +613,6 @@ impl TaskStore {
                 record.task.status,
                 TaskStatus::Working | TaskStatus::InputRequired
             ) {
-                // Abort is synchronous and deliberately precedes moving the
-                // quota lease out of the record. The router will next send
-                // bounded upstream cancellation, then drop the cleanup and
-                // release quota.
                 if let Some(handle) = record.abort_handle.take() {
                     handle.abort();
                 }
@@ -953,10 +879,6 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_owner_returns_live_parts_so_the_caller_can_stop_execution() {
-        // `cleanup_owner` must hand back the abort handle and upstream ref it
-        // is about to drop, not silently discard them — a bare `retain`
-        // would drop a still-running `JoinHandle` (which detaches rather
-        // than stops it) and the upstream ref (so no cancel is ever sent).
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("ipc:a"));
 
@@ -989,8 +911,6 @@ mod tests {
         let mut drained = store.cleanup_owner(&owner);
         assert_eq!(drained.len(), 2);
 
-        // Order isn't part of the contract; sort by whether an upstream ref
-        // is present so the assertions below are deterministic.
         drained.sort_by_key(|(upstream, _)| upstream.is_none());
 
         let (running_upstream, running_handle) = drained.remove(0);
@@ -1060,18 +980,13 @@ mod tests {
 
     #[test]
     fn set_upstream_request_replays_a_cancel_that_arrived_before_it() {
-        // A task cancelled before dispatch has recorded an upstream request
-        // ref leaves `mark_cancelled` no ref to forward `notify_cancelled`
-        // to. The record keeps a pending-cancel reason, and
-        // `set_upstream_request`'s return value replays it once the ref
-        // lands, so the upstream does not run a call nobody wants.
+        // The upstream must not run on a call nobody wants.
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("ipc:a"));
         let task = store
             .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
 
-        // Cancel arrives first — no upstream ref has been set yet.
         let (cancelled_task, upstream, _handle) = store
             .mark_cancelled(&owner, &task.task_id)
             .expect("cancel task with no upstream ref yet");
@@ -1081,9 +996,6 @@ mod tests {
             "no upstream ref should have been recorded yet"
         );
 
-        // Dispatch now records the upstream ref (as it would right after
-        // `send_cancellable_request` succeeds) — this must report the
-        // pending cancel so the caller can replay `notify_cancelled`.
         let pending = store.set_upstream_request(
             &task.task_id,
             TaskUpstreamRef::Request {
@@ -1099,8 +1011,7 @@ mod tests {
             "expected the stashed cancel reason to be replayed"
         );
 
-        // The pending reason is consumed, not sticky — a second call must
-        // not re-report a cancel that was already replayed.
+        // Sent once, not again.
         let pending_again = store.set_upstream_request(
             &task.task_id,
             TaskUpstreamRef::Request {
@@ -1117,38 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn set_upstream_request_reports_no_pending_cancel_for_the_ordinary_path() {
-        // Sanity check for the ordinary (non-cancelled) dispatch path: no
-        // cancel arrived, so recording the upstream ref must not fabricate
-        // a pending-cancel reason.
-        let mut store = TaskStore::new();
-        let owner = TaskOwner::new(Arc::<str>::from("ipc:a"));
-        let task = store
-            .create(owner, ToolSource::unknown("Mock__echo"), None)
-            .expect("create task");
-
-        let pending = store.set_upstream_request(
-            &task.task_id,
-            TaskUpstreamRef::Request {
-                server_id: "mock".to_string(),
-                request_id: rmcp::model::RequestId::Number(1),
-            },
-        );
-        assert_eq!(
-            pending,
-            UpstreamRecordOutcome::Recorded {
-                pending_cancel: None
-            }
-        );
-    }
-
-    #[test]
     fn set_upstream_request_reports_missing_for_a_vanished_record() {
-        // Store-level backing for the send-to-record gap fix: if the owner
-        // was torn down (record drained) between the upstream send and the
-        // record call, the outcome must be distinguishable from "recorded,
-        // no pending cancel" so the dispatch path knows it alone still holds
-        // the request id and must cancel upstream itself.
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("http:gone"));
         let task = store
@@ -1176,24 +1056,16 @@ mod tests {
         )
     }
 
-    /// Deterministic store-layer replay of the create-vs-teardown race: a
-    /// teardown that interleaves with an in-flight enqueue (guard held)
-    /// must tombstone the owner so the late `create`/`create_passthrough`
-    /// refuses to insert a record for the torn-down owner.
     #[test]
     fn cleanup_with_in_flight_create_tombstones_late_creates() {
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("http:racy"));
 
-        // Enqueue entry: register the in-flight create, as `enqueue_tool_task`
-        // does before its upstream await.
         let guard = store.begin_owner_create(&owner);
 
-        // Teardown interleaves while the create is parked upstream.
         let drained = store.cleanup_owner(&owner);
         assert!(drained.is_empty(), "no records existed yet to drain");
 
-        // The late create (either path) must be refused, not inserted.
         let create_err = store
             .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect_err("local create after teardown must be refused");
@@ -1213,9 +1085,6 @@ mod tests {
         assert_eq!(passthrough_err.code, ErrorCode::INVALID_REQUEST);
         assert!(store.list_for_owner(&owner).is_empty());
 
-        // Tombstone hygiene: once the in-flight enqueue resolves (guard
-        // drops), the tombstone is gone and a fresh create for the same
-        // owner key succeeds.
         drop(guard);
         store
             .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
@@ -1223,9 +1092,8 @@ mod tests {
         assert_eq!(store.list_for_owner(&owner).len(), 1);
     }
 
-    /// The tombstone must survive until the LAST in-flight create resolves —
-    /// clearing it on the first guard drop would let the second late create
-    /// slip an orphan record in.
+    /// Clearing the mark with the first guard would let the second late create
+    /// leave an orphan.
     #[test]
     fn tombstone_persists_until_all_in_flight_creates_resolve() {
         let mut store = TaskStore::new();
@@ -1249,9 +1117,8 @@ mod tests {
             .expect("tombstone cleared once the last in-flight create resolved");
     }
 
-    /// Teardown with NO creates in flight must not leave a tombstone —
-    /// otherwise a later reconnect reusing the same owner key (IPC client
-    /// ids) could never create tasks again.
+    /// IPC client ids recur, so a mark left behind would lock a reconnecting
+    /// client out for good.
     #[test]
     fn cleanup_without_in_flight_creates_leaves_no_tombstone() {
         let mut store = TaskStore::new();

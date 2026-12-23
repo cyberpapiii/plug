@@ -22,11 +22,9 @@ pub enum MethodFamily {
     Completion,
     Tasks,
     Logging,
-    /// Receiving `notifications/message`, as opposed to `Logging`, which is
-    /// setting the level. No method string maps here: log delivery is a
-    /// broadcast, not a request, so this family exists only to answer
-    /// "may this principal observe log output?" through the same
-    /// `decide_method` path as everything else.
+    /// Receiving `notifications/message`, where `Logging` is setting the level.
+    /// No method maps to it: it only answers whether a principal may see log
+    /// output.
     LoggingRead,
     Continuations,
 }
@@ -115,7 +113,7 @@ impl PolicyDecision {
     }
 }
 
-/// The single projection/admission policy. Unknown combinations fail closed.
+/// Unknown combinations are denied.
 pub fn decide_method(input: &CapabilityPolicyInput<'_>, family: MethodFamily) -> PolicyDecision {
     if family.durable() && input.principal.is_none() {
         return PolicyDecision::Deny(ProtocolOutcome::AuthorizationRequired);
@@ -203,7 +201,7 @@ impl AdmissionQuotas {
         }))
     }
 
-    /// Reserve capacity atomically. Call this before initiating upstream work.
+    /// Call this before any upstream work.
     pub fn try_acquire(
         &self,
         principal: &PrincipalId,

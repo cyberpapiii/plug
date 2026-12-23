@@ -148,11 +148,8 @@ pub(super) struct UpstreamMetrics {
 impl UpstreamMetrics {
     pub(super) fn record_restart(&self) {
         self.restart_count.fetch_add(1, Ordering::Relaxed);
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs().max(1))
-            .unwrap_or(1);
-        self.last_restart_epoch.store(now, Ordering::Relaxed);
+        self.last_restart_epoch
+            .store(epoch_secs(), Ordering::Relaxed);
     }
 
     pub(super) fn record(&self, ok: bool, latency_ms: u64) {
@@ -162,14 +159,10 @@ impl UpstreamMetrics {
             self.degraded_since_epoch.store(0, Ordering::Relaxed);
         } else {
             self.error_count.fetch_add(1, Ordering::Relaxed);
-            let now = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs().max(1))
-                .unwrap_or(1);
             // Record the start of the degraded streak only on the first failure.
             let _ = self.degraded_since_epoch.compare_exchange(
                 0,
-                now,
+                epoch_secs(),
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             );
@@ -189,4 +182,11 @@ impl UpstreamMetrics {
             last_restart_epoch_secs: (last_restart != 0).then_some(last_restart),
         }
     }
+}
+
+/// Now, in seconds since 1970, and never the 0 that stands for "not yet".
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(1, |elapsed| elapsed.as_secs().max(1))
 }

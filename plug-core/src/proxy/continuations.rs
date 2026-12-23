@@ -1,8 +1,8 @@
-//! Security boundary for MCP 2026 multi-round request continuations.
+//! Continuations of multi-round modern requests.
 //!
-//! RMCP authenticates the client-visible `requestState`; this module supplies
-//! the pieces intentionally outside the SDK: process-local state, atomic
-//! single use, principal/request/route binding, quotas, and restart failure.
+//! rmcp authenticates the `requestState` a client holds. This module adds what
+//! the SDK leaves out: state kept in this process, single use, binding to
+//! principal, request and route, and quotas.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -42,9 +42,9 @@ pub(crate) fn exceeds_continuation_limits(
         || !serde_json::to_vec(payload).is_ok_and(|encoded| encoded.len() <= MRTR_MAX_BYTES)
 }
 
-/// Digest only the semantic original tool request. Continuation material and
-/// `_meta` are deliberately excluded: the former changes each round and the
-/// latter contains volatile progress/trace fields rather than business input.
+/// A digest of what the original tool request asks for. Continuation fields
+/// change each round and `_meta` holds volatile progress and trace fields, so
+/// neither counts.
 pub fn canonical_tool_request_digest(params: &CallToolRequestParams) -> [u8; 32] {
     canonical_request_digest("tools/call", &params.name, &params.arguments)
 }
@@ -62,9 +62,8 @@ pub(super) fn canonical_request_digest(
     Sha256::digest(serde_json::to_vec(&canonical).expect("canonical request serializes")).into()
 }
 
-/// Continuation responses must name exactly the requests from the immediately
-/// preceding round. Missing, extra, or replayed response ids all fail closed.
-pub fn validate_input_response_keys(
+/// The answers must name exactly the requests of the round before.
+fn validate_input_response_keys(
     requests: &InputRequests,
     responses: &InputResponses,
 ) -> Result<(), ContinuationError> {
@@ -77,7 +76,8 @@ pub fn validate_input_response_keys(
     }
 }
 
-/// Validate both the exact id set and each heterogeneous response's MCP type.
+/// The answers must name exactly the requests of the round before, each with an
+/// answer of its request's type.
 pub fn validate_input_responses(
     requests: &InputRequests,
     responses: &InputResponses,
@@ -111,9 +111,8 @@ pub enum ContinuationKind {
     NativePromptRound,
 }
 
-/// Authenticated facts that must still be true when a continuation is used.
-/// Route values are digests so neither the signed token nor diagnostics expose
-/// server names or other operator configuration.
+/// What must still be true when a continuation is used. Routes are digests, so
+/// neither the token nor a log shows a server's name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ContinuationBinding {
     principal: String,
@@ -161,10 +160,8 @@ struct Entry<T> {
     reservation: ContinuationReservation,
 }
 
-/// Capacity held across an upstream round and, if that round parks, transferred
-/// atomically into the continuation entry. Reserving the maximum retained
-/// footprint before the call ensures a full registry can never permit an
-/// upstream effect and only fail afterwards while trying to park its result.
+/// Room for one parked round, reserved before the upstream call: a full
+/// registry must refuse the call, not fail to park its result after the effect.
 pub struct ContinuationReservation {
     _count_lease: QuotaLease,
     _bytes_lease: QuotaLease,
@@ -224,17 +221,18 @@ pub enum ContinuationError {
     QuotaExceeded,
 }
 
-impl ContinuationError {
-    pub fn protocol_outcome(self) -> ProtocolOutcome {
-        match self {
-            Self::Invalid => ProtocolOutcome::ExpiredContinuation,
-            Self::QuotaExceeded => ProtocolOutcome::QuotaExceeded,
+impl From<ContinuationError> for rmcp::ErrorData {
+    fn from(error: ContinuationError) -> Self {
+        match error {
+            ContinuationError::Invalid => ProtocolOutcome::ExpiredContinuation,
+            ContinuationError::QuotaExceeded => ProtocolOutcome::QuotaExceeded,
         }
+        .into()
     }
 }
 
-/// A process-local registry. Constructing a new registry rotates the signing
-/// key and has an empty nonce set, so pre-restart tokens fail closed.
+/// Kept in this process, under a signing key made with it, so a token from
+/// before a restart is refused.
 pub struct ContinuationRegistry<T> {
     codec: RequestStateCodec,
     state: Mutex<RegistryState<T>>,
@@ -316,8 +314,7 @@ impl<T> ContinuationRegistry<T> {
         })
     }
 
-    /// Publish a one-time state token using capacity reserved before the
-    /// corresponding upstream round began.
+    /// Park a round and return its one-time token.
     pub fn insert_reserved(
         &self,
         binding: ContinuationBinding,
@@ -391,8 +388,8 @@ impl<T> ContinuationRegistry<T> {
         self.insert_reserved(binding, value, reservation)
     }
 
-    /// Authenticate first, then atomically remove. Every invalid case has the
-    /// same result and leaves no observable clue about registry membership.
+    /// Take the round `token` stands for. Every invalid token gets the same
+    /// answer, so a caller learns nothing about what is parked.
     pub fn consume(
         &self,
         token: &str,
@@ -422,9 +419,7 @@ impl<T> ContinuationRegistry<T> {
         })
     }
 
-    /// Release expired state and its quota leases. Callers may invoke this
-    /// from an existing lifecycle sweep; insertion also sweeps opportunistically.
-    pub fn purge_expired(&self) {
+    pub(crate) fn purge_expired(&self) {
         let now = Instant::now();
         self.state
             .lock()
@@ -433,8 +428,6 @@ impl<T> ContinuationRegistry<T> {
             .retain(|_, entry| entry.expires_at > now);
     }
 
-    /// Revoke every chain for an authenticated principal. The comparison uses
-    /// only Plug's opaque owner key and never client-reported metadata.
     pub fn revoke_principal(&self, principal: &PrincipalId) {
         self.revoke_owner_key(&principal.owner_key());
     }
@@ -459,16 +452,14 @@ impl<T> ContinuationRegistry<T> {
         drop(revoked);
     }
 
-    /// Invalidate every reservation and entry. A reservation taken before
-    /// can never publish after this returns, even if its upstream response
-    /// was already paused immediately before insertion.
+    /// Drop every parked round. A reservation made before this can no longer
+    /// park one.
     pub fn clear(&self) {
         self.publish_with_invalidation(true, || {});
     }
 
-    /// Publish a new route snapshot under the same lock used to capture route
-    /// generations. Material route changes invalidate parked state; metadata-
-    /// only catalog refreshes preserve it.
+    /// Publish a new route snapshot under the lock route generations are read
+    /// with. `invalidate` drops parked rounds, for a change that moved a route.
     pub fn publish_with_invalidation(&self, invalidate: bool, publish: impl FnOnce()) {
         let mut state = self.state.lock().expect("continuation mutex poisoned");
         if invalidate {

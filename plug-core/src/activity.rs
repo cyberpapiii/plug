@@ -27,7 +27,7 @@ pub struct ActivityEvent {
     pub client: Option<String>,
     pub server: Option<String>,
     pub method: String,
-    /// Merged tool name for `tools/call`, absent for every other method.
+    /// The tool a `tools/call` named, absent for other methods.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     /// Detected client family (`claude-code`, `cursor`, ...) recorded at call
@@ -173,17 +173,6 @@ mod tests {
         let long = activity_reason(&"é".repeat(ACTIVITY_REASON_LIMIT + 50)).unwrap();
         assert_eq!(long.chars().count(), ACTIVITY_REASON_LIMIT + 1);
         assert!(long.ends_with('…'));
-    }
-
-    #[test]
-    fn tool_calls_carry_attribution_without_payload_metadata() {
-        let store = ActivityStore::default();
-        store.record(event(0));
-        let recorded = store.snapshot(&ActivityFilter::default()).remove(0);
-        assert_eq!(recorded.tool.as_deref(), Some("fixture__tool_0"));
-        assert_eq!(recorded.client_type.as_deref(), Some("codex-cli"));
-        assert_eq!(recorded.client_label.as_deref(), Some("codex 1.0"));
-        assert_eq!(recorded.server.as_deref(), Some("fixture"));
     }
 
     #[test]

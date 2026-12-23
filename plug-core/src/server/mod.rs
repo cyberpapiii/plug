@@ -59,17 +59,16 @@ const REPLACEMENT_GRACE: Duration = Duration::from_secs(30);
 fn upstream_metadata_from_implementation(
     implementation: &Implementation,
     selected_protocol_version: &str,
-) -> Option<UpstreamServerMetadata> {
-    let icons = crate::icons::normalize_icons(implementation.icons.as_deref());
-    Some(UpstreamServerMetadata {
+) -> UpstreamServerMetadata {
+    UpstreamServerMetadata {
         name: implementation.name.clone(),
         version: implementation.version.clone(),
         title: implementation.title.clone(),
         description: implementation.description.clone(),
         website_url: implementation.website_url.clone(),
-        icons,
+        icons: crate::icons::normalize_icons(implementation.icons.as_deref()),
         selected_protocol_version: Some(selected_protocol_version.to_string()),
-    })
+    }
 }
 
 fn effective_upstream_protocol_mode(
@@ -123,11 +122,9 @@ fn should_fallback_to_legacy_sse(
         && matches!(Fault::of(error), Some(Fault::Refused { status: 405, .. }))
 }
 
-/// RMCP 3.x intentionally dropped SEP-1686's top-level `capabilities.tasks`,
-/// so serde cannot retain that bit from a legacy initialize response. Probe
-/// the legacy read-only `tasks/list` method through RMCP's raw custom-request
-/// escape hatch and restore the capability into Plug's private extension
-/// namespace when the server proves it implements the old task surface.
+/// rmcp 3.x dropped SEP-1686's `capabilities.tasks`, so a legacy `initialize`
+/// answer loses it. Ask with the read-only `tasks/list`, and when the server
+/// answers, put the capability back in Plug's private extension namespace.
 async fn restore_legacy_task_capability(
     peer: &rmcp::service::Peer<rmcp::RoleClient>,
     capabilities: &mut ServerCapabilities,
@@ -160,27 +157,21 @@ struct InitializedNotificationCompatHttpClient {
     /// Shared with the `UpstreamServer` this client backs.
     connection: ConnectionGeneration,
     events: Weak<dyn UpstreamEvents>,
-    /// The `Mcp-Session-Id` most recently seen on the wire.
+    /// The `Mcp-Session-Id` last seen on the wire.
     ///
-    /// rmcp keeps the live session id private to its transport worker and
-    /// offers no accessor or event for it, but it passes the id into every
-    /// client call — so this wrapper is the one place in the process that can
-    /// watch it. When it changes, the upstream session was replaced (rmcp
-    /// re-runs `initialize` and takes a new id when a server answers an
-    /// expired session with 404), and every subscription the old session held
-    /// is gone.
+    /// rmcp keeps the live session id to itself, but passes it into every
+    /// client call, so this wrapper is the one place that can watch it. A
+    /// changed id means the session was replaced: rmcp re-runs `initialize`
+    /// when a server answers an expired session with 404, and every
+    /// subscription the old session held is gone.
     last_session_id: Arc<std::sync::Mutex<Option<Arc<str>>>>,
 }
 
-/// Bound on the legacy `tasks/list` capability probe. A legacy server that
-/// implements the old task surface answers a read-only list at once; one that
-/// ignores the method would otherwise hold the start open for its whole
-/// `call_timeout_secs`, which is longer than the start timeout itself.
+/// A legacy server that ignores `tasks/list` would otherwise hold the start
+/// open for its whole `call_timeout_secs`, which is longer than the start
+/// timeout.
 const LEGACY_TASKS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Bound on pushing the effective log level to a newly registered upstream.
-/// It runs in the background, so this only caps how long a server that never
-/// answers `logging/setLevel` keeps the request open.
 const INITIAL_LOG_LEVEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl InitializedNotificationCompatHttpClient {
@@ -198,22 +189,17 @@ impl InitializedNotificationCompatHttpClient {
         })
     }
 
-    /// Record the session id carried by an outbound call and advance the
-    /// connection generation if it differs from the last one seen.
+    /// Record the session id of an outbound call, and advance the connection
+    /// generation when it changed.
     ///
-    /// Deliberately ignores `None`. A missing id means either a
-    /// pre-session call (the `initialize` that is about to establish one) or a
-    /// stateless server that never issues one; treating either as a change
-    /// would advance the generation on every stateless request forever.
+    /// No id means a call before the session exists or a server that issues
+    /// none, and is not a change.
     fn observe_session(&self, session_id: Option<&Arc<str>>) {
         let Some(session_id) = session_id else {
             return;
         };
         let mut last = match self.last_session_id.lock() {
             Ok(last) => last,
-            // A poisoned lock here would mean a panic inside this tiny
-            // critical section. Session tracking is an observation, never a
-            // correctness gate, so recover rather than propagate.
             Err(poisoned) => poisoned.into_inner(),
         };
         match last.as_ref() {
@@ -421,9 +407,8 @@ impl StreamableHttpClient for InitializedNotificationCompatHttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
-        // Also observed here, not just on POST: after rmcp re-initializes it
-        // respawns the GET stream with the new session id, and that can reach
-        // the wire before any request does.
+        // Not only on POST: after rmcp re-initializes, the GET stream may carry
+        // the new session id first.
         self.observe_session(session_id.as_ref());
         <reqwest::Client as StreamableHttpClient>::get_stream(
             self.inner.sending_to(&uri).map_err(blocked)?,
@@ -826,12 +811,8 @@ pub struct UpstreamServer {
     /// validation uses it to reject a connection made stale by a concurrent
     /// gate flip.
     pub(crate) protocol_gate: ProtocolGate,
-    /// Monotonic identity of this concrete connection. Unlike an `Arc`
-    /// address, this cannot be recycled after a reconnect and is stable for
-    /// every clone of the published connection. Read it with
-    /// [`UpstreamServer::generation`] — it moves without the `UpstreamServer`
-    /// being rebuilt when a transport re-establishes the upstream session
-    /// underneath us. See [`ConnectionGeneration`].
+    /// This connection's identity. Read it with [`UpstreamServer::generation`]:
+    /// it moves when a transport replaces the session underneath.
     pub(crate) connection: ConnectionGeneration,
     /// Process id of a stdio server, so retirement can send SIGTERM to a
     /// server that does not exit when its stdin closes.
@@ -892,37 +873,26 @@ impl UpstreamServer {
 }
 
 impl UpstreamServer {
-    /// Current identity of the connection behind this handle.
-    ///
-    /// Not a constant for the lifetime of the `UpstreamServer`: a transport
-    /// that re-establishes the upstream session on its own advances this
-    /// without anything above it being rebuilt. Always read it fresh rather
-    /// than caching it alongside the handle.
+    /// The current identity of the connection behind this handle. It can change
+    /// during the handle's life, so read it fresh.
     pub(crate) fn generation(&self) -> u64 {
         self.connection.get()
     }
 }
 
-/// The identity of one concrete upstream connection, as a value that can be
-/// advanced in place.
+/// The identity of one upstream connection, advanced in place when its session
+/// is replaced.
 ///
-/// It exists because "the connection" is not the same thing as "the
-/// `UpstreamServer`". Both upstream transports can re-establish the underlying
-/// MCP session by themselves — rmcp's streamable-HTTP client re-runs
-/// `initialize` and takes a new `Mcp-Session-Id` when a server answers 404, and
-/// the legacy SSE client reopens its stream and adopts whatever POST endpoint
-/// the server then advertises. Neither rebuilds `UpstreamServer`, so anything
-/// keyed to the handle's identity would never notice that every piece of
-/// session-scoped state the upstream was holding — `resources/subscribe` above
-/// all — had just been discarded.
-///
-/// Sharing this `Arc` with the transport client lets the layer that *sees* the
-/// session change tell the layers that *own* state established on it.
+/// Both HTTP transports can replace the MCP session by themselves: rmcp re-runs
+/// `initialize` when a server answers 404, and the legacy SSE client redials
+/// and takes whatever POST endpoint it is given. Everything the old session
+/// held, `resources/subscribe` above all, is gone then, while the
+/// `UpstreamServer` stays the same. The transport that sees the change shares
+/// this with those who own state on the session.
 #[derive(Clone, Debug)]
 pub(crate) struct ConnectionGeneration(Arc<AtomicU64>);
 
 impl ConnectionGeneration {
-    /// A fresh connection identity, distinct from every one issued before it.
     pub(crate) fn new() -> Self {
         Self(Arc::new(AtomicU64::new(next_upstream_generation())))
     }
@@ -931,26 +901,18 @@ impl ConnectionGeneration {
         self.0.load(Ordering::Relaxed)
     }
 
-    /// Publish a brand-new identity for the same `UpstreamServer`, because the
-    /// session underneath it was replaced. Takes a fresh value from the same
-    /// global counter as `new()`, so an advanced generation can never collide
-    /// with another connection's.
+    /// The session was replaced. Generations come from one counter, so no two
+    /// connections ever share one.
     pub(crate) fn advance(&self) {
         self.0.store(next_upstream_generation(), Ordering::Relaxed);
     }
 }
 
-/// React to a transport that replaced the upstream session underneath us.
+/// React to a transport that replaced the upstream session.
 ///
-/// Two things have to happen, and only the first is obvious. Advancing the
-/// generation is what lets the subscription registry *recognize* that the
-/// upstream `resources/subscribe` went away with the old session. But nothing
-/// re-examines the registry on its own — route reconciliation is purely
-/// event-driven, so on an otherwise quiet system the stale entry would sit
-/// unnoticed until some unrelated refresh happened to run. Kicking a resource
-/// refresh runs the post-publish sweep, which classifies entries against the
-/// current snapshot and re-issues the subscribe. The scheduler coalesces, so a
-/// flapping upstream costs one refresh, not one per flap.
+/// The new generation shows that the old session's subscriptions are gone, and
+/// the refresh puts them back: on a quiet system nothing else would look.
+/// Refreshes are coalesced, so a flapping upstream costs one.
 fn on_upstream_session_replaced(
     connection: &ConnectionGeneration,
     events: &Weak<dyn UpstreamEvents>,
@@ -971,38 +933,29 @@ pub(crate) fn next_upstream_generation() -> u64 {
         .expect("upstream connection generation exhausted")
 }
 
-/// Outcome of a single per-server listing call during catalog refresh.
-///
-/// The distinction is the seam the degraded-vs-absent model hinges on: a timeout
-/// or transport error is `Unavailable` (carry last-known-good forward), while a
-/// successful call — even one returning an empty vec — is `Fresh` (apply it,
-/// pruning anything genuinely removed).
+/// One server's answer to a listing. `Unavailable` keeps its last good list;
+/// `Fresh`, even when empty, replaces it.
 enum ListingOutcome<T> {
     Fresh(Vec<T>),
     Unavailable,
 }
 
-/// Aggregated result of listing one catalog dimension (resources / templates /
-/// prompts) across all routable upstreams.
-///
-/// `items` already has last-known-good carried forward for any upstream whose live
-/// listing was `Unavailable`, so the caller's catalog rebuild and subscription
-/// prune logic see an unchanged URI set for a degraded server and leave it alone.
-/// `degraded` names the upstreams that were served from cache this cycle.
+/// One kind of catalog entry from every routable server. `items` includes the
+/// last good list of each server in `degraded`, whose listing failed, so its
+/// URIs, and the subscriptions to them, stay.
 pub(crate) struct ListingResult<T> {
     pub items: Vec<(String, T)>,
     pub degraded: BTreeSet<String>,
 }
 
-/// Owns the connected upstream servers and the per-server state every call
-/// path reads: health, call guards, metrics and the last-known-good catalog.
+/// The connected upstream servers and the state of each that every call path
+/// reads.
 ///
-/// The server map is an `ArcSwap`, so the many concurrent readers on the
-/// call path never wait; the rare writers serialize on a lock.
+/// The server map is an `ArcSwap`, so readers on the call path never wait; the
+/// rare writers serialize on a lock.
 pub struct ServerManager {
     servers: ArcSwap<HashMap<String, Arc<UpstreamServer>>>,
-    /// Serializes every writer to `servers` (RCU: lock, load, clone, mutate,
-    /// store, drop the guard). Never hold this across an `await`.
+    /// Held by every writer of `servers`, never across an `await`.
     server_map_write_lock: std::sync::Mutex<()>,
     slack_activity: std::sync::Mutex<promotion::SlackActivity>,
     /// Every server that was ever started and not stopped since. Forgetting a
@@ -1011,20 +964,12 @@ pub struct ServerManager {
     /// Never hold a guard across an `await`.
     states: DashMap<String, ServerState>,
     events: Weak<dyn UpstreamEvents>,
-    /// Grace-period retirement tasks spawned by `replace_server` for
-    /// old-generation upstreams still held by in-flight requests. Tracked so
-    /// `shutdown_all` can force them to retire immediately instead of leaving
-    /// them to complete their sleep up to `replacement_grace`
-    /// after the engine reports shutdown complete. Otherwise self-cleaning.
+    /// Retirements waiting out [`REPLACEMENT_GRACE`] for calls on a replaced
+    /// upstream. `shutdown_all` ends them early.
     retire_tasks: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
-    replacement_grace: Duration,
-    /// Set to `true` by `shutdown_all` to tell every pending grace-period
-    /// retirement task to skip its sleep and retire now. Normal operation
-    /// (no shutdown) never observes a `true` value, so the grace period is
-    /// unaffected.
+    /// Set by `shutdown_all`: retire replaced upstreams now.
     shutdown_signal: tokio::sync::watch::Sender<bool>,
-    /// Live, reloadable safety gate for modern upstream negotiation.
-    /// A [`ProtocolGate`], stored as its bits.
+    /// The modern-upstream gate, a [`ProtocolGate`] stored as its bits.
     modern_upstream_gate: AtomicU64,
     /// The stores a server start follows secret references with. Set from
     /// the config when it loads; the built-in ones until then.
@@ -1055,7 +1000,6 @@ impl ServerManager {
             states: DashMap::new(),
             events,
             retire_tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
-            replacement_grace: REPLACEMENT_GRACE,
             shutdown_signal,
             check_now: Arc::new(tokio::sync::Notify::new()),
             modern_upstream_gate: AtomicU64::new(ProtocolGate::default().0),
@@ -1101,15 +1045,13 @@ impl ServerManager {
         ProtocolGate(self.modern_upstream_gate.load(Ordering::Acquire))
     }
 
-    /// Record the outcome and latency of a tool call to an upstream. Read-side
-    /// observability only — surfaced via `plug status --output json`.
+    /// Count a tool call for status output.
     pub fn record_call(&self, server_id: &str, ok: bool, latency_ms: u64) {
         if let Some(state) = self.states.get(server_id) {
             state.metrics.record(ok, latency_ms);
         }
     }
 
-    /// Count a restart of `server_id` for status output.
     pub(crate) fn record_restart(&self, server_id: &str) {
         if let Some(state) = self.states.get(server_id) {
             state.metrics.record_restart();
@@ -1160,8 +1102,7 @@ impl ServerManager {
             .is_some_and(|breaker| matches!(breaker.state(), crate::circuit::CircuitState::Open))
     }
 
-    /// Current `(health, consecutive_failures)` for `server_id`, defaulting to
-    /// healthy/0 when the server has no recorded health state.
+    /// Healthy, with no failures, when the server has no state yet.
     pub(crate) fn health_streak(&self, server_id: &str) -> (ServerHealth, u32) {
         let health = self
             .states
@@ -1179,12 +1120,9 @@ impl ServerManager {
         self.states.get(server_id)?.metrics_if_used()
     }
 
-    /// Recompute per-server catalog availability after a refresh cycle.
-    ///
-    /// `degraded` is the union of upstreams whose live listing was `Unavailable`
-    /// this cycle (whether or not last-known-good was carried forward). A configured,
-    /// routable server in that set is `Degraded`; a routable server not in it is
-    /// `Healthy`; a non-routable server (failed/auth-required) is `Absent`.
+    /// Set each server's availability after a refresh: `Absent` when calls may
+    /// not be routed to it, `Degraded` when it is in `degraded`, else
+    /// `Healthy`.
     pub(crate) fn update_availability(&self, degraded: &BTreeSet<String>) {
         let servers = self.servers.load();
         for name in servers.keys() {
@@ -1377,7 +1315,6 @@ impl ServerManager {
         self.health(name).is_none_or(|health| health.is_routable())
     }
 
-    /// The running servers calls may be routed to, sorted by name.
     pub fn healthy_upstreams(&self) -> Vec<(String, Arc<UpstreamServer>)> {
         let mut routable: Vec<_> = self
             .servers
@@ -1390,7 +1327,6 @@ impl ServerManager {
         routable
     }
 
-    /// Every tool of every routable server, with its server's name.
     pub fn get_tools(&self) -> Vec<(String, rmcp::model::Tool)> {
         let mut result = Vec::new();
         for (server_name, upstream) in self.healthy_upstreams() {
@@ -1430,10 +1366,9 @@ impl ServerManager {
         .await
     }
 
-    /// List one catalog dimension from every routable server that offers it,
-    /// all at once, each bounded by its server's `call_timeout_secs` (the
-    /// rmcp `list_all_*` calls carry no timeout of their own), so one stalled
-    /// server cannot hold the whole refresh.
+    /// List one kind of catalog entry from every routable server that offers
+    /// it, all at once. rmcp's `list_all_*` calls have no timeout, so each is
+    /// bounded by its server's `call_timeout_secs`.
     async fn list_all<T, Fut>(
         &self,
         what: &str,
@@ -1457,9 +1392,8 @@ impl ServerManager {
                 let outcome =
                     match tokio::time::timeout(Duration::from_secs(timeout_secs), listing).await {
                         Ok(Ok(items)) => ListingOutcome::Fresh(items),
-                        // A server without this list has an empty one. It is
-                        // not a failure, and warning on every refresh buried
-                        // the real ones.
+                        // A server without this list has an empty one. That is
+                        // not a failure.
                         Ok(Err(rmcp::service::ServiceError::McpError(error)))
                             if error.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND =>
                         {
@@ -1495,9 +1429,8 @@ impl ServerManager {
                     Some(fresh)
                 }
                 ListingOutcome::Unavailable => {
-                    // Degraded whether or not there is a last-known-good to
-                    // serve, its first listing included: marking it only when
-                    // a cache exists would report a failing server healthy.
+                    // With or without a last good list: a server that fails its
+                    // first listing is not healthy either.
                     degraded.insert(server_name.clone());
                     self.states
                         .get_mut(&server_name)
@@ -1511,7 +1444,6 @@ impl ServerManager {
         ListingResult { items, degraded }
     }
 
-    /// Returns an Arc clone for wait-free access — no lock held.
     pub fn get_upstream(&self, server_name: &str) -> Option<Arc<UpstreamServer>> {
         let servers = self.servers.load();
         servers.get(server_name).cloned()
@@ -1524,19 +1456,11 @@ impl ServerManager {
             .and_then(|upstream| upstream.upstream.clone())
     }
 
-    /// Swaps in an empty map (serialized with `server_map_write_lock`, like
-    /// every other writer to `self.servers`), then retires every server that
-    /// was in it and clears its state.
     pub async fn shutdown_all(&self) {
-        // Tell every pending grace-period retirement task (from replace_server)
-        // to skip its sleep and retire now, then wait for them so no
-        // old-generation upstream (child process, HTTP connection, OAuth
-        // refresh timer) outlives the engine reporting shutdown complete.
-        // Bounded: a wedged retirement must not hang shutdown forever.
-        // send_replace (not send): watch's send fails and does NOT store the
-        // value when no receivers exist — the common case, since receivers
-        // only exist while grace tasks are pending. The latch must still be
-        // observable by a grace task spawned by a replace_server racing us.
+        // `send_replace`, not `send`: watch's `send` drops the value when there
+        // are no receivers, and a `replace_server` racing this subscribes
+        // later. The wait is bounded, as a stuck retirement must not hang
+        // shutdown.
         self.shutdown_signal.send_replace(true);
         {
             let mut retire_tasks = self.retire_tasks.lock().await;
@@ -1552,9 +1476,8 @@ impl ServerManager {
             }
         }
 
-        // Swap in empty map — after this, no new code can access the servers.
-        // Serialize under the same lock insert_upstream/remove_upstream use so a
-        // concurrent RCU update can't clone the pre-swap map and store() after us.
+        // Under the writers' lock, or a concurrent writer could store back a
+        // map it cloned before this.
         let old = {
             let _guard = self
                 .server_map_write_lock
@@ -1589,7 +1512,6 @@ impl ServerManager {
         self.states.clear();
     }
 
-    /// Return health/status information for all servers.
     pub fn server_statuses(&self) -> Vec<ServerStatus> {
         let servers = self.servers.load();
         let mut statuses: Vec<ServerStatus> = servers
@@ -1631,9 +1553,8 @@ impl ServerManager {
         });
     }
 
-    /// Mark a server as requiring OAuth authentication, and say so to
-    /// clients. Every path that finds a server needs sign-in comes here.
-    /// AuthRequired is sticky — it persists until explicit credential provision + reconnect.
+    /// Mark a server as waiting for its owner to sign in, and tell clients. It
+    /// stays so until a reconnect with new credentials.
     pub fn mark_auth_required(&self, name: &str) {
         self.change_health(self.states.entry(name.to_string()).or_default(), |health| {
             *health = HealthState::auth_required();
@@ -1711,10 +1632,8 @@ impl ServerManager {
         self.states.get(name)?.config.clone()
     }
 
-    /// Push the router's effective log level to a newly registered upstream so
-    /// every upstream converges on the same level whichever way it came up:
-    /// boot, reload, or reconnect. Runs in the background on a short bound so
-    /// a server that never answers `logging/setLevel` holds up nothing.
+    /// Give a newly connected upstream the router's log level, in the
+    /// background, so a server that never answers holds up nothing.
     fn spawn_initial_log_level(&self, name: &str, upstream: &UpstreamServer) {
         if upstream.capabilities.logging.is_none() {
             return;
@@ -1741,7 +1660,6 @@ impl ServerManager {
         });
     }
 
-    /// Stop and remove a single upstream server.
     pub async fn stop_server(&self, name: &str) {
         // A server that never connected, one waiting for sign-in or one that
         // failed to start, has a status but no upstream. Forget it too, or a
@@ -1777,19 +1695,15 @@ impl ServerManager {
             if Arc::strong_count(&old_upstream) > 1 {
                 let name = name.to_string();
                 let mut shutdown_rx = self.shutdown_signal.subscribe();
-                let grace = self.replacement_grace;
                 let mut retire_tasks = self.retire_tasks.lock().await;
                 retire_tasks.spawn(async move {
                     tokio::select! {
-                        _ = tokio::time::sleep(grace) => {}
-                        // Engine is shutting down: skip the rest of the grace
-                        // period and retire immediately.
+                        _ = tokio::time::sleep(REPLACEMENT_GRACE) => {}
                         _ = shutdown_rx.wait_for(|v| *v) => {}
                     }
                     retire_upstream_owned(name, old_upstream, "replace_after_grace").await;
                 });
-                // Reap already-finished grace tasks so the set doesn't grow
-                // unboundedly across many replacements.
+                // Keeps the set from growing.
                 while retire_tasks.try_join_next().is_some() {}
             } else {
                 retire_upstream_owned(name.to_string(), old_upstream, "replace").await;
@@ -1917,11 +1831,7 @@ mod tests {
         }
     }
 
-    /// `start_many` reports each server the moment that server's own start attempt
-    /// resolves. Reporting only after every server settled meant one slow upstream
-    /// held back the health tasks of all the others, so an upstream that failed the
-    /// initial connect but came back moments later went unnoticed for that whole
-    /// time.
+    /// One slow server must not hold back the health tasks of the others.
     #[tokio::test]
     async fn start_many_reports_each_server_as_it_settles() {
         let servers = vec![
@@ -1970,9 +1880,7 @@ mod tests {
         let client = InitializedNotificationCompatHttpClient::new(
             Arc::from("watched"),
             connection.clone(),
-            // Dangling: these tests exercise the generation half of the
-            // reaction, and a router that cannot be upgraded simply skips the
-            // refresh kick.
+            // No router: these tests are about the generation alone.
             no_events(),
         )
         .expect("build the HTTP client");
@@ -2020,8 +1928,6 @@ mod tests {
             "rmcp re-initialized under us; the subscriptions the old session held are gone"
         );
 
-        // And the replacement is itself a stable identity, not a value that
-        // keeps moving on every subsequent call.
         client.observe_session(Some(&Arc::from("session-b")));
         assert_eq!(connection.get(), after);
     }
@@ -2032,8 +1938,7 @@ mod tests {
         client.observe_session(Some(&Arc::from("session-a")));
         let before = connection.get();
 
-        // Stateless upstreams answer without a session id forever. Treating
-        // that as a change would resubscribe on every single request.
+        // A change here would resubscribe on every request.
         for _ in 0..5 {
             client.observe_session(None);
         }
@@ -2048,7 +1953,6 @@ mod tests {
             state.health.health = health;
             state.current_availability()
         };
-        // No recorded availability yet: derive from health.
         assert_eq!(
             availability_at(ServerHealth::Healthy),
             Availability::Healthy
@@ -2064,7 +1968,6 @@ mod tests {
             Availability::Absent
         );
 
-        // A recorded availability takes precedence over the health-derived default.
         let state = ServerState {
             availability: Some(Availability::Degraded),
             ..Default::default()
@@ -2107,10 +2010,8 @@ mod tests {
         let sm = ServerManager::new();
         sm.mark_start_failure("s1");
 
-        // No calls yet -> no snapshot.
         assert!(sm.metrics_snapshot("s1").is_none());
 
-        // Success: counted, no error, not degraded.
         sm.record_call("s1", true, 10);
         let snap = sm.metrics_snapshot("s1").expect("metrics after success");
         assert_eq!(snap.call_count, 1);
@@ -2119,7 +2020,6 @@ mod tests {
         assert!(snap.degraded_since_epoch_secs.is_none());
         assert_eq!(snap.circuit_state, "closed");
 
-        // Failure: error counted and degraded_since set.
         sm.record_call("s1", false, 25);
         let snap = sm.metrics_snapshot("s1").expect("metrics after failure");
         assert_eq!(snap.call_count, 2);
@@ -2130,7 +2030,6 @@ mod tests {
             "degraded_since should be set after a failure"
         );
 
-        // Recovery: a subsequent success clears degraded_since.
         sm.record_call("s1", true, 5);
         let snap = sm.metrics_snapshot("s1").expect("metrics after recovery");
         assert_eq!(snap.error_count, 1, "error count is cumulative");
@@ -2142,8 +2041,7 @@ mod tests {
 
     #[test]
     fn metrics_snapshot_is_zero_filled_for_uncalled_server() {
-        // Schema stability: a known server with no recorded calls still yields a
-        // zero-valued snapshot (never a missing metrics object).
+        // A known server always has a metrics object.
         let snap = ServerState::default().metrics_snapshot();
         assert_eq!(snap.call_count, 0);
         assert_eq!(snap.error_count, 0);
@@ -2166,8 +2064,7 @@ mod tests {
         let metadata = upstream_metadata_from_implementation(
             &implementation,
             crate::protocol::SUPPORTED_PROTOCOL_VERSION,
-        )
-        .expect("metadata present");
+        );
 
         assert_eq!(metadata.name, "iMessage Max");
         assert_eq!(metadata.title.as_deref(), Some("iMessage Max"));
@@ -2185,8 +2082,7 @@ mod tests {
         let metadata = upstream_metadata_from_implementation(
             &implementation,
             crate::protocol::SUPPORTED_PROTOCOL_VERSION,
-        )
-        .expect("metadata present");
+        );
 
         assert_eq!(metadata.name, "plain-server");
         assert_eq!(metadata.version, "0.1.0");
@@ -3121,27 +3017,25 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_insert_upstream_preserves_all_servers() {
-        let mgr = Arc::new(ServerManager::new());
-        let upstream_a = make_connected_test_upstream("alpha").await;
-        let upstream_b = make_connected_test_upstream("beta").await;
+        const THREADS: usize = 8;
+        const SERVERS_EACH: usize = 100;
+        let mgr = ServerManager::new();
+        let upstream = Arc::new(make_connected_test_upstream("shared").await);
+        let start = std::sync::Barrier::new(THREADS);
 
-        let mgr_a = Arc::clone(&mgr);
-        let mgr_b = Arc::clone(&mgr);
-
-        let task_a = tokio::spawn(async move {
-            mgr_a.insert_upstream("alpha".to_string(), Arc::new(upstream_a));
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (mgr, upstream, start) = (&mgr, &upstream, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for index in 0..SERVERS_EACH {
+                        mgr.insert_upstream(format!("{thread}-{index}"), Arc::clone(upstream));
+                    }
+                });
+            }
         });
-        let task_b = tokio::spawn(async move {
-            mgr_b.insert_upstream("beta".to_string(), Arc::new(upstream_b));
-        });
 
-        task_a.await.expect("alpha insert task");
-        task_b.await.expect("beta insert task");
-
-        let servers = mgr.servers.load();
-        assert!(servers.contains_key("alpha"));
-        assert!(servers.contains_key("beta"));
-        assert_eq!(servers.len(), 2);
+        assert_eq!(mgr.servers.load().len(), THREADS * SERVERS_EACH);
     }
 
     #[tokio::test]
@@ -3204,8 +3098,6 @@ mod tests {
         mgr.insert_upstream("idempotent-shutdown".to_string(), Arc::new(upstream));
 
         mgr.shutdown_all().await;
-        // Calling it again on an already-empty map must not panic and must
-        // leave all state empty.
         mgr.shutdown_all().await;
 
         assert!(mgr.servers.load().is_empty());
@@ -3229,131 +3121,41 @@ mod tests {
         assert!(!servers.contains_key("pre-shutdown"));
     }
 
-    #[tokio::test]
-    async fn replace_server_cancels_replaced_upstream_when_old_arc_is_still_held() {
-        let mgr = ServerManager {
-            replacement_grace: Duration::from_millis(50),
-            ..ServerManager::new()
-        };
-
-        let (upstream_a, _upstream_server_a) =
-            connect_mutable_tool_upstream("replace-test", vec![make_tool("echo")], no_events())
-                .await;
-
-        mgr.replace_server("replace-test", upstream_a).await;
-
-        let old_upstream = mgr.get_upstream("replace-test").expect("old upstream");
-        assert!(
-            !old_upstream.client.is_closed(),
-            "old upstream should start open"
-        );
-
-        let (upstream_b, _upstream_server_b) =
-            connect_mutable_tool_upstream("replace-test", vec![make_tool("echo")], no_events())
-                .await;
-
-        mgr.replace_server("replace-test", upstream_b).await;
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if old_upstream.client.is_closed() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("replaced upstream should be cancelled even with lingering Arc");
-    }
-
-    // Grace-period retirement tasks are tracked so `shutdown_all` can retire
-    // them at once instead of leaving replaced upstreams alive for the rest
-    // of their grace after shutdown returns.
-
-    #[tokio::test]
-    async fn replace_grace_still_waits_in_normal_operation() {
-        let mgr = ServerManager {
-            replacement_grace: Duration::from_millis(50),
-            ..ServerManager::new()
-        };
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_upstream_still_in_use_retires_after_the_grace() {
+        let mgr = ServerManager::new();
         let upstream = make_connected_test_upstream("grace-normal").await;
         mgr.insert_upstream("grace-normal".to_string(), Arc::new(upstream));
 
-        // Hold a second reference so replace_server takes the grace-period
-        // path (strong_count > 1) instead of retiring inline.
+        // A second holder makes `replace_server` wait out the grace.
         let old_upstream = mgr.get_upstream("grace-normal").expect("initial upstream");
 
         let replacement = make_connected_test_upstream("grace-normal").await;
         mgr.replace_server("grace-normal", replacement).await;
 
-        // Immediately after replace_server returns, the 50ms grace has not
-        // elapsed yet — normal operation must not
-        // retire the old upstream early.
+        tokio::time::sleep(REPLACEMENT_GRACE - Duration::from_secs(1)).await;
         assert!(
             !old_upstream.client.is_closed(),
             "old upstream must not be retired before the grace period elapses"
         );
 
-        // Once the grace period elapses, it must be retired as before.
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if old_upstream.client.is_closed() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("old upstream should be retired after the grace period elapses");
-    }
-
-    #[tokio::test]
-    async fn shutdown_all_retires_pending_grace_immediately() {
-        let mgr = ServerManager::new();
-        let upstream = make_connected_test_upstream("grace-shutdown").await;
-        mgr.insert_upstream("grace-shutdown".to_string(), Arc::new(upstream));
-
-        // Hold a second reference so replace_server takes the grace-period
-        // path, leaving a pending retirement task asleep for
-        // the 30s grace.
-        let old_upstream = mgr
-            .get_upstream("grace-shutdown")
-            .expect("initial upstream");
-
-        let replacement = make_connected_test_upstream("grace-shutdown").await;
-        mgr.replace_server("grace-shutdown", replacement).await;
-        assert!(
-            !old_upstream.client.is_closed(),
-            "grace task should still be pending immediately after replace_server"
-        );
-
-        // shutdown_all must force the pending grace task to retire now
-        // rather than waiting out the remaining grace period. A tight outer
-        // timeout well under the grace period proves shutdown_all didn't
-        // simply get lucky waiting the sleep out.
-        tokio::time::timeout(Duration::from_millis(30), mgr.shutdown_all())
-            .await
-            .expect("shutdown_all must not wait out the grace period for pending retirements");
-
+        tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(
             old_upstream.client.is_closed(),
-            "old upstream must be retired by the time shutdown_all returns"
+            "old upstream should be retired after the grace period elapses"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stacked_replacements_all_retire_on_shutdown() {
         let mgr = ServerManager::new();
         let upstream = make_connected_test_upstream("stacked").await;
         mgr.insert_upstream("stacked".to_string(), Arc::new(upstream));
 
-        // First replacement: hold gen1 so it gets a pending grace task.
         let gen1 = mgr.get_upstream("stacked").expect("gen1");
         let replacement2 = make_connected_test_upstream("stacked").await;
         mgr.replace_server("stacked", replacement2).await;
 
-        // Second replacement: hold gen2 so it ALSO gets a pending grace
-        // task, stacking two pending retirements for the same server name.
         let gen2 = mgr.get_upstream("stacked").expect("gen2");
         let replacement3 = make_connected_test_upstream("stacked").await;
         mgr.replace_server("stacked", replacement3).await;
@@ -3367,9 +3169,12 @@ mod tests {
             "gen2 grace task should be pending"
         );
 
-        tokio::time::timeout(Duration::from_millis(30), mgr.shutdown_all())
-            .await
-            .expect("shutdown_all must not wait out the grace period for stacked retirements");
+        let started = tokio::time::Instant::now();
+        mgr.shutdown_all().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown_all must not wait out the grace period for stacked retirements"
+        );
 
         assert!(
             gen1.client.is_closed(),
@@ -3385,37 +3190,32 @@ mod tests {
     async fn shutdown_all_bounded_when_retirement_wedges() {
         let mgr = ServerManager::new();
 
-        // Inject a grace-period task that never completes, simulating a
-        // retirement wedged on a dead resource (the mock seam: retire_tasks
-        // is a private field reachable from this child module).
+        // A retirement that never ends.
         {
             let mut retire_tasks = mgr.retire_tasks.lock().await;
             retire_tasks.spawn(std::future::pending::<()>());
         }
 
-        // shutdown_all's internal 5s bound must fire (paused time
-        // auto-advances to it) rather than hanging forever on the wedged
-        // task; shutdown must still complete and return.
         tokio::time::timeout(Duration::from_secs(20), mgr.shutdown_all())
             .await
             .expect("shutdown_all must return once its 5s bound elapses, not hang forever");
     }
 
-    #[tokio::test]
-    async fn shutdown_signal_latches_even_with_no_pending_retirements() {
+    /// No retirement was waiting when shutdown ran, so nothing was listening
+    /// for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_that_lands_after_shutdown_skips_the_grace() {
         let mgr = ServerManager::new();
-
-        // No grace tasks pending, so no watch receivers exist. watch's plain
-        // send() fails and does NOT store the value in that state; the latch
-        // must use send_replace so a grace task spawned by a replace_server
-        // racing shutdown (subscribing after this point) still observes true.
         mgr.shutdown_all().await;
 
-        assert!(
-            *mgr.shutdown_signal.subscribe().borrow(),
-            "shutdown latch must read true for late subscribers even when no \
-             receivers existed at shutdown time"
-        );
+        let late = make_connected_test_upstream("late").await;
+        mgr.insert_upstream("late".to_string(), Arc::new(late));
+        let old_upstream = mgr.get_upstream("late").expect("late upstream");
+        let replacement = make_connected_test_upstream("late").await;
+        mgr.replace_server("late", replacement).await;
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(old_upstream.client.is_closed());
     }
 
     #[test]
@@ -3752,13 +3552,8 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_tasks_for_owner_forwards_cancel_to_task_native_upstream() {
-        // Owner teardown (HTTP DELETE, idle expiry, IPC disconnect) must not
-        // just forget the local record for a passthrough task backed by a
-        // task-capable upstream — it must also tell the upstream to stop, or
-        // the upstream keeps the task running for a result nobody will ever
-        // collect. This proves the forwarded `CancelTaskRequest` lands by
-        // querying the upstream mock directly (bypassing the router, whose
-        // record is gone after cleanup).
+        // The upstream would otherwise go on working for a result nobody can
+        // collect.
         let router = crate::proxy::ToolRouter::linked(RouterConfig::default());
         let server_manager = Arc::clone(router.server_manager());
 
@@ -3811,9 +3606,7 @@ mod tests {
             "teardown must remove the local task record"
         );
 
-        // Ask the upstream mock directly for the task it created — the
-        // router's own record is gone, so this is the only way left to
-        // observe whether cleanup actually forwarded the cancel.
+        // The router's record is gone, so ask the upstream itself.
         let upstream_handle = server_manager
             .get_upstream("upstream")
             .expect("upstream still registered after teardown");
@@ -4238,8 +4031,7 @@ mod tests {
         assert_eq!(headers.get("Mcp-Name").map(String::as_str), Some("echo"));
     }
 
-    /// A legacy SSE server that refuses Plug's token when the stream opens
-    /// says so at once. The start used to redial quietly until it timed out.
+    /// The start fails at once instead of redialing until it times out.
     #[tokio::test]
     async fn a_legacy_sse_server_refusing_the_token_says_so_at_once() {
         let (_legacy_server, url) =
@@ -4297,9 +4089,7 @@ mod tests {
         }
     }
 
-    /// An OAuth server that refuses its token when recovery reconnects it
-    /// waits for its owner to sign in again. Recovery used to count it as
-    /// down and redial it every minute forever.
+    /// It is not down, so recovery must not keep redialing it.
     #[tokio::test]
     async fn an_oauth_server_refusing_its_token_at_recovery_needs_sign_in() {
         use rmcp::transport::auth::CredentialStore as _;
@@ -4365,9 +4155,8 @@ mod tests {
         let router = crate::proxy::ToolRouter::linked(RouterConfig::default());
         let server_manager = Arc::clone(router.server_manager());
 
-        // The mock refuses a POST to /mcp with 405, which tells the HTTP
-        // transport it is a legacy SSE server. No auth here, so the POST gets
-        // 405, not 401.
+        // The 405 for a POST to /mcp tells the HTTP transport this is a legacy
+        // SSE server.
         let (_legacy_server, url) = LegacySseTestServer::spawn(vec![make_tool("echo")], None).await;
 
         let mut config = test_server_config();
@@ -4415,7 +4204,6 @@ mod tests {
 
         let (signal, notifications) = watch_tool_list_changed(&router);
 
-        // Trigger a tool list changed notification from the legacy SSE server.
         legacy_server.set_tools_and_notify(vec![make_tool("echo"), make_tool("extra")]);
 
         tokio::time::timeout(Duration::from_secs(5), signal.notified())
@@ -4426,9 +4214,8 @@ mod tests {
         assert_eq!(router.list_all_tools_with_risk().len(), 2);
     }
 
-    /// A server that failed at boot has no semaphore and no breaker. When it
-    /// recovers through a reconnect it must get both, or it runs with no
-    /// concurrency limit and no circuit breaker for the rest of the process.
+    /// Such a server has no slots and no breaker yet. The reconnect must give
+    /// it both, or its calls have no limit.
     #[tokio::test]
     async fn replace_server_installs_call_guards_for_a_server_that_failed_at_boot() {
         let mgr = ServerManager::new();
@@ -4450,8 +4237,7 @@ mod tests {
             "a recovered server has a circuit breaker"
         );
 
-        // A later reconnect keeps the same semaphore so permits held by
-        // in-flight calls stay accounted for.
+        // The permits of running calls must stay counted.
         let mut again = make_connected_test_upstream("recovered").await;
         again.config.max_concurrent = 3;
         again.config.circuit_breaker_enabled = true;
@@ -4488,8 +4274,7 @@ mod tests {
         }
     }
 
-    /// Reconnect used to skip the initial log-level push, so an upstream that
-    /// came back after a failure logged at its own default forever.
+    /// Otherwise a server that came back would log at its own default.
     #[tokio::test]
     async fn replace_server_applies_the_effective_log_level() {
         let router = crate::proxy::ToolRouter::linked(RouterConfig::default());
@@ -4613,10 +4398,9 @@ mod tests {
         (client, tools, ping_received)
     }
 
-    /// Shutdown races the daemon's per-client cleanup, which forwards
-    /// `roots/list_changed` to every upstream. An HTTP upstream is still
-    /// borrowed by that notification when shutdown reaches it, and shutdown
-    /// used to give up on it at once, so its close was never awaited.
+    /// The daemon's per-client cleanup forwards `roots/list_changed` to every
+    /// upstream while shutdown runs, so an upstream can still be held when
+    /// shutdown reaches it.
     #[tokio::test]
     async fn shutdown_waits_for_a_request_in_flight_on_the_upstream() {
         let (client, tools, ping_received) = silent_legacy_client().await;
@@ -4654,16 +4438,15 @@ mod tests {
         in_flight.await.expect("in-flight request task");
     }
 
-    /// The legacy task probe used to wait out the whole `call_timeout_secs`
-    /// (300s by default) inside a 30s start timeout, so a legacy server that
-    /// ignores `tasks/list` failed to start at all.
-    #[tokio::test]
+    /// The probe must not wait out `call_timeout_secs` (300 s by default)
+    /// inside a 30 s start timeout.
+    #[tokio::test(start_paused = true)]
     async fn legacy_server_ignoring_tasks_list_still_starts_promptly() {
         let (transport, _) = silent_legacy_server();
 
         let mut config = test_server_config();
         config.call_timeout_secs = 300;
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let upstream = Connecting::new(
             "silent",
             &config,
@@ -4703,10 +4486,8 @@ mod tests {
         }
     }
 
-    /// A local server that exits during startup used to show only "Failed":
-    /// its stderr went nowhere and status carried no reason. Status now says
-    /// why, including the last line the server printed, with its own env
-    /// values redacted.
+    /// Status says why, with the last line the server printed and without its
+    /// own env values.
     #[tokio::test]
     async fn failed_start_reports_why_in_status() {
         let mgr = ServerManager::new();

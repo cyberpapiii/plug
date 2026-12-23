@@ -3,15 +3,13 @@ use crate::server::UpstreamServer;
 
 impl super::ToolRouter {
     fn catalog_upstream(&self, server_id: &str) -> Result<Arc<UpstreamServer>, McpError> {
-        self.server_manager.get_upstream(server_id).ok_or_else(|| {
-            McpError::from(ProtocolError::ServerUnavailable {
-                server_id: server_id.to_owned(),
-            })
-        })
+        self.server_manager
+            .get_upstream(server_id)
+            .ok_or_else(|| server_unavailable(server_id))
     }
 
-    // A restricted client must not be able to distinguish a forbidden
-    // catalog entry from one that does not exist, even if its server is down.
+    // A client must not be able to tell an entry it is kept from from one that
+    // does not exist, even when the server is down.
     pub(super) fn resource_upstream(
         &self,
         uri: &str,
@@ -108,8 +106,7 @@ impl super::ToolRouter {
         let (original_name, upstream) = resolved?;
         if upstream.protocol_era != crate::protocol::ProtocolEra::Modern {
             if params.input_responses.is_some() || params.request_state.is_some() {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
             return serde_json::to_value(self.get_prompt(&name, params.arguments, key).await?)
                 .map_err(|e| McpError::internal_error(e.to_string(), None));
@@ -164,8 +161,7 @@ impl super::ToolRouter {
         context.ensure_principal_lifecycle_active()?;
         let (current, peer) = self.prompt_upstream(&name, key)?;
         if current != lease.route.target.tool || !Arc::ptr_eq(&peer, &upstream) {
-            return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                .into_error(context.protocol_era));
+            return Err(ProtocolOutcome::ExpiredContinuation.into());
         }
         let result = match result {
             ServerResult::InputRequiredResult(mut input) => {
@@ -173,10 +169,7 @@ impl super::ToolRouter {
                 serde_json::to_value(input)
             }
             ServerResult::GetPromptResult(mut prompt) => {
-                admit_catalog_meta(&mut prompt.meta, "prompt-result");
-                for message in &mut prompt.messages {
-                    admit_content_block_meta(&mut message.content);
-                }
+                admit_prompt_result_meta(&mut prompt);
                 serde_json::to_value(prompt)
             }
             _ => {
@@ -204,15 +197,10 @@ impl super::ToolRouter {
         let mut result = self
             .bounded_request(&upstream, upstream.client.peer().get_prompt(request))
             .await?;
-        admit_catalog_meta(&mut result.meta, "prompt-result");
-        for message in &mut result.messages {
-            admit_content_block_meta(&mut message.content);
-        }
+        admit_prompt_result_meta(&mut result);
         Ok(result)
     }
 
-    /// Forward a `completion/complete` request to the correct upstream server
-    /// based on the reference type (prompt name or resource URI).
     pub async fn complete_request(
         &self,
         mut params: CompleteRequestParams,
@@ -263,8 +251,6 @@ pub(super) fn resolve_resource_route(
     }
     template_route(routes, uri)
         .or_else(|| {
-            // A skill's files need not be listed: its server's name in the
-            // URI is the route.
             skills::named_server(uri)
                 .filter(|server| routes.values().any(|listed| listed == server))
                 .map(str::to_string)
@@ -272,10 +258,9 @@ pub(super) fn resolve_resource_route(
         .or_else(|| skills::only_server(routes, uri))
 }
 
-/// The one server whose advertised template matches `uri`. The matcher
-/// implements the useful MCP subset of RFC 6570 without accepting
-/// cross-server fallbacks: simple variables stay within one path segment,
-/// while reserved (`+`) and fragment (`#`) expansions may contain slashes.
+/// The one server whose advertised template matches `uri`. A simple variable
+/// stays within one path segment; reserved (`+`) and fragment (`#`) expansions
+/// may contain slashes.
 fn template_route(routes: &std::collections::HashMap<String, String>, uri: &str) -> Option<String> {
     let mut matches = routes
         .iter()

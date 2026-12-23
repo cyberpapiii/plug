@@ -289,11 +289,12 @@ impl<'a> Connecting<'a> {
                 .map(|info| info.protocol_version.clone())
                 .unwrap_or(rmcp::model::ProtocolVersion::V_2025_11_25),
         );
-        let upstream = server_info.as_ref().and_then(|info| {
-            info.server_info.as_ref().and_then(|implementation| {
+        let upstream = server_info
+            .as_ref()
+            .and_then(|info| info.server_info.as_ref())
+            .map(|implementation| {
                 upstream_metadata_from_implementation(implementation, &selected_protocol_version)
-            })
-        });
+            });
         if let Some(info) = server_info.as_ref() {
             let implementation = info.server_info.as_ref();
             tracing::info!(
@@ -316,10 +317,8 @@ impl<'a> Connecting<'a> {
             capabilities.experimental = None;
         }
 
-        // The legacy task probe runs beside the tool listing rather than after
-        // it, and on its own short bound, so a legacy server that ignores
-        // `tasks/list` costs at most the probe bound instead of its whole
-        // start timeout.
+        // Beside the tool listing and on its own short bound, so a legacy
+        // server that ignores `tasks/list` still starts in time.
         let probe_timeout = LEGACY_TASKS_PROBE_TIMEOUT.min(call_timeout);
         let (tools_result, ()) = tokio::join!(client.peer().list_all_tools(), async {
             if legacy {

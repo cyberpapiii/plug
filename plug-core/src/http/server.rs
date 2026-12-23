@@ -1067,9 +1067,7 @@ mod tests {
             );
         }
         assert_eq!(
-            crate::protocol::ProtocolOutcome::PermissionDenied
-                .encode(crate::protocol::ProtocolEra::Legacy)
-                .code,
+            crate::protocol::ProtocolOutcome::PermissionDenied.code(),
             -32005,
             "legacy-era permission denial must encode as JSON-RPC -32005"
         );
