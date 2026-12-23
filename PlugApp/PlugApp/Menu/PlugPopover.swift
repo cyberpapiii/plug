@@ -149,7 +149,7 @@ struct PanelView: View {
         let more = showsBody || trouble != nil || error != nil
         return VStack(spacing: 0) {
             HStack(spacing: Metric.tight) {
-                Button { send(.openSettings) } label: {
+                Button { send(.openWindow(.settings)) } label: {
                     headerLabel(verdict)
                 }
                 .buttonStyle(QuietRowButtonStyle())
@@ -336,7 +336,7 @@ struct PanelView: View {
                 Label("Open Plug", icon: .show)
             }
             Spacer(minLength: 0)
-            Button { send(.openSettings) } label: {
+            Button { send(.openWindow(.settings)) } label: {
                 Label("Settings…", icon: .settings)
             }
             .labelStyle(.iconOnly)

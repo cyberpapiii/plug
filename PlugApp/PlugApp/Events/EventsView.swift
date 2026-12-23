@@ -50,7 +50,7 @@ struct EventsView: View {
                 title: "No Events",
                 message: "Watch a tool and tell clients when its result changes.",
                 actionTitle: model.canMutate ? "Watch a Tool…" : nil,
-                actionIntent: model.canMutate ? .addWatch : nil,
+                actionIntent: model.canMutate ? .present(.addWatch) : nil,
                 run: run
             )
         } content: {
@@ -103,7 +103,7 @@ struct EventsView: View {
             // was hidden, and the bar moved it about.
             if pane != .list {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { run(.addWatch) } label: {
+                    Button { run(.present(.addWatch)) } label: {
                         Label("Watch a Tool", icon: .add)
                     }
                     .help("Send an event when a tool's result changes")

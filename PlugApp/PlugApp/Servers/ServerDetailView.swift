@@ -82,14 +82,14 @@ struct ServerDetailView: View {
             )
             .opacity(server.enabled ? 1 : 0.5)
         } controls: {
-            Button("Edit…") { run(.editServer(server.name)) }
+            Button("Edit…") { run(.present(.editServer(server.name))) }
             Menu {
                 if server.enabled {
                     Button("Restart") { run(.restartServer(server.name)) }
                     Divider()
                 }
-                Button("Rename…") { run(.renameServer(server.name)) }
-                Button("Add Another Account…") { run(.addAccount(server: server.name)) }
+                Button("Rename…") { run(.present(.renameServer(server.name))) }
+                Button("Add Another Account…") { run(.present(.addAccount(server.name))) }
                 if server.usesOAuth, server.health != .signInNeeded {
                     Button("Sign Out…") { confirmSignOut = true }
                 }

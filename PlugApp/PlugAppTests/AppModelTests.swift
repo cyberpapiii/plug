@@ -119,9 +119,29 @@ final class AppModelTests: XCTestCase {
         let runner = PlugIntentRunner(
             model: AppModel(home: makeTestHome()), router: router, showWindow: { windows += 1 }
         )
-        runner.run(.openSettings)
+        runner.run(.openWindow(.settings))
         XCTAssertEqual(windows, 1)
         XCTAssertEqual(router.section, .settings)
+    }
+
+    /// A sheet asked for from the panel opens over its own section, with the
+    /// server it is about selected, and brings the window forward.
+    @MainActor func testASheetOpensOverWhatItIsAbout() {
+        let router = Router()
+        router.section = .activity
+        var windows = 0
+        let runner = PlugIntentRunner(
+            model: AppModel(home: makeTestHome()), router: router, showWindow: { windows += 1 }
+        )
+        runner.run(.present(.guide))
+        XCTAssertEqual(router.section, .activity)
+        runner.run(.present(.addWatch))
+        XCTAssertEqual(router.section, .events)
+        runner.run(.present(.addAccount("notion")))
+        XCTAssertEqual(router.section, .servers)
+        XCTAssertEqual(router.selectedServer, "notion")
+        XCTAssertEqual(router.sheet, .addAccount("notion"))
+        XCTAssertEqual(windows, 3)
     }
 
     /// Back and Forward walk the places the person went, and a section

@@ -27,9 +27,9 @@ struct ServersView: View {
                 title: "No Servers",
                 message: "Add one and every connected client can use it.",
                 actionTitle: "Add Server…",
-                actionIntent: .addServer,
+                actionIntent: .present(.addServer),
                 secondaryTitle: "Import Servers…",
-                secondaryIntent: .importServers,
+                secondaryIntent: .present(.importServers),
                 run: run
             )
         } content: {
@@ -42,7 +42,7 @@ struct ServersView: View {
             // was hidden, and the bar moved it about.
             if pane != .list {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { run(.addServer) } label: {
+                    Button { run(.present(.addServer)) } label: {
                         Label("Add Server", icon: .add)
                     }
                     .help("Add a server")
@@ -57,7 +57,10 @@ struct ServersView: View {
             titleVisibility: .visible,
             presenting: removing
         ) { name in
-            Button("Remove", role: .destructive) { run(.removeServer(name)) }
+            Button("Remove", role: .destructive) {
+                if router.selectedServer == name { router.selectedServer = nil }
+                run(.removeServer(name))
+            }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
             Text("Your clients lose its tools. Add it again to get them back.")
@@ -125,7 +128,7 @@ struct ServersView: View {
                         IconMenu(key: IconStore.key(server: server.name))
                         if model.canMutate {
                             Divider()
-                            Button("Rename…") { run(.renameServer(server.name)) }
+                            Button("Rename…") { run(.present(.renameServer(server.name))) }
                             Button("Remove Server…", role: .destructive) { askToRemove(server.name) }
                         }
                     }
@@ -219,6 +222,6 @@ struct ServerActions: View {
         } else {
             Button("Turn On") { run(.setServerEnabled(server.name, true)) }
         }
-        Button("Edit…") { run(.editServer(server.name)) }
+        Button("Edit…") { run(.present(.editServer(server.name))) }
     }
 }

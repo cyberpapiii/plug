@@ -124,7 +124,7 @@ struct PlugApplication: App {
             }
             // Settings is a section of the window, still on Command-comma.
             CommandGroup(replacing: .appSettings) {
-                Button("Settings…") { runner.run(.openSettings) }
+                Button("Settings…") { runner.run(.openWindow(.settings)) }
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .newItem) {
@@ -132,18 +132,18 @@ struct PlugApplication: App {
                 SheetCommand(
                     title: "Add Server…", shortcut: KeyboardShortcut("n", modifiers: .command),
                     model: model, router: router
-                ) { runner.run(.addServer) }
+                ) { runner.run(.present(.addServer)) }
                 SheetCommand(title: "Add Client…", mutates: false, model: model, router: router) {
-                    runner.run(.addClient)
+                    runner.run(.present(.addClient))
                 }
                 SheetCommand(
                     title: "Import Servers…", shortcut: KeyboardShortcut("i", modifiers: [.command, .shift]),
                     model: model, router: router
-                ) { runner.run(.importServers) }
+                ) { runner.run(.present(.importServers)) }
                 SheetCommand(
                     title: "Watch a Tool…", shortcut: KeyboardShortcut("n", modifiers: [.command, .shift]),
                     model: model, router: router
-                ) { runner.run(.addWatch) }
+                ) { runner.run(.present(.addWatch)) }
             }
             CommandGroup(replacing: .appTermination) {
                 Button("Quit Plug") { runner.run(.quit) }
@@ -162,7 +162,7 @@ struct PlugApplication: App {
                     .keyboardShortcut("r", modifiers: .command)
             }
             CommandGroup(replacing: .help) {
-                Button("How Plug Works") { runner.run(.showGuide) }
+                Button("How Plug Works") { runner.run(.present(.guide)) }
                 Button("Run Checkup") { runner.run(.checkup) }
                 Button("Show Logs in Finder") { runner.run(.openLogs) }
             }

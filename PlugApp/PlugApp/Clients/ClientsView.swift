@@ -144,9 +144,9 @@ struct ClientsView: View {
                     title: "No Clients",
                     message: "Apps that use your servers, like Claude or Cursor, appear here when Plug finds them.",
                     actionTitle: "Add Client…",
-                    actionIntent: .addClient,
+                    actionIntent: .present(.addClient),
                     secondaryTitle: "How Plug Works",
-                    secondaryIntent: .showGuide,
+                    secondaryIntent: .present(.guide),
                     run: run
                 )
             } else {
@@ -191,7 +191,7 @@ struct ClientsView: View {
             // was hidden, and the bar moved it about.
             if pane != .list {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { run(.addClient) } label: {
+                    Button { run(.present(.addClient)) } label: {
                         Label("Add Client", icon: .add)
                     }
                     .help("Add a client")

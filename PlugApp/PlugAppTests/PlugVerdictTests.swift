@@ -159,7 +159,7 @@ final class PlugVerdictTests: XCTestCase {
 
     func testNoServersInvitesAddingOne() {
         let verdict = PlugVerdict.verdict(for: PlugSituation(runtime: .running))
-        XCTAssertEqual(verdict.primary?.intent, .addServer)
+        XCTAssertEqual(verdict.primary?.intent, .present(.addServer))
     }
 
     func testEveryProblemCarriesItsOwnFix() {
@@ -266,7 +266,7 @@ final class PlugVerdictTests: XCTestCase {
 
     func testNoServersInvitesTheFirstOneWithoutAlarm() throws {
         let card = try XCTUnwrap(trouble(PlugSituation(runtime: .running)))
-        XCTAssertEqual(card.primary?.intent, .addServer)
+        XCTAssertEqual(card.primary?.intent, .present(.addServer))
         XCTAssertEqual(card.note, "Add your first one")
         XCTAssertEqual(card.icon, .addServer)
         XCTAssertNil(card.wash)

@@ -38,6 +38,7 @@
 		30CD76E3B3CFFB219A05A76A /* AppIcons.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C50BD9ED2A357A131BFF7A6 /* AppIcons.swift */; };
 		32A55214AC71673E0CE1EF64 /* ClientDetail.swift in Sources */ = {isa = PBXBuildFile; fileRef = D594C9C8A9E633E346F46C33 /* ClientDetail.swift */; };
 		337DE539E3D9414911A93597 /* IconViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59A17BC02D4033FB753EBFFE /* IconViews.swift */; };
+		353DA62D6244812854DBE34D /* PlugIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33DCB1520D3FDE3F3238C120 /* PlugIntent.swift */; };
 		35AA6667AB3B76728E5FB385 /* Explain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8ED784B5E25355F76D511A51 /* Explain.swift */; };
 		3A88F7B8DAA6D4AAF6FF0ED0 /* AuthFlowServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC27919600003A59354FBEF6 /* AuthFlowServiceTests.swift */; };
 		3C5FC99EBC9CD95B37D76320 /* ServerName.swift in Sources */ = {isa = PBXBuildFile; fileRef = 986F9437A70D647D6D7BF9FB /* ServerName.swift */; };
@@ -150,6 +151,7 @@
 		2D1B09D36EE0E0D152888537 /* UpdateService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateService.swift; sourceTree = "<group>"; };
 		317CBBF6A53104ACC4C7B945 /* InstallationCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallationCoordinatorTests.swift; sourceTree = "<group>"; };
 		32DABE7B3A070D7DE0195A25 /* UnifiedReconciliationFixtureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnifiedReconciliationFixtureTests.swift; sourceTree = "<group>"; };
+		33DCB1520D3FDE3F3238C120 /* PlugIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlugIntent.swift; sourceTree = "<group>"; };
 		36FB89E2C8814400C0F38A5D /* PlugApplication.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlugApplication.swift; sourceTree = "<group>"; };
 		39970133BB5F99FEB252D8DE /* ImportSurfaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportSurfaceTests.swift; sourceTree = "<group>"; };
 		3C7A1BCB7B048048AF22C9D6 /* ClientAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientAccess.swift; sourceTree = "<group>"; };
@@ -531,6 +533,7 @@
 				B8B2BC9F43EB4287115C47DA /* AppModel.swift */,
 				E2CE0F95D117A8AF3CB9F7E4 /* DaemonClient.swift */,
 				062965A6C3E8D4C6B72E01C5 /* PlugActions.swift */,
+				33DCB1520D3FDE3F3238C120 /* PlugIntent.swift */,
 				A2C5D4B75905A4E4ED1C5B9A /* ReconciliationGate.swift */,
 				246CCC51D3BBEE0246E4E96F /* Router.swift */,
 			);
@@ -784,6 +787,7 @@
 				DC62E8AA069FD0F3FFFFDC8C /* PlugApplication.swift in Sources */,
 				665F76B78C2AF5A88B338A7B /* PlugCharacter.swift in Sources */,
 				2EAA9E7402A70B152C0C8051 /* PlugIcon.swift in Sources */,
+				353DA62D6244812854DBE34D /* PlugIntent.swift in Sources */,
 				67CCE47A0C36AC19DAA4715D /* PlugMood.swift in Sources */,
 				12A35C74598F87BEC6396C64 /* PlugPaths.swift in Sources */,
 				F762470FA24AB181FB13685B /* PlugPopover.swift in Sources */,

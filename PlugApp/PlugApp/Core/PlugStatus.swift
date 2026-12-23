@@ -292,94 +292,6 @@ struct PlugSituation: Equatable, Sendable {
     }
 }
 
-// MARK: - Intents
-
-/// Every press the interface can make, in one list. Views name an intent and
-/// `PlugIntentRunner` performs it. A sheet that waits for its answer calls a
-/// named action on `AppModel.actions` instead; neither builds a request.
-enum PlugIntent: Equatable, Sendable {
-    case allowBackgroundRunning
-    case repairInstallation
-    case showRepairLog
-    case reconnect
-    case signIn(server: String)
-    case cancelSignIn(server: String)
-    /// Runs a client's own command for signing in to Plug.
-    case signInClient(name: String, command: String)
-    case restartServer(String)
-    case setServerEnabled(String, Bool)
-    case editServer(String)
-    case renameServer(String)
-    case removeServer(String)
-    /// Open the sheet that adds a server again for a second account.
-    case addAccount(server: String)
-    case setToolEnabled(String, Bool)
-    case linkApp(String)
-    case unlinkApp(String)
-    case revokeClient(id: String)
-    case renameClient(key: String, name: String)
-    /// A client signed in again under a new id: it takes over the settings
-    /// of the sign-in it replaces, and that one loses its access.
-    case replaceClient(old: DownstreamClient, new: DownstreamClient)
-    case setClientPlace(key: String, place: String)
-    case setClientServerBlocked(key: String, server: String, blocked: Bool)
-    case setClientToolBlocked(key: String, tool: String, blocked: Bool)
-    case setClientServerAllowed(key: String, server: String, allowed: Bool)
-    case setClientToolAllowed(key: String, tool: String, allowed: Bool)
-    case setClientAllowList(key: String, on: Bool)
-    /// How a kind of client is given its tools: `auto`, `standard`,
-    /// `native` or `bridge`.
-    case setToolLoading(target: String, setting: String)
-    /// The address a tunnel gives Plug, nil for none, and how clients on
-    /// other devices sign in.
-    case setRemoteAccess(publicURL: String?, authMode: String)
-    case setModernProtocol(clients: Bool, servers: Bool)
-    case moveKeysToKeychain
-    /// Open the browser where a new owner passkey is made.
-    case addOwnerPasskey
-    case removeOwnerPasskey(id: String, last: Bool)
-    case addServer
-    case addClient
-    case addWatch
-    case removeWatch(event: String)
-    case setEventExpiration(event: String, setting: String)
-    case openWindow(AppSection)
-    case openSettings
-    case showGuide
-    /// Open Settings and check everything.
-    case checkup
-    case openCurrentWindow
-    case reveal(server: String)
-    /// Open the Clients page on one client allowed in over the network.
-    case revealClient(id: String)
-    case checkForUpdates
-    /// Restart the background service through the same path the installer
-    /// uses. Nothing in the app ever kills it directly.
-    case restartService
-    case setServiceEnabled(Bool)
-    /// Read everything again now, the tool list included.
-    case refresh
-    case reloadConfiguration
-    /// Copy servers over from the other clients on this Mac.
-    case importServers
-    case signOut(server: String)
-    case openLogs
-    case dismissActionError
-    case quit
-
-    /// Whether running this intent brings the main window to the front.
-    var opensWindow: Bool {
-        switch self {
-        case .addServer, .addClient, .addWatch, .importServers, .editServer, .renameServer, .addAccount,
-             .openWindow, .openSettings, .showGuide, .checkup, .openCurrentWindow,
-             .reveal, .revealClient:
-            true
-        default:
-            false
-        }
-    }
-}
-
 // MARK: - Verdict
 
 /// The one sentence Plug says about itself, everywhere it speaks. The menu bar
@@ -546,7 +458,7 @@ enum PlugVerdict {
                 mood: .curious,
                 title: "No servers yet",
                 detail: "Add a server to make tools available.",
-                primary: .init("Add Server…", .addServer)
+                primary: .init("Add Server…", .present(.addServer))
             )
         }
 
