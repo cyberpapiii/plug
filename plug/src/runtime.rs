@@ -61,7 +61,6 @@ fn build_configured_http_runtime(
         let events = open()
             .inspect_err(|error| tracing::error!(%error, "Slack events unavailable"))
             .ok()?;
-        engine.set_slack_events(Arc::clone(&events));
         events.spawn(engine.cancel_token().clone());
         Some(events)
     });
@@ -71,14 +70,15 @@ fn build_configured_http_runtime(
     let watch_events = downstream_oauth.clone().and_then(|oauth| {
         plug_core::events::WatchEvents::open(
             &plug_core::paths::events_dir().join("watch"),
-            Arc::new(plug_core::engine::RuntimeWatchAccess::new(engine, oauth)),
+            Arc::new(plug_core::watch_access::RuntimeWatchAccess::new(
+                engine, oauth,
+            )),
             Arc::new(plug_core::events::HttpsDelivery),
         )
         .inspect_err(|error| tracing::warn!(%error, "watch events unavailable"))
         .ok()
     });
     if let Some(events) = &watch_events {
-        engine.set_watch_events(Arc::clone(events));
         events.spawn(engine.cancel_token().clone());
     }
     let event_sources: Vec<Arc<dyn plug_core::events::EventSource>> = slack_events
@@ -86,6 +86,7 @@ fn build_configured_http_runtime(
         .map(|events| events as Arc<dyn plug_core::events::EventSource>)
         .chain(watch_events.map(|events| events as Arc<dyn plug_core::events::EventSource>))
         .collect();
+    engine.set_event_sources(event_sources.clone());
 
     let auth = match (downstream_oauth.clone(), auth_token) {
         (Some(manager), _) => plug_core::http::server::HttpAuth::Oauth(manager),
@@ -179,7 +180,7 @@ pub(crate) async fn serve_until(
     let config_path = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(Some(&config_path))?;
     preflight_http_bind(&config.http)?;
-    let engine = plug_core::engine::Engine::new(config);
+    let engine = plug_core::engine::Engine::for_file(config, config_path);
 
     // The IPC socket binds at once; local clients see servers arrive through
     // `list_changed`. Remote clients cannot be told the catalog grew, so HTTP
@@ -187,18 +188,16 @@ pub(crate) async fn serve_until(
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let startup = {
         let engine = engine.clone();
-        let config_path = config_path.clone();
         tokio::spawn(async move {
             engine.start().await;
             let _ = started_tx.send(());
-            engine.pin_tool_blocks(&config_path).await;
+            engine.pin_tool_blocks().await;
         })
     };
     let http_runtime = build_configured_http_runtime(&engine.config(), &engine)?;
     let cancel = engine.cancel_token().clone();
     drop(plug_core::watcher::spawn_config_watcher(
         engine.clone(),
-        config_path.clone(),
         cancel.clone(),
         engine.tracker(),
     ));
@@ -222,7 +221,6 @@ pub(crate) async fn serve_until(
         daemon::serve(
             endpoint,
             engine.clone(),
-            config_path,
             http_runtime.state,
             ownership,
             requested.clone(),
@@ -767,9 +765,7 @@ mod tests {
         engine.start().await;
 
         let daemon_engine = Arc::clone(&engine);
-        let daemon_config_path = config_path.clone();
-        let mut daemon_handle =
-            tokio::spawn(async move { run_daemon(daemon_engine, daemon_config_path).await });
+        let mut daemon_handle = tokio::spawn(async move { run_daemon(daemon_engine).await });
 
         crate::ipc_client::wait_for_daemon(&mut daemon_handle).await;
 

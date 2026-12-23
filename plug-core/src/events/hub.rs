@@ -20,9 +20,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::delivery::{signed_headers, signing_key};
 use super::{
-    DAY, EventDelivery, EventError, EventSource, MAX_BODY, callback_error, denied, invalid,
+    EventDelivery, EventError, EventSource, EventStatus, MAX_BODY, callback_error, denied, invalid,
     iso_time, now, unavailable, validate_url,
 };
+use crate::config::{Expiration, Lifetime};
 use crate::types::SecretString;
 
 const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
@@ -231,7 +232,8 @@ pub trait Source: Send + Sync + Sized + 'static {
     }
     fn discoverable_to(&self, client_id: &str) -> bool;
     fn catalog(&self, client_id: &str) -> Vec<Value>;
-    fn policy(&self, event: &str) -> String;
+    /// The event's expiration policy, `None` when it cannot be told.
+    fn policy(&self, event: &str) -> Option<Expiration>;
     fn owns(&self, event: &str) -> bool;
     /// An unscoped source belongs only to the combined gateway.
     fn belongs_to(&self, _event: &str, _server: &str) -> bool {
@@ -248,9 +250,10 @@ pub trait Source: Send + Sync + Sized + 'static {
         event: &str,
         url: &str,
     ) -> Result<String, EventError>;
-    /// Whether the source takes subscriptions in its present state.
-    fn accepts(&self, _state: &Self::State) -> bool {
-        true
+    /// Why the source takes no subscriptions in its present state, for the
+    /// owner to act on. `None` while it does.
+    fn refused(&self, _state: &Self::State) -> Option<&'static str> {
+        None
     }
     /// Whether `client_id` may have `event` now. Asked when it subscribes
     /// and before each send.
@@ -270,6 +273,9 @@ pub trait Source: Send + Sync + Sized + 'static {
     ) -> Result<Value, EventError> {
         Err(invalid("this event source takes nothing from outside"))
     }
+    /// Fill in how the event `status` is about is doing. Returns whether this
+    /// source makes it and it is on.
+    fn describe(&self, status: &mut EventStatus) -> bool;
     /// Start whatever makes the source's events, until `cancel` fires.
     fn start(_hub: &Arc<Hub<Self>>, _cancel: &CancellationToken) {}
 }
@@ -383,14 +389,12 @@ impl<S: Source> Hub<S> {
         self.degraded.load(Ordering::Acquire)
     }
 
-    pub(crate) async fn describe_listeners(&self, status: &mut super::EventStatus) {
+    async fn describe_listeners(&self, status: &mut EventStatus) {
         let state = self.state.lock().await;
         status.problem = if self.is_degraded() {
             Some("Cannot save delivery state. Check disk access and restart Plug.".into())
-        } else if !self.source.accepts(&state.source) {
-            Some("Slack access was revoked. Reconnect the Slack installation.".into())
         } else {
-            None
+            self.source.refused(&state.source).map(str::to_owned)
         };
         status.listeners = state
             .live(now())
@@ -742,12 +746,13 @@ impl<S: Source> EventSource for Hub<S> {
             .as_str()
             .ok_or_else(|| invalid("signing secret is required"))?;
         signing_key(secret)?;
-        let ttl = ttl_secs(params.get("ttlMs"), &self.source.policy(&target.event))?;
+        let policy = self.source.policy(&target.event).ok_or_else(unavailable)?;
+        let ttl = ttl_secs(params.get("ttlMs"), policy)?;
         let _gate = self.delivery_gate.write().await;
         self.require(client_id, &target.event).await?;
         let current = {
             let state = self.state.lock().await;
-            if !self.source.accepts(&state.source) {
+            if self.source.refused(&state.source).is_some() {
                 return Err(denied());
             }
             if state.live(now()).filter(|s| s.id != target.id).count() >= S::MAX_SUBSCRIPTIONS {
@@ -783,7 +788,7 @@ impl<S: Source> EventSource for Hub<S> {
             .filter(|s| same_secret(s, secret))
             .map_or(timestamp + ROTATION_SECS, |s| s.old_secret_until);
         let mut state = self.state.lock().await;
-        if !self.source.accepts(&state.source) {
+        if self.source.refused(&state.source).is_some() {
             return Err(denied());
         }
         let mut next = state.clone();
@@ -831,6 +836,12 @@ impl<S: Source> EventSource for Hub<S> {
         Ok(json!({}))
     }
 
+    async fn describe(&self, status: &mut EventStatus) {
+        if self.source.describe(status) {
+            self.describe_listeners(status).await;
+        }
+    }
+
     fn ingest_path(&self) -> Option<&'static str> {
         S::INGEST_PATH
     }
@@ -840,28 +851,18 @@ impl<S: Source> EventSource for Hub<S> {
     }
 }
 
-/// A numeric request is always a ceiling. Only the operator's explicit
-/// permanent policy also grants an indefinite lifetime on omission.
-fn ttl_secs(ttl_ms: Option<&Value>, policy: &str) -> Result<Option<u64>, EventError> {
-    let cap = match policy {
-        "automatic" | "never" | "permanent" => 315_360_000,
-        value => value.parse::<u64>().map_err(|_| unavailable())?,
+/// The seconds `policy` grants a subscribe request's `ttlMs`.
+fn ttl_secs(ttl_ms: Option<&Value>, policy: Expiration) -> Result<Option<u64>, EventError> {
+    let asked = match ttl_ms {
+        None => Lifetime::Unsaid,
+        Some(Value::Null) => Lifetime::Endless,
+        Some(ms) => match ms.as_u64().map(|ms| ms / 1000) {
+            None => return Err(invalid("ttlMs must be positive or null")),
+            Some(0) => return Err(invalid("minimum supported ttlMs is 1000")),
+            Some(secs) => Lifetime::Secs(secs),
+        },
     };
-    let requested = match ttl_ms {
-        Some(Value::Null) if policy == "never" => return Ok(None),
-        None | Some(Value::Null) if policy == "permanent" => return Ok(None),
-        None | Some(Value::Null) if matches!(policy, "automatic" | "never") => DAY,
-        None | Some(Value::Null) => cap,
-        Some(v) => {
-            v.as_u64()
-                .ok_or_else(|| invalid("ttlMs must be positive or null"))?
-                / 1000
-        }
-    };
-    if requested == 0 {
-        return Err(invalid("minimum supported ttlMs is 1000"));
-    }
-    Ok(Some(requested.min(cap)))
+    Ok(policy.grant(asked))
 }
 
 fn same_secret(subscription: &Subscription, secret: &str) -> bool {
@@ -890,7 +891,11 @@ fn check_private(path: &Path, directory: bool) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod lifetime_tests {
+    use super::super::DAY;
     use super::*;
+    fn ttl_secs(ttl_ms: Option<&Value>, policy: &str) -> Result<Option<u64>, EventError> {
+        super::ttl_secs(ttl_ms, policy.parse().unwrap())
+    }
     #[test]
     fn only_explicit_operator_opt_in_makes_omission_permanent_and_numeric_limits_always_win() {
         assert_eq!(ttl_secs(None, "never").unwrap(), Some(DAY));

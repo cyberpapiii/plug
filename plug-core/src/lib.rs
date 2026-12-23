@@ -52,6 +52,7 @@ pub mod tool_patterns;
 pub mod transport;
 pub mod types;
 pub mod upstream_http;
+pub mod watch_access;
 pub mod watcher;
 
 // The Keychain on macOS. CI also runs on Linux, where the kernel keyring

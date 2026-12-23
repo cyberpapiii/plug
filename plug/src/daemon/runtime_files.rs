@@ -365,9 +365,9 @@ mod tests {
 
         let config_path = temp.join("config.toml");
         std::fs::write(&config_path, "").expect("write config");
-        let engine = Engine::new(plug_core::config::Config::default());
+        let engine = Engine::for_file(plug_core::config::Config::default(), config_path);
 
-        let result = run_daemon(engine, config_path).await;
+        let result = run_daemon(engine).await;
         assert!(result.is_err(), "losing concurrent start should fail");
 
         let token_after =
@@ -390,9 +390,9 @@ mod tests {
 
         let config_path = temp.join("config.toml");
         std::fs::write(&config_path, "").expect("write config");
-        let engine = Engine::new(plug_core::config::Config::default());
+        let engine = Engine::for_file(plug_core::config::Config::default(), config_path);
 
-        let result = run_daemon(engine, config_path).await;
+        let result = run_daemon(engine).await;
         assert!(
             result.is_err(),
             "startup with a blocking socket directory should fail"

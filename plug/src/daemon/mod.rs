@@ -2,7 +2,6 @@
 //! length-prefixed JSON requests here and receive replies and pushes.
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,7 +67,7 @@ const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Claim the daemon's files and `serve`, with HTTP sessions but no
 /// downstream OAuth.
 #[cfg(test)]
-pub async fn run_daemon(engine: Arc<Engine>, config_path: PathBuf) -> anyhow::Result<()> {
+pub async fn run_daemon(engine: Arc<Engine>) -> anyhow::Result<()> {
     let lock = RuntimeLock::acquire()?;
     let endpoint = Endpoint::bind(&lock).await?;
     let http = Arc::new(HttpState::new(
@@ -79,7 +78,6 @@ pub async fn run_daemon(engine: Arc<Engine>, config_path: PathBuf) -> anyhow::Re
     serve(
         endpoint,
         engine,
-        config_path,
         http,
         ipc::DaemonOwnershipMode::Unknown,
         CancellationToken::new(),
@@ -95,7 +93,6 @@ pub async fn run_daemon(engine: Arc<Engine>, config_path: PathBuf) -> anyhow::Re
 pub(crate) async fn serve(
     endpoint: Endpoint,
     engine: Arc<Engine>,
-    config_path: PathBuf,
     http: Arc<HttpState>,
     ownership: ipc::DaemonOwnershipMode,
     stop: CancellationToken,
@@ -104,7 +101,6 @@ pub(crate) async fn serve(
     let daemon = Arc::new(Daemon {
         auth_token: Arc::from(endpoint.token()),
         engine,
-        config_path,
         client_registry: Arc::new(ClientRegistry::new()),
         http,
         ownership,
@@ -244,7 +240,6 @@ impl DownstreamBridge for DaemonBridge {
 struct Daemon {
     auth_token: Arc<str>,
     engine: Arc<Engine>,
-    config_path: PathBuf,
     client_registry: Arc<ClientRegistry>,
     http: Arc<HttpState>,
     /// Who started this daemon, read once when it started.

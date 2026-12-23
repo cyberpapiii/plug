@@ -1801,7 +1801,6 @@ mod tests {
         let serving = crate::daemon::serve(
             endpoint,
             Arc::clone(&engine),
-            plug_core::paths::default_config_path(),
             Arc::new(http),
             plug_core::ipc::DaemonOwnershipMode::Unknown,
             tokio_util::sync::CancellationToken::new(),

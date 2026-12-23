@@ -2603,23 +2603,8 @@ impl ToolRouter {
                 }
             } else {
                 let prefix = crate::tool_naming::format_server_prefix(&server_name);
-                let mut name = sanitized.clone();
-
-                // Dedup: strip server_name prefix/suffix if redundant
-                if name.starts_with(&server_name) && name.len() > server_name.len() {
-                    let rest = &name[server_name.len()..];
-                    if rest.starts_with('_') || rest.starts_with('-') {
-                        name = rest[1..].to_string();
-                    }
-                }
-                if name.ends_with(&server_name) && name.len() > server_name.len() {
-                    let prefix_len = name.len() - server_name.len();
-                    let rest = &name[..prefix_len];
-                    if rest.ends_with('_') || rest.ends_with('-') {
-                        name = rest[..rest.len() - 1].to_string();
-                    }
-                }
-
+                let name =
+                    crate::tool_naming::without_server_name(&sanitized, &server_name).to_string();
                 (prefix, name.clone(), name)
             };
 

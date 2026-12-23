@@ -46,18 +46,14 @@ pub(super) fn write_oauth_config_with_enabled(
 
 pub(super) fn auth_status_test_daemon(config_path: std::path::PathBuf) -> Daemon {
     let config = plug_core::config::load_config(Some(&config_path)).unwrap();
-    test_daemon(&Engine::new(config), config_path)
+    test_daemon(&Engine::for_file(config, config_path))
 }
 
 /// A daemon holding the token `test-token`, with no clients.
-pub(super) fn test_daemon(
-    engine: &Arc<Engine>,
-    config_path: impl Into<std::path::PathBuf>,
-) -> Daemon {
+pub(super) fn test_daemon(engine: &Arc<Engine>) -> Daemon {
     Daemon {
         auth_token: Arc::from("test-token"),
         engine: Arc::clone(engine),
-        config_path: config_path.into(),
         client_registry: Arc::new(ClientRegistry::new()),
         ownership: ipc::DaemonOwnershipMode::Unknown,
         started_id: 1,
@@ -72,10 +68,7 @@ pub(super) fn test_daemon(
 
 /// A connection that has not registered yet.
 pub(super) fn test_connection(engine: &Arc<Engine>) -> Connection {
-    Connection::new(Arc::new(test_daemon(
-        engine,
-        plug_core::paths::default_config_path(),
-    )))
+    Connection::new(Arc::new(test_daemon(engine)))
 }
 
 // ── IPC end-to-end test harness ─────────────────────────────────────

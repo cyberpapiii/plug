@@ -30,7 +30,7 @@ pub fn env_file_path(config_path: &Path) -> PathBuf {
 }
 
 /// The file's variables, or none when it cannot be read.
-pub fn read_dotenv(path: &Path) -> HashMap<String, String> {
+fn read_dotenv(path: &Path) -> HashMap<String, String> {
     match std::fs::read_to_string(path) {
         Ok(content) => parse_dotenv(&content),
         Err(error) => {

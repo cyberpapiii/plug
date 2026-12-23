@@ -163,24 +163,15 @@ fn tool_loading(config: &plug_core::config::Config) -> Vec<plug_core::ipc::Clien
         clients: Default::default(),
     };
     ClientTarget::listed()
-        .map(|target| {
-            let setting = config
-                .lazy_tools
-                .clients
-                .iter()
-                .find(|(key, _)| key.parse::<ClientTarget>().ok() == Some(target))
-                .map(|(_, setting)| *setting)
-                .unwrap_or_default();
-            plug_core::ipc::ClientToolLoading {
-                target: target.slug().to_string(),
-                setting,
-                automatic: plug_core::clients::lazy_tool_policy(
-                    config.meta_tool_mode,
-                    &automatic,
-                    target.slug(),
-                )
-                .mode,
-            }
+        .map(|target| plug_core::ipc::ClientToolLoading {
+            target: target.slug().to_string(),
+            setting: config.lazy_tools.for_client(target),
+            automatic: plug_core::clients::lazy_tool_policy(
+                config.meta_tool_mode,
+                &automatic,
+                target.slug(),
+            )
+            .mode,
         })
         .collect()
 }
@@ -201,12 +192,13 @@ fn remote_access(http: &plug_core::config::HttpConfig) -> plug_core::ipc::Remote
     }
 }
 
+/// Everything the app draws, in one answer.
 async fn snapshot(daemon: &Daemon) -> IpcResponse {
     // The configured servers come from the file, so the app can see a
     // server the daemon has not loaded. A file that does not parse,
     // often one saved mid-edit, must not blank the app while the
     // daemon keeps serving its last good config: list that instead.
-    let config = match plug_core::config::load_editable_config(&daemon.config_path) {
+    let config = match plug_core::config::load_editable_config(daemon.engine.config_path()) {
         Ok(config) => std::sync::Arc::new(config),
         Err(_) => std::sync::Arc::clone(&daemon.engine.config()),
     };
@@ -265,7 +257,7 @@ async fn snapshot(daemon: &Daemon) -> IpcResponse {
     }
     // Compared as Plug loads it at start, so an environment override
     // or a `$NAME` in the file does not look like a pending change.
-    let restart_pending = plug_core::config::load_config(Some(&daemon.config_path))
+    let restart_pending = plug_core::config::load_config(Some(daemon.engine.config_path()))
         .map(|loaded| {
             daemon
                 .engine
@@ -339,17 +331,13 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
             ),
         },
         OperatorRequest::Snapshot => snapshot(daemon).await,
-        OperatorRequest::GetServerConfig { name } => server_config(&daemon.config_path, name),
-        OperatorRequest::MoveKeysToKeychain => {
-            match daemon
-                .engine
-                .move_keys_to_keychain(&daemon.config_path)
-                .await
-            {
-                Ok((moved, left)) => IpcResponse::KeysMoved { moved, left },
-                Err(error) => IpcResponse::error("KEY_MOVE_FAILED", format!("{error:#}")),
-            }
+        OperatorRequest::GetServerConfig { name } => {
+            server_config(daemon.engine.config_path(), name)
         }
+        OperatorRequest::MoveKeysToKeychain => match daemon.engine.move_keys_to_keychain().await {
+            Ok((moved, left)) => IpcResponse::KeysMoved { moved, left },
+            Err(error) => IpcResponse::error("KEY_MOVE_FAILED", format!("{error:#}")),
+        },
         OperatorRequest::EnrollOwnerPasskey => {
             let Some(manager) = daemon.http.downstream_oauth() else {
                 return passkeys_off();
@@ -431,11 +419,7 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
         } => {
             match daemon
                 .engine
-                .apply_operator_mutation_keeping(
-                    &daemon.config_path,
-                    (**mutation).clone(),
-                    secret_store.as_deref(),
-                )
+                .apply_operator_mutation((**mutation).clone(), secret_store.as_deref())
                 .await
             {
                 Ok((result, reload)) => IpcResponse::OperatorMutation { result, reload },
@@ -451,21 +435,10 @@ pub(super) async fn dispatch_operator(request: &OperatorRequest, daemon: &Daemon
                 Err(e) => IpcResponse::error("RESTART_FAILED", format!("{e:#}")),
             }
         }
-        OperatorRequest::Reload => {
-            match plug_core::config::load_config(Some(&daemon.config_path)) {
-                Ok(new_config) => {
-                    let report = daemon.engine.reload_config(new_config).await;
-                    tracing::info!(
-                        added = report.added.len(),
-                        removed = report.removed.len(),
-                        changed = report.changed.len(),
-                        "config reloaded via IPC"
-                    );
-                    IpcResponse::Reloaded { report }
-                }
-                Err(e) => IpcResponse::error("CONFIG_LOAD_FAILED", e.to_string()),
-            }
-        }
+        OperatorRequest::Reload => match daemon.engine.reload_from_disk().await {
+            Ok(report) => IpcResponse::Reloaded { report },
+            Err(e) => IpcResponse::error("CONFIG_LOAD_FAILED", e.to_string()),
+        },
         OperatorRequest::Shutdown => IpcResponse::Ok,
     }
 }
@@ -624,7 +597,7 @@ allowed_servers = ["slack"]
         clear_store(&server_name).await;
         let daemon = auth_status_test_daemon(config_path);
         std::fs::write(
-            &daemon.config_path,
+            daemon.engine.config_path(),
             "[servers.broken]\nauth_token = \"sk-secret-value\n",
         )
         .unwrap();
@@ -687,7 +660,7 @@ allowed_servers = ["slack"]
             )
             .await
             .expect("register client");
-        let mut daemon = test_daemon(&engine, plug_core::paths::default_config_path());
+        let mut daemon = test_daemon(&engine);
         daemon.http = Arc::new(
             HttpState::new(
                 Arc::clone(engine.tool_router()),

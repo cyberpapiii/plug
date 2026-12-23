@@ -1,9 +1,8 @@
 //! Config file watcher — triggers hot-reload on config.toml changes.
 //!
 //! Uses `notify` with 500ms debounce. Spawns a background task that watches
-//! the config file and calls `Engine::reload_config()` on change.
+//! the config file and calls `Engine::reload_from_disk()` on change.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +10,6 @@ use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::config;
 use crate::engine::Engine;
 
 const DEBOUNCE_MS: u64 = 500;
@@ -23,13 +21,12 @@ const DEBOUNCE_MS: u64 = 500;
 /// watcher task itself runs until the cancellation token is triggered.
 pub fn spawn_config_watcher(
     engine: Arc<Engine>,
-    config_path: PathBuf,
     cancel: CancellationToken,
     tracker: &tokio_util::task::TaskTracker,
 ) -> tokio::sync::oneshot::Receiver<()> {
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     tracker.spawn(async move {
-        if let Err(e) = run_watcher(engine, config_path, cancel, ready_tx).await {
+        if let Err(e) = run_watcher(engine, cancel, ready_tx).await {
             tracing::error!(error = %e, "config watcher failed");
         }
     });
@@ -38,10 +35,10 @@ pub fn spawn_config_watcher(
 
 async fn run_watcher(
     engine: Arc<Engine>,
-    config_path: PathBuf,
     cancel: CancellationToken,
     ready: tokio::sync::oneshot::Sender<()>,
 ) -> anyhow::Result<()> {
+    let config_path = engine.config_path();
     let watch_dir = config_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("config path has no parent directory"))?
@@ -110,20 +107,9 @@ async fn run_watcher(
                 }
 
                 tracing::info!("config file changed — reloading");
-                let new_config = match config::load_config(Some(&config_path)) {
-                    Ok(config) => config,
-                    Err(e) => {
-                        tracing::error!(error = %e, "failed to parse changed config — keeping current config");
-                        continue;
-                    }
-                };
-                let report = engine.reload_config(new_config).await;
-                tracing::info!(
-                    added = report.added.len(),
-                    removed = report.removed.len(),
-                    changed = report.changed.len(),
-                    "config reloaded via file watcher"
-                );
+                if let Err(e) = engine.reload_from_disk().await {
+                    tracing::error!(error = %e, "failed to parse changed config — keeping current config");
+                }
             }
         }
     }
@@ -135,7 +121,7 @@ async fn run_watcher(
 // ── Tests ───────────────────────────────────────────────────────────────────
 //
 // End-to-end coverage of the real chain: disk write → notify/debouncer event
-// → filename filter → `load_config` → `Engine::reload_config` → diff applied.
+// → filename filter → `Engine::reload_from_disk` → diff applied.
 // These are wall-clock bound (real `notify` backend + the real 500ms
 // `DEBOUNCE_MS`), so they use `#[tokio::test(flavor = "multi_thread")]` —
 // paused/virtual tokio time cannot observe the debouncer's own OS thread.
@@ -148,6 +134,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     fn write_config(path: &std::path::Path, config: &Config) {
@@ -183,13 +170,12 @@ mod tests {
             let config_path = dir.path().join("config.toml");
             write_config(&config_path, &Config::default());
 
-            let engine = Engine::new(Config::default());
+            let engine = Engine::for_file(Config::default(), config_path.clone());
             engine.start().await;
             let seen_config = Arc::clone(&engine.config());
 
             let ready = spawn_config_watcher(
                 engine.clone(),
-                config_path.clone(),
                 engine.cancel_token().clone(),
                 engine.tracker(),
             );

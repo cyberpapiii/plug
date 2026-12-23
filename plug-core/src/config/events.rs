@@ -19,13 +19,91 @@ pub const SLACK_SERVER: &str = "slack";
 /// The furthest ahead `owner_proof_until` may be set.
 const MAX_OWNER_PROOF_SECS: u64 = 3600;
 
+/// How long a subscription to an event may last: "automatic", "never",
+/// "permanent", or a maximum in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiration {
+    /// A day, or as long as the client asks for.
+    Automatic,
+    /// As `Automatic`, and without end for a client that asks for that.
+    Never,
+    /// Without end unless the client asks for a lifetime.
+    Permanent,
+    /// No longer than this many seconds.
+    AtMost(u64),
+}
+
+/// How long a client asks its subscription to last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lifetime {
+    /// It does not say.
+    Unsaid,
+    /// It asks for no end.
+    Endless,
+    Secs(u64),
+}
+
+/// The longest lifetime with an end: ten years.
+const MAX_LIFETIME_SECS: u64 = 315_360_000;
+/// What a client that names no lifetime gets, unless the policy says more.
+const DEFAULT_LIFETIME_SECS: u64 = 86_400;
+
+impl Expiration {
+    /// The seconds a subscription lasts, `None` for no end. A number the
+    /// client asks for is always a ceiling.
+    pub(crate) fn grant(self, asked: Lifetime) -> Option<u64> {
+        match (self, asked) {
+            (Self::Never, Lifetime::Endless)
+            | (Self::Permanent, Lifetime::Unsaid | Lifetime::Endless) => None,
+            (Self::AtMost(cap), Lifetime::Secs(secs)) => Some(secs.min(cap)),
+            (Self::AtMost(cap), _) => Some(cap),
+            (_, Lifetime::Secs(secs)) => Some(secs.min(MAX_LIFETIME_SECS)),
+            _ => Some(DEFAULT_LIFETIME_SECS),
+        }
+    }
+}
+
+impl std::str::FromStr for Expiration {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "automatic" => Ok(Self::Automatic),
+            "never" => Ok(Self::Never),
+            "permanent" => Ok(Self::Permanent),
+            secs => secs
+                .parse()
+                .ok()
+                .filter(|secs| (1..=MAX_LIFETIME_SECS).contains(secs))
+                .map(Self::AtMost)
+                .ok_or_else(|| {
+                    format!(
+                        "needs automatic, never, permanent, or 1 to {MAX_LIFETIME_SECS} seconds"
+                    )
+                }),
+        }
+    }
+}
+
+impl std::fmt::Display for Expiration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Automatic => f.write_str("automatic"),
+            Self::Never => f.write_str("never"),
+            Self::Permanent => f.write_str("permanent"),
+            Self::AtMost(secs) => write!(f, "{secs}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventsConfig {
     /// Tools watched for change. Each one is an event clients can subscribe to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch: Vec<WatchConfig>,
-    /// Event name to "automatic", "never", "permanent", or a maximum in seconds.
+    /// Event name to its [`Expiration`], as written: a bad one is reported by
+    /// [`Self::validate`] and does not stop the file from being read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expiration: BTreeMap<String, String>,
 }
@@ -63,15 +141,22 @@ impl EventsConfig {
         self.watch.is_empty() && self.expiration.is_empty()
     }
 
-    pub fn policy(&self, event: &str) -> &str {
-        self.expiration
-            .get(event)
-            .map(String::as_str)
-            .unwrap_or(if event == SLACK_EVENT_NAME {
-                "never"
+    /// `event`'s policy as it is written, or the one it gets when none is.
+    pub fn policy_as_written(&self, event: &str) -> String {
+        self.expiration.get(event).cloned().unwrap_or_else(|| {
+            if event == SLACK_EVENT_NAME {
+                Expiration::Never
             } else {
-                "automatic"
-            })
+                Expiration::Automatic
+            }
+            .to_string()
+        })
+    }
+
+    /// `event`'s policy. `None` when it is not one, which
+    /// [`Self::validate`] refuses.
+    pub fn policy(&self, event: &str) -> Option<Expiration> {
+        self.policy_as_written(event).parse().ok()
     }
 
     pub fn validate(&self) -> Vec<String> {
@@ -80,14 +165,8 @@ impl EventsConfig {
             if event != SLACK_EVENT_NAME && !self.watch.iter().any(|w| w.event_name() == *event) {
                 errors.push(format!("unknown event '{event}' in events.expiration"));
             }
-            if !matches!(policy.as_str(), "automatic" | "never" | "permanent")
-                && !policy
-                    .parse::<u64>()
-                    .is_ok_and(|n| (1..=315_360_000).contains(&n))
-            {
-                errors.push(format!(
-                    "events.expiration '{event}' needs automatic, never, permanent, or 1 to 315360000 seconds"
-                ));
+            if let Err(needs) = policy.parse::<Expiration>() {
+                errors.push(format!("events.expiration '{event}' {needs}"));
             }
         }
         let mut names = HashSet::new();

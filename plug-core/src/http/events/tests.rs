@@ -7,6 +7,9 @@ use tower::ServiceExt;
 struct AllowedEventAccess;
 #[async_trait::async_trait]
 impl crate::slack_events::EventAccess for AllowedEventAccess {
+    fn policy(&self) -> Option<crate::config::Expiration> {
+        Some(crate::config::Expiration::Never)
+    }
     fn enabled(&self) -> bool {
         true
     }

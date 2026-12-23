@@ -1,6 +1,7 @@
 pub mod env;
 mod events;
 pub mod secrets;
+mod server_names;
 mod token_place;
 
 use std::collections::HashMap;
@@ -9,12 +10,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::types::LazyToolSetting;
-pub(crate) use events::is_valid_slack_id;
 pub use events::{
-    EVENT_SCOPE, EventsConfig, MIN_WATCH_SECS, SLACK_EVENT_NAME, SLACK_SERVER, SlackEventsConfig,
-    WatchConfig, events_missing, events_possible,
+    EVENT_SCOPE, EventsConfig, Expiration, MIN_WATCH_SECS, SLACK_EVENT_NAME, SLACK_SERVER,
+    SlackEventsConfig, WatchConfig, events_missing, events_possible,
 };
+pub(crate) use events::{Lifetime, is_valid_slack_id};
 pub use secrets::{CommandStoreConfig, FILE, KEYCHAIN, OP, SecretsConfig};
+pub(crate) use server_names::Known;
+pub use server_names::RESERVED_NAME;
 pub use token_place::TokenPlace;
 
 /// Top-level configuration for plug.
@@ -378,7 +381,7 @@ impl HttpConfig {
 
     /// Whether `url` reaches Plug itself: the address clients are given, or
     /// this Mac's listener under any loopback name or the address it binds.
-    pub fn is_own_mcp_url(&self, url: &str) -> bool {
+    fn is_own_mcp_url(&self, url: &str) -> bool {
         let Ok(url) = url::Url::parse(url) else {
             return false;
         };
