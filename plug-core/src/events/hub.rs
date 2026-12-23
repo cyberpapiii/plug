@@ -248,9 +248,10 @@ pub trait Source: Send + Sync + Sized + 'static {
         event: &str,
         url: &str,
     ) -> Result<String, EventError>;
-    /// Whether the source takes subscriptions in its present state.
-    fn accepts(&self, _state: &Self::State) -> bool {
-        true
+    /// Why the source takes no subscriptions in its present state, for the
+    /// owner to act on. `None` while it does.
+    fn refused(&self, _state: &Self::State) -> Option<&'static str> {
+        None
     }
     /// Whether `client_id` may have `event` now. Asked when it subscribes
     /// and before each send.
@@ -390,10 +391,8 @@ impl<S: Source> Hub<S> {
         let state = self.state.lock().await;
         status.problem = if self.is_degraded() {
             Some("Cannot save delivery state. Check disk access and restart Plug.".into())
-        } else if !self.source.accepts(&state.source) {
-            Some("Slack access was revoked. Reconnect the Slack installation.".into())
         } else {
-            None
+            self.source.refused(&state.source).map(str::to_owned)
         };
         status.listeners = state
             .live(now())
@@ -750,7 +749,7 @@ impl<S: Source> EventSource for Hub<S> {
         self.require(client_id, &target.event).await?;
         let current = {
             let state = self.state.lock().await;
-            if !self.source.accepts(&state.source) {
+            if self.source.refused(&state.source).is_some() {
                 return Err(denied());
             }
             if state.live(now()).filter(|s| s.id != target.id).count() >= S::MAX_SUBSCRIPTIONS {
@@ -786,7 +785,7 @@ impl<S: Source> EventSource for Hub<S> {
             .filter(|s| same_secret(s, secret))
             .map_or(timestamp + ROTATION_SECS, |s| s.old_secret_until);
         let mut state = self.state.lock().await;
-        if !self.source.accepts(&state.source) {
+        if self.source.refused(&state.source).is_some() {
             return Err(denied());
         }
         let mut next = state.clone();

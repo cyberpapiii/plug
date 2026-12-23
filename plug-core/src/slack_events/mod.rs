@@ -227,8 +227,10 @@ impl Source for SlackSource {
         ]))
     }
 
-    fn accepts(&self, state: &SlackState) -> bool {
-        !state.source_revoked
+    fn refused(&self, state: &SlackState) -> Option<&'static str> {
+        state
+            .source_revoked
+            .then_some("Slack access was revoked. Reconnect the Slack installation.")
     }
 
     async fn permits(&self, client_id: &str, _event: &str) -> Access {
@@ -433,11 +435,7 @@ impl Source for SlackSource {
 }
 
 fn valid_public_channel(value: &str) -> bool {
-    value.starts_with('C')
-        && value.len() > 1
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    crate::config::is_valid_slack_id(value, 'C')
 }
 
 fn valid_slack_ts(value: &str) -> bool {
