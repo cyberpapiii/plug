@@ -30,7 +30,7 @@ pub fn normalize_icons(icons: Option<&[Icon]>) -> Option<Vec<Icon>> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-pub fn normalize_icon(icon: &Icon) -> Option<Icon> {
+fn normalize_icon(icon: &Icon) -> Option<Icon> {
     let src = icon.src.trim();
     if !is_safe_icon_src(src) {
         return None;

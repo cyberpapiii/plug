@@ -64,7 +64,7 @@ pub(super) fn canonical_request_digest(
 
 /// Continuation responses must name exactly the requests from the immediately
 /// preceding round. Missing, extra, or replayed response ids all fail closed.
-pub fn validate_input_response_keys(
+fn validate_input_response_keys(
     requests: &InputRequests,
     responses: &InputResponses,
 ) -> Result<(), ContinuationError> {
@@ -425,7 +425,7 @@ impl<T> ContinuationRegistry<T> {
 
     /// Release expired state and its quota leases. Callers may invoke this
     /// from an existing lifecycle sweep; insertion also sweeps opportunistically.
-    pub fn purge_expired(&self) {
+    pub(crate) fn purge_expired(&self) {
         let now = Instant::now();
         self.state
             .lock()

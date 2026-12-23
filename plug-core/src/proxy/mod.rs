@@ -1065,7 +1065,7 @@ impl ToolRouter {
     }
 
     /// Map LoggingLevel to numeric severity (Debug=0 .. Emergency=7).
-    pub fn level_severity(level: LoggingLevel) -> u8 {
+    pub(crate) fn level_severity(level: LoggingLevel) -> u8 {
         match level {
             LoggingLevel::Debug => 0,
             LoggingLevel::Info => 1,
@@ -1186,7 +1186,7 @@ impl ToolRouter {
     /// Return the union of all connected clients' roots, deduplicated by URI.
     /// Note: DashMap iteration is not a point-in-time snapshot; the result is
     /// eventually consistent, which is acceptable for a roots list.
-    pub fn list_roots_union(&self) -> ListRootsResult {
+    pub(crate) fn list_roots_union(&self) -> ListRootsResult {
         let mut by_uri: HashMap<String, Root> = HashMap::new();
         for entry in self.client_roots.iter() {
             for root in entry.value().iter() {
@@ -1281,7 +1281,7 @@ impl ToolRouter {
     /// Refresh the catalog after an upstream says one of its lists changed,
     /// once for a burst of such notices. Clients hear about whatever list the
     /// refresh finds different.
-    pub fn schedule_catalog_refresh(self: &Arc<Self>) {
+    pub(crate) fn schedule_catalog_refresh(self: &Arc<Self>) {
         if self.catalog_refresh_armed.swap(true, Ordering::SeqCst) {
             return;
         }

@@ -601,7 +601,7 @@ impl super::ToolRouter {
     }
 
     /// The server a call to `name` goes to.
-    pub fn server_for_tool(&self, name: &str) -> Option<String> {
+    pub(crate) fn server_for_tool(&self, name: &str) -> Option<String> {
         self.cache
             .load()
             .tools
@@ -785,7 +785,7 @@ impl super::ToolRouter {
         )
     }
 
-    pub fn list_resource_templates_for_client(
+    pub(crate) fn list_resource_templates_for_client(
         &self,
         client_key: Option<&str>,
     ) -> Arc<Vec<ResourceTemplate>> {
@@ -816,7 +816,7 @@ impl super::ToolRouter {
         )
     }
 
-    pub fn list_prompts_for_client(&self, client_key: Option<&str>) -> Arc<Vec<Prompt>> {
+    pub(crate) fn list_prompts_for_client(&self, client_key: Option<&str>) -> Arc<Vec<Prompt>> {
         let snapshot = self.cache.load();
         self.visible(client_key, &snapshot.prompts_all, |prompt| {
             let (server, _) = snapshot.prompt_routes.get(prompt.name.as_str())?;

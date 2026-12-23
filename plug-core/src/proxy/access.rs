@@ -219,7 +219,7 @@ impl ToolRouter {
 
     /// Whether the client behind `client_key` is kept from any server, so the
     /// lists it is served need filtering at all.
-    pub fn client_is_kept_from_a_server(&self, client_key: Option<&str>) -> bool {
+    pub(crate) fn client_is_kept_from_a_server(&self, client_key: Option<&str>) -> bool {
         self.access_of(client_key)
             .is_some_and(|access| access.keeps_from_a_server())
     }
