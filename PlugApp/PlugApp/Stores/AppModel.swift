@@ -85,9 +85,7 @@ final class AppModel {
         // Built here and not as the default argument: Swift 6.1 crashes
         // compiling that call in a default argument.
         gate = ReconciliationGate(
-            coordinator: coordinator ?? InstallationCoordinator(
-                serviceDisabled: serviceDisabled, laterRetryDelay: .seconds(300)
-            ),
+            coordinator: coordinator ?? InstallationCoordinator(serviceDisabled: serviceDisabled),
             marker: serviceDisabled
         )
         self.foregroundPollInterval = foregroundPollInterval

@@ -1194,11 +1194,12 @@ private final class RecordingInstallationCoordinator: InstallationCoordinating {
         self.operation = operation
     }
 
-    func reconcile(trigger: ReconciliationTrigger) async {
+    func reconcile(trigger: ReconciliationTrigger) async -> ReconciliationOutcome {
         if trigger == .explicitAdoption { events.append("coordinator.adopt") }
         if trigger == .retry { events.append("coordinator.retry") }
         events.append("coordinator.reconcile")
         await operation?()
+        return .finished
     }
 
     /// Runs while a restart is under way. Throwing makes the restart fail.
