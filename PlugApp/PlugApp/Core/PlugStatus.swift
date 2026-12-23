@@ -78,8 +78,8 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
     let isSigningIn: Bool
     let tokenExpiresInSecs: UInt64?
     let authWarnings: [String]
-    var selectedProtocolVersion: String?
-    var protocolNote: String?
+    let selectedProtocolVersion: String?
+    let protocolNote: String?
 
     init(
         name: String,
@@ -91,7 +91,9 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
         error: String? = nil,
         isSigningIn: Bool = false,
         tokenExpiresInSecs: UInt64? = nil,
-        authWarnings: [String] = []
+        authWarnings: [String] = [],
+        selectedProtocolVersion: String? = nil,
+        protocolNote: String? = nil
     ) {
         self.name = name
         self.enabled = enabled
@@ -103,6 +105,8 @@ struct ServerFacts: Identifiable, Equatable, Sendable {
         self.isSigningIn = isSigningIn
         self.tokenExpiresInSecs = tokenExpiresInSecs
         self.authWarnings = authWarnings
+        self.selectedProtocolVersion = selectedProtocolVersion
+        self.protocolNote = protocolNote
     }
 
     /// The one button that fixes this server, or nil when nothing needs

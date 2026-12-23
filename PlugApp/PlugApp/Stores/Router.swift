@@ -12,7 +12,7 @@ final class Router {
     /// The one sheet the window is showing, if any.
     var sheet: Sheet?
     /// The selected row in each of the other sections.
-    var selectedClient: String?
+    var selectedClient: ClientRoster.Client.ID?
     var selectedEvent: String?
     var selectedCall: UInt64?
     /// Whether Activity shows every call or only the failed ones.
@@ -76,7 +76,7 @@ final class Router {
     struct Place: Equatable {
         var section: AppSection
         var server: String?
-        var client: String?
+        var client: ClientRoster.Client.ID?
         var event: String?
         var call: UInt64?
         var settingsPage: SettingsPage
@@ -158,6 +158,6 @@ final class Router {
 
     func reveal(clientID: String) {
         section = .clients
-        selectedClient = ClientEntry.id(grant: clientID)
+        selectedClient = .grant(clientID)
     }
 }

@@ -23,12 +23,11 @@ struct ClientGlyph: View {
 /// changing does not redraw every row.
 struct ClientRow: View, Equatable {
     let entry: ClientEntry
-    /// What the row shows, kept beside the entry so two rows can be compared.
-    let face: ClientEntry.Face
     let canMutate: Bool
+    let press: (ClientEntry.Press) -> Void
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.face == rhs.face && lhs.entry.group == rhs.entry.group && lhs.canMutate == rhs.canMutate
+        lhs.entry == rhs.entry && lhs.canMutate == rhs.canMutate
     }
 
     private static let liveDot: CGFloat = 7
@@ -80,17 +79,18 @@ struct ClientRow: View, Equatable {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)
         .contextMenu {
-            if entry.grantID == nil, let isOn = entry.isOn, !entry.isBusy {
-                Button(isOn ? "Turn Off" : "Turn On") { entry.setOn(!isOn) }
+            if entry.grantID == nil, let isOn = entry.isOn, !entry.isBusy,
+               let change = isOn ? entry.turnOff : entry.turnOn {
+                Button(isOn ? "Turn Off" : "Turn On") { press(change) }
                 Divider()
             }
             IconMenu(key: entry.glyph.iconKey)
             if let forget = entry.forget, canMutate {
                 Divider()
-                Button("Forget Now", role: .destructive, action: forget)
-            } else if entry.grantID != nil, canMutate {
+                Button("Forget Now", role: .destructive) { press(forget) }
+            } else if entry.grantID != nil, let turnOff = entry.turnOff, canMutate {
                 Divider()
-                Button("Remove Access…", role: .destructive) { entry.setOn(false) }
+                Button("Remove Access…", role: .destructive) { press(turnOff) }
             }
         }
     }
@@ -115,16 +115,17 @@ extension ClientRow {
 struct ClientSwitch: View {
     let entry: ClientEntry
     let canMutate: Bool
-    var size: ControlSize = .regular
+    let press: (ClientEntry.Press) -> Void
 
     private var isGrant: Bool { entry.grantID != nil }
 
     var body: some View {
         if let isOn = entry.isOn {
-            Toggle(entry.switchLabel, isOn: Binding(get: { isOn }, set: entry.setOn))
+            Toggle(entry.switchLabel, isOn: Binding(get: { isOn }, set: { on in
+                if let change = on ? entry.turnOn : entry.turnOff { press(change) }
+            }))
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .controlSize(size)
                 .disabled(entry.isBusy || (isGrant && !canMutate))
                 .help(isGrant ? "Remove Access…" : "")
                 .accessibilityLabel("\(entry.switchLabel), \(entry.name)")

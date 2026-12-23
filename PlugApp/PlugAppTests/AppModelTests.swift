@@ -155,7 +155,7 @@ final class AppModelTests: XCTestCase {
         }
         move { router.selectedServer = "notion" }
         move { router.section = .clients }
-        move { router.selectedClient = "app:claude" }
+        move { router.selectedClient = .app("claude") }
         XCTAssertTrue(router.canGoBack)
 
         let back = router.place
@@ -169,7 +169,7 @@ final class AppModelTests: XCTestCase {
         router.goForward()
         router.didMove(from: forward, to: router.place)
         XCTAssertEqual(router.section, .clients)
-        XCTAssertEqual(router.selectedClient, "app:claude")
+        XCTAssertEqual(router.selectedClient, .app("claude"))
 
         move { router.section = .events }
         XCTAssertFalse(router.canGoForward, "A new move drops what was ahead")

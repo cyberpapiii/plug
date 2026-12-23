@@ -38,6 +38,11 @@ struct PlugPopover: View {
         )
         .onAppear { model.setWatching(true) }
         .onDisappear { model.setWatching(false) }
+        // Which sign-in an app on this Mac uses decides who counts as one
+        // client, so it is read once even when the window never opens.
+        .task {
+            if !model.actions.hasLoadedConnectableApps { await model.actions.loadConnectableApps() }
+        }
     }
 
     /// The newest tool call, which is all the panel shows. One pass over the

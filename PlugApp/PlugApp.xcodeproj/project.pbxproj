@@ -71,6 +71,7 @@
 		8027D89CBD75B1FB2D466C56 /* EventFacts.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7711E0CB2972E0B9D45D9D9 /* EventFacts.swift */; };
 		87AE38E43C05F4E8567CAAE0 /* DraftRulesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58AD57107F93B9807D94F21B /* DraftRulesTests.swift */; };
 		8883A2B336402FFF22DEF8F9 /* DaemonServiceManagerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3F68EF174B192F68A0B332E /* DaemonServiceManagerTests.swift */; };
+		8B342D5AE21A351508F60580 /* Kept.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FD0212100C90977C0003802 /* Kept.swift */; };
 		8C15CA89C310137DC8DACB7E /* FirstRunGuideTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA30E8D16DB931FB22189B76 /* FirstRunGuideTests.swift */; };
 		8D15AF8A80C7EF6C8C1372FD /* AddAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6904150E3E88BB44913F2231 /* AddAccountView.swift */; };
 		9228ED25AFF9DF11E40DB9A5 /* LaunchdJobInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CAB42C1F360F1A84DAA29ED /* LaunchdJobInspector.swift */; };
@@ -82,6 +83,7 @@
 		B2B2C2D12A16D745E320C8CE /* AddWatchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E643FDDD979E4B5A89F96D37 /* AddWatchView.swift */; };
 		B44B53C90279B089D31E3A2C /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F5B09AFBCFD315B1AD3534C /* NotificationService.swift */; };
 		B4705E82E33B265C78BAB13A /* PlugIPC in Frameworks */ = {isa = PBXBuildFile; productRef = 17AE7DC1CCB3C84D1993523B /* PlugIPC */; };
+		B63B416A825F5EBC8F09A91F /* ClientRoster.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A0D7A5A7DD726F9802E177E /* ClientRoster.swift */; };
 		B961F7EF02A0C2C1E633BB39 /* DaemonClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2CE0F95D117A8AF3CB9F7E4 /* DaemonClient.swift */; };
 		B9D65DB6A627F583DDDF0BBA /* TestDaemon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F64E19345D5556D14BBD5F8 /* TestDaemon.swift */; };
 		C00B622B2B1DD43541965CC6 /* LegacyInstallMigrator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F997E24A4662F9A301F2CD2C /* LegacyInstallMigrator.swift */; };
@@ -146,6 +148,7 @@
 		246CCC51D3BBEE0246E4E96F /* Router.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Router.swift; sourceTree = "<group>"; };
 		254684F51DCF8AD6A1E18C54 /* GuideView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuideView.swift; sourceTree = "<group>"; };
 		28E1C65673D42038754E140C /* ProcessRunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessRunnerTests.swift; sourceTree = "<group>"; };
+		2A0D7A5A7DD726F9802E177E /* ClientRoster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientRoster.swift; sourceTree = "<group>"; };
 		2AFB9D205089F380BB49E9C6 /* ServersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServersView.swift; sourceTree = "<group>"; };
 		2BB10ED3645727B693E33897 /* AppChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppChrome.swift; sourceTree = "<group>"; };
 		2D1B09D36EE0E0D152888537 /* UpdateService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateService.swift; sourceTree = "<group>"; };
@@ -168,6 +171,7 @@
 		58AD57107F93B9807D94F21B /* DraftRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DraftRulesTests.swift; sourceTree = "<group>"; };
 		59A17BC02D4033FB753EBFFE /* IconViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IconViews.swift; sourceTree = "<group>"; };
 		59D35A236F003E96A80E9E08 /* ToolSurfaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolSurfaceTests.swift; sourceTree = "<group>"; };
+		5FD0212100C90977C0003802 /* Kept.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Kept.swift; sourceTree = "<group>"; };
 		64E2869334004AD1B34ADA93 /* InstallationState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallationState.swift; sourceTree = "<group>"; };
 		66F5C1631CDEC940569658B5 /* DaemonServiceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonServiceManager.swift; sourceTree = "<group>"; };
 		6904150E3E88BB44913F2231 /* AddAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddAccountView.swift; sourceTree = "<group>"; };
@@ -392,6 +396,7 @@
 				D594C9C8A9E633E346F46C33 /* ClientDetail.swift */,
 				F6ED6BDDD5AE6E6029290C02 /* ClientEntry.swift */,
 				436CE7BF15F1FB57B0EBBC50 /* ClientFacts.swift */,
+				2A0D7A5A7DD726F9802E177E /* ClientRoster.swift */,
 				C9D579210F78E7D32B77DDF8 /* ClientRows.swift */,
 				0F74CE97E0DF2E6BB479555A /* ClientsView.swift */,
 			);
@@ -532,6 +537,7 @@
 				A2C36A3839A7A2602D332E38 /* ActivityLog.swift */,
 				B8B2BC9F43EB4287115C47DA /* AppModel.swift */,
 				E2CE0F95D117A8AF3CB9F7E4 /* DaemonClient.swift */,
+				5FD0212100C90977C0003802 /* Kept.swift */,
 				062965A6C3E8D4C6B72E01C5 /* PlugActions.swift */,
 				33DCB1520D3FDE3F3238C120 /* PlugIntent.swift */,
 				A2C5D4B75905A4E4ED1C5B9A /* ReconciliationGate.swift */,
@@ -760,6 +766,7 @@
 				02F900FF2B0B846C149735B7 /* ClientFacts.swift in Sources */,
 				441633AC9FBEF5CF047F04F8 /* ClientIdentity.swift in Sources */,
 				D0772B5549DF956CF161CB01 /* ClientRepairService.swift in Sources */,
+				B63B416A825F5EBC8F09A91F /* ClientRoster.swift in Sources */,
 				7F4794228FEEBCA056599581 /* ClientRows.swift in Sources */,
 				F217168291DF7F5D7D464B18 /* ClientsView.swift in Sources */,
 				B961F7EF02A0C2C1E633BB39 /* DaemonClient.swift in Sources */,
@@ -777,6 +784,7 @@
 				145CFE4F269BFCB5BAF368F6 /* ImportService.swift in Sources */,
 				F57254362EEFEBCAC2EF485F /* InstallationCoordinator.swift in Sources */,
 				41353FD5A02B0974ECCA4B44 /* InstallationState.swift in Sources */,
+				8B342D5AE21A351508F60580 /* Kept.swift in Sources */,
 				AA92F53E55B6633C403002EF /* KnownServers.swift in Sources */,
 				9228ED25AFF9DF11E40DB9A5 /* LaunchdJobInspector.swift in Sources */,
 				C00B622B2B1DD43541965CC6 /* LegacyInstallMigrator.swift in Sources */,

@@ -362,7 +362,7 @@ public struct OperatorSnapshot: Codable, Equatable, Sendable {
     public let servers: [ServerStatus]
     public var liveSessions: [LiveSession]
     public var upstreamAuth: [AuthServer]
-    public let downstreamClients: [DownstreamClient]
+    public var downstreamClients: [DownstreamClient]
     /// Names the owner gave clients. Absent when there are none.
     public var clientNames: [ClientName]?
     /// Where the owner says each client runs. Absent when none is said.

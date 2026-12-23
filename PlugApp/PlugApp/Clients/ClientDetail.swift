@@ -17,6 +17,7 @@ struct ClientDetail: View {
     /// A change to how clients get their tools waits for a restart.
     var toolLoadingWaits = false
     let run: (PlugIntent) -> Void
+    let press: (ClientEntry.Press) -> Void
     /// The name as it is being typed.
     @State private var draft: String
     @FocusState private var naming: Bool
@@ -34,7 +35,8 @@ struct ClientDetail: View {
         canMutate: Bool,
         toolLoading: ClientToolLoading? = nil,
         toolLoadingWaits: Bool = false,
-        run: @escaping (PlugIntent) -> Void
+        run: @escaping (PlugIntent) -> Void,
+        press: @escaping (ClientEntry.Press) -> Void
     ) {
         self.entry = entry
         self.linkedApp = linkedApp
@@ -45,6 +47,7 @@ struct ClientDetail: View {
         self.toolLoading = toolLoading
         self.toolLoadingWaits = toolLoadingWaits
         self.run = run
+        self.press = press
         _draft = State(initialValue: entry.name)
     }
 
@@ -95,7 +98,7 @@ struct ClientDetail: View {
                     .disabled(!canMutate)
                 }
                 if let forget = entry.forget {
-                    Button("Forget Now", role: .destructive, action: forget)
+                    Button("Forget Now", role: .destructive) { press(forget) }
                         .disabled(!canMutate)
                 }
             } footer: {
@@ -174,7 +177,7 @@ struct ClientDetail: View {
             }
             .layoutPriority(1)
             Spacer(minLength: Metric.tight)
-            ClientSwitch(entry: entry, canMutate: canMutate)
+            ClientSwitch(entry: entry, canMutate: canMutate, press: press)
         }
         .padding(.vertical, Metric.hairline)
     }
@@ -200,9 +203,9 @@ struct ClientDetail: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 ForEach(asking.choices) { choice in
-                    Button(choice.name) { asking.replace(choice.id) }
+                    Button(choice.name) { press(.replace(old: choice.signIn, new: asking.signIn)) }
                 }
-                Button("A New Client", action: asking.keep)
+                Button("A New Client") { press(.keep(asking.signIn)) }
             }
             .disabled(!canMutate)
         }
