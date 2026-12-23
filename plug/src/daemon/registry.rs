@@ -62,12 +62,16 @@ impl ClientRegistry {
     /// reconnect with the same stable client ID replaces the prior session.
     ///
     /// `host` is the program that started the connector, when it reported one.
+    /// `link_target` is what the connector says it was linked as. One that is
+    /// neither a client `plug link` accepts nor one the owner named is
+    /// dropped, so a key is never invented from free text.
     pub(super) fn register_hosted(
         &self,
         client_id: String,
         client_info: Option<String>,
         adapter_version: Option<String>,
         host: Option<plug_core::downstream_identity::ClientHost>,
+        link_target: Option<&str>,
     ) -> RegistrationResult {
         let session_id = uuid::Uuid::new_v4().to_string();
         let cancellation_capability = format!(
@@ -95,7 +99,7 @@ impl ClientRegistry {
                 client_info,
                 adapter_version,
                 host,
-                link_target: None,
+                link_target: link_target.and_then(plug_core::downstream_identity::link_target_key),
                 connected_at: Instant::now(),
                 capabilities: ClientCapabilities::default(),
                 cancellation_capability: cancellation_capability.clone(),
@@ -115,7 +119,7 @@ impl ClientRegistry {
         client_info: Option<String>,
         adapter_version: Option<String>,
     ) -> RegistrationResult {
-        self.register_hosted(client_id, client_info, adapter_version, None)
+        self.register_hosted(client_id, client_info, adapter_version, None, None)
     }
 
     /// Deregister a client session. Returns its client id when no session
@@ -137,19 +141,6 @@ impl ClientRegistry {
     /// Whether a session holds `client_id`.
     pub(super) fn has_client(&self, client_id: &str) -> bool {
         self.client_sessions.contains_key(client_id)
-    }
-
-    /// Record the target the connector says it was linked as. One that is
-    /// neither a client `plug link` accepts nor one the owner named is
-    /// dropped, so a key is never invented from free text.
-    pub(super) fn set_link_target(&self, session_id: &str, link_target: Option<&str>) {
-        let Some(target) = link_target.and_then(plug_core::downstream_identity::link_target_key)
-        else {
-            return;
-        };
-        if let Some(mut entry) = self.sessions.get_mut(session_id) {
-            entry.link_target = Some(target);
-        }
     }
 
     /// The key this session's settings are stored under.
@@ -261,6 +252,7 @@ mod tests {
                 Some("codex-desktop".to_string()),
                 None,
                 None,
+                None,
             );
         }
 
@@ -276,10 +268,12 @@ mod tests {
             Some("claude-code".to_string()),
             None,
             None,
+            None,
         );
         let second = registry.register_hosted(
             "client-123".to_string(),
             Some("claude-code".to_string()),
+            None,
             None,
             None,
         );
@@ -307,10 +301,12 @@ mod tests {
             Some("claude-code".to_string()),
             None,
             None,
+            None,
         );
         let second = registry.register_hosted(
             "client-123".to_string(),
             Some("claude-code".to_string()),
+            None,
             None,
             None,
         );
@@ -336,6 +332,7 @@ mod tests {
             Some("mcp".to_string()),
             None,
             Some(host.clone()),
+            None,
         );
 
         assert_eq!(registry.list_live_sessions()[0].host, Some(host));
@@ -350,6 +347,7 @@ mod tests {
             Some("claude-code".to_string()),
             Some("0.6.5".to_string()),
             None,
+            None,
         );
 
         assert_eq!(
@@ -360,20 +358,25 @@ mod tests {
     #[test]
     fn a_session_is_keyed_by_how_it_was_linked_before_what_it_reports() {
         let registry = ClientRegistry::new();
-        let session = registry
-            .register(
-                "client".to_string(),
-                Some("cursor-vscode".to_string()),
-                None,
-            )
-            .session_id;
+        let register = |link_target| {
+            registry
+                .register_hosted(
+                    "client".to_string(),
+                    Some("cursor-vscode".to_string()),
+                    None,
+                    None,
+                    link_target,
+                )
+                .session_id
+        };
+        let session = register(None);
         assert_eq!(registry.client_key(&session).as_deref(), Some("cursor"));
 
         // Not a target `plug link` writes: nothing changes.
-        registry.set_link_target(&session, Some("../etc"));
+        let session = register(Some("../etc"));
         assert_eq!(registry.client_key(&session).as_deref(), Some("cursor"));
 
-        registry.set_link_target(&session, Some("claude-code"));
+        let session = register(Some("claude-code"));
         assert_eq!(
             registry.client_key(&session).as_deref(),
             Some("claude-code")

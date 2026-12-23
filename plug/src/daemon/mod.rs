@@ -297,10 +297,8 @@ impl Connection {
             client_info.clone(),
             adapter_version.clone(),
             host.clone(),
+            link_target.as_deref(),
         );
-        daemon
-            .client_registry
-            .set_link_target(&registration.session_id, link_target.as_deref());
         if let Some(ref replaced_session_id) = registration.replaced_session_id {
             tracing::info!(
                 client_id = %client_id,
