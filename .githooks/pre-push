@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# Catch locally what CI reds on, before a push spends three minutes proving it.
-#
-# Runs formatting and lints for the lanes this branch touches. Tests are
-# deliberately not here:
-# CI runs them, and a pre-push hook that costs minutes gets bypassed until it
-# is worthless.
+# Format and lint what this branch touches before CI does. No tests: CI runs
+# them, and a slow hook gets bypassed.
 #
 # Bypass once:   git push --no-verify
 # Uninstall:     git config --unset core.hooksPath
@@ -16,12 +12,9 @@ if [[ "${PLUG_SKIP_HOOKS:-0}" == "1" ]]; then
   exit 0
 fi
 
-# A branch deletion pushes an all-zero local sha and carries no commits to
-# check. Running the gate there would print noise for a no-op.
-#
-# `saw_ref` matters: git always feeds refs on stdin, so an empty read means this
-# hook was invoked some other way. That must run the gate, not skip it. A check
-# that silently passes when it cannot see its input is worse than no check.
+# A branch deletion pushes an all-zero local sha: nothing to check. Git always
+# lists refs on stdin, so an empty read means the hook was run some other way,
+# and then the checks run.
 saw_ref=false
 only_deletions=true
 while read -r _local_ref local_sha _remote_ref _remote_sha; do
