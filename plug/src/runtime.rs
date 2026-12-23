@@ -169,6 +169,10 @@ pub(crate) async fn serve_until(
     let config_path = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(Some(&config_path))?;
     preflight_http_bind(&config.http)?;
+    // Made before any server is spawned: a child forked between a socket's
+    // creation and its close-on-exec flag inherits it, and would hold the port
+    // for as long as it lives.
+    let http_socket = http_socket(http_addr(&config.http)?)?;
     let engine = plug_core::engine::Engine::for_file(config, config_path);
 
     // The IPC socket binds at once; local clients see servers arrive through
@@ -200,7 +204,7 @@ pub(crate) async fn serve_until(
         if started.is_err() {
             anyhow::bail!("daemon startup ended without reporting a result");
         }
-        serve_router(http_router, &http_config, cancel.clone())
+        serve_router(http_socket, http_router, &http_config, cancel.clone())
             .await
             .map(Some)
     };
@@ -344,7 +348,12 @@ fn resolve_downstream_bearer_token(
     Ok(Some(Arc::<str>::from(token.as_str())))
 }
 
-fn check_http_bind(addr: SocketAddr) -> std::io::Result<()> {
+fn http_addr(http: &plug_core::config::HttpConfig) -> anyhow::Result<SocketAddr> {
+    Ok(format!("{}:{}", http.bind_address, http.port).parse()?)
+}
+
+/// An unbound socket for serving HTTP on `addr`.
+fn http_socket(addr: SocketAddr) -> std::io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::STREAM,
@@ -352,13 +361,19 @@ fn check_http_bind(addr: SocketAddr) -> std::io::Result<()> {
     )?;
     #[cfg(unix)]
     socket.set_reuse_address(true)?;
-    socket.bind(&addr.into())
+    #[cfg(target_os = "macos")]
+    close_on_fork(&socket)?;
+    Ok(socket)
+}
+
+fn check_http_bind(addr: SocketAddr) -> std::io::Result<()> {
+    http_socket(addr)?.bind(&addr.into())
 }
 
 // CLOEXEC leaves the listener open in a child until it finishes looking up
 // its executable. Darwin's FD_CLOFORK (sys/fcntl.h) closes it at fork instead.
 #[cfg(target_os = "macos")]
-fn close_on_fork(socket: &std::net::TcpListener) -> std::io::Result<()> {
+fn close_on_fork(socket: &socket2::Socket) -> std::io::Result<()> {
     use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
     const CLOFORK: FdFlags = FdFlags::from_bits_retain(2);
     match fcntl_setfd(socket, fcntl_getfd(socket)? | CLOFORK) {
@@ -368,8 +383,8 @@ fn close_on_fork(socket: &std::net::TcpListener) -> std::io::Result<()> {
     }
 }
 
-// A fork before the flag was set, or on a kernel without it, can retain a
-// copy past Axum's shutdown. Check replacement readiness without listening.
+// A fork on a kernel without the flag can retain a copy past Axum's shutdown.
+// Check replacement readiness without listening.
 async fn wait_for_http_release(addr: SocketAddr) -> anyhow::Result<()> {
     tokio::time::timeout(daemon::CLOSE_GRACE, async {
         loop {
@@ -387,22 +402,25 @@ async fn wait_for_http_release(addr: SocketAddr) -> anyhow::Result<()> {
 }
 
 fn preflight_http_bind(http: &plug_core::config::HttpConfig) -> anyhow::Result<()> {
-    let addr: SocketAddr = format!("{}:{}", http.bind_address, http.port).parse()?;
+    let addr = http_addr(http)?;
     check_http_bind(addr)
         .map_err(|error| anyhow::anyhow!("failed to bind downstream HTTP address {addr}: {error}"))
 }
 
-/// Serve HTTP until `cancel` fires, and return the address it was bound to.
+/// Serve HTTP on `socket` until `cancel` fires, and return the address it was
+/// bound to.
 async fn serve_router(
+    socket: socket2::Socket,
     router: Router,
     http: &plug_core::config::HttpConfig,
     cancel: CancellationToken,
 ) -> anyhow::Result<SocketAddr> {
-    let addr: SocketAddr = format!("{}:{}", http.bind_address, http.port).parse()?;
-    let listener = std::net::TcpListener::bind(addr)
+    let addr = http_addr(http)?;
+    socket
+        .bind(&addr.into())
+        .and_then(|()| socket.listen(128))
         .with_context(|| format!("failed to bind HTTP on {addr}"))?;
-    #[cfg(target_os = "macos")]
-    close_on_fork(&listener)?;
+    let listener = std::net::TcpListener::from(socket);
     let addr = listener.local_addr()?;
     tracing::info!(%addr, tls = http.tls_enabled(), "serving HTTP");
     serve_listener(listener, router, http, cancel).await?;
