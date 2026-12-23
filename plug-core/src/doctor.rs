@@ -53,6 +53,34 @@ pub struct CheckResult {
 }
 
 impl CheckResult {
+    fn new(name: &str, status: CheckStatus, message: impl Into<String>) -> Self {
+        Self {
+            name: name.to_string(),
+            status,
+            message: message.into(),
+            fix_suggestion: None,
+        }
+    }
+
+    fn pass(name: &str, message: impl Into<String>) -> Self {
+        Self::new(name, CheckStatus::Pass, message)
+    }
+
+    fn warn(name: &str, message: impl Into<String>) -> Self {
+        Self::new(name, CheckStatus::Warn, message)
+    }
+
+    fn fail(name: &str, message: impl Into<String>) -> Self {
+        Self::new(name, CheckStatus::Fail, message)
+    }
+
+    fn fix(self, suggestion: impl Into<String>) -> Self {
+        Self {
+            fix_suggestion: Some(suggestion.into()),
+            ..self
+        }
+    }
+
     /// What the check is called where a person reads it. `name` is an
     /// identifier (`config_permissions`); the CLI and the app both show this.
     pub fn title(&self) -> String {
@@ -183,94 +211,73 @@ async fn check_downstream_oauth_owner_with_state_dir(
     config: &Config,
     state_dir: &Path,
 ) -> CheckResult {
-    let name = check::DOWNSTREAM_OAUTH_OWNER.to_string();
+    let name = check::DOWNSTREAM_OAUTH_OWNER;
     let Some(oauth) =
         crate::downstream_oauth::DownstreamOauthConfig::from_http_config(&config.http)
     else {
-        return CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "Downstream OAuth owner approval is not required".to_string(),
-            fix_suggestion: None,
-        };
+        return CheckResult::pass(name, "Downstream OAuth owner approval is not required");
     };
 
     match crate::downstream_oauth::inspect_owner_enrollment_in_dir(&oauth, state_dir) {
-        crate::downstream_oauth::OwnerEnrollmentStatus::NotEnrolled => CheckResult {
+        crate::downstream_oauth::OwnerEnrollmentStatus::NotEnrolled => CheckResult::fail(
             name,
-            status: CheckStatus::Fail,
-            message:
-                "Downstream OAuth owner credential missing. Run `plug auth owner enroll`."
-                    .to_string(),
-            fix_suggestion: None,
-        },
+            "Downstream OAuth owner credential missing. Run `plug auth owner \
+            enroll`.",
+        ),
         crate::downstream_oauth::OwnerEnrollmentStatus::Enrolled { credential_count } => {
-            CheckResult {
+            CheckResult::pass(
                 name,
-                status: CheckStatus::Pass,
-                message: format!(
-                    "Downstream OAuth owner approval is ready ({credential_count} enrolled credentials)"
+                format!(
+                    "Downstream OAuth owner approval is ready ({credential_count} \
+                    enrolled credentials)"
                 ),
-                fix_suggestion: None,
-            }
+            )
         }
         crate::downstream_oauth::OwnerEnrollmentStatus::UnsafePermissions => {
-            let path = crate::downstream_oauth::owner_enrollment_state_path_in_dir(&oauth, state_dir);
-            CheckResult {
+            let path =
+                crate::downstream_oauth::owner_enrollment_state_path_in_dir(&oauth, state_dir);
+            CheckResult::fail(
                 name,
-                status: CheckStatus::Fail,
-                message: "Downstream OAuth owner state is visible to other local users. Plug will not treat owner approval as ready."
-                    .to_string(),
-                fix_suggestion: Some(format!("Run: chmod 600 {}", path.display())),
-            }
+                "Downstream OAuth owner state is visible to other local users. Plug \
+                will not treat owner approval as ready.",
+            )
+            .fix(format!("Run: chmod 600 {}", path.display()))
         }
-        crate::downstream_oauth::OwnerEnrollmentStatus::StateUnavailable => CheckResult {
+        crate::downstream_oauth::OwnerEnrollmentStatus::StateUnavailable => CheckResult::fail(
             name,
-            status: CheckStatus::Fail,
-            message: "Downstream OAuth owner state could not be read safely. No new access can be approved."
-                .to_string(),
-            fix_suggestion: Some(
-                "Run `plug auth owner list`. If it fails, stop Plug and restore the downstream OAuth state from a trusted backup."
-                    .to_string(),
-            ),
-        },
+            "Downstream OAuth owner state could not be read safely. No new access \
+            can be approved.",
+        )
+        .fix(
+            "Run `plug auth owner list`. If it fails, stop Plug and restore the \
+            downstream OAuth state from a trusted backup.",
+        ),
     }
 }
 
 /// Whether the config file exists and is valid TOML.
 async fn check_config_exists(config_path: &Path) -> CheckResult {
-    let name = check::CONFIG_EXISTS.to_string();
+    let name = check::CONFIG_EXISTS;
 
     if !config_path.exists() {
-        return CheckResult {
+        return CheckResult::warn(
             name,
-            status: CheckStatus::Warn,
-            message: format!("Config file not found: {}", config_path.display()),
-            fix_suggestion: Some("Run `plug setup` to create and link a config".to_string()),
-        };
+            format!("Config file not found: {}", config_path.display()),
+        )
+        .fix("Run `plug setup` to create and link a config");
     }
 
     match tokio::fs::read_to_string(config_path).await {
         Ok(contents) => match toml_parse(&contents) {
-            Ok(()) => CheckResult {
+            Ok(()) => CheckResult::pass(
                 name,
-                status: CheckStatus::Pass,
-                message: format!("Config file valid: {}", config_path.display()),
-                fix_suggestion: None,
-            },
-            Err(e) => CheckResult {
-                name,
-                status: CheckStatus::Fail,
-                message: format!("Config file has invalid TOML: {e}"),
-                fix_suggestion: Some("Fix the TOML syntax in your config file".to_string()),
-            },
+                format!("Config file valid: {}", config_path.display()),
+            ),
+            Err(e) => CheckResult::fail(name, format!("Config file has invalid TOML: {e}"))
+                .fix("Fix the TOML syntax in your config file"),
         },
-        Err(e) => CheckResult {
-            name,
-            status: CheckStatus::Fail,
-            message: format!("Cannot read config file: {e}"),
-            fix_suggestion: Some("Check file permissions".to_string()),
-        },
+        Err(e) => CheckResult::fail(name, format!("Cannot read config file: {e}"))
+            .fix("Check file permissions"),
     }
 }
 
@@ -305,105 +312,73 @@ fn keys_written(config_path: &Path) -> Vec<String> {
 
 /// Keys written in the config file, which the Keychain would keep better.
 fn check_keys_in_config(config_path: &Path) -> CheckResult {
-    let name = check::KEYS_IN_CONFIG.to_string();
+    let name = check::KEYS_IN_CONFIG;
     let found = keys_written(config_path);
     if found.is_empty() {
-        CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "No keys are written in the config file".to_string(),
-            fix_suggestion: None,
-        }
+        CheckResult::pass(name, "No keys are written in the config file")
     } else {
-        CheckResult {
+        CheckResult::warn(
             name,
-            status: CheckStatus::Warn,
-            message: format!("Keys written in the config file: {}", found.join(", ")),
-            fix_suggestion: Some("Run `plug secret move` to keep them in the Keychain".to_string()),
-        }
+            format!("Keys written in the config file: {}", found.join(", ")),
+        )
+        .fix("Run `plug secret move` to keep them in the Keychain")
     }
 }
 
 /// Whether a config file that holds keys is private.
 async fn check_config_permissions(config_path: &Path) -> CheckResult {
-    let name = check::CONFIG_PERMISSIONS.to_string();
+    let name = check::CONFIG_PERMISSIONS;
 
     if !config_path.exists() {
-        return CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "No config file to check permissions on".to_string(),
-            fix_suggestion: None,
-        };
+        return CheckResult::pass(name, "No config file to check permissions on");
     }
 
-    {
-        match std::fs::metadata(config_path) {
-            Ok(meta) => {
-                let mode = crate::fs_perm::file_mode_bits(&meta);
-                let has_secrets = !keys_written(config_path).is_empty();
+    match std::fs::metadata(config_path) {
+        Ok(meta) => {
+            let mode = crate::fs_perm::file_mode_bits(&meta);
+            let has_secrets = !keys_written(config_path).is_empty();
 
-                if has_secrets && !crate::fs_perm::is_private_mode(&meta) {
-                    CheckResult {
-                        name,
-                        status: CheckStatus::Warn,
-                        message: format!(
-                            "Config contains secrets but is world/group-readable (mode {mode:04o})"
-                        ),
-                        fix_suggestion: Some(format!("chmod 600 {}", config_path.display())),
-                    }
-                } else {
-                    CheckResult {
-                        name,
-                        status: CheckStatus::Pass,
-                        message: format!("Config permissions OK (mode {mode:04o})"),
-                        fix_suggestion: None,
-                    }
-                }
+            if has_secrets && !crate::fs_perm::is_private_mode(&meta) {
+                CheckResult::warn(
+                    name,
+                    format!(
+                        "Config contains secrets but is world/group-readable (mode {mode:04o})"
+                    ),
+                )
+                .fix(format!("chmod 600 {}", config_path.display()))
+            } else {
+                CheckResult::pass(name, format!("Config permissions OK (mode {mode:04o})"))
             }
-            Err(e) => CheckResult {
-                name,
-                status: CheckStatus::Warn,
-                message: format!("Cannot check permissions: {e}"),
-                fix_suggestion: None,
-            },
         }
+        Err(e) => CheckResult::warn(name, format!("Cannot check permissions: {e}")),
     }
 }
 
 /// Whether the configured HTTP port is free, or held by Plug itself.
 async fn check_port_available(config: &Config) -> CheckResult {
-    let name = check::PORT_AVAILABLE.to_string();
+    let name = check::PORT_AVAILABLE;
     let addr = format!("{}:{}", config.http.bind_address, config.http.port);
 
     match tokio::net::TcpListener::bind(&addr).await {
-        Ok(_listener) => CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: format!("Port {} is available", config.http.port),
-            fix_suggestion: None,
-        },
+        Ok(_listener) => CheckResult::pass(name, format!("Port {} is available", config.http.port)),
         Err(e) => {
             if let Some(pid) = running_daemon_pid() {
-                CheckResult {
+                CheckResult::pass(
                     name,
-                    status: CheckStatus::Pass,
-                    message: format!(
+                    format!(
                         "Port {} is already bound by the running plug daemon (PID {})",
                         config.http.port, pid
                     ),
-                    fix_suggestion: None,
-                }
+                )
             } else {
-                CheckResult {
+                CheckResult::fail(
                     name,
-                    status: CheckStatus::Fail,
-                    message: format!("Port {} is not available: {e}", config.http.port),
-                    fix_suggestion: Some(format!(
-                        "Stop the other program using port {} or change http.port in config",
-                        config.http.port
-                    )),
-                }
+                    format!("Port {} is not available: {e}", config.http.port),
+                )
+                .fix(format!(
+                    "Stop the other program using port {} or change http.port in config",
+                    config.http.port
+                ))
             }
         }
     }
@@ -412,7 +387,7 @@ async fn check_port_available(config: &Config) -> CheckResult {
 /// Whether every `$NAME` the config uses is set. One in Plug's own settings
 /// fails, since Plug would not start with it; one in a server only warns.
 async fn check_env_vars(config: &Config, config_path: &Path) -> CheckResult {
-    let name = check::ENV_VARS.to_string();
+    let name = check::ENV_VARS;
     let mut core_missing: Vec<String> = Vec::new();
     let mut third_party_missing: Vec<String> = Vec::new();
     let vars = crate::config::env::env_source(config_path);
@@ -432,33 +407,21 @@ async fn check_env_vars(config: &Config, config_path: &Path) -> CheckResult {
     });
 
     if core_missing.is_empty() && third_party_missing.is_empty() {
-        CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "All referenced env vars are set".to_string(),
-            fix_suggestion: None,
-        }
+        CheckResult::pass(name, "All referenced env vars are set")
     } else if !core_missing.is_empty() {
         let mut all = core_missing;
         all.extend(third_party_missing);
-        CheckResult {
-            name,
-            status: CheckStatus::Fail,
-            message: format!("Missing env vars: {}", all.join(", ")),
-            fix_suggestion: Some("Set the missing environment variables".to_string()),
-        }
+        CheckResult::fail(name, format!("Missing env vars: {}", all.join(", ")))
+            .fix("Set the missing environment variables")
     } else {
-        CheckResult {
+        CheckResult::warn(
             name,
-            status: CheckStatus::Warn,
-            message: format!(
+            format!(
                 "Third-party servers have missing env vars (non-blocking): {}",
                 third_party_missing.join(", ")
             ),
-            fix_suggestion: Some(
-                "Set the missing environment variables or remove unused servers".to_string(),
-            ),
-        }
+        )
+        .fix("Set the missing environment variables or remove unused servers")
     }
 }
 
@@ -485,7 +448,7 @@ fn server_binaries_result(
     resolve: impl Fn(&str) -> Option<std::path::PathBuf>,
     resolve_fallback: impl Fn(&str) -> Option<std::path::PathBuf>,
 ) -> CheckResult {
-    let name = check::SERVER_BINARIES.to_string();
+    let name = check::SERVER_BINARIES;
     let mut missing: Vec<String> = Vec::new();
     let mut login_shell_only: Vec<String> = Vec::new();
     let check_fallback = cfg!(target_os = "macos");
@@ -520,31 +483,20 @@ fn server_binaries_result(
     }
 
     if !missing.is_empty() {
-        CheckResult {
-            name,
-            status: CheckStatus::Fail,
-            message: format!("Missing binaries: {}", missing.join(", ")),
-            fix_suggestion: Some(
-                "Install the missing binaries or fix the command path".to_string(),
-            ),
-        }
+        CheckResult::fail(name, format!("Missing binaries: {}", missing.join(", ")))
+            .fix("Install the missing binaries or fix the command path")
     } else if !login_shell_only.is_empty() {
-        CheckResult {
+        CheckResult::warn(
             name,
-            status: CheckStatus::Warn,
-            message: format!(
-                "Found only through your login shell PATH: {}. If the daemon cannot read that PATH at boot, these servers fail to start",
+            format!(
+                "Found only through your login shell PATH: {}. If the daemon cannot \
+                read that PATH at boot, these servers fail to start",
                 login_shell_only.join(", ")
             ),
-            fix_suggestion: Some("Use the absolute path shown as the server's command".to_string()),
-        }
+        )
+        .fix("Use the absolute path shown as the server's command")
     } else {
-        CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "All server binaries found".to_string(),
-            fix_suggestion: None,
-        }
+        CheckResult::pass(name, "All server binaries found")
     }
 }
 
@@ -590,20 +542,13 @@ fn check_client_limits(plug: &crate::config::HttpConfig) -> CheckResult {
                 .is_some_and(|target| client_is_linked_to_plug(target, plug))
         })
         .collect();
-    client_limits_result(check::CLIENT_LIMITS.to_string(), linked)
+    client_limits_result(linked)
 }
 
-fn client_limits_result(
-    name: String,
-    linked: Vec<&crate::clients::ClientToolLimit>,
-) -> CheckResult {
+fn client_limits_result(linked: Vec<&crate::clients::ClientToolLimit>) -> CheckResult {
+    let name = check::CLIENT_LIMITS;
     if linked.is_empty() {
-        return CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "No linked client publishes a tool-count ceiling".to_string(),
-            fix_suggestion: None,
-        };
+        return CheckResult::pass(name, "No linked client publishes a tool-count ceiling");
     }
 
     let ceilings: Vec<String> = linked
@@ -619,69 +564,48 @@ fn client_limits_result(
         })
         .collect();
 
-    CheckResult {
+    CheckResult::warn(
         name,
-        status: CheckStatus::Warn,
-        message: format!("Linked clients with a tool ceiling: {}", ceilings.join("; ")),
-        fix_suggestion: Some(
-            "Compare against the tool total from `plug status`, and use tool_filter_enabled and priority_tools if a linked client needs fewer".to_string(),
+        format!(
+            "Linked clients with a tool ceiling: {}",
+            ceilings.join("; ")
         ),
-    }
+    )
+    .fix(
+        "Compare against the tool total from `plug status`, and use \
+        tool_filter_enabled and priority_tools if a linked client needs fewer",
+    )
 }
 
 /// Whether the process a PID file names is running.
 async fn check_pid_staleness() -> CheckResult {
-    let name = check::PID_STALENESS.to_string();
+    let name = check::PID_STALENESS;
 
     let pid_path = crate::paths::pid_path();
 
     if !pid_path.exists() {
-        return CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "No PID file found (daemon not running)".to_string(),
-            fix_suggestion: None,
-        };
+        return CheckResult::pass(name, "No PID file found (daemon not running)");
     }
 
     match tokio::fs::read_to_string(&pid_path).await {
         Ok(contents) => match contents.trim().parse::<u32>() {
             Ok(pid) => {
                 if is_process_running(pid) {
-                    CheckResult {
-                        name,
-                        status: CheckStatus::Pass,
-                        message: format!("Daemon is running (PID {pid})"),
-                        fix_suggestion: None,
-                    }
+                    CheckResult::pass(name, format!("Daemon is running (PID {pid})"))
                 } else {
-                    CheckResult {
+                    CheckResult::warn(
                         name,
-                        status: CheckStatus::Warn,
-                        message: format!("Stale PID file — process {pid} is not running"),
-                        fix_suggestion: Some(format!(
-                            "Remove stale PID file: rm {}",
-                            pid_path.display()
-                        )),
-                    }
+                        format!("Stale PID file — process {pid} is not running"),
+                    )
+                    .fix(format!("Remove stale PID file: rm {}", pid_path.display()))
                 }
             }
-            Err(_) => CheckResult {
-                name,
-                status: CheckStatus::Warn,
-                message: "PID file contains invalid data".to_string(),
-                fix_suggestion: Some(format!(
-                    "Remove invalid PID file: rm {}",
-                    pid_path.display()
-                )),
-            },
+            Err(_) => CheckResult::warn(name, "PID file contains invalid data").fix(format!(
+                "Remove invalid PID file: rm {}",
+                pid_path.display()
+            )),
         },
-        Err(e) => CheckResult {
-            name,
-            status: CheckStatus::Warn,
-            message: format!("Cannot read PID file: {e}"),
-            fix_suggestion: None,
-        },
+        Err(e) => CheckResult::warn(name, format!("Cannot read PID file: {e}")),
     }
 }
 
@@ -705,7 +629,7 @@ fn running_daemon_pid() -> Option<u32> {
 async fn check_server_connectivity(config: &Config) -> CheckResult {
     use futures::future::join_all;
 
-    let name = check::SERVER_CONNECTIVITY.to_string();
+    let name = check::SERVER_CONNECTIVITY;
     // Stdio servers are covered by `server_binaries`; reporting a missing
     // binary here too made one problem show up as two.
     let remote_servers: Vec<(&str, &str)> = config
@@ -718,12 +642,7 @@ async fn check_server_connectivity(config: &Config) -> CheckResult {
         .collect();
 
     if remote_servers.is_empty() {
-        return CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "No remote servers configured to check".to_string(),
-            fix_suggestion: None,
-        };
+        return CheckResult::pass(name, "No remote servers configured to check");
     }
 
     let connectivity_checks = remote_servers.iter().map(|(server_name, url)| async move {
@@ -739,16 +658,14 @@ async fn check_server_connectivity(config: &Config) -> CheckResult {
         .collect::<Vec<_>>();
 
     if unreachable.is_empty() {
-        CheckResult {
+        CheckResult::pass(
             name,
-            status: CheckStatus::Pass,
-            message: format!("All {} remote servers are reachable", remote_servers.len()),
-            fix_suggestion: None,
-        }
+            format!("All {} remote servers are reachable", remote_servers.len()),
+        )
     } else {
         let daemon_running = running_daemon_pid().is_some();
         CheckResult {
-            name,
+            name: name.to_string(),
             status: if daemon_running {
                 CheckStatus::Warn
             } else {
@@ -756,14 +673,16 @@ async fn check_server_connectivity(config: &Config) -> CheckResult {
             },
             message: if daemon_running {
                 format!(
-                    "Cold connectivity issues: {} (daemon is running; compare with `plug status` for live health)",
+                    "Cold connectivity issues: {} (daemon is running; compare with `plug \
+                    status` for live health)",
                     unreachable.join(", ")
                 )
             } else {
                 format!("Unreachable servers: {}", unreachable.join(", "))
             },
             fix_suggestion: Some(if daemon_running {
-                "Compare with `plug status`; raw TCP reachability may differ from current daemon-routed health"
+                "Compare with `plug status`; raw TCP reachability may differ from \
+                current daemon-routed health"
                     .to_string()
             } else {
                 "Check server URLs and network connectivity".to_string()
@@ -846,30 +765,25 @@ impl ClientFileIssue {
 }
 
 fn client_configs_result(issues: &[ClientFileIssue]) -> CheckResult {
-    let name = check::CLIENT_CONFIGS.to_string();
+    let name = check::CLIENT_CONFIGS;
     if issues.is_empty() {
-        return CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "All detected client configurations are healthy".to_string(),
-            fix_suggestion: None,
-        };
+        return CheckResult::pass(name, "All detected client configurations are healthy");
     }
     let texts: Vec<&str> = issues.iter().map(ClientFileIssue::text).collect();
     let fix = if issues
         .iter()
         .any(|issue| matches!(issue, ClientFileIssue::Unreadable(_)))
     {
-        "Fix a file that does not parse, then run `plug link <client>` again to leave one Plug entry"
+        "Fix a file that does not parse, then run `plug link <client>` again \
+        to leave one Plug entry"
     } else {
         "Run `plug link <client>` again to leave one Plug entry"
     };
-    CheckResult {
+    CheckResult::warn(
         name,
-        status: CheckStatus::Warn,
-        message: format!("Issues found in client configs: {}", texts.join(", ")),
-        fix_suggestion: Some(fix.to_string()),
-    }
+        format!("Issues found in client configs: {}", texts.join(", ")),
+    )
+    .fix(fix.to_string())
 }
 
 /// What is wrong with one of `target`'s settings files: duplicate Plug
@@ -912,109 +826,95 @@ fn client_file_issues(
 
 /// Downstream HTTP auth configuration and token state.
 async fn check_http_auth(config: &Config) -> CheckResult {
-    let name = check::HTTP_AUTH.to_string();
+    let name = check::HTTP_AUTH;
 
     match config.http.auth_mode {
-        crate::config::DownstreamAuthMode::None => CheckResult {
+        crate::config::DownstreamAuthMode::None => CheckResult::pass(
             name,
-            status: CheckStatus::Pass,
-            message: if crate::config::is_loopback_host(&config.http.bind_address) {
+            if crate::config::is_loopback_host(&config.http.bind_address) {
                 "HTTP auth disabled explicitly (loopback/local-only deployment)".to_string()
             } else {
                 "HTTP auth disabled explicitly".to_string()
             },
-            fix_suggestion: None,
-        },
+        ),
         crate::config::DownstreamAuthMode::Oauth => {
             let Some(base_url) = config.http.public_base_url.as_deref() else {
-                return CheckResult {
+                return CheckResult::warn(
                     name,
-                    status: CheckStatus::Warn,
-                    message: "HTTP auth mode is oauth but http.public_base_url is not set, so remote clients cannot discover the OAuth endpoints".to_string(),
-                    fix_suggestion: Some(
-                        "Set http.public_base_url to the HTTPS address remote clients use".to_string(),
-                    ),
-                };
+                    "HTTP auth mode is oauth but http.public_base_url is not set, so \
+                    remote clients cannot discover the OAuth endpoints",
+                )
+                .fix("Set http.public_base_url to the HTTPS address remote clients use");
             };
             match check_oauth_metadata_reachable(base_url).await {
-                Ok(()) => CheckResult {
+                Ok(()) => CheckResult::pass(
                     name,
-                    status: CheckStatus::Pass,
-                    message: format!("HTTP auth mode is oauth; {base_url} serves OAuth metadata"),
-                    fix_suggestion: None,
-                },
-                Err(error) => CheckResult {
+                    format!("HTTP auth mode is oauth; {base_url} serves OAuth metadata"),
+                ),
+                Err(error) => CheckResult::warn(
                     name,
-                    status: CheckStatus::Warn,
-                    message: format!(
-                        "HTTP auth mode is oauth, but {base_url} did not serve OAuth metadata: {error}"
+                    format!(
+                        "HTTP auth mode is oauth, but {base_url} did not serve OAuth \
+                        metadata: {error}"
                     ),
-                    fix_suggestion: Some(format!(
-                        "Check that the tunnel or proxy in front of {base_url} is running and forwards to port {}",
-                        config.http.port
-                    )),
-                },
+                )
+                .fix(format!(
+                    "Check that the tunnel or proxy in front of {base_url} is running and \
+                    forwards to port {}",
+                    config.http.port
+                )),
             }
         }
         crate::config::DownstreamAuthMode::Auto | crate::config::DownstreamAuthMode::Bearer => {
             if !config.http.requires_bearer() {
-                return CheckResult {
+                return CheckResult::pass(
                     name,
-                    status: CheckStatus::Pass,
-                    message: "HTTP auth in auto mode resolves to no auth on loopback".to_string(),
-                    fix_suggestion: None,
-                };
+                    "HTTP auth in auto mode resolves to no auth on loopback",
+                );
             }
             let mode = if config.http.auth_mode == crate::config::DownstreamAuthMode::Bearer {
                 "HTTP auth mode is bearer".to_string()
             } else {
-                "HTTP auth in auto mode resolves to bearer because the server is reachable off this Mac"
+                "HTTP auth in auto mode resolves to bearer because the server is \
+                reachable off this Mac"
                     .to_string()
             };
 
             let token_path = crate::auth::http_auth_token_path(config.http.port);
 
             if !token_path.exists() {
-                return CheckResult {
+                return CheckResult::warn(
                     name,
-                    status: CheckStatus::Warn,
-                    message: format!(
+                    format!(
                         "{mode}, but the auth token has not been generated yet ({})",
                         token_path.display()
                     ),
-                    fix_suggestion: Some(
-                        "Start Plug (open Plug.app, or run `plug start`) and it generates the token, or change http.auth_mode for your deployment".to_string(),
-                    ),
-                };
+                )
+                .fix(
+                    "Start Plug (open Plug.app, or run `plug start`) and it generates the \
+                    token, or change http.auth_mode for your deployment",
+                );
             }
 
-            {
-                if let Ok(meta) = std::fs::metadata(&token_path) {
-                    let mode = crate::fs_perm::file_mode_bits(&meta);
-                    if mode != 0o600 {
-                        return CheckResult {
-                            name,
-                            status: CheckStatus::Warn,
-                            message: format!(
-                                "Auth token file has permissions {:o} (should be 600): {}",
-                                mode,
-                                token_path.display()
-                            ),
-                            fix_suggestion: Some(format!(
-                                "Run: chmod 600 {}",
-                                token_path.display()
-                            )),
-                        };
-                    }
+            if let Ok(meta) = std::fs::metadata(&token_path) {
+                let mode = crate::fs_perm::file_mode_bits(&meta);
+                if mode != 0o600 {
+                    return CheckResult::warn(
+                        name,
+                        format!(
+                            "Auth token file has permissions {:o} (should be 600): {}",
+                            mode,
+                            token_path.display()
+                        ),
+                    )
+                    .fix(format!("Run: chmod 600 {}", token_path.display()));
                 }
             }
 
-            CheckResult {
+            CheckResult::pass(
                 name,
-                status: CheckStatus::Pass,
-                message: format!("{mode}; the auth token is in {}", token_path.display()),
-                fix_suggestion: None,
-            }
+                format!("{mode}; the auth token is in {}", token_path.display()),
+            )
         }
     }
 }
@@ -1061,7 +961,7 @@ async fn check_oauth_metadata_reachable(base_url: &str) -> Result<(), String> {
 /// OAuth servers that ask for no scopes. The rules a config must keep to
 /// load are `validate_config`'s, and doctor only sees a config that loaded.
 async fn check_oauth_config(config: &Config) -> CheckResult {
-    let name = check::OAUTH_CONFIG.to_string();
+    let name = check::OAUTH_CONFIG;
     let mut unscoped: Vec<String> = config
         .servers
         .iter()
@@ -1075,25 +975,15 @@ async fn check_oauth_config(config: &Config) -> CheckResult {
     unscoped.sort();
 
     if unscoped.is_empty() {
-        CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "OAuth config fields are coherent".to_string(),
-            fix_suggestion: None,
-        }
+        CheckResult::pass(name, "OAuth config fields are coherent")
     } else {
-        CheckResult {
-            name,
-            status: CheckStatus::Warn,
-            message: unscoped.join("; "),
-            fix_suggestion: Some("Check OAuth settings in your config.toml".to_string()),
-        }
+        CheckResult::warn(name, unscoped.join("; ")).fix("Check OAuth settings in your config.toml")
     }
 }
 
 /// Check token status for OAuth-configured servers.
 async fn check_oauth_tokens(config: &Config) -> CheckResult {
-    let name = check::OAUTH_TOKENS.to_string();
+    let name = check::OAUTH_TOKENS;
 
     let oauth_servers: Vec<_> = config
         .servers
@@ -1102,12 +992,7 @@ async fn check_oauth_tokens(config: &Config) -> CheckResult {
         .collect();
 
     if oauth_servers.is_empty() {
-        return CheckResult {
-            name,
-            status: CheckStatus::Pass,
-            message: "No OAuth-configured servers".to_string(),
-            fix_suggestion: None,
-        };
+        return CheckResult::pass(name, "No OAuth-configured servers");
     }
 
     // Each signed-in server keeps a token file next to its Keychain entry. The
@@ -1134,32 +1019,29 @@ async fn check_oauth_tokens(config: &Config) -> CheckResult {
     }
 
     if exposed.is_empty() {
-        CheckResult {
+        CheckResult::pass(
             name,
-            status: CheckStatus::Pass,
-            message: format!(
-                "{signed_in} of {} OAuth servers have stored sign-ins (doctor does not probe keychain-backed credentials)",
+            format!(
+                "{signed_in} of {} OAuth servers have stored sign-ins (doctor does \
+                not probe keychain-backed credentials)",
                 oauth_servers.len()
             ),
-            fix_suggestion: None,
-        }
+        )
     } else {
-        CheckResult {
-            name,
-            status: CheckStatus::Warn,
-            message: exposed.join("; "),
-            fix_suggestion: Some(format!(
-                "Restrict the token files to your user: chmod 600 {}/*.json",
-                tokens_dir.display()
-            )),
-        }
+        CheckResult::warn(name, exposed.join("; ")).fix(format!(
+            "Restrict the token files to your user: chmod 600 {}/*.json",
+            tokens_dir.display()
+        ))
     }
 }
 
 /// Source-development repair sequence for the macOS code-signing warning.
 #[cfg(any(target_os = "macos", test))]
 fn codesign_fix_suggestion() -> &'static str {
-    "Install or open signed Plug.app for production. For source development, run `./scripts/dev-install.sh`, which builds a Developer ID signed Plug.app from the working tree and installs it; never re-sign Plug.app or a release executable by hand."
+    "Install or open signed Plug.app for production. For source \
+    development, run `./scripts/dev-install.sh`, which builds a Developer \
+    ID signed Plug.app from the working tree and installs it; never \
+    re-sign Plug.app or a release executable by hand."
 }
 
 /// macOS only: warn when the running binary is ad-hoc signed *and* keychain-backed
@@ -1169,17 +1051,15 @@ fn codesign_fix_suggestion() -> &'static str {
 /// installs should use Plug.app's Developer ID signature; isolated source builds
 /// use the setup sequence in `codesign_fix_suggestion`.
 async fn check_codesign_identity(config: &Config) -> CheckResult {
-    let name = check::CODESIGN_IDENTITY.to_string();
+    let name = check::CODESIGN_IDENTITY;
 
     #[cfg(not(target_os = "macos"))]
     {
         let _ = config;
-        CheckResult {
+        CheckResult::pass(
             name,
-            status: CheckStatus::Pass,
-            message: "Not macOS — code-signing does not affect Keychain prompts here".to_string(),
-            fix_suggestion: None,
-        }
+            "Not macOS — code-signing does not affect Keychain prompts here",
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -1191,36 +1071,23 @@ async fn check_codesign_identity(config: &Config) -> CheckResult {
             .count();
 
         if oauth_count == 0 {
-            return CheckResult {
-                name,
-                status: CheckStatus::Pass,
-                message: "No keychain-backed OAuth upstreams configured".to_string(),
-                fix_suggestion: None,
-            };
+            return CheckResult::pass(name, "No keychain-backed OAuth upstreams configured");
         }
 
         match self_is_adhoc_or_unsigned() {
-            Some(true) => CheckResult {
+            Some(true) => CheckResult::warn(
                 name,
-                status: CheckStatus::Warn,
-                message: format!(
-                    "plug is ad-hoc signed, so macOS re-prompts for Keychain access on every rebuild ({oauth_count} OAuth upstream(s) affected)"
+                format!(
+                    "plug is ad-hoc signed, so macOS re-prompts for Keychain access on \
+                    every rebuild ({oauth_count} OAuth upstream(s) affected)"
                 ),
-                fix_suggestion: Some(codesign_fix_suggestion().to_string()),
-            },
-            Some(false) => CheckResult {
+            )
+            .fix(codesign_fix_suggestion().to_string()),
+            Some(false) => CheckResult::pass(
                 name,
-                status: CheckStatus::Pass,
-                message: "plug has a stable code-signing identity; Keychain approvals persist"
-                    .to_string(),
-                fix_suggestion: None,
-            },
-            None => CheckResult {
-                name,
-                status: CheckStatus::Pass,
-                message: "Code-signing status could not be determined".to_string(),
-                fix_suggestion: None,
-            },
+                "plug has a stable code-signing identity; Keychain approvals persist",
+            ),
+            None => CheckResult::pass(name, "Code-signing status could not be determined"),
         }
     }
 }
@@ -1939,16 +1806,13 @@ auth_token = "keychain:b.token"
 
     #[test]
     fn client_limits_pass_when_no_capped_client_is_linked() {
-        let result = client_limits_result(check::CLIENT_LIMITS.to_string(), Vec::new());
+        let result = client_limits_result(Vec::new());
         assert_eq!(result.status, CheckStatus::Pass, "{}", result.message);
     }
 
     #[test]
     fn a_linked_capped_client_warns_with_its_source() {
-        let result = client_limits_result(
-            check::CLIENT_LIMITS.to_string(),
-            crate::clients::TOOL_LIMITS.iter().collect(),
-        );
+        let result = client_limits_result(crate::clients::TOOL_LIMITS.iter().collect());
         assert_eq!(result.status, CheckStatus::Warn);
         assert!(
             result
