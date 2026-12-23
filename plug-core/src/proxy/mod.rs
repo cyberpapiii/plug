@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -24,6 +24,7 @@ use crate::health::Recovery;
 use crate::notifications::{ListsChanged, NotificationTarget, ProtocolNotification};
 use crate::server::ServerManager;
 use crate::tasks::{TaskOwner, TaskStore, TaskUpstreamRef};
+use crate::tool_naming::{ServerTool, ToolSource};
 use crate::tool_patterns::is_disabled_tool;
 use crate::types::{
     ClientType, ExtensionEnvelope, LazyToolMode, LazyToolModeOrigin, PrincipalId,
@@ -46,316 +47,6 @@ const BRIDGE_SEARCH_RESULT_MAX: usize = 10;
 fn outward_tool_result(server_id: &str, result: &mut CallToolResult) {
     admit_tool_result_meta(result);
     skills::outward_tool_result(server_id, result);
-}
-
-/// Atomically-swapped catalog, built once at `refresh_tools()` time, so a
-/// listing reads it without rebuilding.
-#[derive(Clone)]
-pub(crate) struct RouterSnapshot {
-    /// Every routed tool, priority-sorted.
-    pub tools_all: Arc<Vec<Tool>>,
-    /// What a Bridge client is listed before it loads any tool: Plug's
-    /// search tool, unless `disabled_tools` hides it.
-    pub meta_tools_all: Arc<Vec<Tool>>,
-    /// What a legacy meta-tool client is listed, less what `disabled_tools`
-    /// hides.
-    pub legacy_meta_tools: Arc<Vec<Tool>>,
-    /// Tool name → (server name, original tool name) routing table.
-    pub routes: HashMap<String, (String, String)>,
-    /// ASCII-lowercased route keys for O(1) case-insensitive tools/call fallback.
-    pub routes_lower: HashMap<String, (String, String)>,
-    /// Exact tool name → index into `tools_all`.
-    pub tools_by_name: HashMap<String, usize>,
-    /// Offsets in catalog order, so a named view only visits its own tools.
-    pub(crate) tools_by_server: HashMap<String, Vec<usize>>,
-    /// ASCII-lowercased tool name → index into `tools_all`.
-    pub tools_by_name_lower: HashMap<String, usize>,
-    /// Routed resources for downstream list responses.
-    pub resources_all: Arc<Vec<Resource>>,
-    /// Routed resource templates for downstream list responses.
-    pub resource_templates_all: Arc<Vec<ResourceTemplate>>,
-    /// Routed prompts for downstream list responses.
-    pub prompts_all: Arc<Vec<Prompt>>,
-    /// Canonical resource URI → upstream server.
-    pub resource_routes: HashMap<String, String>,
-    /// Routed prompt name → (server name, original prompt name).
-    pub prompt_routes: HashMap<String, (String, String)>,
-    /// Fingerprints for routed tool definitions to detect material drift.
-    pub tool_definition_fingerprints: HashMap<String, u64>,
-    /// Tool name -> where its risk annotations came from.
-    pub tool_risk_inventory: HashMap<String, ToolRisk>,
-}
-
-/// A tool's annotations as its server declared them, as Plug inferred them
-/// from the tool, and as Plug lists them.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ToolRisk {
-    pub upstream_declared: Option<ToolAnnotations>,
-    pub plug_inferred: Option<ToolAnnotations>,
-    pub effective: Option<ToolAnnotations>,
-}
-
-impl Default for RouterSnapshot {
-    /// No server's tools, resources or prompts: only Plug's own meta tools.
-    fn default() -> Self {
-        Self {
-            tools_all: Arc::default(),
-            meta_tools_all: Arc::new(build_meta_tools()),
-            legacy_meta_tools: Arc::new(build_legacy_meta_tools()),
-            routes: HashMap::new(),
-            routes_lower: HashMap::new(),
-            tools_by_name: HashMap::new(),
-            tools_by_server: HashMap::new(),
-            tools_by_name_lower: HashMap::new(),
-            resources_all: Arc::default(),
-            resource_templates_all: Arc::default(),
-            prompts_all: Arc::default(),
-            resource_routes: HashMap::new(),
-            prompt_routes: HashMap::new(),
-            tool_definition_fingerprints: HashMap::new(),
-            tool_risk_inventory: HashMap::new(),
-        }
-    }
-}
-
-impl RouterSnapshot {
-    /// Which lists a client is served differ between `previous` and this
-    /// snapshot, whatever surface the client lists tools through.
-    fn lists_changed_since(&self, previous: &Self) -> ListsChanged {
-        ListsChanged {
-            tools: self.tools_all != previous.tools_all
-                || self.meta_tools_all != previous.meta_tools_all
-                || self.legacy_meta_tools != previous.legacy_meta_tools,
-            resources: self.resources_all != previous.resources_all
-                || self.resource_templates_all != previous.resource_templates_all,
-            prompts: self.prompts_all != previous.prompts_all,
-        }
-    }
-
-    /// Whether the tool listed as `name` only reads, so a watch may call it
-    /// again and again. Only the server's own word counts. Plug's reading of
-    /// a tool's name is a guess, good for sorting a list and not for calling
-    /// something on a timer: `get_and_clear` reads as harmless.
-    fn safe_to_repeat(&self, name: &str) -> bool {
-        self.tool_risk_inventory
-            .get(name)
-            .and_then(|risk| risk.upstream_declared.as_ref()?.read_only_hint)
-            .unwrap_or(false)
-    }
-
-    /// Whether a call to `name` that reached its server and lost the answer
-    /// may be sent again: the server says the tool only reads, or that a
-    /// second run has no further effect. Only the server's own word counts.
-    fn may_resend(&self, name: &str) -> bool {
-        self.tool_risk_inventory
-            .get(name)
-            .and_then(|risk| risk.upstream_declared.as_ref())
-            .is_some_and(|hints| {
-                hints.read_only_hint == Some(true) || hints.idempotent_hint == Some(true)
-            })
-    }
-
-    /// Populate O(1) lookup indexes after routes/tools are finalized.
-    pub(crate) fn with_indexes(mut self) -> Self {
-        self.routes_lower = self
-            .routes
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
-        self.tools_by_server.clear();
-        for (i, tool) in self.tools_all.iter().enumerate() {
-            if let Some((server, _)) = self.routes.get(tool.name.as_ref()) {
-                self.tools_by_server
-                    .entry(server.clone())
-                    .or_default()
-                    .push(i);
-            }
-        }
-        self.tools_by_name = self
-            .tools_all
-            .iter()
-            .enumerate()
-            .map(|(i, tool)| (tool.name.to_string(), i))
-            .collect();
-        self.tools_by_name_lower = self
-            .tools_all
-            .iter()
-            .enumerate()
-            .map(|(i, tool)| (tool.name.to_ascii_lowercase(), i))
-            .collect();
-        self
-    }
-
-    pub(crate) fn resolve_route(&self, tool_name: &str) -> Option<&(String, String)> {
-        self.routes
-            .get(tool_name)
-            .or_else(|| self.routes_lower.get(&tool_name.to_ascii_lowercase()))
-            .or_else(|| self.route_by_upstream_name(tool_name))
-    }
-
-    /// An MCP App calls its server's tools by the names that server gave them,
-    /// which are not the names Plug lists. Such a name routes when exactly one
-    /// listed tool carries it.
-    fn route_by_upstream_name(&self, tool_name: &str) -> Option<&(String, String)> {
-        let mut matches = self
-            .routes
-            .values()
-            .filter(|(_, original_name)| original_name == tool_name);
-        let route = matches.next()?;
-        matches.next().is_none().then_some(route)
-    }
-
-    pub(crate) fn tool_by_name(&self, name: &str) -> Option<&Tool> {
-        self.tools_by_name
-            .get(name)
-            .or_else(|| self.tools_by_name_lower.get(&name.to_ascii_lowercase()))
-            .and_then(|&i| self.tools_all.get(i))
-    }
-}
-
-/// What one client is kept from, in the form the request path reads.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ClientAccess {
-    blocked_servers: HashSet<String>,
-    /// A server, and a pattern over that server's own names for its tools.
-    /// Patterns here and below are lowercased, as `is_disabled_tool` expects.
-    blocked_tools: Vec<(String, String)>,
-    /// Rules over the names Plug lists tools under.
-    named_tools: Vec<String>,
-    /// Whether the client gets only what the allow list names.
-    only_allowed: bool,
-    allowed_servers: HashSet<String>,
-    /// A server, and that server's own name for a tool, lowercased.
-    allowed_tools: Vec<(String, String)>,
-}
-
-impl ClientAccess {
-    fn permits_tool(&self, cache: &RouterSnapshot, tool_name: &str, delimiter: &str) -> bool {
-        if is_disabled_tool(&self.named_tools, tool_name) {
-            return false;
-        }
-        let Some((server_id, own_name)) = cache.resolve_route(tool_name) else {
-            return true;
-        };
-        // The rules are written against the listed name, and a call may use
-        // another casing or the server's own name for the tool.
-        let listed = cache
-            .routes
-            .get_key_value(tool_name)
-            .or_else(|| {
-                cache
-                    .routes
-                    .iter()
-                    .find(|(_, (server, own))| server == server_id && own == own_name)
-            })
-            .map_or(tool_name, |(listed, _)| listed);
-        // Plug's own tools are how a client finds the rest. What they hand
-        // back is filtered for the client, so no list keeps them from it.
-        if server_id == crate::tool_naming::INTERNAL_SERVER_ID {
-            return true;
-        }
-        !self.keeps_from(server_id, Some(own_name), listed, delimiter)
-    }
-
-    fn has_allow_list(&self) -> bool {
-        self.only_allowed
-    }
-
-    fn blocks_any_tool(&self) -> bool {
-        !self.blocked_tools.is_empty() || !self.named_tools.is_empty() || self.has_allow_list()
-    }
-
-    /// Whether any server is out of this client's reach. An allow list
-    /// always leaves some out: the next one to be added, if no other.
-    fn keeps_from_a_server(&self) -> bool {
-        !self.blocked_servers.is_empty() || self.has_allow_list()
-    }
-
-    /// Whether the client gets nothing of `server`: it is blocked, or there
-    /// is an allow list and neither it nor any tool of it is on the list.
-    fn keeps_from_server(&self, server: &str) -> bool {
-        self.blocked_servers.contains(server)
-            || (self.has_allow_list()
-                && !self.allowed_servers.contains(server)
-                && !self.allowed_tools.iter().any(|(of, _)| of == server))
-    }
-
-    /// The servers this client may reach among `servers`, for telling when
-    /// a change of rules moved one in or out.
-    fn servers_in_reach(&self) -> (bool, Vec<String>, Vec<String>) {
-        let mut blocked: Vec<String> = self.blocked_servers.iter().cloned().collect();
-        blocked.sort();
-        let mut allowed: Vec<String> = self
-            .allowed_servers
-            .iter()
-            .cloned()
-            .chain(self.allowed_tools.iter().map(|(server, _)| server.clone()))
-            .collect();
-        allowed.sort();
-        allowed.dedup();
-        (self.has_allow_list(), blocked, allowed)
-    }
-
-    /// Whether this client is kept from `tool` on `server`, which Plug lists
-    /// or listed as `listed`.
-    fn keeps_from(&self, server: &str, tool: Option<&str>, listed: &str, delimiter: &str) -> bool {
-        if self.keeps_from_server(server) {
-            return true;
-        }
-        // Only some of the server's tools are on the allow list. A result
-        // whose tool is not known is not one of them.
-        if self.has_allow_list() && !self.allowed_servers.contains(server) {
-            let allowed = tool.is_some_and(|tool| {
-                let tool = tool.to_ascii_lowercase();
-                self.allowed_tools
-                    .iter()
-                    .any(|(of, name)| of == server && *name == tool)
-            });
-            if !allowed {
-                return true;
-            }
-        }
-        let by_server = self
-            .blocked_tools
-            .iter()
-            .filter(|(blocked_server, _)| blocked_server == server);
-        match tool {
-            Some(tool) => {
-                if by_server
-                    .clone()
-                    .any(|(_, pattern)| is_disabled_tool(std::slice::from_ref(pattern), tool))
-                {
-                    return true;
-                }
-            }
-            // Which of the server's tools this was is not known, so any
-            // block on one of them covers it.
-            None => {
-                if by_server.clone().next().is_some() {
-                    return true;
-                }
-            }
-        }
-        if self.named_tools.is_empty() {
-            return false;
-        }
-        // A rule holds for the name the tool has, the name it has under the
-        // other naming of its server, and each of those with the server's
-        // own name for the tool in place of a renamed one.
-        let mut names = vec![listed.to_string()];
-        names.extend(crate::tool_naming::other_names(listed, server, delimiter));
-        if let Some(tool) = tool {
-            let unrenamed: Vec<String> = names
-                .iter()
-                .filter_map(|name| name.split_once(delimiter))
-                .map(|(prefix, _)| format!("{prefix}{delimiter}{tool}"))
-                .collect();
-            names.extend(unrenamed);
-        }
-        names
-            .iter()
-            .any(|name| is_disabled_tool(&self.named_tools, name))
-    }
 }
 
 /// Configuration for token efficiency and tool filtering.
@@ -497,7 +188,7 @@ pub struct ToolRouter {
     /// What each client is kept from, by client key. Reloadable: the owner
     /// changes it while clients are connected. A client with no entry gets
     /// everything.
-    client_access: ArcSwap<HashMap<String, ClientAccess>>,
+    client_access: ArcSwap<HashMap<String, Arc<access::ClientAccess>>>,
     /// The `disabled_tools` patterns, lowercased. Reloadable like
     /// `client_access`.
     disabled_tools: ArcSwap<Vec<String>>,
@@ -934,20 +625,17 @@ struct ToolRoundInput {
     expected_route: Option<RouteIdentity>,
 }
 
+/// Where one round goes. For a prompt, `target` names the prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RouteIdentity {
-    server_id: String,
-    original_name: String,
+    target: ServerTool,
     route_generation: u64,
     upstream_generation: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MaterialToolRoute {
-    server_id: String,
-    original_name: String,
-    upstream_generation: Option<u64>,
-}
+/// What a call to one listed name reaches: the tool, and which connection of
+/// its server.
+type MaterialToolRoute = (Option<ServerTool>, Option<u64>);
 
 struct NativeRound {
     binding: Option<continuations::ContinuationBinding>,
@@ -1227,79 +915,6 @@ impl ToolRouter {
         self.set_disabled_tools(&config.disabled_tools)
     }
 
-    /// Take the owner's per-client blocks. Clients are told their tool list
-    /// changed only when a block did, so a rename costs them nothing.
-    pub fn set_client_access(
-        &self,
-        clients: &std::collections::BTreeMap<String, crate::config::ClientSettings>,
-    ) {
-        let next: HashMap<String, ClientAccess> = clients
-            .iter()
-            .filter(|(_, settings)| {
-                !settings.blocked_servers.is_empty()
-                    || !settings.blocked_tools.is_empty()
-                    || settings.has_allow_list()
-            })
-            .map(|(key, settings)| {
-                (
-                    key.clone(),
-                    ClientAccess {
-                        only_allowed: settings.has_allow_list(),
-                        allowed_servers: settings.allowed_servers.iter().cloned().collect(),
-                        allowed_tools: settings
-                            .allowed_tools
-                            .iter()
-                            .map(|allowed| {
-                                (allowed.server.clone(), allowed.tool.to_ascii_lowercase())
-                            })
-                            .collect(),
-                        blocked_servers: settings.blocked_servers.iter().cloned().collect(),
-                        blocked_tools: settings
-                            .blocked_tools
-                            .iter()
-                            .filter_map(|block| match block {
-                                crate::config::ToolBlock::Of { server, tool } => {
-                                    Some((server.clone(), tool.to_ascii_lowercase()))
-                                }
-                                crate::config::ToolBlock::Named(_) => None,
-                            })
-                            .collect(),
-                        named_tools: settings
-                            .blocked_tools
-                            .iter()
-                            .filter_map(|block| match block {
-                                crate::config::ToolBlock::Named(name) => {
-                                    Some(name.to_ascii_lowercase())
-                                }
-                                crate::config::ToolBlock::Of { .. } => None,
-                            })
-                            .collect(),
-                    },
-                )
-            })
-            .collect();
-        let current = self.client_access.load_full();
-        if *current == next {
-            return;
-        }
-        // A tool block touches the tool list only; a server going in or out
-        // of reach also moves that server's resources and prompts.
-        let server_blocks = |table: &HashMap<String, ClientAccess>| {
-            table
-                .iter()
-                .filter(|(_, access)| access.keeps_from_a_server())
-                .map(|(key, access)| (key.clone(), access.servers_in_reach()))
-                .collect::<HashMap<_, _>>()
-        };
-        let servers_changed = server_blocks(&current) != server_blocks(&next);
-        self.client_access.store(Arc::new(next));
-        self.publish_lists_changed(ListsChanged {
-            tools: true,
-            resources: servers_changed,
-            prompts: servers_changed,
-        });
-    }
-
     /// Take the owner's `disabled_tools`. Returns whether they changed; the
     /// catalog they filter changes at the next `refresh_tools`.
     fn set_disabled_tools(&self, patterns: &[String]) -> bool {
@@ -1314,194 +929,32 @@ impl ToolRouter {
         true
     }
 
-    /// Whether the client behind `client_key` is kept from any server, so the
-    /// lists it is served need filtering at all.
-    pub fn client_is_kept_from_a_server(&self, client_key: Option<&str>) -> bool {
-        client_key.is_some_and(|key| {
-            self.client_access
-                .load()
-                .get(key)
-                .is_some_and(ClientAccess::keeps_from_a_server)
-        })
-    }
-
+    /// The input schema of the tool a call to `name` reaches, when the
+    /// client behind `client_key` may use it.
     pub(crate) fn visible_input_schema(
         &self,
-        key: Option<&str>,
+        client_key: Option<&str>,
         name: &str,
     ) -> Option<Arc<serde_json::Map<String, serde_json::Value>>> {
         let snapshot = self.cache.load();
-        let (server, own) = snapshot.resolve_route(name)?;
-        let listed = snapshot.tool_by_name(name).or_else(|| {
-            snapshot.tools_all.iter().find(|tool| {
-                snapshot
-                    .routes
-                    .get(tool.name.as_ref())
-                    .is_some_and(|(s, n)| s == server && n == own)
-            })
-        })?;
-        if key.is_some_and(|key| {
-            self.client_access.load_full().get(key).is_some_and(|a| {
-                !a.permits_tool(&snapshot, &listed.name, &self.config.prefix_delimiter)
-            })
-        }) {
-            return None;
-        }
-        Some(listed.input_schema.clone())
-    }
-
-    /// Whether the client behind `client_key` may see and call `tool_name`.
-    /// A request with no key is Plug's own and is never blocked.
-    pub fn client_may_use_tool(&self, client_key: Option<&str>, tool_name: &str) -> bool {
-        let Some(client_key) = client_key else {
-            return true;
-        };
-        let access = self.client_access.load();
-        let Some(access) = access.get(client_key) else {
-            return true;
-        };
-        access.permits_tool(&self.cache.load(), tool_name, &self.config.prefix_delimiter)
+        let tool = snapshot.tools.resolve(name)?;
+        self.access_of(client_key)
+            .is_none_or(|access| access.permits(tool))
+            .then(|| Arc::clone(&tool.tool.input_schema))
     }
 
     /// The server and the server's own name behind `listed`, a name a call
     /// to the tool may use. Plug's own tools have neither.
     pub fn tool_behind(&self, listed: &str) -> Option<(String, String)> {
-        self.cache
-            .load()
-            .resolve_route(listed)
-            .filter(|(server, _)| server != crate::tool_naming::INTERNAL_SERVER_ID)
-            .cloned()
+        let behind = self.cache.load().tools.resolve(listed)?.behind.clone()?;
+        Some((behind.server, behind.tool))
     }
 
     /// The name Plug lists `tool` on `server` under, when it lists it.
     pub fn listed_name(&self, server: &str, tool: &str) -> Option<String> {
         let snapshot = self.cache.load();
-        snapshot
-            .tools_by_server
-            .get(server)?
-            .iter()
-            .find_map(|&index| {
-                let name = snapshot.tools_all[index].name.as_ref();
-                let (_, original) = snapshot.routes.get(name)?;
-                (original == tool).then(|| name.to_owned())
-            })
-    }
-
-    /// Whether the client behind `client_key` may read a result produced
-    /// earlier by `tool` on `server`, listed then as `listed`. Asked of what
-    /// was recorded with the result, not of today's tool list: the tool may
-    /// have been renamed or its server removed since, and the block still
-    /// holds. A result of unknown origin is kept from any client with a
-    /// block, and one whose tool was not recorded from any client with a
-    /// block on a tool of that server.
-    pub fn client_may_read_result_of(
-        &self,
-        client_key: Option<&str>,
-        server: Option<&str>,
-        tool: Option<&str>,
-        listed: &str,
-    ) -> bool {
-        let Some(client_key) = client_key else {
-            return true;
-        };
-        let access = self.client_access.load();
-        let Some(access) = access.get(client_key) else {
-            return true;
-        };
-        if !access.blocks_any_tool() && !access.keeps_from_a_server() {
-            return true;
-        }
-        let Some(server) = server else {
-            return false;
-        };
-        !access.keeps_from(server, tool, listed, &self.config.prefix_delimiter)
-    }
-
-    /// Whether the client behind `client_key` may be sent what a watch of
-    /// `tool` on `server` sees: it is kept from neither. An event carries
-    /// the tool's result, so a block on the tool covers it.
-    pub fn client_may_watch(&self, client_key: Option<&str>, server: &str, tool: &str) -> bool {
-        self.client_may_use_server(client_key, server)
-            && match self.watched_tool(server, tool) {
-                Some((name, _)) => self.client_may_use_tool(client_key, &name),
-                // Not listed now, so asked the way a kept result is, under
-                // the name Plug would list it by.
-                None => {
-                    let listed = crate::tool_naming::build_wire_name(
-                        &crate::tool_naming::format_server_prefix(server),
-                        &crate::tool_naming::sanitize_tool_name(tool),
-                        &self.config.prefix_delimiter,
-                    );
-                    self.client_may_read_result_of(client_key, Some(server), Some(tool), &listed)
-                }
-            }
-    }
-
-    /// Whether the client behind `client_key` may see `server_id` at all.
-    pub fn client_may_use_server(&self, client_key: Option<&str>, server_id: &str) -> bool {
-        let Some(client_key) = client_key else {
-            return true;
-        };
-        self.client_access
-            .load()
-            .get(client_key)
-            .is_none_or(|access| !access.keeps_from_server(server_id))
-    }
-
-    /// Whether the client behind `client_key` gets what `server_id` has
-    /// besides tools: its resources and prompts. A list that names single
-    /// tools of a server gives those tools and nothing else of it.
-    pub fn client_may_use_all_of_server(&self, client_key: Option<&str>, server_id: &str) -> bool {
-        let Some(client_key) = client_key else {
-            return true;
-        };
-        self.client_access
-            .load()
-            .get(client_key)
-            .is_none_or(|access| {
-                !access.keeps_from_server(server_id)
-                    && (!access.has_allow_list() || access.allowed_servers.contains(server_id))
-            })
-    }
-
-    /// Whether the client behind `client_key` may be sent `notification`, by
-    /// the rules as they stand now. Asked at every delivery on every path,
-    /// so a block added while a client is connected applies to the next
-    /// message. Word about a server's sign-in names the server and goes by
-    /// that server's block. A log line does not say which server wrote it,
-    /// so a client kept from any server gets none.
-    pub fn client_may_be_told(
-        &self,
-        client_key: Option<&str>,
-        notification: &crate::notifications::ProtocolNotification,
-    ) -> bool {
-        use crate::notifications::ProtocolNotification;
-        match notification {
-            ProtocolNotification::AuthStateChanged { server_id, .. }
-            | ProtocolNotification::TokenRefreshExchanged { server_id } => {
-                self.client_may_use_server(client_key, server_id)
-            }
-            ProtocolNotification::LoggingMessage { .. } => {
-                !self.client_is_kept_from_a_server(client_key)
-            }
-            _ => true,
-        }
-    }
-
-    fn ensure_client_may_use_tool(
-        &self,
-        downstream: Option<&DownstreamCallContext>,
-        tool_name: &str,
-    ) -> Result<(), McpError> {
-        let client_key = downstream.and_then(|context| context.client_key.as_deref());
-        if self.client_may_use_tool(client_key, tool_name) {
-            return Ok(());
-        }
-        // The same answer a tool that does not exist gets: a blocked client
-        // learns nothing about what it is kept from.
-        Err(McpError::from(ProtocolError::ToolNotFound {
-            tool_name: tool_name.to_string(),
-        }))
+        let routed = snapshot.tools.resolve_own(server, tool)?;
+        Some(routed.listed().to_string())
     }
 
     pub fn set_modern_downstream_enabled(&self, enabled: bool) {
@@ -1543,22 +996,19 @@ impl ToolRouter {
     }
 
     /// The server behind `tool_name` and the era its connected upstream
-    /// speaks. `None` for a tool with no route; an era of `None` for an
+    /// speaks. `None` for a tool with no server; an era of `None` for an
     /// upstream that is not connected.
     fn tool_upstream_era(
         &self,
         tool_name: &str,
     ) -> Option<(String, Option<crate::protocol::ProtocolEra>)> {
-        let server_id = self
-            .cache
-            .load()
-            .resolve_route(tool_name)
-            .map(|(server_id, _)| server_id.clone())?;
+        let snapshot = self.cache.load();
+        let server = &snapshot.tools.resolve(tool_name)?.behind.as_ref()?.server;
         let era = self
             .server_manager
-            .get_upstream(&server_id)
+            .get_upstream(server)
             .map(|upstream| upstream.protocol_era);
-        Some((server_id, era))
+        Some((server.clone(), era))
     }
 
     /// Whether a task can carry a call to `tool_name`'s upstream as it is
@@ -1594,9 +1044,7 @@ impl ToolRouter {
             return Ok(());
         }
         let Some((server_id, upstream_era)) = self.tool_upstream_era(tool_name) else {
-            return Err(McpError::from(ProtocolError::ToolNotFound {
-                tool_name: tool_name.to_string(),
-            }));
+            return Err(tool_not_found(tool_name));
         };
         let Some(upstream_era) = upstream_era else {
             // The task owns its later upstream-unavailable result. Synchronous
@@ -1604,9 +1052,7 @@ impl ToolRouter {
             if task_requested && task_can_carry(None) {
                 return Ok(());
             }
-            return Err(McpError::from(ProtocolError::ServerUnavailable {
-                server_id,
-            }));
+            return Err(server_unavailable(&server_id));
         };
 
         if upstream_era == crate::protocol::ProtocolEra::Modern && has_continuation {
@@ -1625,56 +1071,45 @@ impl ToolRouter {
         Ok(())
     }
 
-    fn tool_route_identity(&self, tool_name: &str) -> Result<(RouteIdentity, u64), McpError> {
-        let (resolved, global_generation) = self
+    /// Where a call to `tool_name` goes now, read in one step with the
+    /// generation a continuation is checked against.
+    fn tool_route_identity(&self, tool_name: &str) -> Result<RouteIdentity, McpError> {
+        let (resolved, route_generation) = self
             .continuation_registry
             .capture_with_global_generation(|| -> Result<_, McpError> {
-                let cache = self.cache.load_full();
-                let (server_id, original_name) =
-                    cache.resolve_route(tool_name).cloned().ok_or_else(|| {
-                        McpError::from(ProtocolError::ToolNotFound {
-                            tool_name: tool_name.to_string(),
-                        })
-                    })?;
+                let target = self
+                    .cache
+                    .load()
+                    .tools
+                    .resolve(tool_name)
+                    .and_then(|tool| tool.behind.clone())
+                    .ok_or_else(|| tool_not_found(tool_name))?;
                 let upstream = self
                     .server_manager
-                    .get_upstream(&server_id)
-                    .ok_or_else(|| {
-                        McpError::from(ProtocolError::ServerUnavailable {
-                            server_id: server_id.clone(),
-                        })
-                    })?;
-                Ok((server_id, original_name, upstream.generation()))
+                    .get_upstream(&target.server)
+                    .ok_or_else(|| server_unavailable(&target.server))?;
+                Ok((target, upstream.generation()))
             });
-        let (server_id, original_name, upstream_generation) = resolved?;
-        Ok((
-            RouteIdentity {
-                server_id,
-                original_name,
-                route_generation: global_generation,
-                upstream_generation,
-            },
-            global_generation,
-        ))
+        let (target, upstream_generation) = resolved?;
+        Ok(RouteIdentity {
+            target,
+            route_generation,
+            upstream_generation,
+        })
     }
 
-    /// Publish `snapshot`, built [`RouterSnapshot::with_indexes`].
     fn publish_route_snapshot(&self, snapshot: Arc<RouterSnapshot>) {
         let material_routes = snapshot
-            .routes
+            .tools
             .iter()
-            .map(|(name, (server_id, original_name))| {
+            .map(|tool| {
                 let upstream_generation = self
                     .server_manager
-                    .get_upstream(server_id)
+                    .get_upstream(tool.server_id())
                     .map(|upstream| upstream.generation());
                 (
-                    name.clone(),
-                    MaterialToolRoute {
-                        server_id: server_id.clone(),
-                        original_name: original_name.clone(),
-                        upstream_generation,
-                    },
+                    tool.listed().to_string(),
+                    (tool.behind.clone(), upstream_generation),
                 )
             })
             .collect::<HashMap<_, _>>();
@@ -2111,7 +1546,7 @@ impl ToolRouter {
 
     #[cfg(test)]
     pub(crate) fn replace_snapshot(&self, snapshot: RouterSnapshot) {
-        self.publish_route_snapshot(Arc::new(snapshot.with_indexes()));
+        self.publish_route_snapshot(Arc::new(snapshot));
     }
 
     fn register_active_call(&self, call_id: u64, record: ActiveCallRecord) -> Result<(), McpError> {
@@ -2694,9 +2129,8 @@ impl ToolRouter {
         }
 
         // ── Pass 3: build final tools with collision-safe names ──
-        let mut routes = HashMap::new();
+        let mut taken: HashMap<String, String> = HashMap::new();
         let mut tools = Vec::new();
-        let mut tool_risk_inventory = HashMap::new();
 
         for c in classified {
             let stripped_wire = if self.config.enable_prefix {
@@ -2745,7 +2179,7 @@ impl ToolRouter {
 
             // One name, one tool. A second claim is dropped and said so
             // rather than sent to whichever server came last.
-            if let Some((other, _)) = routes.get(&prefixed_name) {
+            if let Some(other) = taken.get(&prefixed_name) {
                 tracing::error!(
                     tool = %prefixed_name,
                     kept = %other,
@@ -2754,10 +2188,8 @@ impl ToolRouter {
                 );
                 continue;
             }
-            routes.insert(
-                prefixed_name.clone(),
-                (c.server_name.clone(), c.tool.name.to_string()),
-            );
+            taken.insert(prefixed_name.clone(), c.server_name.clone());
+            let behind = ServerTool::new(c.server_name.clone(), c.tool.name.to_string());
 
             let upstream_annotations = c.tool.annotations.clone();
             let mut prefixed_tool = c.tool;
@@ -2776,79 +2208,52 @@ impl ToolRouter {
             // Display titles follow the same disambiguation path as wire names.
             let title_name = crate::tool_naming::generate_title(&c.prefix, &final_name);
 
-            prefixed_tool.name = Cow::Owned(prefixed_name.clone());
+            prefixed_tool.name = Cow::Owned(prefixed_name);
             apply_canonical_tool_title(&mut prefixed_tool, title_name);
             prefixed_tool.icons =
                 normalized_icons_with_fallback(prefixed_tool.icons.as_deref(), upstream_icons);
 
             strip_optional_fields(&mut prefixed_tool, self.config.tool_description_max_chars);
 
-            tool_risk_inventory.insert(
-                prefixed_name.clone(),
-                ToolRisk {
-                    upstream_declared: upstream_annotations.clone(),
-                    plug_inferred: inferred_annotations.clone(),
-                    effective: prefixed_tool.annotations.clone(),
-                },
-            );
-            tools.push(prefixed_tool);
+            tools.push(RoutedTool {
+                tool: prefixed_tool,
+                behind: Some(behind),
+                declared: upstream_annotations,
+                inferred: inferred_annotations,
+            });
         }
 
-        tools.sort_unstable_by(|a, b| priority_sort(a, b, &self.config.priority_tools));
+        tools.sort_unstable_by(|a, b| priority_sort(&a.tool, &b.tool, &self.config.priority_tools));
 
         // Add search_tools meta-tool if tool count exceeds threshold
         if tools.len() >= self.config.tool_search_threshold
             && !is_disabled_tool(&disabled_tools, PlugTool::SearchTools.name())
         {
-            let meta_tool = PlugTool::SearchTools.definition();
-            routes.insert(
-                meta_tool.name.to_string(),
-                (
-                    crate::tool_naming::INTERNAL_SERVER_ID.to_string(),
-                    meta_tool.name.to_string(),
-                ),
-            );
-            tool_risk_inventory.insert(
-                meta_tool.name.to_string(),
-                ToolRisk {
-                    upstream_declared: None,
-                    plug_inferred: meta_tool.annotations.clone(),
-                    effective: meta_tool.annotations.clone(),
-                },
-            );
             // Insert at position 0 so it's always visible
-            tools.insert(0, meta_tool);
+            tools.insert(0, RoutedTool::plugs_own(PlugTool::SearchTools.definition()));
         }
 
-        let tool_definition_fingerprints = tools
-            .iter()
-            .map(|tool| (tool.name.to_string(), fingerprint_tool_definition(tool)))
-            .collect::<HashMap<_, _>>();
-
-        let previous_snapshot = self.cache.load();
-        let drifted_tools = detect_tool_definition_drift(
-            &previous_snapshot.tool_definition_fingerprints,
-            &tool_definition_fingerprints,
-        );
-
-        if !drifted_tools.is_empty() {
-            tracing::warn!(
-                tools = ?drifted_tools,
-                "detected material tool definition drift during refresh"
-            );
+        let tools = ToolTable::new(tools);
+        {
+            let previous = self.cache.load();
+            let drifted_tools = tools.drifted_since(&previous.tools);
+            if !drifted_tools.is_empty() {
+                tracing::warn!(
+                    tools = ?drifted_tools,
+                    "detected material tool definition drift during refresh"
+                );
+            }
         }
 
         tracing::info!(
-            tool_count = tools.len(),
-            server_count = routes
-                .values()
-                .map(|(s, _)| s)
-                .collect::<std::collections::HashSet<_>>()
+            tool_count = tools.listing().len(),
+            server_count = tools
+                .iter()
+                .map(|tool| tool.server_id())
+                .collect::<HashSet<_>>()
                 .len(),
             "refreshed tool cache"
         );
-
-        let tools_all = Arc::new(tools);
 
         let mut resource_routes = HashMap::new();
         let mut resources_vec = Vec::new();
@@ -3027,23 +2432,16 @@ impl ToolRouter {
                     .collect(),
             )
         };
-        let snapshot = Arc::new(
-            RouterSnapshot {
-                routes,
-                tools_all,
-                meta_tools_all: enabled(build_meta_tools()),
-                legacy_meta_tools: enabled(build_legacy_meta_tools()),
-                resources_all,
-                resource_templates_all,
-                prompts_all,
-                resource_routes,
-                prompt_routes,
-                tool_definition_fingerprints,
-                tool_risk_inventory,
-                ..Default::default()
-            }
-            .with_indexes(),
-        );
+        let snapshot = Arc::new(RouterSnapshot {
+            tools,
+            meta_tools_all: enabled(build_meta_tools()),
+            legacy_meta_tools: enabled(build_legacy_meta_tools()),
+            resources_all,
+            resource_templates_all,
+            prompts_all,
+            resource_routes,
+            prompt_routes,
+        });
         // Only material call-routing changes invalidate parked rounds. Tool
         // metadata, resource, or prompt refreshes publish a fresh catalog
         // without breaking a continuation whose exact tool route and upstream
@@ -3229,26 +2627,12 @@ impl ToolRouter {
         }
     }
 
-    /// A listed tool's name on its own server, and whether that server marks
-    /// it read-only.
-    pub fn own_tool(&self, merged_name: &str) -> Option<(String, bool)> {
-        let snapshot = self.cache.load();
-        let (_, own) = snapshot.resolve_route(merged_name)?.clone();
-        let read_only = snapshot.safe_to_repeat(merged_name);
-        Some((own, read_only))
-    }
-
     /// The name clients call `tool` on `server` by, and whether the server
     /// marks it read-only. Used to watch a tool for change.
     pub(crate) fn watched_tool(&self, server: &str, tool: &str) -> Option<(String, bool)> {
         let snapshot = self.cache.load();
-        let name = snapshot
-            .routes
-            .iter()
-            .find(|(_, (route_server, route_tool))| route_server == server && route_tool == tool)
-            .map(|(name, _)| name.clone())?;
-        let read_only = snapshot.safe_to_repeat(&name);
-        Some((name, read_only))
+        let routed = snapshot.tools.resolve_own(server, tool)?;
+        Some((routed.listed().to_string(), routed.safe_to_repeat()))
     }
 
     /// Call a tool by its prefixed name, routing to the correct upstream server.
@@ -3338,7 +2722,7 @@ impl ToolRouter {
                 )
                 .await;
         }
-        let (route, _) = self.tool_route_identity(params.name.as_ref())?;
+        let route = self.tool_route_identity(params.name.as_ref())?;
         let lease = self.begin_round(
             &context,
             route.clone(),
@@ -3367,7 +2751,7 @@ impl ToolRouter {
             return Ok(response);
         };
         context.ensure_principal_lifecycle_active()?;
-        let (current_route, _) = self.tool_route_identity(params.name.as_ref())?;
+        let current_route = self.tool_route_identity(params.name.as_ref())?;
         if current_route != route {
             return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
                 .into_error(context.protocol_era));
@@ -3389,7 +2773,7 @@ impl ToolRouter {
             continuations::ContinuationBinding::new(
                 principal,
                 request_digest,
-                &format!("{}\0{}", route.server_id, route.original_name),
+                &format!("{}\0{}", route.target.server, route.target.tool),
                 route.route_generation,
                 kind,
             )
@@ -3437,7 +2821,7 @@ impl ToolRouter {
             chain_expires_at = parked.chain_expires_at;
             let current_upstream = self
                 .server_manager
-                .get_upstream(&route.server_id)
+                .get_upstream(&route.target.server)
                 .ok_or_else(|| {
                     crate::protocol::ProtocolOutcome::ExpiredContinuation
                         .into_error(context.protocol_era)
@@ -3456,7 +2840,7 @@ impl ToolRouter {
         } else if !single_round
             && self
                 .server_manager
-                .get_upstream(&route.server_id)
+                .get_upstream(&route.target.server)
                 .is_some_and(|upstream| {
                     upstream.protocol_era == crate::protocol::ProtocolEra::Modern
                 })
@@ -3547,7 +2931,7 @@ impl ToolRouter {
         })?;
         let upstream = self
             .server_manager
-            .get_upstream(&route.server_id)
+            .get_upstream(&route.target.server)
             .filter(|upstream| upstream.generation() == route.upstream_generation)
             .ok_or_else(|| {
                 crate::protocol::ProtocolOutcome::ExpiredContinuation
@@ -3614,9 +2998,7 @@ impl ToolRouter {
                 && let Some(plug_tool) = PlugTool::named(tool_name)
             {
                 if !self.meta_tool_visible_for_call(plug_tool, downstream.as_ref()) {
-                    return Err(McpError::from(ProtocolError::ToolNotFound {
-                        tool_name: tool_name.to_string(),
-                    }));
+                    return Err(tool_not_found(tool_name));
                 }
                 return match plug_tool {
                     PlugTool::ListServers => {
@@ -3635,21 +3017,22 @@ impl ToolRouter {
                 };
             }
 
-            let cache = self.cache.load_full();
-            let (server_id, original_name) = cache.resolve_route(tool_name).ok_or_else(|| {
-                McpError::from(ProtocolError::ToolNotFound {
-                    tool_name: tool_name.to_string(),
-                })
-            })?;
-
+            let tool = self.cache.load().tools.resolve(tool_name).cloned();
+            let behind = tool.as_ref().and_then(|tool| tool.behind.as_ref());
             // The route may have changed between discovery and dispatch.
-            if selected.is_some_and(|server| server != server_id.as_str()) {
+            if selected.is_some_and(|server| {
+                tool.is_some() && behind.is_none_or(|behind| behind.server != server)
+            }) {
                 return Err(McpError::invalid_params("unknown server tool", None));
             }
-            let server_id = server_id.clone();
-            let original_name = original_name.to_string();
-            let safe_to_repeat = cache.may_resend(tool_name);
-            drop(cache);
+            let (Some(tool), Some(behind)) = (&tool, behind) else {
+                return Err(tool_not_found(tool_name));
+            };
+            let ServerTool {
+                server: server_id,
+                tool: original_name,
+            } = behind.clone();
+            let safe_to_repeat = tool.may_resend();
 
             if selected.is_none() && matches!(kind, CallKind::Direct) {
                 self.ensure_lazy_tool_loaded_for_direct_call(downstream.as_ref(), tool_name)?;
@@ -3670,18 +3053,11 @@ impl ToolRouter {
             }
 
             if let Some(cb) = self.server_manager.circuit_breaker(&server_id) {
-                cb.call_allowed().map_err(|_: CircuitBreakerError| {
-                    McpError::from(ProtocolError::ServerUnavailable {
-                        server_id: server_id.clone(),
-                    })
-                })?;
+                cb.call_allowed()
+                    .map_err(|_: CircuitBreakerError| server_unavailable(&server_id))?;
             }
 
-            let unavailable = || {
-                McpError::from(ProtocolError::ServerUnavailable {
-                    server_id: server_id.clone(),
-                })
-            };
+            let unavailable = || server_unavailable(&server_id);
             let slot_wait = Duration::from_secs(
                 self.server_manager
                     .get_upstream(&server_id)
@@ -3888,7 +3264,7 @@ impl ToolRouter {
             }
 
             if let Some(expected) = &round.expected_route {
-                let (actual, _) = self.tool_route_identity(tool_name)?;
+                let actual = self.tool_route_identity(tool_name)?;
                 if actual != *expected {
                     return Err(
                         crate::protocol::ProtocolOutcome::ExpiredContinuation.into_error(era)
@@ -4155,11 +3531,7 @@ impl ToolRouter {
                         return Ok(response.into());
                     }
                     self.artifact_store
-                        .maybe_spill_result_of(
-                            Some((&server_id, &original_name)),
-                            tool_name,
-                            response,
-                        )
+                        .maybe_spill_result_of(&tool.source(), response)
                         .await
                         .map(Into::into)
                 }
@@ -4323,7 +3695,7 @@ impl ToolRouter {
             LazyToolSurface::Bridge => plug_tool == PlugTool::SearchTools,
             LazyToolSurface::LegacyMeta => true,
             LazyToolSurface::Standard | LazyToolSurface::Native => {
-                self.cache.load().resolve_route(plug_tool.name()).is_some()
+                self.cache.load().tools.resolve(plug_tool.name()).is_some()
             }
         }
     }
@@ -4332,11 +3704,12 @@ impl ToolRouter {
         let client_key = downstream.and_then(|context| context.client_key.as_deref());
         let snapshot = self.cache.load();
         let mut tool_counts: HashMap<&str, usize> = HashMap::new();
-        for (tool_name, (server_id, _)) in snapshot.routes.iter() {
-            if server_id != crate::tool_naming::INTERNAL_SERVER_ID
-                && self.client_may_use_tool(client_key, tool_name)
+        let access = self.access_of(client_key);
+        for tool in snapshot.tools.iter() {
+            if let Some(behind) = &tool.behind
+                && access.as_ref().is_none_or(|access| access.permits(tool))
             {
-                *tool_counts.entry(server_id.as_str()).or_insert(0) += 1;
+                *tool_counts.entry(behind.server.as_str()).or_insert(0) += 1;
             }
         }
 
@@ -4387,17 +3760,22 @@ impl ToolRouter {
             .unwrap_or(25);
 
         let snapshot = self.cache.load();
+        let access = self.access_of(client_key);
         let mut matches = Vec::new();
-        for tool in snapshot.tools_all.iter() {
-            let Some((server_id, _)) = snapshot.routes.get(tool.name.as_ref()) else {
+        for routed in snapshot.tools.iter() {
+            let Some(ServerTool {
+                server: server_id, ..
+            }) = &routed.behind
+            else {
                 continue;
             };
-            if server_id == crate::tool_naming::INTERNAL_SERVER_ID {
+            if access
+                .as_ref()
+                .is_some_and(|access| !access.permits(routed))
+            {
                 continue;
             }
-            if !self.client_may_use_tool(client_key, tool.name.as_ref()) {
-                continue;
-            }
+            let tool = &routed.tool;
             if let Some(filter) = server_filter.as_ref()
                 && server_id.to_lowercase() != *filter
             {
@@ -4521,27 +3899,26 @@ impl ToolRouter {
             .unwrap_or(5);
         let client_key = downstream.and_then(|context| context.client_key.as_deref());
         let snapshot = self.cache.load_full();
-        let access = self.client_access.load();
-        let policy = client_key.and_then(|key| access.get(key));
+        let access = self.access_of(client_key);
         let index = self.search_index_for(&snapshot);
         let mut groups = vec![Vec::new(); queries.len()];
         for entry in &index.entries {
-            if scope.is_some_and(|id| id != entry.server_id)
-                || policy.is_some_and(|rules| {
-                    !rules.permits_tool(&snapshot, &entry.tool_name, &self.config.prefix_delimiter)
-                })
+            if scope.is_some_and(|id| id != entry.tool.server_id())
+                || access
+                    .as_ref()
+                    .is_some_and(|access| !access.permits(&entry.tool))
             {
                 continue;
             }
             for ((phrase, terms), group) in queries.iter().zip(&mut groups) {
                 if let Some(score) = score_normalized_match(&entry.text, phrase, terms) {
-                    group.push((score, entry.server_id.as_str(), entry.tool_name.as_str()));
+                    group.push((score, &*entry.tool));
                 }
             }
         }
         for group in &mut groups {
-            let order = |a: &(i64, &str, &str), b: &(i64, &str, &str)| {
-                b.0.cmp(&a.0).then_with(|| a.2.cmp(b.2))
+            let order = |a: &(i64, &RoutedTool), b: &(i64, &RoutedTool)| {
+                b.0.cmp(&a.0).then_with(|| a.1.listed().cmp(b.1.listed()))
             };
             if group.len() > limit {
                 group.select_nth_unstable_by(limit, order);
@@ -4554,9 +3931,11 @@ impl ToolRouter {
         while ranked.len() < limit {
             let before = ranked.len();
             for group in &mut groups {
-                if let Some(hit) =
-                    group.find(|hit| !ranked.iter().any(|&(_, _, name)| name == hit.2))
-                {
+                if let Some(hit) = group.find(|(_, tool)| {
+                    !ranked
+                        .iter()
+                        .any(|(_, taken): &(i64, &RoutedTool)| taken.listed() == tool.listed())
+                }) {
                     ranked.push(hit);
                     if ranked.len() == limit {
                         break;
@@ -4583,10 +3962,9 @@ impl ToolRouter {
         let mut matches = Vec::new();
         let mut tools = Vec::new();
         let mut available_tools = Vec::new();
-        for (score, server_id, tool_name) in ranked {
-            let Some(tool) = snapshot.tool_by_name(tool_name) else {
-                continue;
-            };
+        for (score, routed) in ranked {
+            let tool = &routed.tool;
+            let server_id = routed.server_id();
             let canonical_name = tool.name.to_string();
             let description = tool.description.as_deref().unwrap_or("");
             let mut hit =
@@ -4607,7 +3985,6 @@ impl ToolRouter {
                 tools.push(tool.clone());
             }
         }
-        drop(snapshot);
 
         let mut newly_loaded_tools = Vec::new();
         let mut evicted_tools = Vec::new();
@@ -4699,10 +4076,10 @@ impl ToolRouter {
             if let Some(context) = downstream.as_ref() {
                 self.ensure_tool_round_supported(target, context, false, false)?;
                 if !context.single_round_tools() {
-                    let (route, _) = self.tool_route_identity(target)?;
+                    let route = self.tool_route_identity(target)?;
                     if self
                         .server_manager
-                        .get_upstream(&route.server_id)
+                        .get_upstream(&route.target.server)
                         .is_some_and(|upstream| {
                             upstream.protocol_era == crate::protocol::ProtocolEra::Modern
                         })
@@ -4917,6 +4294,18 @@ impl LostSession {
             _ => None,
         }
     }
+}
+
+fn tool_not_found(tool_name: &str) -> McpError {
+    McpError::from(ProtocolError::ToolNotFound {
+        tool_name: tool_name.to_string(),
+    })
+}
+
+fn server_unavailable(server_id: &str) -> McpError {
+    McpError::from(ProtocolError::ServerUnavailable {
+        server_id: server_id.to_string(),
+    })
 }
 
 fn map_service_error(error: rmcp::service::ServiceError) -> McpError {
@@ -5240,15 +4629,19 @@ mod call_metadata_regression_tests {
     }
 }
 
+mod access;
 mod catalog;
 mod completion;
 pub mod continuations;
 mod sessions;
 mod skills;
+mod snapshot;
 mod subscriptions;
 mod tasks;
 pub(crate) use catalog::*;
 pub use sessions::{ConnectorAfter, EndedSession};
+pub use snapshot::RoutedTool;
+pub(crate) use snapshot::{RouterSnapshot, ToolTable};
 
 #[cfg(test)]
 pub(crate) mod tests;

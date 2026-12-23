@@ -131,46 +131,54 @@ pub(super) fn router_with_git_commit_tool() -> ToolRouter {
         "git__commit".to_string(),
         ("git".to_string(), "commit".to_string()),
     );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router.cache.store(Arc::new(RouterSnapshot::for_test(
+        routes,
+        vec![Tool::new(
+            Cow::Borrowed("git__commit"),
+            Cow::Borrowed("Create a git commit"),
+            Arc::new(serde_json::Map::new()),
+        )],
+    )));
     router
+}
+
+/// `git__commit` with these annotations.
+fn git_commit_hinted(
+    declared: Option<ToolAnnotations>,
+    inferred: Option<ToolAnnotations>,
+) -> RouterSnapshot {
+    let mut tool = Tool::new("git__commit", "Create a git commit", Arc::default());
+    tool.annotations = inferred.clone();
+    RouterSnapshot {
+        tools: ToolTable::new(vec![RoutedTool {
+            tool,
+            behind: Some(ServerTool::new("git", "commit")),
+            declared,
+            inferred,
+        }]),
+        ..Default::default()
+    }
 }
 
 #[test]
 fn a_listed_tool_gives_its_own_name_and_says_when_it_is_not_read_only() {
     let router = router_with_git_commit_tool();
+    let snapshot = router.cache.load();
     // The merged name carries Plug's prefix; a watch is written without it.
-    assert_eq!(
-        router.own_tool("git__commit"),
-        Some(("commit".to_string(), false))
-    );
-    assert_eq!(router.own_tool("git__missing"), None);
+    let tool = snapshot.tools.resolve("git__commit").unwrap();
+    assert_eq!((tool.own_name(), tool.safe_to_repeat()), ("commit", false));
+    assert!(snapshot.tools.resolve("git__missing").is_none());
 }
 
 #[test]
 fn a_lost_call_is_sent_again_only_on_the_servers_word() {
-    use rmcp::model::ToolAnnotations;
+    // Whichever of the tool's names the call used.
     let resend = |declared: Option<ToolAnnotations>, inferred: Option<ToolAnnotations>| {
-        let mut snapshot = (**router_with_git_commit_tool().cache.load()).clone();
-        snapshot.tool_risk_inventory.insert(
-            "git__commit".to_string(),
-            ToolRisk {
-                upstream_declared: declared,
-                plug_inferred: inferred.clone(),
-                effective: inferred,
-            },
-        );
-        snapshot.may_resend("git__commit")
+        let snapshot = git_commit_hinted(declared, inferred);
+        let [listed, cased, own] = ["git__commit", "GIT__Commit", "commit"]
+            .map(|name| snapshot.tools.resolve(name).unwrap().may_resend());
+        assert!(listed == cased && cased == own);
+        listed
     };
     let mut read_only = ToolAnnotations::default();
     read_only.read_only_hint = Some(true);
@@ -186,7 +194,6 @@ fn a_lost_call_is_sent_again_only_on_the_servers_word() {
 
 #[test]
 fn a_watch_takes_the_servers_word_over_the_tools_name() {
-    use rmcp::model::ToolAnnotations;
     let hint = |read_only| {
         let mut annotations = ToolAnnotations::default();
         annotations.read_only_hint = Some(read_only);
@@ -194,16 +201,7 @@ fn a_watch_takes_the_servers_word_over_the_tools_name() {
     };
     let with = |declared: Option<bool>, effective: Option<bool>| {
         let router = router_with_git_commit_tool();
-        let mut snapshot = (**router.cache.load()).clone();
-        snapshot.tool_risk_inventory.insert(
-            "git__commit".to_string(),
-            ToolRisk {
-                upstream_declared: declared.map(hint),
-                plug_inferred: None,
-                effective: effective.map(hint),
-            },
-        );
-        router.cache.store(Arc::new(snapshot));
+        router.replace_snapshot(git_commit_hinted(declared.map(hint), effective.map(hint)));
         router
             .watched_tool("git", "commit")
             .map(|(_, read_only)| read_only)
@@ -601,14 +599,9 @@ fn store_plain_tools_snapshot(router: &ToolRouter, tools: Vec<Tool>) {
             (name.clone(), (server.to_string(), original.to_string()))
         })
         .collect();
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 }
 
 /// A start or reload that finds a server needs sign-in tells clients, as
@@ -750,14 +743,9 @@ fn search_tools_returns_matches() {
         ("slack".to_string(), "send".to_string()),
     );
 
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 
     let find = |args: serde_json::Value| {
         let result = router
@@ -844,7 +832,7 @@ fn search_index_scores_match_direct_scoring_and_follow_the_snapshot() {
     let indexed = index
         .entries
         .iter()
-        .map(|entry| entry.tool_name.as_str())
+        .map(|entry| entry.tool.listed())
         .collect::<Vec<_>>();
     assert_eq!(indexed, vec!["Git_Hub__Create-PR", "slack__send"]);
 
@@ -860,9 +848,9 @@ fn search_index_scores_match_direct_scoring_and_follow_the_snapshot() {
         for (entry, tool) in index.entries.iter().zip(&tools) {
             assert_eq!(
                 score_normalized_match(&entry.text, &phrase, &tokens),
-                score_tool_match(tool, &entry.server_id, &phrase, &tokens),
+                score_tool_match(tool, entry.tool.server_id(), &phrase, &tokens),
                 "query {query:?} tool {}",
-                entry.tool_name
+                entry.tool.listed()
             );
         }
     }
@@ -910,14 +898,9 @@ fn meta_tool_mode_lists_only_meta_tools() {
         ("git".to_string(), "commit".to_string()),
     );
 
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 
     let visible_tools = router.list_tools_for_client(ClientType::ClaudeCode);
     let names = visible_tools
@@ -928,8 +911,8 @@ fn meta_tool_mode_lists_only_meta_tools() {
 
     let full_tools = router.list_all_tools_with_risk();
     assert_eq!(full_tools.len(), 1);
-    assert_eq!(full_tools[0].0, "git");
-    assert_eq!(full_tools[0].1.name.as_ref(), "git__commit");
+    assert_eq!(full_tools[0].server_id(), "git");
+    assert_eq!(full_tools[0].listed(), "git__commit");
 }
 
 #[test]
@@ -937,17 +920,14 @@ fn client_lazy_bridge_policy_lists_meta_tools_for_opencode() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
 
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router.cache.store(Arc::new(RouterSnapshot::for_test(
+        HashMap::new(),
+        vec![Tool::new(
+            Cow::Borrowed("git__commit"),
+            Cow::Borrowed("Create a git commit"),
+            Arc::new(serde_json::Map::new()),
+        )],
+    )));
 
     let visible_tools = router.list_tools_for_client(ClientType::OpenCode);
     let names = visible_tools
@@ -971,18 +951,17 @@ fn scoped_discovery_applies_visibility_before_the_client_limit() {
             ..Default::default()
         },
     );
-    let mut snapshot = RouterSnapshot::default();
+    let mut routes = HashMap::new();
     let mut tools = Vec::new();
     for i in 0..150 {
         let server = if i < 130 { "other" } else { "mine" };
         let name = format!("{server}__find_{i}");
-        snapshot
-            .routes
-            .insert(name.clone(), (server.to_owned(), format!("find_{i}")));
+        routes.insert(name.clone(), (server.to_owned(), format!("find_{i}")));
         tools.push(Tool::new(name, "Find a document", Arc::default()));
     }
-    snapshot.tools_all = Arc::new(tools);
-    router.cache.store(Arc::new(snapshot.with_indexes()));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
     router.set_client_access(&std::collections::BTreeMap::from([(
         "restricted".into(),
         crate::config::ClientSettings {
@@ -1015,13 +994,11 @@ fn scoped_discovery_applies_visibility_before_the_client_limit() {
 #[test]
 fn bridge_search_loads_schemas_once_and_can_return_them_explicitly() {
     let router = ToolRouter::new(Arc::new(ServerManager::new()), RouterConfig::default());
-    let mut snapshot = RouterSnapshot::default();
+    let mut routes = HashMap::new();
     let mut tools = Vec::new();
     for i in 0..5 {
         let name = format!("docs__find_{i}");
-        snapshot
-            .routes
-            .insert(name.clone(), ("docs".into(), format!("find_{i}")));
+        routes.insert(name.clone(), ("docs".into(), format!("find_{i}")));
         let schema = serde_json::json!({"type":"object","properties":{
             "query":{"type":"string","description":"Search text"},
             "collections":{"type":"array","items":{"type":"string"},"description":"Collections to search"},
@@ -1033,8 +1010,9 @@ fn bridge_search_loads_schemas_once_and_can_return_them_explicitly() {
             Arc::new(schema.as_object().unwrap().clone()),
         ));
     }
-    snapshot.tools_all = Arc::new(tools);
-    router.cache.store(Arc::new(snapshot.with_indexes()));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
     let ctx = DownstreamCallContext::ipc("docs", RequestId::Number(1), ClientType::OpenCode, None);
     let search = |include| {
         let args = serde_json::json!({"query":"find","include_schemas":include});
@@ -1065,18 +1043,14 @@ fn bridge_search_tools_adds_real_tools_to_session_visible_set() {
         "git__commit".to_string(),
         ("git".to_string(), "commit".to_string()),
     );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router.cache.store(Arc::new(RouterSnapshot::for_test(
+        routes,
+        vec![Tool::new(
+            Cow::Borrowed("git__commit"),
+            Cow::Borrowed("Create a git commit"),
+            Arc::new(serde_json::Map::new()),
+        )],
+    )));
 
     let session_key = DownstreamTransport::Ipc.lazy_session_key("client-a");
     assert_eq!(
@@ -1120,14 +1094,9 @@ fn bridge_search_keeps_session_working_set_bounded() {
             )
         })
         .collect::<Vec<_>>();
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 
     let downstream =
         DownstreamCallContext::ipc("client-a", RequestId::Number(1), ClientType::OpenCode, None);
@@ -1168,18 +1137,14 @@ fn bridge_search_publish_tool_list_changed_for_newly_loaded_matches() {
         "git__commit".to_string(),
         ("git".to_string(), "commit".to_string()),
     );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router.cache.store(Arc::new(RouterSnapshot::for_test(
+        routes,
+        vec![Tool::new(
+            Cow::Borrowed("git__commit"),
+            Cow::Borrowed("Create a git commit"),
+            Arc::new(serde_json::Map::new()),
+        )],
+    )));
 
     let mut notifications = router.subscribe_notifications();
     let downstream =
@@ -1219,18 +1184,14 @@ async fn bridge_session_rejects_unloaded_direct_tool_call() {
         "git__commit".to_string(),
         ("git".to_string(), "commit".to_string()),
     );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router.cache.store(Arc::new(RouterSnapshot::for_test(
+        routes,
+        vec![Tool::new(
+            Cow::Borrowed("git__commit"),
+            Cow::Borrowed("Create a git commit"),
+            Arc::new(serde_json::Map::new()),
+        )],
+    )));
 
     let session_key = DownstreamTransport::Ipc.lazy_session_key("client-a");
     router.list_tools_for_client_session(ClientType::OpenCode, Some(&session_key), None);
@@ -1396,14 +1357,9 @@ fn synthesized_capabilities_include_tasks_when_tools_exist() {
         Cow::Borrowed("Echo a value"),
         Arc::new(serde_json::Map::new()),
     )];
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 
     let caps = router.synthesized_capabilities_for_client(ClientType::Unknown);
     assert!(crate::protocol::legacy_tasks_capability(&caps));
@@ -1421,20 +1377,21 @@ fn synthesized_capabilities_suppress_tasks_for_bridge_clients() {
 
 #[test]
 fn detect_tool_definition_drift_reports_changed_tools_only() {
-    let previous = HashMap::from([
-        ("git__commit".to_string(), 1_u64),
-        ("git__push".to_string(), 2_u64),
-    ]);
-    let current = HashMap::from([
-        ("git__commit".to_string(), 3_u64),
-        ("git__push".to_string(), 2_u64),
-        ("git__status".to_string(), 4_u64),
+    let table = |tools: &[(&'static str, &'static str)]| {
+        let tools = tools
+            .iter()
+            .map(|(name, description)| Tool::new(*name, *description, Arc::default()))
+            .collect();
+        RouterSnapshot::for_test(HashMap::new(), tools).tools
+    };
+    let previous = table(&[("git__commit", "old"), ("git__push", "same")]);
+    let current = table(&[
+        ("git__commit", "new"),
+        ("git__push", "same"),
+        ("git__status", "added"),
     ]);
 
-    assert_eq!(
-        detect_tool_definition_drift(&previous, &current),
-        vec!["git__commit".to_string()]
-    );
+    assert_eq!(current.drifted_since(&previous), ["git__commit"]);
 }
 
 #[test]
@@ -1500,21 +1457,18 @@ fn case_insensitive_route_lookup() {
         ),
     );
 
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, Vec::new())));
 
     let snapshot = router.cache.load();
-    assert!(snapshot.routes.contains_key("Slack__search_messages"));
     let found = snapshot
-        .resolve_route("slack__search_messages")
+        .tools
+        .resolve("slack__search_messages")
         .expect("case-insensitive route lookup");
-    assert_eq!(found.0, "slack");
-    assert_eq!(found.1, "conversations_search_messages");
+    assert_eq!(found.listed(), "Slack__search_messages");
+    assert_eq!(found.server_id(), "slack");
+    assert_eq!(found.own_name(), "conversations_search_messages");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1539,13 +1493,9 @@ async fn call_tool_times_out_waiting_for_semaphore() {
         "Busy__tool".to_string(),
         ("busy-server".to_string(), "tool".to_string()),
     );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, Vec::new())));
 
     let call = router.call_tool("Busy__tool", None);
     tokio::pin!(call);
@@ -1671,13 +1621,9 @@ fn list_tools_page_for_client_uses_cursor_pagination() {
             )
         })
         .collect();
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(HashMap::new(), tools)));
 
     let first = router
         .list_tools_page_for_client_session(
@@ -2980,13 +2926,13 @@ fn publish_tool_route_snapshot_with_original(
     server_id: &str,
     original_name: &str,
 ) {
-    router.replace_snapshot(RouterSnapshot {
-        routes: HashMap::from([(
+    router.replace_snapshot(RouterSnapshot::for_test(
+        HashMap::from([(
             tool.to_string(),
             (server_id.to_string(), original_name.to_string()),
         )]),
-        ..Default::default()
-    });
+        Vec::new(),
+    ));
 }
 
 pub(crate) fn publish_tool_route_snapshot_with_metadata(
@@ -2995,18 +2941,17 @@ pub(crate) fn publish_tool_route_snapshot_with_metadata(
     server_id: &str,
     description: &'static str,
 ) {
-    router.replace_snapshot(RouterSnapshot {
-        routes: HashMap::from([(
+    router.replace_snapshot(RouterSnapshot::for_test(
+        HashMap::from([(
             tool.to_string(),
             (server_id.to_string(), "tool".to_string()),
         )]),
-        tools_all: Arc::new(vec![Tool::new(
+        vec![Tool::new(
             Cow::Owned(tool.to_string()),
             Cow::Borrowed(description),
             Arc::new(serde_json::Map::new()),
-        )]),
-        ..Default::default()
-    });
+        )],
+    ));
 }
 
 #[tokio::test]
@@ -3033,11 +2978,11 @@ async fn native_continuation_rejects_route_replacement_before_second_invocation(
         )),
     )]);
     let old = sm.get_upstream("modern").unwrap();
-    let (route, _) = router.tool_route_identity("Modern__tool").unwrap();
+    let route = router.tool_route_identity("Modern__tool").unwrap();
     let binding = continuations::ContinuationBinding::new(
         &principal,
         continuations::canonical_tool_request_digest(&params),
-        &format!("{}\0{}", route.server_id, route.original_name),
+        &format!("{}\0{}", route.target.server, route.target.tool),
         route.route_generation,
         continuations::ContinuationKind::NativeToolRound,
     );
@@ -3112,11 +3057,11 @@ async fn native_continuation_rejects_same_upstream_arc_tool_remap_before_invocat
         )),
     )]);
     let upstream = sm.get_upstream("modern").unwrap();
-    let (route, _) = router.tool_route_identity("Modern__tool").unwrap();
+    let route = router.tool_route_identity("Modern__tool").unwrap();
     let binding = continuations::ContinuationBinding::new(
         &principal,
         continuations::canonical_tool_request_digest(&params),
-        &format!("{}\0{}", route.server_id, route.original_name),
+        &format!("{}\0{}", route.target.server, route.target.tool),
         route.route_generation,
         continuations::ContinuationKind::NativeToolRound,
     );

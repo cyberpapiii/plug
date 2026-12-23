@@ -298,14 +298,18 @@ impl super::ToolRouter {
         }
 
         self.ensure_client_may_use_tool(downstream.as_ref(), tool_name)?;
-        let cache = self.cache.load();
-        let (server_id, original_name) =
-            cache.resolve_route(tool_name).cloned().ok_or_else(|| {
-                McpError::from(ProtocolError::ToolNotFound {
-                    tool_name: tool_name.to_string(),
-                })
-            })?;
-        drop(cache);
+        let source = self
+            .cache
+            .load()
+            .tools
+            .resolve(tool_name)
+            .map(|tool| tool.source());
+        let Some((source, server_id)) = source.and_then(|source| {
+            let server = source.behind.as_ref()?.server.clone();
+            Some((source, server))
+        }) else {
+            return Err(super::tool_not_found(tool_name));
+        };
 
         self.ensure_lazy_tool_loaded_for_direct_call(downstream.as_ref(), tool_name)?;
         let trace_id = downstream
@@ -362,17 +366,13 @@ impl super::ToolRouter {
                 };
                 let recorded = router
                     .with_task_store(|store| {
-                        let recorded = store.create_passthrough(
+                        store.create_passthrough(
                             owner,
-                            &tool_name,
+                            source,
                             &task,
                             upstream.clone(),
                             task_quota_lease,
-                        );
-                        if let Ok(record) = &recorded {
-                            store.record_source(&record.task_id, &server_id, &original_name);
-                        }
-                        recorded
+                        )
                     })
                     .await;
                 match recorded {
@@ -411,14 +411,10 @@ impl super::ToolRouter {
         // its handle was attached would detach the future, which would keep
         // running and holding its server's call slot. No await is held
         // across this scope other than acquiring the lock itself.
-        let behind = self.tool_behind(tool_name);
         let task = self
             .with_task_store(|store| {
-                let task = store.create(owner, tool_name, task_quota_lease)?;
+                let task = store.create(owner, source, task_quota_lease)?;
                 let task_id = task.task_id.clone();
-                if let Some((server, own_tool)) = &behind {
-                    store.record_source(&task_id, server, own_tool);
-                }
                 let router = Arc::clone(self);
                 let tool_name = tool_name.to_string();
                 let handle = tokio::spawn(async move {
@@ -575,24 +571,20 @@ impl super::ToolRouter {
     /// client with a block.
     async fn task_payload(
         &self,
-        source: Option<crate::tasks::TaskSource>,
+        source: Option<ToolSource>,
         task_id: &str,
         payload: serde_json::Value,
     ) -> Result<GetTaskPayloadResult, McpError> {
         let Ok(result) = serde_json::from_value::<CallToolResult>(payload.clone()) else {
             return Ok(GetTaskPayloadResult::new(payload));
         };
-        let listed = source.as_ref().map_or_else(
-            || format!("task_result:{task_id}"),
-            |source| source.listed.clone(),
-        );
-        let behind = source
-            .as_ref()
-            .and_then(|source| source.behind.as_ref())
-            .map(|(server, own_tool)| (server.as_str(), own_tool.as_str()));
+        let source = source.unwrap_or_else(|| ToolSource {
+            listed: format!("task_result:{task_id}"),
+            behind: None,
+        });
         let spilled = self
             .artifact_store
-            .maybe_spill_result_of(behind, &listed, result)
+            .maybe_spill_result_of(&source, result)
             .await?;
         serde_json::to_value(spilled)
             .map(GetTaskPayloadResult::new)
@@ -715,7 +707,7 @@ impl super::ToolRouter {
     ) -> crate::legacy_tasks::Task {
         let mut store = self.task_store.lock().await;
         let task = store
-            .create(owner, name, None)
+            .create(owner, ToolSource::unknown(name), None)
             .expect("test task owner must not be tombstoned");
         store.attach_abort_handle(&task.task_id, handle);
         task
@@ -888,7 +880,11 @@ mod tests {
         {
             let mut store = router.task_store.lock().await;
             let task = store
-                .create(owner.clone(), "long_running_tool", None)
+                .create(
+                    owner.clone(),
+                    ToolSource::unknown("long_running_tool"),
+                    None,
+                )
                 .expect("create task");
             store.attach_abort_handle(&task.task_id, handle);
         }
@@ -942,7 +938,11 @@ mod tests {
         {
             let mut store = router.task_store.lock().await;
             let task = store
-                .create(owner_b.clone(), "long_running_tool", None)
+                .create(
+                    owner_b.clone(),
+                    ToolSource::unknown("long_running_tool"),
+                    None,
+                )
                 .expect("create task");
             store.attach_abort_handle(&task.task_id, handle);
         }
@@ -1303,7 +1303,7 @@ mod tests {
             store
                 .create_passthrough(
                     owner.clone(),
-                    "hung_tool",
+                    ToolSource::unknown("hung_tool"),
                     &upstream_working_task("upstream-task-hung"),
                     TaskUpstreamRef::Task {
                         server_id: "hung".to_string(),
@@ -1313,7 +1313,11 @@ mod tests {
                 )
                 .expect("create passthrough record");
             let local = store
-                .create(owner.clone(), "long_running_tool", None)
+                .create(
+                    owner.clone(),
+                    ToolSource::unknown("long_running_tool"),
+                    None,
+                )
                 .expect("create local record");
             store.attach_abort_handle(&local.task_id, handle);
         }
@@ -1370,7 +1374,7 @@ mod tests {
             store
                 .create_passthrough(
                     owner.clone(),
-                    "slow",
+                    ToolSource::unknown("slow"),
                     &upstream_working_task("upstream-expired-1"),
                     TaskUpstreamRef::Task {
                         server_id: "expiry-upstream".to_string(),
@@ -1417,7 +1421,7 @@ mod tests {
             .await
             .create_passthrough(
                 owner.clone(),
-                "hung_tool",
+                ToolSource::unknown("hung_tool"),
                 &upstream_working_task("upstream-task-hung"),
                 TaskUpstreamRef::Task {
                     server_id: "hung".to_string(),
@@ -1462,7 +1466,7 @@ mod tests {
             .await
             .create_passthrough(
                 owner.clone(),
-                "hung_tool",
+                ToolSource::unknown("hung_tool"),
                 &upstream_working_task("upstream-task-hung"),
                 TaskUpstreamRef::Task {
                     server_id: "hung".to_string(),
@@ -1510,10 +1514,7 @@ mod tests {
             "Mock__hang".to_string(),
             ("mock".to_string(), "hang".to_string()),
         );
-        router.replace_snapshot(RouterSnapshot {
-            routes,
-            ..Default::default()
-        });
+        router.replace_snapshot(RouterSnapshot::for_test(routes, Vec::new()));
 
         let owner = crate::downstream_identity::http_session_task_owner("session-native-race");
         let enqueue_router = Arc::clone(&router);
@@ -1561,7 +1562,7 @@ mod tests {
             .task_store
             .lock()
             .await
-            .create(owner.clone(), "fresh_tool", None)
+            .create(owner.clone(), ToolSource::unknown("fresh_tool"), None)
             .expect("fresh create after the tombstone cleared");
         assert_eq!(router.task_count_for_owner(&owner).await, 1);
     }
@@ -1601,10 +1602,7 @@ mod tests {
             "Mock__echo".to_string(),
             ("mock".to_string(), "echo".to_string()),
         );
-        router.replace_snapshot(RouterSnapshot {
-            routes,
-            ..Default::default()
-        });
+        router.replace_snapshot(RouterSnapshot::for_test(routes, Vec::new()));
 
         let owner = crate::downstream_identity::http_session_task_owner("session-full-peer-queue");
         let result = tokio::time::timeout(
@@ -1628,10 +1626,7 @@ mod tests {
             exposed.to_string(),
             (server_id.to_string(), original.to_string()),
         );
-        router.replace_snapshot(RouterSnapshot {
-            routes,
-            ..Default::default()
-        });
+        router.replace_snapshot(RouterSnapshot::for_test(routes, Vec::new()));
     }
 
     fn authorized_task_context(
@@ -1723,7 +1718,7 @@ mod tests {
             .await
             .create_passthrough(
                 owner.clone(),
-                "Mock__echo",
+                ToolSource::unknown("Mock__echo"),
                 &upstream_working_task("upstream-task-1"),
                 TaskUpstreamRef::Task {
                     server_id: "mock".to_string(),
@@ -1885,7 +1880,7 @@ mod tests {
         // No tombstone residue either: a later create for the same owner
         // key (e.g. an IPC client id that reconnected) succeeds.
         store
-            .create(owner.clone(), "fresh_tool", None)
+            .create(owner.clone(), ToolSource::unknown("fresh_tool"), None)
             .expect("fresh create after a probe refusal");
     }
 
@@ -1956,7 +1951,7 @@ mod tests {
             "the create guard must be released after the timeout"
         );
         store
-            .create(owner.clone(), "fresh_tool", None)
+            .create(owner.clone(), ToolSource::unknown("fresh_tool"), None)
             .expect("fresh create after the timed-out enqueue resolved");
     }
 
@@ -2512,7 +2507,7 @@ mod tests {
             .task_store
             .lock()
             .await
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("task");
         let page = |cursor: &str| {
             let mut request = PaginatedRequestParams::default();

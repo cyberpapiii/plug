@@ -2,6 +2,49 @@
 /// tools) are routed under. No configured server can have it.
 pub const INTERNAL_SERVER_ID: &str = "__plug_internal__";
 
+/// A tool as its server knows it, whatever name Plug lists it under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ServerTool {
+    pub server: String,
+    /// The server's own name for the tool.
+    pub tool: String,
+}
+
+impl ServerTool {
+    pub fn new(server: impl Into<String>, tool: impl Into<String>) -> Self {
+        Self {
+            server: server.into(),
+            tool: tool.into(),
+        }
+    }
+}
+
+/// Where a kept result came from: the name its tool was called by, and the
+/// tool itself when Plug knew it. Who may read the result back follows the
+/// tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSource {
+    pub listed: String,
+    pub behind: Option<ServerTool>,
+}
+
+#[cfg(test)]
+impl ToolSource {
+    pub(crate) fn unknown(listed: &str) -> Self {
+        Self {
+            listed: listed.to_string(),
+            behind: None,
+        }
+    }
+
+    pub(crate) fn of(listed: &str, server: &str, tool: &str) -> Self {
+        Self {
+            listed: listed.to_string(),
+            behind: Some(ServerTool::new(server, tool)),
+        }
+    }
+}
+
 /// Sanitize a tool name into snake_case for LLM API compatibility.
 ///
 /// Handles hyphens, dots, camelCase, PascalCase, and acronyms.

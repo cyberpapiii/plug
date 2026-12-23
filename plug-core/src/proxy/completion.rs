@@ -53,7 +53,7 @@ impl super::ToolRouter {
         uri: &str,
         client_key: Option<&str>,
     ) -> Result<ReadResourceResult, McpError> {
-        if uri.starts_with("plug://artifact/") {
+        if ArtifactStore::owns(uri) {
             // An artifact is a tool's result, so whoever is kept from the
             // tool is kept from it.
             if self
@@ -128,8 +128,7 @@ impl super::ToolRouter {
             ));
         }
         let route = RouteIdentity {
-            server_id: upstream.name.clone(),
-            original_name: original_name.clone(),
+            target: ServerTool::new(upstream.name.clone(), original_name.clone()),
             route_generation: generation,
             upstream_generation: upstream.generation(),
         };
@@ -164,7 +163,7 @@ impl super::ToolRouter {
             .await?;
         context.ensure_principal_lifecycle_active()?;
         let (current, peer) = self.prompt_upstream(&name, key)?;
-        if current != lease.route.original_name || !Arc::ptr_eq(&peer, &upstream) {
+        if current != lease.route.target.tool || !Arc::ptr_eq(&peer, &upstream) {
             return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
                 .into_error(context.protocol_era));
         }

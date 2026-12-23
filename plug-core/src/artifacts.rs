@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ProtocolError;
+use crate::tool_naming::ToolSource;
 
 const INLINE_RESULT_MAX_BYTES: usize = 512 * 1024;
 const ARTIFACT_RESULT_MIN_BYTES: usize = 16 * 1024 * 1024;
@@ -85,34 +86,26 @@ impl ArtifactStore {
         store
     }
 
-    /// Keep a result too large to send, and answer with a link to it. The
-    /// result came from the tool listed as `source_tool`; `source` is its
-    /// server and that server's own name for it, when known. Both are kept
-    /// with the artifact, so who may read it later does not depend on the
-    /// tool still being listed, or listed under that name. A result kept
-    /// with no server is withheld from a client with a block.
+    /// Keep a result too large to send, and answer with a link to it.
+    /// `source` is kept with the artifact, so who may read it later does not
+    /// depend on the tool still being listed, or listed under that name. A
+    /// result kept with no server is withheld from a client with a block.
     pub async fn maybe_spill_result_of(
         &self,
-        source: Option<(&str, &str)>,
-        source_tool: &str,
+        source: &ToolSource,
         result: CallToolResult,
     ) -> Result<CallToolResult, McpError> {
-        self.maybe_spill_tool_result_with_limit(
-            source,
-            source_tool,
-            result,
-            ARTIFACT_STORE_MAX_BYTES,
-        )
-        .await
+        self.maybe_spill_tool_result_with_limit(source, result, ARTIFACT_STORE_MAX_BYTES)
+            .await
     }
 
     async fn maybe_spill_tool_result_with_limit(
         &self,
-        source: Option<(&str, &str)>,
-        source_tool: &str,
+        source: &ToolSource,
         result: CallToolResult,
         max_store_bytes: u64,
     ) -> Result<CallToolResult, McpError> {
+        let source_tool = source.listed.as_str();
         // Most results stay inline, so measure the serialized size without
         // buffering it. Only a result that is spilled to disk gets
         // serialized into memory, just before the write.
@@ -167,8 +160,8 @@ impl ArtifactStore {
         let record = ArtifactRecord {
             id: id.clone(),
             source_tool: source_tool.to_string(),
-            source_server: source.map(|(server, _)| server.to_string()),
-            source_own_tool: source.map(|(_, tool)| tool.to_string()),
+            source_server: source.behind.as_ref().map(|behind| behind.server.clone()),
+            source_own_tool: source.behind.as_ref().map(|behind| behind.tool.clone()),
             original_size_bytes: size,
             created_at,
             expires_at: created_at + ARTIFACT_RETENTION,
@@ -217,6 +210,11 @@ impl ArtifactStore {
                 preview: String::new(),
             },
         );
+    }
+
+    /// Whether `uri` names an artifact, kept or not.
+    pub fn owns(uri: &str) -> bool {
+        uri.starts_with(ARTIFACT_SCHEME_PREFIX)
     }
 
     /// Whose result the artifact at `uri` holds: the server, its own name
@@ -956,7 +954,7 @@ mod tests {
             "R".repeat(ARTIFACT_RESULT_MIN_BYTES + 1),
         )]);
         let spilled = store
-            .maybe_spill_result_of(None, "rehydrate_tool", result)
+            .maybe_spill_result_of(&ToolSource::unknown("rehydrate_tool"), result)
             .await
             .expect("spill result");
         let uri = spilled
@@ -993,7 +991,7 @@ mod tests {
         };
 
         let spilled = store
-            .maybe_spill_result_of(Some(("git", "commit")), "git__commit", large())
+            .maybe_spill_result_of(&ToolSource::of("git__commit", "git", "commit"), large())
             .await
             .unwrap();
         assert_eq!(
@@ -1005,7 +1003,7 @@ mod tests {
             )
         );
         let spilled = store
-            .maybe_spill_result_of(None, "task_result:task_2", large())
+            .maybe_spill_result_of(&ToolSource::unknown("task_result:task_2"), large())
             .await
             .unwrap();
         assert_eq!(
@@ -1021,7 +1019,11 @@ mod tests {
         let result = CallToolResult::success(vec![ContentBlock::text("X".repeat(2_000_000))]);
 
         let spilled = store
-            .maybe_spill_tool_result_with_limit(None, "Mock__attachment_get_data", result, 1_024)
+            .maybe_spill_tool_result_with_limit(
+                &ToolSource::unknown("Mock__attachment_get_data"),
+                result,
+                1_024,
+            )
             .await
             .expect("fallback result");
 
@@ -1058,7 +1060,7 @@ mod tests {
         let result = CallToolResult::success(vec![ContentBlock::text(text)]);
 
         let spilled = store
-            .maybe_spill_result_of(None, "Mock__attachment_get_data", result)
+            .maybe_spill_result_of(&ToolSource::unknown("Mock__attachment_get_data"), result)
             .await
             .expect("spill result");
 
@@ -1112,8 +1114,7 @@ mod tests {
             .to_string();
             let spilled = store
                 .maybe_spill_result_of(
-                    None,
-                    "Mock__attachment_get_data",
+                    &ToolSource::unknown("Mock__attachment_get_data"),
                     CallToolResult::success(vec![ContentBlock::text(text.clone())]),
                 )
                 .await

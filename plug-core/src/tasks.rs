@@ -10,6 +10,7 @@ use tokio::time::Instant;
 
 use crate::admission::QuotaLease;
 use crate::legacy_tasks::{GetTaskPayloadResult, GetTaskResult, Task, TaskStatus};
+use crate::tool_naming::ToolSource;
 
 pub const DEFAULT_TASK_TTL_MS: u64 = 60 * 60 * 1000;
 pub const DEFAULT_TASK_POLL_INTERVAL_MS: u64 = 1000;
@@ -59,19 +60,10 @@ impl TaskUpstreamRef {
     }
 }
 
-/// The tool a task is running: the name it was called by, and the server
-/// and the server's own name for it when Plug knew them. A large result is
-/// kept with these, so who may read it back follows the tool.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskSource {
-    pub listed: String,
-    pub behind: Option<(String, String)>,
-}
-
 struct TaskRecord {
     task: Task,
     owner: TaskOwner,
-    source: TaskSource,
+    source: ToolSource,
     result: Option<Value>,
     abort_handle: Option<JoinHandle<()>>,
     upstream: Option<TaskUpstreamRef>,
@@ -277,15 +269,14 @@ impl TaskStore {
         self.lifecycle.lock_states().contains_key(owner)
     }
 
-    /// A task Plug runs itself, for `owner`'s call of the tool listed as
-    /// `name`.
+    /// A task Plug runs itself, for `owner`'s call of the tool `source`.
     pub fn create(
         &mut self,
         owner: TaskOwner,
-        name: &str,
+        source: ToolSource,
         quota_lease: Option<QuotaLease>,
     ) -> Result<Task, McpError> {
-        self.admit(owner, name, None, quota_lease, |task_id| {
+        self.admit(owner, source, None, quota_lease, |task_id, name| {
             let now = rmcp::task_manager::current_timestamp();
             Task::new(task_id, TaskStatus::Working, now.clone(), now)
                 .with_status_message(format!("Running {name}"))
@@ -298,45 +289,48 @@ impl TaskStore {
     pub fn create_passthrough(
         &mut self,
         owner: TaskOwner,
-        name: &str,
+        source: ToolSource,
         upstream_task: &Task,
         upstream: TaskUpstreamRef,
         quota_lease: Option<QuotaLease>,
     ) -> Result<Task, McpError> {
-        self.admit(owner, name, Some(upstream), quota_lease, |task_id| {
-            let mut task = upstream_task.clone();
-            task.task_id = task_id;
-            if task.status_message.is_none() {
-                task.status_message = Some(format!("Running {name}"));
-            }
-            task
-        })
+        self.admit(
+            owner,
+            source,
+            Some(upstream),
+            quota_lease,
+            |task_id, name| {
+                let mut task = upstream_task.clone();
+                task.task_id = task_id;
+                if task.status_message.is_none() {
+                    task.status_message = Some(format!("Running {name}"));
+                }
+                task
+            },
+        )
     }
 
     /// Every way a task is created comes through here.
     fn admit(
         &mut self,
         owner: TaskOwner,
-        name: &str,
+        source: ToolSource,
         upstream: Option<TaskUpstreamRef>,
         quota_lease: Option<QuotaLease>,
-        task_named: impl FnOnce(String) -> Task,
+        task_named: impl FnOnce(String, &str) -> Task,
     ) -> Result<Task, McpError> {
         self.ensure_owner_accepts_creates(&owner)?;
         self.prune_expired();
         let task_id = format!("task_{}", self.next_task_id);
         self.next_task_id += 1;
-        let task = task_named(task_id.clone());
+        let task = task_named(task_id.clone(), &source.listed);
 
         self.tasks.insert(
             task_id,
             TaskRecord {
                 task: task.clone(),
                 owner,
-                source: TaskSource {
-                    listed: name.to_string(),
-                    behind: None,
-                },
+                source,
                 result: None,
                 abort_handle: None,
                 upstream,
@@ -383,16 +377,8 @@ impl TaskStore {
         UpstreamRecordOutcome::Missing
     }
 
-    /// Record the server and the server's own name for the tool a task
-    /// runs. Nothing happens when the task is already gone.
-    pub fn record_source(&mut self, task_id: &str, server: &str, own_tool: &str) {
-        if let Some(record) = self.tasks.get_mut(task_id) {
-            record.source.behind = Some((server.to_string(), own_tool.to_string()));
-        }
-    }
-
     /// The tool a task is running, while the task is kept.
-    pub fn source_of(&self, task_id: &str) -> Option<TaskSource> {
+    pub fn source_of(&self, task_id: &str) -> Option<ToolSource> {
         self.tasks.get(task_id).map(|record| record.source.clone())
     }
 
@@ -429,18 +415,25 @@ impl TaskStore {
         self.enforce_owner_completed_retention();
     }
 
+    /// `owner`'s record of `task_id`, once the expired ones are gone. Every
+    /// question or change an owner makes of one task starts here.
+    fn owned(&mut self, owner: &TaskOwner, task_id: &str) -> Result<&mut TaskRecord, McpError> {
+        self.prune_expired();
+        let record = self
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| task_not_found(task_id))?;
+        ensure_owner(owner, record)?;
+        Ok(record)
+    }
+
     pub fn mark_cancelled(
         &mut self,
         owner: &TaskOwner,
         task_id: &str,
     ) -> Result<CancelledTaskParts, McpError> {
-        self.prune_expired();
         let (task, upstream, handle) = {
-            let record = self
-                .tasks
-                .get_mut(task_id)
-                .ok_or_else(|| task_not_found(task_id))?;
-            ensure_owner(owner, record)?;
+            let record = self.owned(owner, task_id)?;
 
             if is_terminal(&record.task.status) {
                 record.last_touched = Instant::now();
@@ -475,12 +468,7 @@ impl TaskStore {
         task_id: &str,
         result: Value,
     ) -> Result<(), McpError> {
-        self.prune_expired();
-        let record = self
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| task_not_found(task_id))?;
-        ensure_owner(owner, record)?;
+        let record = self.owned(owner, task_id)?;
 
         record.result = Some(result);
         record.task.status = TaskStatus::Completed;
@@ -548,12 +536,7 @@ impl TaskStore {
         owner: &TaskOwner,
         task_id: &str,
     ) -> Result<GetTaskResult, McpError> {
-        self.prune_expired();
-        let record = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| task_not_found(task_id))?;
-        ensure_owner(owner, record)?;
+        let record = self.owned(owner, task_id)?;
         Ok(GetTaskResult::new(record.task.clone()))
     }
 
@@ -565,12 +548,7 @@ impl TaskStore {
         owner: &TaskOwner,
         task_id: &str,
     ) -> Result<rmcp::model::GetTaskResult, McpError> {
-        self.prune_expired();
-        let record = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| task_not_found(task_id))?;
-        ensure_owner(owner, record)?;
+        let record = self.owned(owner, task_id)?;
 
         let task = rmcp::model::Task::from(&record.task);
         let payload = match record.task.status {
@@ -618,12 +596,7 @@ impl TaskStore {
     }
 
     pub fn validate_owner(&mut self, owner: &TaskOwner, task_id: &str) -> Result<(), McpError> {
-        self.prune_expired();
-        let record = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| task_not_found(task_id))?;
-        ensure_owner(owner, record)
+        self.owned(owner, task_id).map(|_| ())
     }
 
     pub fn sync_from_upstream_for_owner(
@@ -632,12 +605,7 @@ impl TaskStore {
         task_id: &str,
         upstream_task: &Task,
     ) -> Result<Task, McpError> {
-        self.prune_expired();
-        let record = self
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| task_not_found(task_id))?;
-        ensure_owner(owner, record)?;
+        let record = self.owned(owner, task_id)?;
 
         if is_terminal(&record.task.status) && record.task.status != upstream_task.status {
             record.last_touched = Instant::now();
@@ -660,12 +628,7 @@ impl TaskStore {
         owner: &TaskOwner,
         task_id: &str,
     ) -> Result<Option<TaskUpstreamRef>, McpError> {
-        self.prune_expired();
-        let record = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| task_not_found(task_id))?;
-        ensure_owner(owner, record)?;
+        let record = self.owned(owner, task_id)?;
         Ok(record.upstream.clone())
     }
 
@@ -674,12 +637,7 @@ impl TaskStore {
         owner: &TaskOwner,
         task_id: &str,
     ) -> Result<GetTaskPayloadResult, McpError> {
-        self.prune_expired();
-        let record = self
-            .tasks
-            .get(task_id)
-            .ok_or_else(|| task_not_found(task_id))?;
-        ensure_owner(owner, record)?;
+        let record = self.owned(owner, task_id)?;
 
         match record.task.status {
             TaskStatus::Completed => record
@@ -816,7 +774,7 @@ mod tests {
         let other = TaskOwner::new(Arc::<str>::from("principal:b"));
 
         let working = store
-            .create(owner.clone(), "working", None)
+            .create(owner.clone(), ToolSource::unknown("working"), None)
             .expect("working");
         assert_eq!(
             modern_status(
@@ -827,7 +785,9 @@ mod tests {
             rmcp::model::TaskStatus::Working
         );
 
-        let input = store.create(owner.clone(), "input", None).expect("input");
+        let input = store
+            .create(owner.clone(), ToolSource::unknown("input"), None)
+            .expect("input");
         let input_record = store.tasks.get_mut(&input.task_id).expect("input record");
         input_record.task.status = TaskStatus::InputRequired;
         let error = store
@@ -837,7 +797,7 @@ mod tests {
         assert!(error.message.contains("not bridged"));
 
         let completed = store
-            .create(owner.clone(), "completed", None)
+            .create(owner.clone(), ToolSource::unknown("completed"), None)
             .expect("completed");
         store.complete(
             &completed.task_id,
@@ -851,7 +811,9 @@ mod tests {
             rmcp::model::TaskPayload::Completed { .. }
         ));
 
-        let failed = store.create(owner.clone(), "failed", None).expect("failed");
+        let failed = store
+            .create(owner.clone(), ToolSource::unknown("failed"), None)
+            .expect("failed");
         store.fail(&failed.task_id, "boom".to_string());
         let failed = store
             .get_modern_for_owner(&owner, &failed.task_id)
@@ -862,7 +824,7 @@ mod tests {
         ));
 
         let cancelled = store
-            .create(owner.clone(), "cancelled", None)
+            .create(owner.clone(), ToolSource::unknown("cancelled"), None)
             .expect("cancelled");
         store
             .mark_cancelled(&owner, &cancelled.task_id)
@@ -888,24 +850,15 @@ mod tests {
     fn a_task_remembers_the_tool_it_runs() {
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("principal:a"));
-        let task = store.create(owner, "git__commit", None).expect("task");
-        let listed = "git__commit".to_string();
-        assert_eq!(
-            store.source_of(&task.task_id),
-            Some(TaskSource {
-                listed: listed.clone(),
-                behind: None
-            })
-        );
-        store.record_source(&task.task_id, "git", "commit");
-        assert_eq!(
-            store.source_of(&task.task_id),
-            Some(TaskSource {
-                listed,
-                behind: Some(("git".to_string(), "commit".to_string()))
-            })
-        );
-        store.record_source("task_gone", "git", "commit");
+        for source in [
+            ToolSource::unknown("git__commit"),
+            ToolSource::of("git__commit", "git", "commit"),
+        ] {
+            let task = store
+                .create(owner.clone(), source.clone(), None)
+                .expect("task");
+            assert_eq!(store.source_of(&task.task_id), Some(source));
+        }
         assert_eq!(store.source_of("task_gone"), None);
     }
 
@@ -914,7 +867,7 @@ mod tests {
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("principal:a"));
         let task = store
-            .create(owner.clone(), "completed", None)
+            .create(owner.clone(), ToolSource::unknown("completed"), None)
             .expect("task");
         store.complete(&task.task_id, serde_json::json!("not-an-object"));
 
@@ -930,7 +883,7 @@ mod tests {
         let owner_a = TaskOwner::new(Arc::<str>::from("stdio:a"));
         let owner_b = TaskOwner::new(Arc::<str>::from("stdio:b"));
         let task = store
-            .create(owner_a.clone(), "Mock__echo", None)
+            .create(owner_a.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
         store.complete(&task.task_id, serde_json::json!({"ok": true}));
 
@@ -947,13 +900,13 @@ mod tests {
         let owner_b = TaskOwner::new(Arc::<str>::from("stdio:b"));
 
         store
-            .create(owner_a.clone(), "Mock__echo", None)
+            .create(owner_a.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
         store
-            .create(owner_a.clone(), "Mock__echo", None)
+            .create(owner_a.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
         store
-            .create(owner_b.clone(), "Mock__echo", None)
+            .create(owner_b.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
 
         let list_a = store.list_for_owner(&owner_a);
@@ -967,7 +920,7 @@ mod tests {
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("stdio:a"));
         let task = store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
 
         store.complete(&task.task_id, serde_json::json!({"ok": true}));
@@ -996,10 +949,10 @@ mod tests {
         let owner_b = TaskOwner::new(Arc::<str>::from("ipc:b"));
 
         let task_a = store
-            .create(owner_a.clone(), "Mock__echo", None)
+            .create(owner_a.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
         let task_b = store
-            .create(owner_b.clone(), "Mock__echo", None)
+            .create(owner_b.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
 
         store.cleanup_owner(&owner_a);
@@ -1018,7 +971,7 @@ mod tests {
         let owner = TaskOwner::new(Arc::<str>::from("ipc:a"));
 
         let running = store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
         let handle = tokio::spawn(async {
             std::future::pending::<()>().await;
@@ -1039,7 +992,7 @@ mod tests {
         );
 
         let completed = store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
         store.complete(&completed.task_id, serde_json::json!({"ok": true}));
 
@@ -1084,7 +1037,7 @@ mod tests {
         let task = store
             .create_passthrough(
                 owner.clone(),
-                "Mock__echo",
+                ToolSource::unknown("Mock__echo"),
                 &Task::new(
                     "upstream-task-1".to_string(),
                     TaskStatus::Working,
@@ -1125,7 +1078,7 @@ mod tests {
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("ipc:a"));
         let task = store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
 
         // Cancel arrives first — no upstream ref has been set yet.
@@ -1181,7 +1134,7 @@ mod tests {
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("ipc:a"));
         let task = store
-            .create(owner, "Mock__echo", None)
+            .create(owner, ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
 
         let pending = store.set_upstream_request(
@@ -1209,7 +1162,7 @@ mod tests {
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("http:gone"));
         let task = store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
 
         store.cleanup_owner(&owner);
@@ -1252,13 +1205,13 @@ mod tests {
 
         // The late create (either path) must be refused, not inserted.
         let create_err = store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect_err("local create after teardown must be refused");
         assert_eq!(create_err.code, ErrorCode::INVALID_REQUEST);
         let passthrough_err = store
             .create_passthrough(
                 owner.clone(),
-                "Mock__echo",
+                ToolSource::unknown("Mock__echo"),
                 &upstream_working_task("upstream-task-1"),
                 TaskUpstreamRef::Task {
                     server_id: "mock".to_string(),
@@ -1275,7 +1228,7 @@ mod tests {
         // owner key succeeds.
         drop(guard);
         store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("fresh create after the in-flight enqueue resolved");
         assert_eq!(store.list_for_owner(&owner).len(), 1);
     }
@@ -1294,13 +1247,15 @@ mod tests {
 
         drop(guard_a);
         assert!(
-            store.create(owner.clone(), "Mock__echo", None).is_err(),
+            store
+                .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
+                .is_err(),
             "tombstone must persist while another create is still in flight"
         );
 
         drop(guard_b);
         store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("tombstone cleared once the last in-flight create resolved");
     }
 
@@ -1313,12 +1268,12 @@ mod tests {
         let owner = TaskOwner::new(Arc::<str>::from("ipc:reused"));
 
         store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create task");
         store.cleanup_owner(&owner);
 
         store
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("create for the same owner key after a quiescent teardown");
     }
 
@@ -1334,7 +1289,7 @@ mod tests {
         let mut store = TaskStore::new();
         let owner = TaskOwner::new(Arc::<str>::from("http:expired"));
         let task = store
-            .create(owner.clone(), "slow", None)
+            .create(owner.clone(), ToolSource::unknown("slow"), None)
             .expect("create task");
         store
             .tasks

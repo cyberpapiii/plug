@@ -93,7 +93,7 @@ fn client_blocks(
     let listed: Vec<(String, String)> = router
         .list_all_tools_with_risk()
         .into_iter()
-        .map(|(server, tool, _)| (tool.name.to_string(), server))
+        .map(|tool| (tool.listed().to_string(), tool.server_id().to_string()))
         .collect();
     limited
         .into_iter()

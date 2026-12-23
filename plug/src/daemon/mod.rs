@@ -1222,14 +1222,15 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
             let config = ctx.engine.config();
             let ipc_tools = tools
                 .into_iter()
-                .map(|(server_id, tool, risk)| {
+                .map(|routed| {
+                    let tool = &routed.tool;
+                    let server_id = routed.server_id().to_string();
                     let upstream = tool_router
                         .server_manager()
                         .get_upstream_metadata(&server_id);
-                    let own = tool_router.own_tool(tool.name.as_ref());
                     plug_core::ipc::IpcToolInfo {
-                        own_name: own.as_ref().map(|(name, _)| name.clone()),
-                        read_only: own.is_some_and(|(_, read_only)| read_only),
+                        own_name: Some(routed.own_name().to_string()),
+                        read_only: routed.safe_to_repeat(),
                         source: config
                             .servers
                             .get(&server_id)
@@ -1239,9 +1240,9 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
                             config.servers.get(&server_id),
                         ),
                         risk: plug_core::ipc::IpcToolRiskInfo::from_annotations(
-                            risk.upstream_declared.as_ref(),
-                            risk.plug_inferred.as_ref(),
-                            risk.effective.as_ref(),
+                            routed.declared.as_ref(),
+                            routed.inferred.as_ref(),
+                            tool.annotations.as_ref(),
                         ),
                         disabled: plug_core::tool_patterns::is_disabled_tool(
                             &config.disabled_tools,
@@ -1253,7 +1254,7 @@ async fn dispatch_request(request: &IpcRequest, ctx: &mut ConnectionContext) -> 
                         ),
                         name: tool.name.to_string(),
                         server_id,
-                        description: tool.description.map(|d| d.to_string()),
+                        description: tool.description.as_ref().map(|d| d.to_string()),
                         title: tool.title.clone(),
                         icons: tool.icons.clone(),
                         upstream,

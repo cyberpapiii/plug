@@ -191,18 +191,17 @@ pub(crate) fn test_state() -> Arc<HttpState> {
 }
 
 pub(crate) fn enable_test_task_surface(router: &ToolRouter) {
-    router.replace_snapshot(RouterSnapshot {
-        routes: HashMap::from([(
+    router.replace_snapshot(RouterSnapshot::for_test(
+        HashMap::from([(
             "Mock__echo".to_string(),
             ("mock".to_string(), "echo".to_string()),
         )]),
-        tools_all: Arc::new(vec![Tool::new(
+        vec![Tool::new(
             std::borrow::Cow::Borrowed("Mock__echo"),
             std::borrow::Cow::Borrowed("Echo"),
             Arc::new(serde_json::Map::new()),
-        )]),
-        ..Default::default()
-    });
+        )],
+    ));
 }
 
 pub(crate) fn modern_request(method: &str, mut params: serde_json::Value) -> HttpRequest<Body> {

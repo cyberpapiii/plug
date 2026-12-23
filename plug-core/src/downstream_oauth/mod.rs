@@ -5290,13 +5290,13 @@ mod tests {
             server_manager,
             crate::proxy::RouterConfig::default(),
         ));
-        router.replace_snapshot(crate::proxy::RouterSnapshot {
-            routes: std::collections::HashMap::from([(
+        router.replace_snapshot(crate::proxy::RouterSnapshot::for_test(
+            std::collections::HashMap::from([(
                 "Mock__echo".to_string(),
                 ("missing".to_string(), "echo".to_string()),
             )]),
-            ..Default::default()
-        });
+            Vec::new(),
+        ));
 
         let principal = crate::types::PrincipalId::downstream_oauth(
             manager.base_url(),

@@ -325,10 +325,7 @@ fn router_with_unrouted_single_route() -> Arc<ToolRouter> {
         "Mock__tool".to_string(),
         ("mock-server".to_string(), "tool".to_string()),
     );
-    router.replace_snapshot(RouterSnapshot {
-        routes,
-        ..Default::default()
-    });
+    router.replace_snapshot(RouterSnapshot::for_test(routes, Vec::new()));
     router
 }
 
@@ -717,8 +714,8 @@ fn http_task_caller(scopes: &[&str], client_supports_tasks: bool) -> TaskCapable
 }
 
 fn publish_mock_echo(router: &ToolRouter) {
-    router.replace_snapshot(RouterSnapshot {
-        routes: HashMap::from([
+    router.replace_snapshot(RouterSnapshot::for_test(
+        HashMap::from([
             (
                 "Mock__echo".to_string(),
                 ("mock".to_string(), "echo".to_string()),
@@ -731,13 +728,12 @@ fn publish_mock_echo(router: &ToolRouter) {
                 ),
             ),
         ]),
-        tools_all: Arc::new(vec![rmcp::model::Tool::new(
+        vec![rmcp::model::Tool::new(
             "Mock__echo",
             "Echo",
             Arc::new(serde_json::Map::new()),
-        )]),
-        ..Default::default()
-    });
+        )],
+    ));
 }
 
 #[tokio::test]

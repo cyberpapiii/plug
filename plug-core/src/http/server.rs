@@ -2048,18 +2048,19 @@ mod tests {
 
         // Give the router a routable tool so `enqueue_tool_task` can create a
         // task record for this session without needing a live upstream.
-        state.router.replace_snapshot(crate::proxy::RouterSnapshot {
-            routes: std::collections::HashMap::from([(
-                "git__commit".to_string(),
-                ("git".to_string(), "commit".to_string()),
-            )]),
-            tools_all: Arc::new(vec![Tool::new(
-                std::borrow::Cow::Borrowed("git__commit"),
-                std::borrow::Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        });
+        state
+            .router
+            .replace_snapshot(crate::proxy::RouterSnapshot::for_test(
+                std::collections::HashMap::from([(
+                    "git__commit".to_string(),
+                    ("git".to_string(), "commit".to_string()),
+                )]),
+                vec![Tool::new(
+                    std::borrow::Cow::Borrowed("git__commit"),
+                    std::borrow::Cow::Borrowed("Create a git commit"),
+                    Arc::new(serde_json::Map::new()),
+                )],
+            ));
 
         let owner = crate::downstream_identity::http_session_task_owner(&session_id);
         state
@@ -2387,21 +2388,22 @@ mod tests {
         ));
 
         state.router.replace_snapshot(crate::proxy::RouterSnapshot {
-            routes: std::collections::HashMap::from([(
-                "Git__commit".to_string(),
-                ("git".to_string(), "commit".to_string()),
-            )]),
-            tools_all: Arc::new(vec![Tool::new(
-                std::borrow::Cow::Borrowed("Git__commit"),
-                std::borrow::Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
             meta_tools_all: Arc::new(vec![Tool::new(
                 std::borrow::Cow::Borrowed("plug__search_tools"),
                 std::borrow::Cow::Borrowed("Search tools"),
                 Arc::new(serde_json::Map::new()),
             )]),
-            ..Default::default()
+            ..crate::proxy::RouterSnapshot::for_test(
+                std::collections::HashMap::from([(
+                    "Git__commit".to_string(),
+                    ("git".to_string(), "commit".to_string()),
+                )]),
+                vec![Tool::new(
+                    std::borrow::Cow::Borrowed("Git__commit"),
+                    std::borrow::Cow::Borrowed("Create a git commit"),
+                    Arc::new(serde_json::Map::new()),
+                )],
+            )
         });
 
         let app = build_router(state.clone());
