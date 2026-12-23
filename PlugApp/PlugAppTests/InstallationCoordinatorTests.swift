@@ -61,11 +61,8 @@ final class InstallationCoordinatorTests: XCTestCase {
         XCTAssertFalse(snapshot.clientRepairNeeded)
     }
 
-    /// A launch that finds everything already in place changes nothing, so it
-    /// already holds the evidence a final inspection would gather again. Every
-    /// inspection runs subprocesses (the app's signature and version, one
-    /// `launchctl` per job), and doing each one two or three times on every
-    /// launch delayed the first refresh.
+    /// A launch that finds everything in place already holds the evidence a final
+    /// inspection would gather again, and every inspection runs subprocesses.
     func testHealthyLaunchInspectsEachThingOnceAndTrustsItsOwnEvidence() async {
         let events = EventLog()
         let service = healthyService()
@@ -539,8 +536,6 @@ final class InstallationCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.state, .reconcilingUpdate(.inspecting))
     }
 
-    /// A retry queued before the owner turned Plug off would start the
-    /// service again a moment after it stopped.
     func testStoppingDropsAQueuedRetry() async throws {
         let events = EventLog()
         let app = FailingAppInspector(events: events, error: ProcessRunnerError.timedOut)
@@ -786,8 +781,6 @@ final class InstallationCoordinatorTests: XCTestCase {
     }
 
     func testFinalDisagreementLogNamesTheFailedCheck() async {
-        // A client repair makes this pass change something, so the final
-        // inspection runs; a pass that changes nothing skips it.
         let events = EventLog()
         let log = LogLines()
         let current = healthyService()
@@ -826,8 +819,6 @@ final class InstallationCoordinatorTests: XCTestCase {
     }
 
     func testFinalHandshakeExecutableMismatchNeverReportsHealthy() async {
-        // A client repair makes this pass change something, so the final
-        // inspection runs; a pass that changes nothing skips it.
         let events = EventLog()
         let wrongExecutable = URL(fileURLWithPath: "/Applications/Other Plug.app/Contents/Resources/plug")
         let finalRecord = currentRecord()
@@ -854,8 +845,6 @@ final class InstallationCoordinatorTests: XCTestCase {
     }
 
     func testFinalUnknownDaemonOwnershipBlocksInsteadOfReportingRepairableDrift() async {
-        // A client repair makes this pass change something, so the final
-        // inspection runs; a pass that changes nothing skips it.
         let events = EventLog()
         let coordinator = makeCoordinator(
             appInspector: RecordingAppInspector(events: events, values: [canonical, canonical]),
@@ -1170,8 +1159,6 @@ final class InstallationCoordinatorTests: XCTestCase {
         XCTAssertEqual(opened.value, logURL)
     }
 
-    /// A coordinator over these fakes, with the service turned on, nothing
-    /// opened and nothing logged unless a test asks.
     private func makeCoordinator(
         serviceDisabled: ServiceDisabledMarker? = nil,
         appInspector: any AppInstallationInspecting,
@@ -1198,7 +1185,6 @@ final class InstallationCoordinatorTests: XCTestCase {
         )
     }
 
-    /// What runs the coordinator's passes, with its retries due at once.
     private func makeLane(
         _ coordinator: InstallationCoordinator,
         sleep: @escaping @Sendable (Duration) async -> Void = { _ in }
@@ -1239,7 +1225,6 @@ final class InstallationCoordinatorTests: XCTestCase {
         )
     }
 
-    /// The job of this app's own service, registered by this build.
     private func currentRecord() -> LaunchdJobRecord {
         LaunchdJobRecord(
             label: PlugPaths.daemonLabel,
@@ -1249,7 +1234,6 @@ final class InstallationCoordinatorTests: XCTestCase {
         )
     }
 
-    /// The job of this app's own service, registered by an earlier build.
     private func staleRecord() -> LaunchdJobRecord {
         LaunchdJobRecord(
             label: PlugPaths.daemonLabel,

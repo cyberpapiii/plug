@@ -11,7 +11,6 @@ final class UpdateService {
         userDriverDelegate: nil
     )
 
-    /// Runs once, at launch: from then on Sparkle checks on its own schedule.
     func start() {
         controller.startUpdater()
     }

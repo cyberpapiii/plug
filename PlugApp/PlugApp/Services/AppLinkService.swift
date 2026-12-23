@@ -1,22 +1,17 @@
 @preconcurrency import Foundation
 
-/// One AI app Plug can be wired into, as reported by `plug clients`.
 struct LinkableApp: Identifiable, Equatable, Sendable {
     var id: String { target }
     /// Stable identifier the link and unlink commands take (`claude-desktop`).
     let target: String
-    /// Name a person recognizes ("Claude Desktop").
     let name: String
-    /// Plug is written into this app's MCP configuration.
     let linked: Bool
     let detected: Bool
     let live: Bool
     let sessions: Int
-    /// How a linked app reaches Plug: on this Mac, or over the network.
     let transport: String?
     var linkedServers: [String] = []
 
-    /// The app is linked to reach Plug over the network.
     var overNetwork: Bool { transport?.lowercased() == "http" }
 
     private enum CodingKeys: String, CodingKey {
@@ -41,12 +36,9 @@ extension LinkableApp: Decodable {
     }
 }
 
-/// Reads and edits which AI apps are wired into Plug.
-///
-/// This is the one part of the operator surface the daemon does not own: the
-/// wiring lives in each client's own configuration file on disk, and the CLI
-/// already knows where those are. Running the bundled binary keeps a single
-/// implementation rather than a second copy of that knowledge in Swift.
+/// Reads and edits which AI apps are wired into Plug. The wiring lives in each
+/// client's own settings file, not in the daemon, and the CLI knows where those
+/// are.
 protocol AppLinking: Sendable {
     func apps() async throws -> [LinkableApp]
     /// Over the network writes Plug's address; otherwise the client runs

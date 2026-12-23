@@ -34,8 +34,6 @@ struct ActivityLog: Equatable, Sendable {
         }
     }
 
-    /// The one line Activity shows about its list: how many calls, how many
-    /// of them failed, and whether older ones were dropped. Nil with no calls.
     func summary(stale: Bool) -> String? {
         guard !events.isEmpty else { return nil }
         let count = events.count

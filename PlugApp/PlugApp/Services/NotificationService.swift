@@ -6,8 +6,8 @@ import PlugIPC
 final class NotificationService {
     static let shared = NotificationService()
 
-    /// One notification, as posted. `server` is set when the notification is
-    /// about one server, and makes it clickable.
+    /// `server` is set when the notification is about one server, and makes it
+    /// clickable.
     struct Note: Equatable, Sendable {
         let id: String
         let title: String
@@ -136,8 +136,6 @@ final class NotificationService {
         if let perform { perform(intent) } else { pendingIntent = intent }
     }
 
-    /// Notifications interrupt, so they remain off until the person explicitly
-    /// asks for them in Settings.
     private var isEnabled: Bool {
         preferences.object(forKey: NotificationService.preferenceKey) as? Bool ?? false
     }

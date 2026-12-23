@@ -1,11 +1,8 @@
 import Foundation
 
 struct AuthFlowService: Sendable {
-    /// `plug auth login` blocks while the browser round-trips, and the CLI
-    /// bounds that wait itself: the localhost callback expires after 120
-    /// seconds. This cap sits above that, so it can only fire once the CLI has
-    /// stopped honouring its own bound, and a wedged sign-in is torn down
-    /// instead of holding a child process open for the life of the app.
+    /// `plug auth login` bounds its own wait for the browser at 120 seconds. This
+    /// cap sits above that, so it only ends a sign-in the CLI has stopped bounding.
     private static let timeout = Duration.seconds(180)
 
     private let plug: PlugCommand
@@ -21,9 +18,8 @@ struct AuthFlowService: Sendable {
         )
     }
 
-    /// Forgets the stored account for one server. The daemon reloads it, so the
-    /// server goes back to asking for a sign-in without anything being
-    /// restarted by hand.
+    /// The daemon reloads the server, so it goes back to asking for a sign-in
+    /// without a restart.
     func signOut(server: String) async throws {
         try Self.check(
             await plug.run(["auth", "logout", "--server", server], timeout: Self.timeout),

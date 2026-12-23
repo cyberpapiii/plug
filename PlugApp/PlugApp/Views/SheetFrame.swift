@@ -1,21 +1,13 @@
 import SwiftUI
 
-/// The one frame every sheet in Plug uses: a title, a sentence under it, the
-/// content, what went wrong, and a footer with Cancel and the one button that
-/// finishes the sheet. A sheet with nothing to confirm shows only Done.
-///
-/// The frame insets its header and footer and leaves the content's sides
-/// alone, so a grouped form in the content runs on its own margins. Content
-/// that is not a form adds `Metric.roomy` at its sides.
-///
-/// Each sheet used to retype this, and they drifted: four widths, and an error
-/// that was orange in one sheet and missing in another.
+/// The one frame every sheet in Plug uses. It insets its header and footer and
+/// leaves the content's sides alone, so a grouped form runs on its own margins.
+/// Content that is not a form adds `Metric.roomy` at its sides.
 struct SheetFrame<Content: View, Extra: View>: View {
     static var width: CGFloat { Metric.sheetWidth }
 
     let title: String
     var subtitle: String?
-    /// A picture of what the sheet is about, beside the title.
     var icon: AnyView?
     /// What went wrong and what to do about it. Stays until the next attempt.
     var failure: SheetFailure?
@@ -26,7 +18,7 @@ struct SheetFrame<Content: View, Extra: View>: View {
     var confirmTitle: String?
     var confirmDisabled = false
     var confirm: () -> Void = {}
-    /// A quieter button at the leading edge of the footer, such as Back.
+    /// A quieter button at the footer's leading edge.
     @ViewBuilder var extra: Extra
     @ViewBuilder var content: Content
     @Environment(\.dismiss) private var dismiss
@@ -84,9 +76,7 @@ struct SheetFrame<Content: View, Extra: View>: View {
         }
         .padding(.vertical, Metric.roomy)
         .frame(width: Self.width)
-        // Capsule buttons, as on every page.
         .buttonBorderShape(.capsule)
-        // What went wrong arrives and leaves; it does not pop.
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: failure)
         .interactiveDismissDisabled(busy)
         .onExitCommand {
@@ -124,8 +114,6 @@ extension SheetFrame where Extra == EmptyView {
     }
 }
 
-/// The save a sheet is making: busy until it ends, then either the next step
-/// or a failure that stays until the next try.
 @MainActor @Observable
 final class SheetWork {
     private(set) var busy = false

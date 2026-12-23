@@ -1,14 +1,11 @@
 import PlugIPC
 import SwiftUI
 
-/// The workbench. Servers that need something come first, because that is why
-/// the window is open; everything healthy sits underneath, quiet.
 struct ServersView: View {
     let model: AppModel
     @Bindable var router: Router
     @Binding var search: String
     let run: (PlugIntent) -> Void
-    /// The server being removed, while the app asks first.
     @State private var removing: String?
     /// Its name, kept so the question still reads right while it closes.
     @State private var removingName = ""
@@ -64,8 +61,6 @@ struct ServersView: View {
         model.situation.servers.first { $0.name == router.place.server }
     }
 
-    /// Servers on the left, the selected one in full on the right. A server is
-    /// always selected, so the right side is never an empty placeholder.
     private var list: some View {
         ListDetail {
             List(selection: $router.place.server) {
@@ -91,7 +86,6 @@ struct ServersView: View {
         }
     }
 
-    /// The groups the list shows, in its order, without the empty ones.
     private var groups: [(title: String, servers: [ServerFacts])] {
         let situation = model.situation
         return [
@@ -143,9 +137,8 @@ struct ServersView: View {
     }
 }
 
-/// A server as a row: its icon, its name, and what it offers. The group it
-/// sits in already says whether it is running, so only a server that is not
-/// running as it should carries a state glyph.
+/// The group a row sits in already says whether it is running, so only a server
+/// that is not running as it should carries a state glyph.
 private struct ServerListRow: View {
     let server: ServerFacts
 
@@ -184,7 +177,6 @@ private struct ServerListRow: View {
     }
 }
 
-/// The same verbs everywhere a server can be acted on.
 struct ServerActions: View {
     let server: ServerFacts
     let run: (PlugIntent) -> Void

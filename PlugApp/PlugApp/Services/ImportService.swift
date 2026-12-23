@@ -1,20 +1,16 @@
 import Foundation
 import PlugIPC
 
-/// A server found in another app's settings, ready to be copied into Plug.
 struct DiscoveredServer: Identifiable, Equatable, Sendable {
     var id: String { "\(source)/\(name)" }
     let name: String
-    /// The app it was found in, as a linkable target ("cursor", "vscode"), so
-    /// the row can show that app's own icon.
+    /// The client it was found in, by its link target.
     let source: String
     let sourceName: String
     let config: ServerConfig
-    /// What it runs, in one line, for the row underneath the name.
     let detail: String
 }
 
-/// What a scan of the other apps on this Mac turned up.
 struct ImportScan: Equatable, Sendable {
     var servers: [DiscoveredServer] = []
     /// Apps whose settings could not be read, named so the person can see
@@ -28,12 +24,8 @@ protocol ImportScanning: Sendable {
     func scan() async throws -> ImportScan
 }
 
-/// Reads the other AI apps' settings files by asking the command line tool,
-/// which already knows where each app keeps them.
-///
-/// The JSON form of `plug import` only ever reports; it writes nothing. That is
-/// what makes it safe to run the moment the sheet opens, before anyone has
-/// agreed to import anything.
+/// `plug import` with JSON output only reports and writes nothing, so it is safe
+/// to run the moment the sheet opens.
 struct ImportService: ImportScanning {
     private let plug: PlugCommand
 
@@ -49,8 +41,6 @@ struct ImportService: ImportScanning {
         return try ImportScan(result)
     }
 }
-
-// MARK: - Reading the report
 
 extension ImportScan {
     /// The parts of `plug import --output json` the sheet reads. Each server
@@ -77,7 +67,6 @@ extension ImportScan {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let report = try PlugCommand.read(Report.self, from: result, decoder: decoder)
         let unreadable = report.scanned.filter { !($0.error ?? "").isEmpty }.map(\.sourceName)
-        // `plug import` has already left out Plug's own entries.
         let servers = report.newServers.compactMap(DiscoveredServer.init)
         self.init(servers: servers, unreadable: unreadable.sorted())
     }

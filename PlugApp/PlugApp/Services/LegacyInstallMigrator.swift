@@ -217,11 +217,10 @@ struct LegacyInstallMigrator: LegacyInstallMigrating {
         return nil
     }
 
-    /// Asking brew costs about a second a call, more at login, and a launch
-    /// used to ask two or three times. An installed formula always leaves
-    /// `opt/plug` or `Cellar/plug` under its prefix (`/opt/homebrew` or
-    /// `/usr/local`, the directory above brew's `bin`), so with neither there
-    /// is no formula to ask about. With either, brew still has the final word.
+    /// Asking brew costs about a second a call, more at login. An installed formula
+    /// always leaves `opt/plug` or `Cellar/plug` under its prefix (the directory
+    /// above brew's `bin`), so with neither there is no formula to ask about. With
+    /// either, brew still has the final word.
     private func formulaMayBeInstalled(beside brew: URL) -> Bool {
         let prefix = brew.deletingLastPathComponent().deletingLastPathComponent()
         return ["opt/plug", "Cellar/plug"].contains {

@@ -1,12 +1,10 @@
 import ServiceManagement
 import UserNotifications
 
-/// Where one thing Plug needs from macOS stands.
 enum SystemAllowance: Equatable, Sendable {
     case allowed
     /// The person turned it off in System Settings; only they can turn it on.
     case turnedOff
-    /// Nothing has asked macOS for it yet.
     case notAsked
 
     init(_ status: SMAppService.Status) {

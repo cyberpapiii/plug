@@ -184,8 +184,6 @@ final class LaunchdJobInspectorTests: XCTestCase {
         )
     }
 
-    // MARK: The samples `plug/src/service.rs` reads too
-
     private func sample(_ name: String) throws -> String {
         return try String(contentsOf: testDataURL("launchd/\(name)"), encoding: .utf8)
     }

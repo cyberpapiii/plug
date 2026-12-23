@@ -2,7 +2,6 @@ import Foundation
 
 enum PlugCommandError: LocalizedError, AdvisedError, Equatable {
     case missing
-    /// What the command said about its failure, or the caller's words for it.
     case failed(String)
     case unreadable
 
@@ -20,7 +19,6 @@ enum PlugCommandError: LocalizedError, AdvisedError, Equatable {
     }
 }
 
-/// Runs the `plug` binary shipped inside the app and reads what it prints.
 struct PlugCommand: Sendable {
     var runner: any ProcessRunning = ProcessRunner()
     var executable: URL? = BundledPlug.executable

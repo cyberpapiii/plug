@@ -2,8 +2,6 @@ import XCTest
 import PlugIPC
 @testable import Plug
 
-/// The checkup is the app's version of a question people used to have to ask in
-/// a terminal, so these pin what it reads and what it says about the answer.
 final class CheckupTests: XCTestCase {
     private func checkup(_ json: String) throws -> Checkup {
         try JSONDecoder().decode(Checkup.self, from: Data(json.utf8))
@@ -50,8 +48,6 @@ final class CheckupTests: XCTestCase {
         XCTAssertEqual(Checkup(checks: []).headline, "Nothing was checked")
     }
 
-    /// Settings says how long Plug has run in the fewest words, and nothing
-    /// while it is still settling.
     func testUptimeIsSaidShortly() {
         XCTAssertNil(Uptime.short(59))
         XCTAssertEqual(Uptime.short(24 * 60), "24m")
@@ -60,8 +56,6 @@ final class CheckupTests: XCTestCase {
         XCTAssertEqual(Uptime.short(2 * 86_400 + 4 * 3_600 + 59), "2d 4h")
     }
 
-    /// The Settings list and the Plug page say how Plug is doing in the same
-    /// words, with how long it has run once there is a minute to say.
     func testPlugsStatusLineCarriesItsUptime() {
         XCTAssertEqual(PlugStatusLine.text(runtime: .running, uptime: 30), "Running")
         XCTAssertEqual(PlugStatusLine.text(runtime: .running, uptime: 24 * 60), "Running for 24m")
@@ -107,8 +101,6 @@ final class CheckupTests: XCTestCase {
     }
 }
 
-/// Icons are the reason a row can be recognized before it is read, so the
-/// fallbacks matter as much as the real thing.
 final class AppIconTests: XCTestCase {
     func testCommandLineToolsGetATerminal() {
         XCTAssertEqual(AppIcons.symbol(target: "gemini-cli", name: "Gemini CLI"), "terminal")
@@ -175,7 +167,6 @@ final class AppIconTests: XCTestCase {
     }
 }
 
-/// A server says where it runs in words.
 final class ServerPlaceTests: XCTestCase {
     private func server(transport: ServerTransport) -> ServerFacts {
         ServerFacts(name: "s", enabled: true, transport: transport, health: .working)
@@ -189,7 +180,6 @@ final class ServerPlaceTests: XCTestCase {
     }
 }
 
-/// Where an icon comes from when no app on this Mac supplies it.
 final class FoundIconTests: XCTestCase {
     private func picture(side: Int = 64, fill: CGColor? = CGColor(red: 0, green: 0.4, blue: 0.9, alpha: 1)) throws -> Data {
         let rep = try XCTUnwrap(NSBitmapImageRep(
@@ -308,8 +298,7 @@ final class FoundIconTests: XCTestCase {
         XCTAssertNil(SiteIcon.best(of: []))
     }
 
-    /// An icon that arrives with a wide empty margin used to be taken for a
-    /// bare mark and set, small, on a white tile.
+    /// A wide empty margin must not be taken for a bare mark.
     func testAnIconWithItsOwnMarginFillsTheSameSpaceAsAnyOther() throws {
         let side = 128
         let rep = try XCTUnwrap(NSBitmapImageRep(
@@ -361,8 +350,8 @@ final class FoundIconTests: XCTestCase {
         XCTAssertNil(IconStore(chosenDirectory: directory, cacheDirectory: directory).image(forServer: "No Such Server"))
     }
 
-    /// The servers change while icons are being looked for at launch, which
-    /// cancels the search. That used to be remembered as "no icon" for a day.
+    /// The servers change while icons are being looked for at launch, which cancels
+    /// the search. That is not "no icon".
     @MainActor
     func testACancelledIconSearchIsNotRememberedAsNoIcon() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "plug-icons-\(UUID().uuidString)")

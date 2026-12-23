@@ -24,8 +24,6 @@ final class GoldenPayloadTests: XCTestCase {
         try XCTUnwrap(JSONSerialization.jsonObject(with: golden(name)) as? [String: Any])
     }
 
-    // MARK: Requests
-
     private static let token = "golden-auth-token"
 
     private static let stdioServer = ServerConfig(
@@ -171,8 +169,6 @@ final class GoldenPayloadTests: XCTestCase {
             value
         }
     }
-
-    // MARK: Responses
 
     private func response(_ name: String) throws -> IPCResponse {
         let json = try XCTUnwrap(goldens("responses.json")[name], "no response golden \(name)")
@@ -393,8 +389,6 @@ final class GoldenPayloadTests: XCTestCase {
         guard case let .error(taken, _) = try response("server_name_taken") else { return XCTFail() }
         XCTAssertEqual(taken, PlugIPCError.serverNameTaken)
     }
-
-    // MARK: Chunked
 
     func testAChunkedReplyReassemblesIntoTheReply() throws {
         let frames = try XCTUnwrap(JSONSerialization.jsonObject(with: golden("chunked_response.json")) as? [Any])

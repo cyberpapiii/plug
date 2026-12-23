@@ -3,7 +3,6 @@ import SwiftUI
 
 struct ClientGlyph: View {
     let glyph: ClientEntry.Glyph
-    /// The large one fills a detail header's glyph slot.
     var large = false
 
     var body: some View {
@@ -17,10 +16,8 @@ struct ClientGlyph: View {
     }
 }
 
-/// One client: its icon, its name, and how it stands. The list is for finding
-/// a client, as the server list is; its switch is at the top of its page and
-/// in the row's menu. Equal while what it shows is the same, so one client
-/// changing does not redraw every row.
+/// Equal while what it shows is the same, so one client changing does not
+/// redraw every row.
 struct ClientRow: View, Equatable {
     let entry: ClientEntry
     let canMutate: Bool
@@ -34,8 +31,6 @@ struct ClientRow: View, Equatable {
 
     var body: some View {
         HStack(spacing: Metric.tight) {
-            // A client that is not using Plug is drawn like a server that is
-            // off: its picture faded, its name still easy to read.
             ClientGlyph(glyph: entry.glyph)
                 .opacity(entry.dimmed || entry.group == .notUsing ? 0.4 : 1)
             Text(entry.name)
@@ -74,8 +69,8 @@ struct ClientRow: View, Equatable {
                     .frame(width: Self.liveDot, height: Self.liveDot)
             }
         }
-        // Read as one line, as a server's row is. The status already says
-        // connected or needs sign-in, so the marks are not said again.
+        // The status already says connected or needs sign-in, so the marks are not
+        // said again.
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)
         .contextMenu {
@@ -110,8 +105,8 @@ extension ClientRow {
     }
 }
 
-/// A client's one switch. A switch that adds Plug to another app's settings
-/// works while Plug is off; one that takes away access needs Plug running.
+/// A switch that adds Plug to another app's settings works while Plug is off;
+/// one that takes away access needs Plug running.
 struct ClientSwitch: View {
     let entry: ClientEntry
     let canMutate: Bool

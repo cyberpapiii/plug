@@ -1,13 +1,8 @@
 import PlugIPC
 import SwiftUI
 
-/// Bringing over the servers already set up in other apps.
-///
-/// Most people arrive at Plug with servers configured in Claude Desktop or
-/// Cursor, and the point of Plug is that they only have to be configured once.
-/// The sheet reads those settings, shows what it found grouped by the app it
-/// came from, and copies over exactly what is ticked. Nothing in another app's
-/// settings is changed.
+/// Copies the servers already set up in other clients. Nothing in another
+/// client's settings is changed.
 struct ImportServersView: View {
     let model: AppModel
     let router: Router
@@ -19,7 +14,6 @@ struct ImportServersView: View {
     @State private var scanFailure: SheetFailure?
     @State private var work = SheetWork()
 
-    /// The list scrolls once it is taller than this.
     private static let listHeight: CGFloat = 240
 
     var body: some View {
@@ -28,7 +22,6 @@ struct ImportServersView: View {
             subtitle: "Servers from other clients on this Mac. Their settings stay unchanged.",
             failure: work.failure,
             busy: work.busy,
-            // With nothing to import there is nothing to confirm, only Done.
             confirmTitle: (scan?.isEmpty == true || scanFailure != nil) ? nil : importTitle,
             confirmDisabled: chosen.isEmpty || scan == nil,
             confirm: importChosen
@@ -45,8 +38,6 @@ struct ImportServersView: View {
         default: "Import \(chosen.count) Servers"
         }
     }
-
-    // MARK: - What was found
 
     @ViewBuilder private var content: some View {
         if let scanFailure {
@@ -76,7 +67,6 @@ struct ImportServersView: View {
 
     private func found(_ scan: ImportScan) -> some View {
         VStack(alignment: .leading, spacing: Metric.snug) {
-            // A short list takes only the room it needs; a long one scrolls.
             ViewThatFits(in: .vertical) {
                 rows(scan)
                 ScrollView { rows(scan) }
@@ -93,7 +83,6 @@ struct ImportServersView: View {
         .padding(.horizontal, Metric.roomy)
     }
 
-    /// Every server found, under the client it came from.
     private func rows(_ scan: ImportScan) -> some View {
         let order = sources(of: scan)
         return VStack(alignment: .leading, spacing: 0) {
@@ -161,8 +150,6 @@ struct ImportServersView: View {
         scan.servers.first { $0.source == source }?.sourceName ?? source
     }
 
-    // MARK: - Work
-
     /// Reads what the other clients have, and ticks everything, because
     /// someone who opens this sheet wants their servers, not a checklist.
     private func load() async {
@@ -185,7 +172,6 @@ struct ImportServersView: View {
         work.run {
             try await model.actions.importServers(wanted)
         } then: { names in
-            // One server went in: show it. Several: the list shows them.
             if names.count == 1, let only = names.first {
                 router.reveal(server: only)
             }

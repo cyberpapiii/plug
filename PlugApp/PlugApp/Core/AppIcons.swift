@@ -1,15 +1,7 @@
 import AppKit
 
-/// Pictures of the apps people already recognize.
-///
-/// A row that says "Claude Desktop" has to be read. A row carrying Claude's
-/// own icon is recognized before it is read, which is the whole point of a
-/// status app: the answer should land at a glance, without a sentence.
-///
-/// The real icon is used whenever the app can be found on this Mac. When it
-/// cannot — the app is not installed, or it is a command line tool with no
-/// icon at all — a symbol stands in, chosen so the row still says what kind of
-/// thing it is.
+/// Pictures of the apps people already recognize: the real icon when the app can
+/// be found on this Mac, else a symbol that says what kind of thing it is.
 enum AppIcons {
     /// Bundle identifiers of the apps behind client targets, by slug. Best effort:
     /// a wrong or missing entry costs a symbol instead of an icon, never an
@@ -49,8 +41,6 @@ enum AppIcons {
         "chatgpt": "com.openai.codex",
     ]
 
-    /// Targets that are command line tools. They have no icon to show, and a
-    /// terminal glyph says more about them than a generic app square would.
     private static let commandLineTargets: Set<String> = [
         "cline-cli", "gemini-cli", "grok-build", "copilot-cli", "pi",
         "goose", "opencode", "nanobot", "crush", "kimi-code", "qwen-code",
@@ -61,33 +51,22 @@ enum AppIcons {
     /// public address. They have no link target, only a name and a picture.
     private static let remoteTargets: Set<String> = ["perplexity", "le-chat", "muse"]
 
-    /// Agents a person talks to by text message.
     private static let textAgentTargets: Set<String> = ["poke"]
 
-    /// The symbol that stands in for an app with no icon on this Mac.
     static func symbol(target: String, name: String = "") -> String {
         let key = target.lowercased()
         let text = "\(key) \(name.lowercased())"
-        // Keep Claude variants recognizable even when Claude.app is not
-        // installed. AppIcons.image uses the same installed icon when it is.
         if key == "claude-code" || key == "claude-desktop" || text.contains("claude") {
             return "sparkles"
         }
-        // Codex has one visual identity across its CLI and desktop clients.
-        // The installed Codex app supplies the official artwork; this is the
-        // stable system fallback when that app is absent.
         if key == "codex-cli" || text.contains("codex") {
             return "app"
         }
-        // Goose is optional and often CLI-only. A bird is clearer than a
-        // terminal glyph while still remaining a system-provided fallback.
         if key == "goose" || text.contains("goose") {
             return "bird"
         }
-        // Amp is a command line tool too. Its name is too short to match on
-        // inside another, so it is not in the set above.
+        // Too short to match on inside another name, so it is not in the set above.
         if commandLineTargets.contains(key) || key == "amp" || text.contains("cli") { return "terminal" }
-        // An agent reached by text message has no app to show.
         if textAgentTargets.contains(key) { return "message" }
         if remoteTargets.contains(key) { return "globe" }
         if text.contains("code") || text.contains("cursor") || text.contains("zed") {
@@ -96,7 +75,6 @@ enum AppIcons {
         return "app"
     }
 
-    /// The app's real icon, when this Mac has the app.
     @MainActor
     static func image(target: String, name: String, appPath: String? = nil) -> NSImage? {
         let target = target.lowercased()
@@ -105,7 +83,6 @@ enum AppIcons {
                 return fileIcon(url.path)
             }
         }
-        // A client Plug has no entry for, started by an app that is right here.
         if let appPath, FileManager.default.fileExists(atPath: appPath) {
             return fileIcon(appPath)
         }
@@ -126,7 +103,6 @@ enum AppIcons {
         return String(command[..<end.lowerBound]) + ".app"
     }
 
-    /// Server names that are not their app's name.
     private static let serverAliases: [String: String] = [
         "imessage": "messages",
         "github": "githubdesktop",

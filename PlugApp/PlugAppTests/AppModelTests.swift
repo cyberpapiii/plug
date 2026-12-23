@@ -7,7 +7,6 @@ import PlugIPC
 
 private let currentTestAppVersion = BundledPlug.clientVersion
 
-/// Polls a condition for up to two seconds.
 @MainActor
 private func eventually(_ condition: () async -> Bool) async -> Bool {
     for _ in 0..<200 {
@@ -110,8 +109,6 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(TestHost.isActive)
     }
 
-    /// Settings is a section of the window: asking for it from the menu bar
-    /// or Command-comma brings the window forward on that section.
     @MainActor func testSettingsOpensAsASectionOfTheWindow() {
         let router = Router()
         router.place.section = .clients
@@ -297,9 +294,8 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.situation.setup, .ready)
     }
 
-    /// The handshake describes the daemon behind an open descriptor, so a poll
-    /// that already has one is asking a question it holds the answer to. At two
-    /// seconds a poll, that was a wasted round trip every two seconds.
+    /// The handshake describes the daemon behind an open descriptor, so a poll that
+    /// already has one must not ask again.
     @MainActor
     func testPollingDoesNotRenegotiateAnOpenConnection() async {
         let coordinator = RecordingInstallationCoordinator(
@@ -324,9 +320,8 @@ final class AppModelTests: XCTestCase {
         XCTAssertGreaterThan(snapshots.count, 1, "the polls themselves must still have happened")
     }
 
-    /// Opening a panel switches polling to the brisk pace at once. The loop
-    /// used to finish its background sleep first, so a panel opened just after
-    /// a poll showed state that stayed stale for the whole background interval.
+    /// Opening a panel switches polling to the brisk pace at once, not after the
+    /// background sleep it interrupts.
     @MainActor
     func testOpeningASurfaceDropsTheBackgroundSleep() async throws {
         let coordinator = RecordingInstallationCoordinator(
@@ -349,9 +344,8 @@ final class AppModelTests: XCTestCase {
         await assertPolling(coordinator.events)
     }
 
-    /// A refresh asked for while another is running usually follows a change
-    /// the running one may have missed. It used to be dropped, so the view kept
-    /// showing the state from before the change until the next poll.
+    /// A refresh asked for while another is running usually follows a change the
+    /// running one may have missed.
     @MainActor
     func testRefreshRequestedDuringARefreshRunsAgainAfterIt() async throws {
         let coordinator = RecordingInstallationCoordinator(
@@ -397,10 +391,9 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(after, before + 2, "requests made during one read share one extra read")
     }
 
-    /// The tool list is by far the largest thing the daemon can be asked for.
-    /// It used to be refetched on a timer; the snapshot now reports when it
-    /// would answer differently, so a poll that sees the same revision must not
-    /// ask for it again.
+    /// The tool list is by far the largest thing the daemon can be asked for. The
+    /// snapshot reports when it would answer differently, so a poll that sees the
+    /// same revision must not ask for it again.
     @MainActor
     func testUnchangedCatalogRevisionSkipsTheToolList() async {
         let coordinator = RecordingInstallationCoordinator(
@@ -425,8 +418,6 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(coordinator.events.values.filter { $0 == "ipc.listTools" }.count, 2)
     }
 
-    /// An operation that leaves the catalog revision alone must not pull the
-    /// whole tool list again. Operations that do change it move the revision.
     @MainActor
     func testOperationRefetchesToolsOnlyWhenTheRevisionMoves() async throws {
         let coordinator = RecordingInstallationCoordinator(
@@ -496,10 +487,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(coordinator.events.values, ["coordinator.adopt", "coordinator.reconcile"])
     }
 
-    /// Work in progress has to describe itself while it is in progress. The app
-    /// used to keep its own copy of the installation state and refresh it only
-    /// when reconciliation ended, so a repair spent its whole run describing the
-    /// situation from before it started.
+    /// Work in progress has to describe itself while it is in progress.
     @MainActor
     func testAReconciliationInProgressDescribesItselfAndPreservesSnapshot() async {
         let events = LockedEvents()
@@ -643,9 +631,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertGreaterThan(reconnectIndex, replacementIndex)
     }
 
-    /// A daemon swap closes the socket the app was using. The first read after
-    /// it used to fail on the dead descriptor and say "Plug is not running"
-    /// until the next poll, up to 30 seconds later, while the new daemon was
+    /// A daemon swap closes the socket the app was using, while the new daemon is
     /// already listening.
     @MainActor
     func testASwappedDaemonIsPickedUpOnTheSameRead() async throws {
@@ -710,8 +696,6 @@ final class AppModelTests: XCTestCase {
         }
     }
 
-    /// A poll of a stopped Plug used to flip the headline to "Starting…" for
-    /// the length of every attempt, so it flickered each poll.
     @MainActor
     func testPollingAStoppedPlugKeepsSayingSo() async throws {
         let events = LockedEvents()
@@ -741,9 +725,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.connectionState, .ready)
     }
 
-    /// Restart used to run outside the reconciliation gate, so polling went on
-    /// during the swap, the headline said "not running", and pressing its
-    /// Start Plug button started a second swap on top of the first.
+    /// Polls during the swap would say "not running" and offer a second swap.
     @MainActor
     func testRestartHoldsTheGateAndSaysRestarting() async throws {
         let events = LockedEvents()
@@ -823,8 +805,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(postedIDs.count, 3)
     }
 
-    /// A failed press used to be cleared by the next successful poll, two
-    /// seconds later, and was shown only while every server was healthy.
+    /// A poll that succeeds says nothing about the press.
     @MainActor
     func testAFailedPressOutlivesTheNextPoll() async throws {
         let coordinator = RecordingInstallationCoordinator(
@@ -852,7 +833,6 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(model.actions.actionError)
     }
 
-    /// A message that leaves while it is being read is no message.
     @MainActor
     func testAFailedPressStaysAndSaysWhatToDo() async {
         let model = AppModel(
@@ -885,8 +865,6 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(model.actions.actionError, "a cancel is not a failure")
     }
 
-    /// Try Again used to be a no-op while a sign-in was open: the second press
-    /// returned at once and the first attempt kept waiting for minutes.
     @MainActor
     func testTryAgainReplacesAnOpenSignIn() async {
         let runner = Self.blockingSignIn()
@@ -961,8 +939,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(performed, [.signIn(server: "alpha"), .reveal(server: "alpha")])
     }
 
-    /// Launch used to wait for the whole installation pass, about four
-    /// seconds, before asking a daemon that was already running anything.
+    /// A daemon that is already running is asked before the installation pass ends.
     @MainActor
     func testLaunchReadsTheDaemonWhileTheInstallIsOnlyBeingInspected() async throws {
         let events = LockedEvents()
@@ -999,8 +976,6 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.connectionState, .ready)
     }
 
-    /// About used to say "Version unavailable" whenever the daemon was not
-    /// answering, though the app always knows its own version.
     @MainActor
     func testAboutFallsBackToTheAppVersion() {
         let model = AppModel(
@@ -1197,7 +1172,7 @@ private final class RecordingInstallationCoordinator: InstallationCoordinating {
         return .finished
     }
 
-    /// Runs while a restart is under way. Throwing makes the restart fail.
+    /// Throwing makes the restart fail.
     var restartOperation: (() async throws -> Void)?
 
     func restartService() async throws {
@@ -1387,7 +1362,6 @@ private final class OperatorFixtureServer: @unchecked Sendable {
         }
     }
 
-    /// The golden reply `name` with `changes` made to its `field` object.
     private func reply(_ name: String, in field: String, _ changes: [String: Any]) -> [String: Any] {
         var reply = replies[name] ?? [:]
         var inner = reply[field] as? [String: Any] ?? [:]

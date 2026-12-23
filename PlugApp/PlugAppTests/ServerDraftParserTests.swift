@@ -2,8 +2,6 @@ import PlugIPC
 import XCTest
 @testable import Plug
 
-/// Adding a server means pasting whatever the server's instructions printed.
-/// These pin the shapes that arrive in practice.
 final class ServerDraftParserTests: XCTestCase {
     /// A paste that does not parse fails the test that made it.
     private func draft(_ text: String, file: StaticString = #filePath, line: UInt = #line) throws -> ServerDraft {
@@ -179,7 +177,6 @@ final class ServerDraftParserTests: XCTestCase {
         XCTAssertEqual(draft.config.env, ["GITHUB_TOKEN": "abc"])
     }
 
-    /// The runner is not the server's name; the package is.
     func testNameIsGuessedFromThePackageNotTheRunner() throws {
         XCTAssertEqual(try draft("npx -y linear-mcp@1.2.0").name, "linear")
         XCTAssertEqual(try draft("uvx mcp-server-fetch").name, "fetch")
@@ -303,7 +300,6 @@ final class ServerFormTests: XCTestCase {
     }
 }
 
-/// The servers Add Server offers by name.
 final class KnownServerTests: XCTestCase {
     func testEveryKnownServerIsASecureAddressWithItsOwnName() {
         XCTAssertEqual(Set(KnownServer.all.map(\.id)).count, KnownServer.all.count)

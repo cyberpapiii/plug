@@ -2,8 +2,6 @@ import XCTest
 import PlugIPC
 @testable import Plug
 
-/// The Events tab says how a watch is doing in one sentence and builds the
-/// watch the daemon saves, so these pin the wording and what is sent.
 final class EventSurfaceTests: XCTestCase {
     func testAWatchSaysWhereItComesFromAndHowItIsDoing() {
         let event = EventFacts(EventStatus(

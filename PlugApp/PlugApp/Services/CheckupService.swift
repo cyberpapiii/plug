@@ -1,6 +1,5 @@
 @preconcurrency import Foundation
 
-/// One thing that was checked, in words a person can act on.
 struct Check: Identifiable, Equatable, Sendable, Decodable {
     enum Result: String, Equatable, Sendable {
         case pass, warn, fail
@@ -13,7 +12,6 @@ struct Check: Identifiable, Equatable, Sendable, Decodable {
     let title: String
     let result: Result
     let message: String
-    /// What the runtime suggests doing about it, when it has a suggestion.
     let fix: String?
 
     private enum CodingKeys: String, CodingKey {
@@ -49,7 +47,6 @@ struct Check: Identifiable, Equatable, Sendable, Decodable {
     }
 }
 
-/// Everything that was checked, and whether any of it needs a person.
 struct Checkup: Equatable, Sendable, Decodable {
     let checks: [Check]
 
@@ -57,8 +54,6 @@ struct Checkup: Equatable, Sendable, Decodable {
     var warnings: [Check] { checks.filter { $0.result == .warn } }
     var isClean: Bool { problems.isEmpty && warnings.isEmpty }
 
-    /// One line for the top of the panel, in the same plain register the rest
-    /// of the app uses.
     var headline: String {
         if checks.isEmpty { return "Nothing was checked" }
         if isClean { return "All \(checks.count) checks passed" }
@@ -72,7 +67,6 @@ struct Checkup: Equatable, Sendable, Decodable {
         return parts.joined(separator: ", ")
     }
 
-    /// Trouble first, because that is what the checkup was run for.
     var ordered: [Check] {
         problems + warnings + checks.filter { $0.result == .pass }
     }
@@ -80,15 +74,11 @@ struct Checkup: Equatable, Sendable, Decodable {
 
 protocol CheckupRunning: Sendable {
     func run() async throws -> Checkup
-    /// Where the settings file lives, for the button that reveals it.
     func configPath() async -> URL?
 }
 
-/// Runs `plug doctor` and reads the result.
-///
-/// The checks themselves live in the runtime, where they can see the config,
-/// the port, the launchd jobs and the servers. The app asks the same question
-/// the terminal asks and shows the answer in rows instead of lines.
+/// The checks live in the CLI, where they can see the config, the port, the
+/// launchd jobs and the servers.
 struct CheckupService: CheckupRunning {
     private let plug: PlugCommand
 

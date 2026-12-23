@@ -1,9 +1,6 @@
 import PlugIPC
 import SwiftUI
 
-/// A second account for a server needs one thing from the owner: a short name
-/// to tell the two apart. Plug copies the server and the copy signs in on its
-/// own.
 struct AddAccountView: View {
     let model: AppModel
     let router: Router
@@ -48,7 +45,6 @@ struct AddAccountView: View {
 
     private var canSave: Bool { label != nil && !taken }
 
-    /// What the new server will be called, or why the name will not do.
     @ViewBuilder private var hint: some View {
         if let label {
             let name = AccountDraft.serverName(server: server, label: label)

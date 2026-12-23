@@ -5,13 +5,11 @@ import SwiftUI
 /// mixes with runtime state.
 @MainActor @Observable
 final class Router {
-    /// The section and the row selected in each.
     var place = Place()
     /// The tool whose details are open, by its merged name.
     var selectedTool: String?
     /// The one sheet the window is showing, if any.
     var sheet: Sheet?
-    /// Whether Activity shows every call or only the failed ones.
     var activityScope: ActivityScope = .everything
 
     enum ActivityScope: String, CaseIterable, Identifiable {
@@ -28,11 +26,8 @@ final class Router {
         case addClient
         case importServers
         case addWatch
-        /// A server's settings, open for editing.
         case editServer(String)
-        /// A server getting a new name.
         case renameServer(String)
-        /// A server getting a second account.
         case addAccount(String)
 
         var id: Self { self }
@@ -62,11 +57,7 @@ final class Router {
         self.sheet = sheet
     }
 
-    // MARK: Back and forward
-
-    /// Where the window points: the section, the row selected in each, and
-    /// the Settings page. Back and Forward move between these, as they do in
-    /// Rex and in a browser.
+    /// Where the window points. Back and Forward move between these.
     struct Place: Equatable {
         var section: AppSection = .servers
         var server: String?
@@ -75,7 +66,6 @@ final class Router {
         var call: UInt64?
         var settingsPage: SettingsPage = .general
 
-        /// The selection that matters in this place's section.
         fileprivate var selection: AnyHashable? {
             switch section {
             case .servers: server

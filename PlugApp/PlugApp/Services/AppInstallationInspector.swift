@@ -50,7 +50,6 @@ struct AppInstallationInspector: AppInstallationInspecting {
     static let bundleIdentifier = PlugPaths.appBundleID
     static let teamID = PlugPaths.teamID
 
-    /// The code-signing requirement a Plug binary meets: Apple-anchored, with
     /// this identifier, signed by Plug's team.
     static func signingRequirement(identifier: String) -> String {
         "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(teamID)\""

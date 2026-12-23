@@ -17,7 +17,6 @@ struct MenuBarPresence {
     let marker: URL
     let preferences: any PreferenceStore
 
-    /// On unless the person turned it off.
     var keeps: Bool {
         get { preferences.object(forKey: Self.preferenceKey) as? Bool ?? true }
         nonmutating set {
@@ -26,12 +25,10 @@ struct MenuBarPresence {
         }
     }
 
-    /// The app is open, so an earlier quit no longer hides it.
     func appDidOpen() {
         if keeps { try? FileManager.default.removeItem(at: marker) } else { hide() }
     }
 
-    /// The owner quit the app themselves; it stays closed until they open it.
     func ownerDidQuit() { hide() }
 
     private func hide() {

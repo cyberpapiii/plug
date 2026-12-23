@@ -9,7 +9,6 @@ struct ClientAccess: Equatable {
     /// connect under another name.
     let isRemote: Bool
     let servers: [ConfiguredServer]
-    /// The servers the client gets nothing of, as the daemon enforces its lists.
     let offServers: [String]
     /// The tools of every other server kept from it, lowercased, each with
     /// the rule that covers it when a rule does.
@@ -40,7 +39,6 @@ struct ClientAccess: Equatable {
         allowedServers = Set(blocks?.allowedServers ?? [])
     }
 
-    /// Whether the client gets anything of `server`.
     func isOn(server: String) -> Bool { !offServers.contains(server) }
 
     /// Whether this tool's switch puts it on the list or takes it off: its
@@ -49,7 +47,6 @@ struct ClientAccess: Equatable {
         onlyAllowed && !allowedServers.contains(tool.server)
     }
 
-    /// How a tool stands for this client.
     enum ToolState: Equatable {
         case on
         /// Off by its own name; a switch turns it back on.
@@ -65,14 +62,12 @@ struct ClientAccess: Equatable {
         return rule.map(ToolState.offByRule) ?? .off
     }
 
-    /// How many of these tools the client is kept from.
     func offCount(among tools: [ToolFacts]) -> Int {
         tools.filter { state(of: $0) != .on }.count
     }
 
     var isLimited: Bool { !offServers.isEmpty || !offTools.isEmpty }
 
-    /// What the status line says when something is off for the client.
     var summary: String? {
         guard isLimited else { return nil }
         var parts: [String] = []

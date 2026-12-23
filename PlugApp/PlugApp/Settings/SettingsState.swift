@@ -38,8 +38,7 @@ final class SettingsState {
     func readSystem() async {
         let edits = loginItemEdits
         let items = await Task.detached(priority: .userInitiated) { LoginItems.read() }.value
-        // The settings object cannot cross to the main actor; only what it
-        // says does.
+        // The settings object cannot cross to the main actor; what it says can.
         let allowance = await withCheckedContinuation { done in
             UNUserNotificationCenter.current().getNotificationSettings {
                 done.resume(returning: SystemAllowance($0.authorizationStatus))
@@ -55,9 +54,8 @@ final class SettingsState {
         if configURL == nil { configURL = await checkups.configPath() }
     }
 
-    /// The switch only moves when macOS agrees. When it does not, the row
-    /// under it says where to allow it; System Settings is not opened for the
-    /// person.
+    /// The switch only moves when macOS agrees. When it does not, the row under it
+    /// says where to allow it.
     func setLoginItem(_ enabled: Bool) {
         do {
             try DaemonServiceManager.shared.setMainAppAtLogin(enabled)
@@ -99,7 +97,6 @@ final class SettingsState {
         )
     }
 
-    /// How many of those someone turned off in System Settings.
     func permissionsTurnedOff(serviceEnabled: Bool, notify: Bool) -> Int {
         permissions(serviceEnabled: serviceEnabled, notify: notify).turnedOff
     }
@@ -119,7 +116,6 @@ final class SettingsState {
 /// and what passed, so drawing the page does not sort them again.
 struct CheckupReport {
     let checkup: Checkup
-    /// Problems, then warnings.
     let troubled: [Check]
     let passed: [Check]
 

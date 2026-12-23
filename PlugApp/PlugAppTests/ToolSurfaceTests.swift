@@ -2,9 +2,6 @@ import XCTest
 import PlugIPC
 @testable import Plug
 
-/// The tool list is the surface where someone switches a single capability off,
-/// so these pin what a search finds, how a name reads, and which tools are
-/// honestly out of reach because a wildcard covers them.
 final class ToolCatalogTests: XCTestCase {
     private let catalog = ToolCatalog([
         ToolFacts(delimiter: "__", name: "figma__get_file", server: "figma", summary: "Read a design file"),
@@ -121,9 +118,8 @@ final class ToolCatalogTests: XCTestCase {
     }
 }
 
-/// The app list comes from `plug clients --output json`; `CLIReportTests`
-/// reads what that command prints. These cover the fields a listing may
-/// leave out.
+/// `CLIReportTests` reads what `plug clients` prints. These cover the fields a
+/// listing may leave out.
 final class LinkableAppTests: XCTestCase {
     private func decode(_ json: String) throws -> [LinkableApp] {
         struct Listing: Decodable { let clients: [LinkableApp] }
@@ -180,7 +176,6 @@ final class LinkableAppTests: XCTestCase {
         XCTAssertEqual(local["command"] as? String, "/Applications/Plug.app/Contents/Resources/plug")
         XCTAssertEqual(local["args"] as? [String], ["connect"])
 
-        // Each made-up client keeps its own icon, apart from any other's.
         XCTAssertNotEqual(
             IconStore.key(client: "custom:my-tool-v2"),
             IconStore.key(client: "custom:my-tool")
@@ -230,8 +225,6 @@ final class LinkableAppTests: XCTestCase {
     }
 }
 
-/// Environment variables are typed by hand into one field, so the parser has to
-/// accept the shapes people type.
 final class EditServerEnvironmentTests: XCTestCase {
     func testParsesOnePairPerLine() {
         XCTAssertEqual(
@@ -276,8 +269,7 @@ final class EditServerEnvironmentTests: XCTestCase {
     }
 }
 
-/// The Clients screen places every client against the open sessions. These pin
-/// which group an app lands in and that no session is counted twice or lost.
+/// No session may be counted twice or lost.
 final class AppRosterTests: XCTestCase {
     private func apps(_ json: String) throws -> [LinkableApp] {
         try JSONDecoder().decode([LinkableApp].self, from: Data(json.utf8))
@@ -644,7 +636,6 @@ final class AppRosterTests: XCTestCase {
         XCTAssertEqual(access("cursor").summary, "1 server and 1 tool off")
         XCTAssertFalse(access("cursor").isOn(server: "git"))
         XCTAssertEqual(access("oauth:abc").summary, "1 server off")
-        // Every tool a rule covers counts.
         XCTAssertEqual(access("pi").summary, "3 tools off")
         XCTAssertNil(access("claude-code").summary)
         XCTAssertFalse(access("claude-code").isLimited)
@@ -895,7 +886,6 @@ final class PopoverRecentTests: XCTestCase {
                 target: target, latencyMs: 1, outcome: .success
             ), grantName: grant)
         }
-        // A client that says nothing useful about itself takes its sign-in's name.
         let hermes = call("Unknown", grant: "Hermes Agent")
         XCTAssertEqual(hermes.caller, "Hermes Agent")
         XCTAssertEqual(hermes.callerTarget, "hermes")

@@ -34,7 +34,6 @@ struct InstallationSnapshot: Equatable, Sendable {
     let shellLink: ShellLinkState
     let service: DaemonServiceSnapshot
     let clientRepairNeeded: Bool
-    /// Other copies of Plug still on this Mac.
     let shadowInstalls: [URL]
 }
 
@@ -46,8 +45,6 @@ struct VerifiedAppInstallation: Equatable, Sendable {
     let appVersion: String
     let buildVersion: String
 }
-
-// MARK: - Whether the daemon is this app's own
 
 extension VerifiedAppInstallation {
     /// A launchd job this app registered, at any build: it runs this bundle's
@@ -161,13 +158,10 @@ struct LaunchdJobRecord: Equatable, Sendable {
 /// cases, so a shape added to one language without the other fails a test on
 /// both sides.
 enum LegacyPlugProgram {
-    /// Where `cargo install` put it.
     static let cargoBinary = ".cargo/bin/plug"
     /// The command on the shell's path. Plug now links it to the app's binary.
     static let shellLink = PlugPaths.commandLink
-    /// The Homebrew formula's own links, one per Homebrew prefix.
     static let formulaLinks = ["/opt/homebrew/opt/plug/bin/plug", "/usr/local/opt/plug/bin/plug"]
-    /// The Homebrew formula, by name.
     static let formula = "cyberpapiii/tap/plug"
 
     static let exactPaths = ["/opt/homebrew/bin/plug", "/usr/local/bin/plug"] + formulaLinks

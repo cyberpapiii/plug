@@ -28,8 +28,7 @@ final class AuthFlowServiceTests: XCTestCase {
         XCTAssertEqual(call.arguments, ["auth", "logout", "--server", "notion"])
     }
 
-    /// A sign-in has to finish inside the CLI's own 120-second callback wait, so
-    /// anything the app allows past that is headroom, never a shorter leash.
+    /// The CLI waits 120 seconds for the browser; the app must not end first.
     func testAllowsMoreTimeThanTheCLICallbackWait() async throws {
         let runner = StubProcessRunner(result: .exited())
         let service = AuthFlowService(runner: runner, executable: executable)

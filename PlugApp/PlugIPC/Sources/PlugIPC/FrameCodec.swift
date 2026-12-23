@@ -19,7 +19,6 @@ public enum PlugIPCError: LocalizedError, Equatable {
     case timedOut
     case disconnected
     case systemCall(String, Int32)
-    /// The daemon refused with a code and a message.
     case daemon(String, String)
     case unexpectedResponse(String)
 

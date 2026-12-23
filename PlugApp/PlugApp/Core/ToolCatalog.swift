@@ -1,12 +1,9 @@
 import Foundation
 import PlugIPC
 
-/// One tool a connected app can call, in the terms the interface needs.
-///
-/// Tools arrive from the daemon under their merged name (`figma__get_file`),
-/// which is what a client actually calls. People read them per server, so the
-/// server prefix is stripped for display and kept for every action. The
-/// delimiter between the two is the daemon's (`OperatorSnapshot.prefixDelimiter`).
+/// One tool a client can call. Tools arrive from the daemon under the merged
+/// name a client calls (`figma__get_file`). People read them per server, so the
+/// prefix is stripped for display and kept for every action.
 struct ToolFacts: Identifiable, Equatable, Sendable {
     var id: String { name }
     let name: String
@@ -19,7 +16,6 @@ struct ToolFacts: Identifiable, Equatable, Sendable {
     /// The name the server gives the tool. A rename or a group prefix can
     /// make the merged name unrelated to it.
     let ownName: String?
-    /// The server says calling this tool changes nothing.
     let isReadOnly: Bool
     /// The name without its server prefix, which the surrounding group already
     /// states. The full name when there is no prefix to drop.
@@ -70,7 +66,6 @@ extension ToolFacts {
     }
 }
 
-/// The full tool list, grouped and searchable.
 struct ToolCatalog: Equatable, Sendable {
     let tools: [ToolFacts]
     /// The snapshot's `tool_catalog_revision` when this list was read.
@@ -89,7 +84,6 @@ struct ToolCatalog: Equatable, Sendable {
 
     var isEmpty: Bool { tools.isEmpty }
 
-    /// Whether a daemon reporting `revision` would answer with this list.
     func isCurrent(at revision: UInt64?) -> Bool { !isEmpty && self.revision == revision }
 
     /// The names a server's tools are filed under for clients, in order.

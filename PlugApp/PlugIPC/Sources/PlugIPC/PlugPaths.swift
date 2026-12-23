@@ -19,7 +19,6 @@ public enum PlugPaths {
     /// The launchd job the app registers for the daemon.
     public static let daemonLabel = "com.plug.daemon"
     public static let appBundleID = "com.cyberpapiii.plug"
-    /// The Developer ID team that signs Plug.app.
     public static let teamID = "HJF7LN64XX"
     /// Where in Plug.app the `plug` binary is.
     public static let bundledBinary = "Contents/Resources/plug"

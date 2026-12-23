@@ -1,11 +1,6 @@
 import PlugIPC
 import SwiftUI
 
-/// Changing a server that already exists.
-///
-/// The same form Add Server ends on, filled in from the daemon's complete
-/// definition, so the one thing that is wrong can be changed without retyping
-/// the rest.
 struct EditServerView: View {
     let model: AppModel
     let name: String
@@ -23,7 +18,6 @@ struct EditServerView: View {
             icon: AnyView(ServerGlyph(name: name, size: Metric.glyphSlot)),
             failure: work.failure,
             busy: work.busy,
-            // With no settings to edit there is nothing to save, only Done.
             confirmTitle: form == nil ? nil : "Save",
             confirmDisabled: !(form?.isComplete ?? false),
             confirm: save
@@ -35,8 +29,6 @@ struct EditServerView: View {
                 ))
                 .transition(.opacity)
             } else if let loadFailure {
-                // The settings could not be read, so there is nothing to
-                // edit. Say why and offer the one thing that can help.
                 ProblemNote(
                     title: "Plug could not read this server's settings.",
                     reason: loadFailure.reason,
@@ -50,7 +42,6 @@ struct EditServerView: View {
                 SheetLoading(label: "Loading server settings")
             }
         }
-        // The form arrives where the dots were; it does not pop in.
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: form != nil)
         .task { await load() }
     }

@@ -53,7 +53,6 @@ protocol DaemonServiceBackend: AnyObject {
     func registerAgent() throws
     func kickstartAgent() async throws
     func handshake() async throws -> OperatorHandshake
-    /// The time a wait is measured against, so tests can move it.
     var now: ContinuousClock.Instant { get }
     func waitBeforeRetry() async
     func openLoginItemSettings()
@@ -84,7 +83,6 @@ final class DaemonServiceManager {
         self.startupBudget = startupBudget
     }
 
-    /// The wait between two checks of a starting daemon.
     nonisolated static let retryInterval: Duration = .milliseconds(500)
 
     /// The name the daemon's LaunchAgent is registered under, which is also
@@ -167,13 +165,11 @@ final class DaemonServiceManager {
         return try await replaceAppOwned(snapshot: snapshot, record: record, canonical: canonical)
     }
 
-    /// Proves this app's own daemon is running, starting or replacing it
-    /// when it is not. `inspected` is the caller's launchd read from moments
-    /// ago in the same pass: verifying the app signs and runs the bundled
-    /// binary, and a launchd read runs `launchctl` once per job, so repeating
-    /// both was most of what a healthy launch spent. When the inspected job is
-    /// ours, one fresh handshake proves the daemon; anything short of exact
-    /// proof reads launchd again before it changes anything.
+    /// Proves this app's own daemon is running, starting or replacing it when it
+    /// is not. `inspected` is the caller's launchd read from moments ago in the
+    /// same pass: a launchd read runs `launchctl` once per job, so it is not
+    /// repeated while one fresh handshake proves the daemon. Anything short of
+    /// exact proof reads launchd again before it changes anything.
     func ensureRunning(
         canonical: VerifiedAppInstallation,
         inspected: DaemonServiceSnapshot
@@ -284,9 +280,7 @@ final class DaemonServiceManager {
         }
     }
 
-    /// What a fresh registration takes the place of.
     private enum Replaced {
-        /// This app's own registration.
         case appOwned(LaunchdJobRecord)
         /// Another install's jobs, and the ones launchd still has loaded.
         case leftover([LaunchdJobRecord], loaded: [LaunchdJobRecord])
@@ -338,10 +332,10 @@ final class DaemonServiceManager {
 
         switch replaced {
         case .appOwned:
-            // SMAppService owns app-managed jobs. Unregister it while the service
-            // still knows the old registration; booting the launchd job out first
-            // can make `status` flip while leaving Background Task Management tied
-            // to the previous bundle build, which then fails every new spawn.
+            // Unregister app-managed jobs while the service still knows the old
+            // registration. Booting the launchd job out first can flip `status` while
+            // Background Task Management stays tied to the previous bundle build, which
+            // then fails every new spawn.
             try await backend.unregisterAgent()
         case let .leftover(_, loaded):
             for record in loaded { try await backend.bootOut(record) }
@@ -351,21 +345,18 @@ final class DaemonServiceManager {
             do {
                 try backend.registerAgent()
             } catch {
-                // The old registration is already gone, so a failure here
-                // leaves no daemon at all. The system is sometimes still
-                // settling from the unregister; a second try a moment later
-                // gets past that.
+                // The old registration is gone, so a failure here leaves no daemon at all.
+                // The system is sometimes still settling from the unregister, and a second
+                // try a moment later gets past that.
                 await backend.waitBeforeRetry()
                 try backend.registerAgent()
             }
         }
         guard backend.enabled else { throw DaemonServiceError.registrationDisabled }
 
-        // Starting every configured upstream can take tens of seconds. A
-        // force-kickstart inside this verification loop kills that healthy
-        // cold start before it can bind the IPC socket, creating a permanent
-        // restart cycle. Start exactly once, then give the same process a
-        // bounded window to prove its version and executable.
+        // Starting every server can take tens of seconds, and a force-kickstart in
+        // the loop below would kill that healthy cold start before it binds its
+        // socket. So start exactly once, then give the process a bounded window.
         try await backend.kickstartAgent()
         let (proven, actualVersion) = try await awaitProof(
             canonical: canonical,
@@ -482,14 +473,9 @@ private final class SystemDaemonServiceBackend: DaemonServiceBackend {
     func unregisterAgent() async throws {
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
-            // ServiceManagement delivers this reply on an XPC background queue,
-            // never on the main queue. The closure is written inside a
-            // @MainActor type and `unregister(completionHandler:)` imports its
-            // handler as non-Sendable, so without the explicit `@Sendable` the
-            // compiler treats the body as MainActor-isolated and emits an
-            // executor check that traps the moment the reply arrives. Marking
-            // it `@Sendable` makes the body nonisolated, which is what the
-            // callback contract actually is.
+            // ServiceManagement delivers this reply on an XPC background queue. Without
+            // the explicit `@Sendable`, the closure is MainActor-isolated here, and the
+            // compiler's executor check traps the moment the reply arrives.
             agent.unregister { @Sendable error in
                 if let error {
                     continuation.resume(throwing: error)
@@ -508,16 +494,15 @@ private final class SystemDaemonServiceBackend: DaemonServiceBackend {
     }
 
     func kickstartAgent() async throws {
-        // No `-k`: registration already started the job through RunAtLoad,
-        // and killing that fresh instance runs into launchd's ten-second
-        // respawn throttle, leaving no daemon for about eleven seconds. A plain
-        // kickstart starts the job only when it is not already running.
+        // No `-k`: registration already started the job through RunAtLoad, and
+        // killing that fresh instance runs into launchd's ten-second respawn
+        // throttle. A plain kickstart starts the job only when it is not running.
         try await launchctl(["kickstart", "gui/\(getuid())/\(PlugPaths.daemonLabel)"])
     }
 
     func handshake() async throws -> OperatorHandshake {
-        // Called several times a reconcile and every retry while a
-        // replacement proves itself, so each probe closes its own socket.
+        // Called on every retry while a replacement proves itself, so each probe
+        // closes its own socket.
         try await PlugIPCClient(clientVersion: BundledPlug.clientVersion).handshakeAndDisconnect()
     }
 

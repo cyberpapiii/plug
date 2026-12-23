@@ -7,14 +7,12 @@ enum ReconciliationTrigger: Equatable, Sendable {
     case applicationLaunch
     case retry
     case explicitAdoption
-    /// Plug's own follow-up after a command timed out.
     case automaticRetry
     /// Plug's own later attempt after a failure it could not get past, so
     /// nobody has to press Try Again.
     case laterRetry
 }
 
-/// How a pass ended, for whoever runs the passes.
 enum ReconciliationOutcome: Equatable, Sendable {
     /// Nothing ran: the state waits for a person, or for a pass already due.
     case skipped
@@ -102,7 +100,6 @@ final class InstallationCoordinator {
     @discardableResult
     func reconcile(trigger: ReconciliationTrigger) async -> ReconciliationOutcome {
         guard !serviceDisabled.isSet, shouldStart(trigger: trigger) else { return .skipped }
-        // Only a follow-up to a timeout counts against the timeout budget.
         if trigger == .retry || trigger == .explicitAdoption || trigger == .laterRetry {
             transientFailures = 0
         }
@@ -204,8 +201,6 @@ final class InstallationCoordinator {
                 live: liveDaemon,
                 leftover: leftoverAdoptSnapshot
             )
-            // Anything but this app's own current daemon gets replaced or
-            // adopted below.
             if !canonical.isOwnCurrentDaemon(daemonSnapshot) {
                 changedInstallation = true
             }
@@ -265,11 +260,10 @@ final class InstallationCoordinator {
         }
     }
 
-    /// Taking over a daemon this app does not own changes a running system, so
-    /// it happens only when the user asked for it or has already granted the
-    /// app the service. This is the single definition on purpose:
-    /// two copies of an authorization check that can drift is how a daemon gets
-    /// adopted without consent.
+    /// Taking over a daemon this app does not own changes a running system, so it
+    /// happens only when the user asked for it or has already granted the app the
+    /// service. The single definition on purpose: two copies could drift, and a
+    /// daemon would be adopted without consent.
     private func isAdoptionAuthorized(_ trigger: ReconciliationTrigger) -> Bool {
         trigger == .explicitAdoption || daemonManager.appServiceEnabled
     }
@@ -483,12 +477,10 @@ final class InstallationCoordinator {
         canonical: VerifiedAppInstallation,
         shellLink: ShellLinkState
     ) throws -> OwnDaemonProof {
-        // `unknown` is an absence of evidence, not a disagreement. A daemon
-        // that cannot read its launchd registration refuses to start, so this
-        // stays only to fail closed if one ever answers. Repairable drift retries
-        // the whole adoption path on every trigger, so folding absence into
-        // drift would keep replacing a daemon nobody has proved is ours. Fail
-        // closed and wait to be asked.
+        // `unknown` is an absence of evidence, not a disagreement. Repairable drift
+        // retries the whole adoption path on every trigger, so folding absence into
+        // it would keep replacing a daemon nobody has proved is ours. Fail closed
+        // and wait to be asked.
         if handshake.ownership == .unknown {
             throw CoordinatorError.unknownOwnership
         }
@@ -513,11 +505,9 @@ final class InstallationCoordinator {
         state = .reconcilingUpdate(phase)
     }
 
-    /// A timed-out command is the one failure that fixes itself: right after
-    /// login every process is slow, and the same command finishes fine a few
-    /// seconds later. So Plug waits and tries again instead of
-    /// asking the person to, and only reports a block when the budget is
-    /// spent.
+    /// A timed-out command is the one failure that fixes itself: right after login
+    /// every process is slow. So Plug tries again, and only reports a block when
+    /// the budget is spent.
     private func handleTimeout() -> ReconciliationOutcome {
         transientFailures += 1
         let attempt = transientFailures
@@ -550,7 +540,7 @@ final class InstallationCoordinator {
                 detail: "Plug found copies of itself it does not recognize: \(paths)."
             )
         case .adoptionRequired:
-            // The state already holds the offer.
+            // The state holds the offer.
             break
         case .unknownOwnership:
             state = .blocked(detail: "Plug could not confirm that the running copy belongs to this app.")
@@ -576,8 +566,6 @@ final class InstallationCoordinator {
     }
 }
 
-/// The reconciliation log the panel's Show Log button opens. One line per
-/// event, appended in place, so the file reads as a timeline.
 enum ReconciliationLog {
     private static let maxBytes = 256 * 1024
 
@@ -601,8 +589,7 @@ enum ReconciliationLog {
             try handle.seekToEnd()
             try handle.write(contentsOf: line)
         } catch {
-            // The log exists to help; failing to write it must not stop the
-            // work it describes.
+            // Failing to write the log must not stop the work it describes.
         }
     }
 }
@@ -614,8 +601,7 @@ private enum CoordinatorError: Error {
     case proofDisagreement
     case finalDisagreement(String)
 
-    /// The technical sentence for the log. What the person reads is written
-    /// where the state is published.
+    /// For the log. What the person reads is written where the state is published.
     var detail: String {
         switch self {
         case .adoptionRequired:

@@ -1,20 +1,15 @@
 import Foundation
 import PlugIPC
 
-/// One call, in the words every surface uses for it.
-///
-/// The Activity list, the menu bar panel, and a server's recent calls all show
-/// the same call. They read it from here, so the name, the caller, the time it
-/// took, and the result never differ between them.
+/// One call, in the words every surface uses for it, so the name, the caller, the
+/// time it took and the result never differ between them.
 struct CallFacts: Equatable, Sendable {
     let event: ActivityEvent
-    /// What the owner called this client, when they named it.
     let ownerName: String?
     /// The name on the client's sign-in, when it reached Plug over the
     /// network. The owner approved it, so it outranks what the client says
     /// about itself.
     let grantName: String?
-    /// Where the owner says this client runs.
     let place: String?
     /// What joins a server's prefix to a tool's own name. Empty leaves the
     /// name whole, for a reader that only asks how a call went.
@@ -34,7 +29,6 @@ struct CallFacts: Equatable, Sendable {
         self.place = place
     }
 
-    /// The caller, with where it runs when the owner has said.
     var callerAndPlace: String {
         guard let place, !place.isEmpty else { return caller }
         return "\(caller) (\(place))"
@@ -45,7 +39,6 @@ struct CallFacts: Equatable, Sendable {
     var cancelled: Bool { event.outcome == .cancelled }
     var failed: Bool { !succeeded && !cancelled }
 
-    /// "Worked", "Failed", or "Canceled".
     var result: String {
         switch event.outcome {
         case .success: "Worked"
@@ -72,7 +65,6 @@ struct CallFacts: Equatable, Sendable {
             .contains { $0?.localizedCaseInsensitiveContains(query) ?? false }
     }
 
-    /// The client whose icon the caller shows.
     var callerTarget: String {
         ClientIdentity.resolve(
             ownerName: ownerName, daemonTarget: event.target,
@@ -98,7 +90,6 @@ struct CallFacts: Equatable, Sendable {
 
     var date: Date { Date(timeIntervalSince1970: Double(event.occurredAtMs) / 1_000) }
 
-    /// Milliseconds under a second, seconds above, the same everywhere.
     var duration: String {
         event.latencyMs >= 1_000
             ? String(format: "%.1f s", Double(event.latencyMs) / 1_000)
@@ -118,7 +109,6 @@ struct CallFacts: Equatable, Sendable {
         return nil
     }
 
-    /// What to do about a failure. Nil for a call that worked.
     var advice: String? {
         guard !succeeded else { return nil }
         if cancelled { return "The client stopped this call before it finished." }
