@@ -989,34 +989,78 @@ async fn test_refresh_tools_skips_upstream_that_stalls_on_resource_listing() {
     engine.shutdown().await;
 }
 
-// One upstream delays each of its three lists by 600 ms: one after another they
-// take at least 1800 ms, together about 600 ms.
+/// Resources, templates and prompts are asked for together: the upstream
+/// answers none of the three until it has been asked for all of them.
 #[tokio::test]
 async fn catalog_families_fetch_concurrently() {
-    let mut config = Config::default();
-    let mut server = mock_server("echo");
-    server.args.push("--resources".to_string());
-    server.args.push("--resource-templates".to_string());
-    server.args.push("--prompts".to_string());
-    server.args.push("--list-delay-ms".to_string());
-    server.args.push("600".to_string());
-    config.servers.insert("mock".to_string(), server);
+    async fn answer(
+        State(all_asked): State<Arc<tokio::sync::Barrier>>,
+        axum::Json(request): axum::Json<serde_json::Value>,
+    ) -> Response {
+        let Some(id) = request.get("id") else {
+            return StatusCode::ACCEPTED.into_response();
+        };
+        let method = request["method"].as_str().unwrap_or_default();
+        if matches!(
+            method,
+            "resources/list" | "resources/templates/list" | "prompts/list"
+        ) {
+            all_asked.wait().await;
+        }
+        let result = match method {
+            "initialize" => serde_json::json!({
+                "protocolVersion": HTTP_PROTOCOL_VERSION,
+                "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
+                "serverInfo": { "name": "families", "version": "1" }
+            }),
+            "tools/list" => serde_json::json!({ "tools": [] }),
+            "resources/list" => serde_json::json!({
+                "resources": [{ "uri": "file:///one", "name": "one" }]
+            }),
+            "resources/templates/list" => serde_json::json!({
+                "resourceTemplates": [{ "uriTemplate": "file:///{any}", "name": "any" }]
+            }),
+            "prompts/list" => serde_json::json!({ "prompts": [{ "name": "ask" }] }),
+            _ => {
+                let error = serde_json::json!({ "code": -32601, "message": "not here" });
+                return axum::Json(
+                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+                )
+                .into_response();
+            }
+        };
+        axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            .into_response()
+    }
 
-    let engine = Engine::new(config);
-    engine.start().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .route("/mcp", axum::routing::post(answer))
+        .with_state(Arc::new(tokio::sync::Barrier::new(3)));
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let started = std::time::Instant::now();
+    let engine = engine_with_mock(ServerConfig {
+        transport: TransportType::Http,
+        url: Some(url),
+        call_timeout_secs: 5,
+        ..Default::default()
+    })
+    .await;
     engine.tool_router().refresh_tools().await;
-    let elapsed = started.elapsed();
-    eprintln!("catalog_families_fetch_concurrently: elapsed={elapsed:?}");
 
-    assert!(
-        elapsed < Duration::from_millis(1500),
-        "refresh_tools took {elapsed:?}; expected ~600ms (concurrent family fetch), \
-         not ~1800ms (serial family fetch)"
-    );
+    let client = Downstream::connect(engine.tool_router().clone());
+    for (method, family) in [
+        ("resources/list", "resources"),
+        ("resources/templates/list", "resourceTemplates"),
+        ("prompts/list", "prompts"),
+    ] {
+        let page: serde_json::Value = client.request(method, None).await.unwrap();
+        assert_eq!(page[family].as_array().map(Vec::len), Some(1), "{page}");
+    }
 
     engine.shutdown().await;
+    upstream.abort();
 }
 
 // A failed listing keeps the last good catalog and its subscriptions, and

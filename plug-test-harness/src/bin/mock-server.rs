@@ -69,12 +69,6 @@ struct Args {
     #[arg(long)]
     list_empty_flag_file: Option<String>,
 
-    /// Simulated delay before responding to list_resources,
-    /// list_resource_templates, and list_prompts, in milliseconds. Default:
-    /// no delay — existing users of the mock are unaffected.
-    #[arg(long, default_value = "0")]
-    list_delay_ms: u64,
-
     /// Speak the removed SEP-1686 task protocol as raw JSON-RPC. This exists
     /// solely to prove Plug's RMCP-3 compatibility adapter against a real
     /// child-process stdio boundary.
@@ -262,7 +256,6 @@ struct MockServer {
     completions: bool,
     list_fail_flag_file: Option<String>,
     list_empty_flag_file: Option<String>,
-    list_delay: std::time::Duration,
     request_log_file: Option<String>,
 }
 
@@ -519,9 +512,6 @@ impl ServerHandler for MockServer {
                 eprintln!("mock-mcp-server: timeout mode, hanging on list_resources");
                 std::future::pending::<()>().await;
             }
-            if !self.list_delay.is_zero() {
-                tokio::time::sleep(self.list_delay).await;
-            }
             // Test-driven transient failure: error while the flag file exists.
             if let Some(path) = &self.list_fail_flag_file
                 && std::path::Path::new(path).exists()
@@ -623,9 +613,6 @@ impl ServerHandler for MockServer {
             let _ =
                 append_request_log(self.request_log_file.as_deref(), "resources/templates/list")
                     .await;
-            if !self.list_delay.is_zero() {
-                tokio::time::sleep(self.list_delay).await;
-            }
             if !self.resource_templates {
                 return Ok(ListResourceTemplatesResult::with_all_items(vec![]));
             }
@@ -645,9 +632,6 @@ impl ServerHandler for MockServer {
     ) -> impl Future<Output = Result<ListPromptsResult, McpError>> + Send + '_ {
         async move {
             let _ = append_request_log(self.request_log_file.as_deref(), "prompts/list").await;
-            if !self.list_delay.is_zero() {
-                tokio::time::sleep(self.list_delay).await;
-            }
             if !self.prompts {
                 return Ok(ListPromptsResult::with_all_items(vec![]));
             }
@@ -753,7 +737,6 @@ async fn main() -> anyhow::Result<()> {
         completions: args.completions,
         list_fail_flag_file: args.list_fail_flag_file,
         list_empty_flag_file: args.list_empty_flag_file,
-        list_delay: std::time::Duration::from_millis(args.list_delay_ms),
         request_log_file: args.request_log_file,
     };
 

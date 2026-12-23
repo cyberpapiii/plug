@@ -229,7 +229,7 @@ mod tests {
             crate::notifications::ProtocolNotification::ToolListChanged,
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events
                 .iter()
@@ -353,7 +353,7 @@ mod tests {
             },
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events.iter().any(|event| {
                 event.contains("notifications/progress")
@@ -376,7 +376,7 @@ mod tests {
             },
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events.iter().any(|event| {
                 event.contains("notifications/message")
@@ -399,7 +399,7 @@ mod tests {
             },
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events.iter().any(|event| {
                 event.contains("notifications/message")
