@@ -11,9 +11,9 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::hub::{Access, Hub, Pending, Source, SourceState, subscription_id};
-use crate::config::{MIN_WATCH_SECS, WatchConfig};
+use crate::config::{Expiration, MIN_WATCH_SECS, WatchConfig};
 
-use super::{EventDelivery, EventError, EventSource, invalid, now, unavailable};
+use super::{EventDelivery, EventError, invalid, now, unavailable};
 
 /// How many watched tools are called at once. The rest wait their turn.
 pub(super) const CHECKS_AT_ONCE: usize = 8;
@@ -27,7 +27,6 @@ pub enum WatchHealth {
     /// Not checked yet, or events are not possible with this config.
     #[default]
     Waiting,
-    /// The last check worked.
     Watching,
     /// The server has no tool by that name, or the server is down.
     ToolMissing,
@@ -87,22 +86,13 @@ impl EventStatus {
     pub fn configured(config: &crate::config::Config) -> Vec<Self> {
         let mut rows: Vec<_> = config.events.watch.iter().map(Self::waiting).collect();
         if config.http.slack_events.is_some() {
-            rows.push(Self {
-                name: crate::config::SLACK_EVENT_NAME.into(),
-                server: crate::config::SLACK_SERVER.into(),
-                tool: None,
-                every_secs: None,
-                state: WatchHealth::Waiting,
-                last_checked: None,
-                last_changed: None,
-                subscribers: 0,
-                listeners: vec![],
-                expiration: String::new(),
-                problem: None,
-            });
+            rows.push(Self::unknown(
+                crate::config::SLACK_EVENT_NAME.into(),
+                crate::config::SLACK_SERVER.into(),
+            ));
         }
         for row in &mut rows {
-            row.expiration = config.events.policy(&row.name).to_owned();
+            row.expiration = config.events.policy_as_written(&row.name);
             row.problem =
                 Some("Receiver unavailable. Check Plug’s event configuration and logs.".into());
         }
@@ -113,10 +103,18 @@ impl EventStatus {
     /// A configured watch nothing is known about yet.
     pub fn waiting(watch: &WatchConfig) -> Self {
         Self {
-            name: watch.event_name(),
-            server: watch.server.clone(),
             tool: Some(watch.tool.clone()),
             every_secs: Some(watch.every_secs),
+            ..Self::unknown(watch.event_name(), watch.server.clone())
+        }
+    }
+
+    fn unknown(name: String, server: String) -> Self {
+        Self {
+            name,
+            server,
+            tool: None,
+            every_secs: None,
             state: WatchHealth::Waiting,
             last_checked: None,
             last_changed: None,
@@ -145,9 +143,8 @@ pub(super) struct Checked {
 pub trait WatchAccess: Send + Sync {
     /// The watches in the current config. Empty when events are not possible.
     fn watches(&self) -> Vec<WatchConfig>;
-    fn policy(&self, _event: &str) -> String {
-        "automatic".into()
-    }
+    /// The event's expiration policy, `None` when it cannot be told.
+    fn policy(&self, event: &str) -> Option<Expiration>;
     /// Whether `client_id` is kept from neither the watch's server nor the
     /// tool it watches. An event carries that tool's result.
     fn may_use(&self, client_id: &str, watch: &WatchConfig) -> bool;
@@ -166,7 +163,6 @@ pub struct WatchSource {
     pub(super) checked: std::sync::Mutex<HashMap<String, Checked>>,
     /// Watches with a check under way, so a slow one is not started twice.
     pub(super) checking: std::sync::Mutex<HashSet<String>>,
-    /// How many watched tools may be called at once.
     pub(super) check_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -242,7 +238,7 @@ impl Source for WatchSource {
             .is_some_and(|watch| watch.server == server)
     }
 
-    fn policy(&self, event: &str) -> String {
+    fn policy(&self, event: &str) -> Option<Expiration> {
         self.access.policy(event)
     }
 
@@ -290,11 +286,25 @@ impl Source for WatchSource {
         state.baselines.len() != before
     }
 
+    fn describe(&self, status: &mut EventStatus) -> bool {
+        // A watch the engine is not running has no state worth showing.
+        if self.watch(&status.name).is_none() {
+            return false;
+        }
+        let checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(checked) = checked.get(&status.name) {
+            status.state = checked.state;
+            status.last_checked = checked.last_checked;
+            status.last_changed = checked.last_changed;
+        }
+        true
+    }
+
     fn start(hub: &Arc<Hub<Self>>, cancel: &CancellationToken) {
         let hub = Arc::clone(hub);
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            // When each watch is next due. A watch added later is due at once.
+            // A watch added later is due at once.
             let mut due: HashMap<String, u64> = HashMap::new();
             loop {
                 tokio::select! {
@@ -347,32 +357,10 @@ impl Hub<WatchSource> {
         Hub::load(dir, source, sender)
     }
 
-    /// Fill in what this run knows about `status`'s watch.
-    pub async fn describe(&self, status: &mut EventStatus) {
-        let checked = self
-            .source()
-            .checked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&status.name)
-            .copied();
-        // A watch the engine is not running has no state worth showing.
-        if let Some(checked) = checked.filter(|_| self.owns(&status.name)) {
-            status.state = checked.state;
-            status.last_checked = checked.last_checked;
-            status.last_changed = checked.last_changed;
-        }
-        if self.owns(&status.name) {
-            self.describe_listeners(status).await;
-        }
-    }
-
-    /// Start a check of each of `watches` whose time has come and note in
-    /// `due` when it is next due. Does not wait for the checks: a tool that
-    /// is slow to answer delays neither the watches due with it nor anyone's
-    /// next round. A watch still being checked from last time is left alone.
-    /// A check that waited its turn asks again whether the watch is still
-    /// configured, and `cancel` stops every check, waiting or under way.
+    /// Start a check of each of `watches` whose time has come and note in `due`
+    /// when it is next due. Does not wait for the checks, so a tool that is
+    /// slow to answer delays no other watch. A watch still being checked from
+    /// last time is left alone.
     pub(super) fn check_due(
         self: &Arc<Self>,
         watches: &[WatchConfig],

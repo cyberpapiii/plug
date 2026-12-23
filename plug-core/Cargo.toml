@@ -83,9 +83,5 @@ test-helpers = ["dep:plug-test-harness", "dep:ciborium", "dep:ed25519-dalek"]
 plug-core = { path = ".", features = ["test-helpers"] }
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
-plug-test-harness = { path = "../plug-test-harness" }
 tempfile.workspace = true
 figment = { workspace = true, features = ["test"] }
-ciborium.workspace = true
-ed25519-dalek.workspace = true
-filetime.workspace = true

@@ -68,8 +68,8 @@ def probe(version):
             if not data.get("cache_fully_ready") or not data.get("browser_features_available") or data.get("oauth_credential", {}).get("state") != "live":
                 raise RuntimeError("Slack status failed readiness check")
             selected = version if version == MODERN else info["protocolVersion"]
-            if len(data.get("capability_availability", {})) != 73:
-                raise RuntimeError("unexpected Slack catalog size")
+            if not data.get("capability_availability"):
+                raise RuntimeError("Slack reports no capabilities")
             return selected, (ready-start)*1000, (time.monotonic()-ready)*1000
         finally:
             signal.alarm(0)

@@ -23,13 +23,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::admission::MethodFamily;
-use crate::protocol::ProtocolEra;
+use crate::protocol::{LEGACY_METHOD_PREFIX, ProtocolEra};
 use crate::proxy::continuations::exceeds_continuation_limits;
 use crate::proxy::{DownstreamCallContext, ToolRouter};
 use crate::tasks::{OwnerLivenessProbe, TaskOwner};
 use crate::types::ClientType;
 
-/// What the dispatcher needs to know about the caller of one request.
 pub trait DownstreamContext: Send + Sync {
     /// Who is calling, in which era, with what trust.
     fn downstream_call_context(&self) -> DownstreamCallContext;
@@ -42,10 +41,7 @@ pub trait DownstreamContext: Send + Sync {
     /// Who owns the durable tasks this caller creates.
     fn task_owner(&self) -> Result<TaskOwner, McpError>;
 
-    /// Re-checked by `enqueue_tool_task` after it registers its owner-create
-    /// guard, closing the race where the owner's session is torn down entirely
-    /// before the enqueue registers anything (see the check site in
-    /// `proxy::tasks`).
+    /// See the check in `proxy::tasks`.
     fn owner_liveness_probe(&self) -> Option<OwnerLivenessProbe> {
         None
     }
@@ -129,50 +125,50 @@ impl DownstreamContext for IpcContext {
     }
 }
 
-/// Strip from a legacy method the private prefix HTTP gives the SEP-1686 task
-/// methods so RMCP 3.x can parse them; see [`crate::protocol::rewrite_legacy_request`].
-pub const LEGACY_METHOD_PREFIX: &str = "plug/legacy/";
-
-/// Answer one MCP request. The result is in the vocabulary of the caller's era.
-pub async fn handle(
-    router: &Arc<ToolRouter>,
-    ctx: &dyn DownstreamContext,
-    method: &str,
-    params: Option<Value>,
-) -> Result<Value, McpError> {
-    handle_selected(router, ctx, method, params, None).await
-}
-
-pub async fn handle_selected(
-    router: &Arc<ToolRouter>,
-    ctx: &dyn DownstreamContext,
-    method: &str,
-    params: Option<Value>,
-    server: Option<&str>,
-) -> Result<Value, McpError> {
-    match handle_selected_typed(router, ctx, method, params, server).await? {
-        Reply::Tools(page) => to_value(page),
-        Reply::Json(value) => Ok(value),
-    }
-}
-
-/// IPC can serialize the catalog straight from RMCP's page. HTTP still needs
-/// a JSON value to build its downstream envelope.
+/// An answer to one MCP request. IPC writes a tool list straight from the
+/// page; HTTP takes the JSON to build its envelope.
 pub enum Reply {
     Tools(ListToolsResult),
     Json(Value),
 }
 
-pub async fn handle_typed(
-    router: &Arc<ToolRouter>,
-    ctx: &dyn DownstreamContext,
-    method: &str,
-    params: Option<Value>,
-) -> Result<Reply, McpError> {
-    handle_selected_typed(router, ctx, method, params, None).await
+impl Reply {
+    pub fn into_value(self) -> Result<Value, McpError> {
+        match self {
+            Self::Tools(page) => to_value(page),
+            Self::Json(value) => Ok(value),
+        }
+    }
 }
 
-pub async fn handle_selected_typed(
+/// Before the name of the one server a request is for, in a method sent over
+/// the socket.
+const SERVER_METHOD_PREFIX: &str = "plug/server/";
+
+/// `method` as sent over the socket: for `server` alone when one is given.
+/// An old daemon refuses the prefixed method, where it would ignore an extra
+/// field and serve its combined catalog.
+pub fn scope_method(server: Option<&str>, method: &str) -> String {
+    match server {
+        Some(server) => format!("{SERVER_METHOD_PREFIX}{server}/{method}"),
+        None => method.to_owned(),
+    }
+}
+
+/// The server and method [`scope_method`] made `scoped` from.
+pub fn split_scope(scoped: &str) -> (Option<&str>, &str) {
+    match scoped
+        .strip_prefix(SERVER_METHOD_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
+    {
+        Some((server, method)) => (Some(server), method),
+        None => (None, scoped),
+    }
+}
+
+/// Answer one MCP request, from `server` alone when one is given. The result
+/// is in the vocabulary of the caller's era.
+pub async fn handle(
     router: &Arc<ToolRouter>,
     ctx: &dyn DownstreamContext,
     method: &str,
@@ -191,7 +187,6 @@ pub async fn handle_selected_typed(
             .transpose()
             .map_err(|_| McpError::invalid_params("invalid client capabilities", None))?
             .unwrap_or_default();
-        // Forward only the input kinds the gateway actually bridges.
         caps.experimental = None;
         caps.extra.clear();
         caps.extensions = None;
@@ -244,23 +239,9 @@ pub async fn handle_selected_typed(
                     .upstream
                     .as_ref()
                     .and_then(|meta| meta.icons.clone());
-                let mut value = if method == "initialize" {
-                    legacy_only(era, method)?;
-                    to_value(initialize_result(caps).with_server_info(identity))?
-                } else {
-                    modern_only(era, method)?;
-                    let mut result = DiscoverResult::new(
-                        crate::protocol::supported_downstream_protocol_versions(true),
-                        caps,
-                    );
-                    result.set_server_info(identity);
-                    to_value(result)?
-                };
+                let mut value = introduce(ctx, era, method, caps, identity)?;
                 if let Some(instructions) = info.as_ref().and_then(|i| i.instructions.as_ref()) {
                     value["instructions"] = Value::String(instructions.clone());
-                }
-                if era == ProtocolEra::Modern && ctx.events_discoverable() {
-                    advertise_events(&mut value);
                 }
                 return Ok(Reply::Json(value));
             }
@@ -331,9 +312,34 @@ pub async fn handle_selected_typed(
     Ok(Reply::Json(result))
 }
 
-fn advertise_events(result: &mut Value) {
-    result["capabilities"]["extensions"]["io.modelcontextprotocol/events"] = serde_json::json!({});
-    result["capabilities"]["events"] = serde_json::json!({});
+/// The answer to `initialize`, or to `server/discover`, which replaced it in
+/// the modern era. `plug connect` accepts a modern `initialize` itself, so a
+/// modern one never reaches here from it.
+fn introduce(
+    ctx: &dyn DownstreamContext,
+    era: ProtocolEra,
+    method: &str,
+    capabilities: ServerCapabilities,
+    identity: rmcp::model::Implementation,
+) -> Result<Value, McpError> {
+    if method == "initialize" {
+        legacy_only(era, method)?;
+        return to_value(initialize_result(capabilities).with_server_info(identity));
+    }
+    modern_only(era, method)?;
+    let mut result = DiscoverResult::new(
+        crate::protocol::supported_downstream_protocol_versions(true),
+        capabilities,
+    );
+    result.set_server_info(identity);
+    let mut result = to_value(result)?;
+    // rmcp's `ServerCapabilities` has no field for MCP Events.
+    if ctx.events_discoverable() {
+        result["capabilities"]["extensions"]["io.modelcontextprotocol/events"] =
+            serde_json::json!({});
+        result["capabilities"]["events"] = serde_json::json!({});
+    }
+    Ok(result)
 }
 
 async fn route(
@@ -347,26 +353,13 @@ async fn route(
     let client_key = call.client_key.clone();
     let client_key = client_key.as_deref();
     match method {
-        // The modern era discovers instead. `plug connect` accepts a modern
-        // `initialize` locally, so a modern one never reaches here from it.
-        "initialize" => {
-            legacy_only(era, method)?;
-            to_value(initialize_result(server_capabilities(router, ctx)))
-        }
-        "server/discover" => {
-            modern_only(era, method)?;
-            let mut result = DiscoverResult::new(
-                crate::protocol::supported_downstream_protocol_versions(true),
-                server_capabilities(router, ctx),
-            );
-            result.set_server_info(plug_implementation());
-            let mut result = to_value(result)?;
-            // rmcp's `ServerCapabilities` has no field for MCP Events.
-            if ctx.events_discoverable() {
-                advertise_events(&mut result);
-            }
-            Ok(result)
-        }
+        "initialize" | "server/discover" => introduce(
+            ctx,
+            era,
+            method,
+            server_capabilities(router, ctx),
+            plug_implementation(),
+        ),
         "ping" => {
             legacy_only(era, method)?;
             Ok(serde_json::json!({}))
@@ -409,9 +402,7 @@ async fn route(
             legacy_only(era, method)?;
             call.authorize(MethodFamily::ResourcesSubscribe)?;
             let request: UnsubscribeRequestParams = required_params(params, method)?;
-            router
-                .unsubscribe_resource(&request.uri, &call.notification_target())
-                .await?;
+            router.unsubscribe_resource(&request.uri, &call.notification_target())?;
             Ok(serde_json::json!({}))
         }
         "prompts/list" => {
@@ -648,9 +639,9 @@ async fn tools_call(
         latency_ms,
         "tool dispatch completed"
     );
-    router.record_activity(crate::activity::ActivityEvent {
-        sequence: 0,
-        occurred_at_ms: 0,
+    router.record_activity(|sequence, occurred_at_ms| crate::activity::ActivityEvent {
+        sequence,
+        occurred_at_ms,
         client: Some(client),
         server,
         method: "tools/call".to_string(),
@@ -690,8 +681,7 @@ async fn tools_call_inner(
     params: CallToolRequestParams,
     task_requested: bool,
 ) -> Result<ToolCallOutcome, McpError> {
-    // Admit unknown metadata once, before routing, task creation, buffering,
-    // or forwarding. Typed MCP fields remain owned by their typed adapters.
+    // Checked once, before anything acts on the call.
     let extensions = crate::types::ExtensionEnvelope::from_peer_meta(params.meta.as_deref())
         .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
     let progress_token = params.progress_token();

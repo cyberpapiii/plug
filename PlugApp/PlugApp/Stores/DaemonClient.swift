@@ -21,6 +21,22 @@ struct DaemonClient {
         self.tokenURL = tokenURL
     }
 
+    /// How long a change may take. The daemon answers once the servers the
+    /// change starts are up, and one may take 30 s (`timeout_secs`).
+    /// `REQUEST_TIMEOUT` in `plug/src/ipc_client.rs` is the same limit.
+    private static let changeTimeout: TimeInterval = 60
+
+    /// This daemon over a connection of its own, for requests that outlast a
+    /// poll: polls neither wait behind them nor lend them their short limit.
+    func forChanges() -> Self {
+        Self(
+            ipc: PlugIPCClient(
+                socketURL: ipc.socketURL, clientVersion: clientVersion, requestTimeout: Self.changeTimeout
+            ),
+            tokenURL: tokenURL
+        )
+    }
+
     func handshake() async throws -> OperatorHandshake { try await ipc.connect() }
 
     func disconnect() async { await ipc.disconnect() }
@@ -74,17 +90,10 @@ struct DaemonClient {
         return origins
     }
 
-    /// The operations of the OpenAPI document at `spec`. The daemon may have
-    /// to fetch the document, which outlasts the poll's short timeout, so
-    /// this asks over a connection of its own.
+    /// The operations of the OpenAPI document at `spec`, which the daemon may
+    /// have to fetch.
     func describeAPI(_ spec: String) async throws -> APISummary {
-        let token = try token()
-        let patient = PlugIPCClient(
-            socketURL: ipc.socketURL, clientVersion: clientVersion, requestTimeout: 15
-        )
-        guard case let .apiDescribed(api) = try await patient.request(
-            .operator(token: token, .describeAPI(spec: spec))
-        ) else {
+        guard case let .apiDescribed(api) = try await send(.describeAPI(spec: spec)) else {
             throw PlugIPCError.unexpectedResponse("ApiDescribed")
         }
         return api

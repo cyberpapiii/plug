@@ -13,7 +13,7 @@ pub use crate::unix_seconds as now;
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::Value;
 
-pub use crate::config::{EVENT_SCOPE, EventsConfig, WatchConfig, events_possible};
+pub use crate::config::{EVENT_SCOPE, EventsConfig, Expiration, WatchConfig, events_possible};
 
 pub use delivery::{DeliveryResponse, EventDelivery, HttpsDelivery};
 pub(crate) use delivery::{hmac_sha256, validate_url};
@@ -24,15 +24,6 @@ pub use watch::{EventStatus, Listener, WatchAccess, WatchEvents, WatchHealth};
 
 pub(crate) const DAY: u64 = 86_400;
 
-/// Whether an event may still go to `client_id`. A durable subscription
-/// outlives the access token it was made with, so each delivery asks again:
-/// the client must still hold a live grant carrying the events scope.
-pub(crate) async fn delivery_permitted(
-    oauth: &crate::downstream_oauth::DownstreamOauthManager,
-    client_id: &str,
-) -> bool {
-    oauth.holds_live_grant(client_id, EVENT_SCOPE).await
-}
 /// The largest event, and the largest body a source accepts from outside.
 pub(crate) const MAX_BODY: usize = 256 * 1024;
 
@@ -57,6 +48,9 @@ pub trait EventSource: Send + Sync {
     }
     async fn subscribe(&self, client_id: &str, params: &Value) -> Result<Value, EventError>;
     async fn unsubscribe(&self, client_id: &str, params: &Value) -> Result<Value, EventError>;
+    /// Fill in what this run knows about `status`, when the event it is about
+    /// is this source's. A source that has stopped still says why.
+    async fn describe(&self, status: &mut EventStatus);
     /// The path where the source takes events pushed to it from outside.
     fn ingest_path(&self) -> Option<&'static str>;
     async fn ingest(&self, headers: &HeaderMap, body: &[u8]) -> Result<Value, EventError>;

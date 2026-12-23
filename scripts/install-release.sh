@@ -8,11 +8,8 @@
 # anything Gatekeeper does not accept, replaces /Applications/Plug.app, and waits
 # for the daemon to answer before it reports success. Nothing here needs a click.
 #
-# Replacing the bundle is the one destructive step, so it happens only after the
-# download is verified, and only once the running app has quit on its own. The
-# swap moves the old bundle aside rather than deleting it, because every MCP
-# client's `plug connect` re-execs the bundle's binary and macOS aborts a running
-# process whose signed executable is unlinked underneath it.
+# The bundle is replaced only after the download is verified and the running app
+# has quit on its own.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,7 +17,7 @@ cd "$repo_root"
 
 case "${1:-}" in
   -h | --help)
-    sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^[^#]/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
     exit 0
     ;;
 esac

@@ -9,6 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::session::SseEvent;
 
+const KEEPALIVE: Duration = Duration::from_secs(15);
+
 /// SSE stream from an mpsc receiver with keepalive comments (each one
 /// calling `on_keepalive`) and cancel. It opens with an empty event carrying
 /// `seen_through`, the id of the last event the client has.
@@ -16,25 +18,6 @@ pub fn sse_stream_with_heartbeat<F>(
     rx: mpsc::Receiver<SseEvent>,
     seen_through: u64,
     cancel: CancellationToken,
-    on_keepalive: F,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
-where
-    F: FnMut() + Send + 'static,
-{
-    sse_stream_with_heartbeat_interval(
-        rx,
-        seen_through,
-        cancel,
-        Duration::from_secs(15),
-        on_keepalive,
-    )
-}
-
-fn sse_stream_with_heartbeat_interval<F>(
-    rx: mpsc::Receiver<SseEvent>,
-    seen_through: u64,
-    cancel: CancellationToken,
-    keepalive_interval: Duration,
     mut on_keepalive: F,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>>
 where
@@ -45,7 +28,7 @@ where
 
         let mut rx = ReceiverStream::new(rx);
 
-        let mut keepalive = tokio::time::interval(keepalive_interval);
+        let mut keepalive = tokio::time::interval(KEEPALIVE);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         keepalive.tick().await;
         loop {
@@ -164,7 +147,7 @@ mod tests {
         assert_eq!(chunks.len(), 1, "only the priming event: {chunks:?}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn heartbeat_emits_comment_and_runs_callback() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (_tx, rx) = mpsc::channel::<SseEvent>(8);
@@ -172,25 +155,17 @@ mod tests {
         let heartbeats = std::sync::Arc::new(AtomicUsize::new(0));
         let seen = std::sync::Arc::clone(&heartbeats);
 
-        let sse = sse_stream_with_heartbeat_interval(
-            rx,
-            0,
-            cancel.clone(),
-            Duration::from_millis(10),
-            move || {
-                seen.fetch_add(1, Ordering::SeqCst);
-            },
-        );
-        let response = sse.into_response();
-        let body = response.into_body();
+        let sse = sse_stream_with_heartbeat(rx, 0, cancel, move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        let body = sse.into_response().into_body().into_data_stream();
 
-        let events = collect_sse_events(body, 2).await;
-        cancel.cancel();
-
-        assert!(heartbeats.load(Ordering::SeqCst) >= 1);
+        let chunks: Vec<_> = body.take(2).collect().await;
+        let comment = chunks[1].as_ref().expect("SSE chunk");
         assert!(
-            events.iter().any(|event| event.starts_with(":")),
-            "expected at least one keepalive comment event, got: {events:?}"
+            comment.starts_with(b":"),
+            "a keepalive comment: {comment:?}"
         );
+        assert_eq!(heartbeats.load(Ordering::SeqCst), 1);
     }
 }

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -22,8 +22,10 @@ use crate::downstream_identity::DownstreamTransport;
 use crate::error::ProtocolError;
 use crate::health::Recovery;
 use crate::notifications::{ListsChanged, NotificationTarget, ProtocolNotification};
-use crate::server::ServerManager;
+use crate::protocol::ProtocolOutcome;
+use crate::server::{Fault, ServerManager};
 use crate::tasks::{TaskOwner, TaskStore, TaskUpstreamRef};
+use crate::tool_naming::{ServerTool, ToolSource};
 use crate::tool_patterns::is_disabled_tool;
 use crate::types::{
     ClientType, ExtensionEnvelope, LazyToolMode, LazyToolModeOrigin, PrincipalId,
@@ -32,11 +34,9 @@ use crate::types::{
 use continuations::{MRTR_CHAIN_TTL, MRTR_MAX_BYTES, MRTR_MAX_ROUNDS};
 
 const LIST_CHANGED_REFRESH_DEBOUNCE: Duration = Duration::from_millis(750);
-/// Backstop timeout for a single `refresh_tools` pass inside the notification
-/// refresh task. Per-server listing calls are already bounded by
-/// `call_timeout_secs` (see `ServerManager::get_resources`); this is a last
-/// resort so an unforeseen hang can never wedge the refresh task and silently
-/// disable all future `list_changed` delivery.
+/// Backstop for the refresh a list notice starts. Each server's listing calls
+/// are bounded by `call_timeout_secs`; this keeps an unforeseen hang from
+/// holding up every refresh after it.
 const LIST_CHANGED_REFRESH_MAX: Duration = Duration::from_secs(600);
 const BRIDGE_WORKING_SET_MAX_TOOLS: usize = 20;
 const BRIDGE_SEARCH_RESULT_MAX: usize = 10;
@@ -48,305 +48,6 @@ fn outward_tool_result(server_id: &str, result: &mut CallToolResult) {
     skills::outward_tool_result(server_id, result);
 }
 
-/// Atomically-swapped catalog, built once at `refresh_tools()` time, so a
-/// listing reads it without rebuilding.
-#[derive(Clone)]
-pub(crate) struct RouterSnapshot {
-    /// Every routed tool, priority-sorted.
-    pub tools_all: Arc<Vec<Tool>>,
-    /// What a Bridge client is listed before it loads any tool: Plug's
-    /// search tool, unless `disabled_tools` hides it.
-    pub meta_tools_all: Arc<Vec<Tool>>,
-    /// What a legacy meta-tool client is listed, less what `disabled_tools`
-    /// hides.
-    pub legacy_meta_tools: Arc<Vec<Tool>>,
-    /// Tool name → (server name, original tool name) routing table.
-    pub routes: HashMap<String, (String, String)>,
-    /// ASCII-lowercased route keys for O(1) case-insensitive tools/call fallback.
-    pub routes_lower: HashMap<String, (String, String)>,
-    /// Exact tool name → index into `tools_all`.
-    pub tools_by_name: HashMap<String, usize>,
-    /// Offsets in catalog order, so a named view only visits its own tools.
-    pub(crate) tools_by_server: HashMap<String, Vec<usize>>,
-    /// ASCII-lowercased tool name → index into `tools_all`.
-    pub tools_by_name_lower: HashMap<String, usize>,
-    /// Routed resources for downstream list responses.
-    pub resources_all: Arc<Vec<Resource>>,
-    /// Routed resource templates for downstream list responses.
-    pub resource_templates_all: Arc<Vec<ResourceTemplate>>,
-    /// Routed prompts for downstream list responses.
-    pub prompts_all: Arc<Vec<Prompt>>,
-    /// Canonical resource URI → upstream server.
-    pub resource_routes: HashMap<String, String>,
-    /// Routed prompt name → (server name, original prompt name).
-    pub prompt_routes: HashMap<String, (String, String)>,
-    /// Fingerprints for routed tool definitions to detect material drift.
-    pub tool_definition_fingerprints: HashMap<String, u64>,
-    /// Tool name -> where its risk annotations came from.
-    pub tool_risk_inventory: HashMap<String, ToolRisk>,
-}
-
-/// A tool's annotations as its server declared them, as Plug inferred them
-/// from the tool, and as Plug lists them.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ToolRisk {
-    pub upstream_declared: Option<ToolAnnotations>,
-    pub plug_inferred: Option<ToolAnnotations>,
-    pub effective: Option<ToolAnnotations>,
-}
-
-impl Default for RouterSnapshot {
-    /// No server's tools, resources or prompts: only Plug's own meta tools.
-    fn default() -> Self {
-        Self {
-            tools_all: Arc::default(),
-            meta_tools_all: Arc::new(build_meta_tools()),
-            legacy_meta_tools: Arc::new(build_legacy_meta_tools()),
-            routes: HashMap::new(),
-            routes_lower: HashMap::new(),
-            tools_by_name: HashMap::new(),
-            tools_by_server: HashMap::new(),
-            tools_by_name_lower: HashMap::new(),
-            resources_all: Arc::default(),
-            resource_templates_all: Arc::default(),
-            prompts_all: Arc::default(),
-            resource_routes: HashMap::new(),
-            prompt_routes: HashMap::new(),
-            tool_definition_fingerprints: HashMap::new(),
-            tool_risk_inventory: HashMap::new(),
-        }
-    }
-}
-
-impl RouterSnapshot {
-    /// Which lists a client is served differ between `previous` and this
-    /// snapshot, whatever surface the client lists tools through.
-    fn lists_changed_since(&self, previous: &Self) -> ListsChanged {
-        ListsChanged {
-            tools: self.tools_all != previous.tools_all
-                || self.meta_tools_all != previous.meta_tools_all
-                || self.legacy_meta_tools != previous.legacy_meta_tools,
-            resources: self.resources_all != previous.resources_all
-                || self.resource_templates_all != previous.resource_templates_all,
-            prompts: self.prompts_all != previous.prompts_all,
-        }
-    }
-
-    /// Whether the tool listed as `name` only reads, so a watch may call it
-    /// again and again. Only the server's own word counts. Plug's reading of
-    /// a tool's name is a guess, good for sorting a list and not for calling
-    /// something on a timer: `get_and_clear` reads as harmless.
-    fn safe_to_repeat(&self, name: &str) -> bool {
-        self.tool_risk_inventory
-            .get(name)
-            .and_then(|risk| risk.upstream_declared.as_ref()?.read_only_hint)
-            .unwrap_or(false)
-    }
-
-    /// Whether a call to `name` that reached its server and lost the answer
-    /// may be sent again: the server says the tool only reads, or that a
-    /// second run has no further effect. Only the server's own word counts.
-    fn may_resend(&self, name: &str) -> bool {
-        self.tool_risk_inventory
-            .get(name)
-            .and_then(|risk| risk.upstream_declared.as_ref())
-            .is_some_and(|hints| {
-                hints.read_only_hint == Some(true) || hints.idempotent_hint == Some(true)
-            })
-    }
-
-    /// Populate O(1) lookup indexes after routes/tools are finalized.
-    pub(crate) fn with_indexes(mut self) -> Self {
-        self.routes_lower = self
-            .routes
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-            .collect();
-        self.tools_by_server.clear();
-        for (i, tool) in self.tools_all.iter().enumerate() {
-            if let Some((server, _)) = self.routes.get(tool.name.as_ref()) {
-                self.tools_by_server
-                    .entry(server.clone())
-                    .or_default()
-                    .push(i);
-            }
-        }
-        self.tools_by_name = self
-            .tools_all
-            .iter()
-            .enumerate()
-            .map(|(i, tool)| (tool.name.to_string(), i))
-            .collect();
-        self.tools_by_name_lower = self
-            .tools_all
-            .iter()
-            .enumerate()
-            .map(|(i, tool)| (tool.name.to_ascii_lowercase(), i))
-            .collect();
-        self
-    }
-
-    pub(crate) fn resolve_route(&self, tool_name: &str) -> Option<&(String, String)> {
-        self.routes
-            .get(tool_name)
-            .or_else(|| self.routes_lower.get(&tool_name.to_ascii_lowercase()))
-            .or_else(|| self.route_by_upstream_name(tool_name))
-    }
-
-    /// An MCP App calls its server's tools by the names that server gave them,
-    /// which are not the names Plug lists. Such a name routes when exactly one
-    /// listed tool carries it.
-    fn route_by_upstream_name(&self, tool_name: &str) -> Option<&(String, String)> {
-        let mut matches = self
-            .routes
-            .values()
-            .filter(|(_, original_name)| original_name == tool_name);
-        let route = matches.next()?;
-        matches.next().is_none().then_some(route)
-    }
-
-    pub(crate) fn tool_by_name(&self, name: &str) -> Option<&Tool> {
-        self.tools_by_name
-            .get(name)
-            .or_else(|| self.tools_by_name_lower.get(&name.to_ascii_lowercase()))
-            .and_then(|&i| self.tools_all.get(i))
-    }
-}
-
-/// What one client is kept from, in the form the request path reads.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ClientAccess {
-    blocked_servers: HashSet<String>,
-    /// A server, and a pattern over that server's own names for its tools.
-    /// Patterns here and below are lowercased, as `is_disabled_tool` expects.
-    blocked_tools: Vec<(String, String)>,
-    /// Rules over the names Plug lists tools under.
-    named_tools: Vec<String>,
-    /// Whether the client gets only what the allow list names.
-    only_allowed: bool,
-    allowed_servers: HashSet<String>,
-    /// A server, and that server's own name for a tool, lowercased.
-    allowed_tools: Vec<(String, String)>,
-}
-
-impl ClientAccess {
-    fn permits_tool(&self, cache: &RouterSnapshot, tool_name: &str, delimiter: &str) -> bool {
-        if is_disabled_tool(&self.named_tools, tool_name) {
-            return false;
-        }
-        let Some((server_id, own_name)) = cache.resolve_route(tool_name) else {
-            return true;
-        };
-        // Plug's own tools are how a client finds the rest. What they hand
-        // back is filtered for the client, so no list keeps them from it.
-        if server_id == crate::tool_naming::INTERNAL_SERVER_ID {
-            return true;
-        }
-        !self.keeps_from(server_id, Some(own_name), tool_name, delimiter)
-    }
-
-    fn has_allow_list(&self) -> bool {
-        self.only_allowed
-    }
-
-    fn blocks_any_tool(&self) -> bool {
-        !self.blocked_tools.is_empty() || !self.named_tools.is_empty() || self.has_allow_list()
-    }
-
-    /// Whether any server is out of this client's reach. An allow list
-    /// always leaves some out: the next one to be added, if no other.
-    fn keeps_from_a_server(&self) -> bool {
-        !self.blocked_servers.is_empty() || self.has_allow_list()
-    }
-
-    /// Whether the client gets nothing of `server`: it is blocked, or there
-    /// is an allow list and neither it nor any tool of it is on the list.
-    fn keeps_from_server(&self, server: &str) -> bool {
-        self.blocked_servers.contains(server)
-            || (self.has_allow_list()
-                && !self.allowed_servers.contains(server)
-                && !self.allowed_tools.iter().any(|(of, _)| of == server))
-    }
-
-    /// The servers this client may reach among `servers`, for telling when
-    /// a change of rules moved one in or out.
-    fn servers_in_reach(&self) -> (bool, Vec<String>, Vec<String>) {
-        let mut blocked: Vec<String> = self.blocked_servers.iter().cloned().collect();
-        blocked.sort();
-        let mut allowed: Vec<String> = self
-            .allowed_servers
-            .iter()
-            .cloned()
-            .chain(self.allowed_tools.iter().map(|(server, _)| server.clone()))
-            .collect();
-        allowed.sort();
-        allowed.dedup();
-        (self.has_allow_list(), blocked, allowed)
-    }
-
-    /// Whether this client is kept from `tool` on `server`, which Plug lists
-    /// or listed as `listed`.
-    fn keeps_from(&self, server: &str, tool: Option<&str>, listed: &str, delimiter: &str) -> bool {
-        if self.keeps_from_server(server) {
-            return true;
-        }
-        // Only some of the server's tools are on the allow list. A result
-        // whose tool is not known is not one of them.
-        if self.has_allow_list() && !self.allowed_servers.contains(server) {
-            let allowed = tool.is_some_and(|tool| {
-                let tool = tool.to_ascii_lowercase();
-                self.allowed_tools
-                    .iter()
-                    .any(|(of, name)| of == server && *name == tool)
-            });
-            if !allowed {
-                return true;
-            }
-        }
-        let by_server = self
-            .blocked_tools
-            .iter()
-            .filter(|(blocked_server, _)| blocked_server == server);
-        match tool {
-            Some(tool) => {
-                if by_server
-                    .clone()
-                    .any(|(_, pattern)| is_disabled_tool(std::slice::from_ref(pattern), tool))
-                {
-                    return true;
-                }
-            }
-            // Which of the server's tools this was is not known, so any
-            // block on one of them covers it.
-            None => {
-                if by_server.clone().next().is_some() {
-                    return true;
-                }
-            }
-        }
-        if self.named_tools.is_empty() {
-            return false;
-        }
-        // A rule holds for the name the tool has, the name it has under the
-        // other naming of its server, and each of those with the server's
-        // own name for the tool in place of a renamed one.
-        let mut names = vec![listed.to_string()];
-        names.extend(crate::tool_naming::other_names(listed, server, delimiter));
-        if let Some(tool) = tool {
-            let unrenamed: Vec<String> = names
-                .iter()
-                .filter_map(|name| name.split_once(delimiter))
-                .map(|(prefix, _)| format!("{prefix}{delimiter}{tool}"))
-                .collect();
-            names.extend(unrenamed);
-        }
-        names
-            .iter()
-            .any(|name| is_disabled_tool(&self.named_tools, name))
-    }
-}
-
-/// Configuration for token efficiency and tool filtering.
 #[derive(Clone, Debug)]
 pub struct RouterConfig {
     pub enable_prefix: bool,
@@ -437,81 +138,65 @@ pub struct ToolRouter {
     server_manager: Arc<ServerManager>,
     activity_store: crate::activity::ActivityStore,
     cache: Arc<ArcSwap<RouterSnapshot>>,
-    /// Last published call-routing identity. Catalog metadata may change
-    /// without invalidating parked rounds; route targets and upstream
-    /// instances may not.
+    /// Last published call routing. Catalog metadata may change without
+    /// invalidating parked rounds; route targets and upstream instances may
+    /// not.
     published_tool_routes: std::sync::Mutex<HashMap<String, MaterialToolRoute>>,
     /// Backs [`ToolRouter::catalog_revision`].
     catalog_revision: AtomicU64,
-    /// Search index for the current snapshot, rebuilt lazily when the
-    /// snapshot changes. See [`ToolRouter::search_index_for`].
+    /// Search index for the current snapshot. See
+    /// [`ToolRouter::search_index_for`].
     search_index: std::sync::Mutex<Option<Arc<ToolSearchIndex>>>,
     config: RouterConfig,
     protocol_notification_tx: broadcast::Sender<ProtocolNotification>,
-    /// Separate channel for logging notifications to prevent log volume
-    /// from causing Lagged errors that drop Progress/Cancelled delivery.
+    /// Log messages have their own channel, so their volume cannot make a
+    /// receiver lag and lose a progress or cancel notice.
     logging_tx: broadcast::Sender<ProtocolNotification>,
-    /// Per-client requested log levels. Effective level = most permissive (lowest severity).
+    /// The log level each client asked for.
     client_log_levels: DashMap<Arc<str>, LoggingLevel>,
-    /// The effective (most permissive) log level across all connected clients.
+    /// The most permissive of them.
     effective_log_level: ArcSwap<LoggingLevel>,
-    active_calls: DashMap<u64, ActiveCallRecord>,
-    active_call_lookup: DashMap<DownstreamCallKey, u64>,
+    active_calls: calls::ActiveCalls,
     /// Tool calls running right now, from any transport. Shutdown waits on
     /// this so a daemon swap lets running calls finish instead of failing them.
     calls_in_flight: AtomicUsize,
     calls_settled: tokio::sync::Notify,
-    upstream_request_lookup: DashMap<UpstreamRequestKey, u64>,
-    upstream_progress_lookup: DashMap<UpstreamProgressKey, u64>,
-    notification_refresh_in_progress: AtomicBool,
-    notification_refresh_pending: AtomicBool,
+    /// A refresh is waiting out the debounce, so another notice needs none.
+    catalog_refresh_armed: AtomicBool,
     /// Reconnects a server whose session failed under a call. Weak: the
     /// runtime behind it owns this router.
     recovery: Weak<dyn Recovery>,
     artifact_store: ArtifactStore,
-    /// Resource subscription registry: upstream URI → set of downstream subscribers.
-    /// Owns the atomic subscribe/unsubscribe state machine — see
-    /// `subscriptions::SubscriptionRegistry` for the invariants.
+    /// Which downstream clients watch which upstream resource.
     resource_subscriptions: Arc<subscriptions::SubscriptionRegistry>,
     /// The client key each subscribed target subscribed under, so an update
     /// from a server that client has since been kept from is not sent to it.
     subscriber_client_keys: DashMap<NotificationTarget, String>,
-    /// Cached downstream roots per client. Upstream servers see the union via `list_roots_union()`.
+    /// Each downstream client's roots. Upstream servers see their union.
     client_roots: DashMap<NotificationTarget, Vec<Root>>,
-    /// Per-client bridge for forwarding reverse requests (elicitation, sampling).
     downstream_bridges: DashMap<NotificationTarget, Arc<dyn DownstreamBridge>>,
-    /// Session-scoped lazy loaded routed tool names, oldest first.
+    /// The tools each lazy session has loaded, oldest first.
     lazy_working_sets: DashMap<String, VecDeque<String>>,
     /// What each client is kept from, by client key. Reloadable: the owner
     /// changes it while clients are connected. A client with no entry gets
     /// everything.
-    client_access: ArcSwap<HashMap<String, ClientAccess>>,
+    client_access: ArcSwap<HashMap<String, Arc<access::ClientAccess>>>,
     /// The `disabled_tools` patterns, lowercased. Reloadable like
     /// `client_access`.
     disabled_tools: ArcSwap<Vec<String>>,
-    /// Runtime-owned mutable task state, not part of the router snapshot.
     /// Reached through `with_task_store`, which finishes the cleanup of the
     /// records each operation finds expired.
     task_store: Mutex<TaskStore>,
-    /// One process-wide admission ledger shared by every downstream transport.
+    /// One admission ledger shared by every downstream transport.
     admission_quotas: crate::admission::AdmissionQuotas,
-    /// Process-wide, reloadable gate for the modern downstream lifecycle.
-    /// It defaults off and is captured into each downstream call context.
-    modern_downstream_enabled: AtomicBool,
-    /// Change feed for `modern_downstream_enabled`, so long-lived IPC
-    /// connections can push gate changes without polling.
+    /// Whether modern clients are served. Watched, so long-lived IPC
+    /// connections hear of a change without polling.
     modern_downstream_watch: tokio::sync::watch::Sender<bool>,
-    /// Coalesces overlapping full-catalog refresh requests. One pass runs at
-    /// a time and requests arriving during that pass share one trailing pass,
-    /// preserving their expectation of observing work started after they
-    /// requested a refresh without multiplying upstream listings.
+    /// One refresh runs at a time. Requests arriving during it share one
+    /// trailing refresh, so each still sees work started after it asked.
     refresh_coordinator: RefreshCoordinator,
-    #[cfg(test)]
-    refresh_request_count: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    refresh_pass_count: std::sync::atomic::AtomicUsize,
-    /// One-time indirection for upstream-owned modern requestState. The raw
-    /// upstream token remains server-side and is bound to the route instance.
+    /// The state modern servers ask a client to send back. The server's own
+    /// token stays here; the client gets a one-time token bound to the route.
     continuation_registry: continuations::ContinuationRegistry<NativeContinuation>,
     #[cfg(test)]
     continuation_insert_gate: std::sync::Mutex<Option<Arc<ContinuationInsertGate>>>,
@@ -573,10 +258,9 @@ pub struct DownstreamCallContext {
     local_trust: bool,
     pub client_metadata: Option<crate::protocol::ClientMetadata>,
     pub(crate) round_capabilities: Option<Arc<ClientCapabilities>>,
-    /// OAuth client generation captured during bearer validation. Durable
-    /// admission rechecks it after registering the TaskStore create guard.
+    /// The OAuth client's generation when its bearer was validated. A task
+    /// create checks it again, since the client may be revoked in between.
     principal_lifecycle: Option<crate::downstream_oauth::PrincipalLifecycleLease>,
-    /// Admitted peer metadata stays opaque to authorization and routing code.
     pub(crate) extension_envelope: Option<ExtensionEnvelope>,
     /// Cancelled when the client cancels this request, so a call that then
     /// fails is recorded as cancelled rather than as an error.
@@ -592,6 +276,11 @@ pub struct DownstreamCallContext {
 }
 
 impl DownstreamCallContext {
+    /// The key this client's working set of lazily loaded tools is kept by.
+    fn lazy_session_key(&self) -> String {
+        self.transport.lazy_session_key(&self.client_id)
+    }
+
     fn new(
         transport: DownstreamTransport,
         client_id: Arc<str>,
@@ -643,11 +332,11 @@ impl DownstreamCallContext {
         )
     }
 
-    /// HTTP is the only internet-reachable transport, so its contexts start
-    /// untrusted and an adapter opts in — `with_authorization` for a bearer
+    /// HTTP is the only transport the internet can reach, so its contexts start
+    /// untrusted and an adapter opts in: `with_authorization` for a bearer
     /// principal, `with_local_principal` for a loopback listener that requires
-    /// no auth. An adapter that forgets to say which it is gets a context
-    /// that can do nothing, rather than one that can do everything.
+    /// no auth. An adapter that forgets to say which it is gets a context that
+    /// can do nothing.
     pub fn http(
         client_id: impl Into<Arc<str>>,
         request_id: RequestId,
@@ -767,9 +456,7 @@ impl DownstreamCallContext {
     fn admit(&self, decision: crate::admission::PolicyDecision) -> Result<(), rmcp::ErrorData> {
         match decision {
             crate::admission::PolicyDecision::Allow => Ok(()),
-            crate::admission::PolicyDecision::Deny(outcome) => {
-                Err(outcome.into_error(self.protocol_era))
-            }
+            crate::admission::PolicyDecision::Deny(outcome) => Err(outcome.into()),
         }
     }
 
@@ -796,8 +483,7 @@ impl DownstreamCallContext {
             .as_ref()
             .is_some_and(|lifecycle| !lifecycle.is_active())
         {
-            Err(crate::protocol::ProtocolOutcome::AuthorizationRequired
-                .into_error(self.protocol_era))
+            Err(ProtocolOutcome::AuthorizationRequired.into())
         } else {
             Ok(())
         }
@@ -829,53 +515,9 @@ fn next_call_id() -> u64 {
     NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Generate an OpenTelemetry/W3C-compatible 16-byte trace id as 32 lowercase hex chars.
+/// A W3C trace id: a random UUID's 32 lowercase hex digits.
 pub fn new_trace_id() -> String {
-    let id = NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed);
-    format!("0000000000000000{id:016x}")
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DownstreamCallKey {
-    transport: DownstreamTransport,
-    client_id: Arc<str>,
-    request_id: RequestId,
-    exchange: Option<u64>,
-}
-
-impl From<&DownstreamCallContext> for DownstreamCallKey {
-    fn from(value: &DownstreamCallContext) -> Self {
-        Self {
-            transport: value.transport,
-            client_id: Arc::clone(&value.client_id),
-            request_id: value.request_id.clone(),
-            exchange: value.exchange,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct UpstreamRequestKey {
-    server_id: String,
-    request_id: RequestId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct UpstreamProgressKey {
-    server_id: String,
-    progress_token: ProgressToken,
-}
-
-#[derive(Clone, Debug)]
-struct ActiveCallRecord {
-    downstream: DownstreamCallContext,
-    upstream_server_id: String,
-    upstream_request_id: Option<RequestId>,
-    downstream_progress_token: Option<ProgressToken>,
-    upstream_progress_token: Option<ProgressToken>,
-    pending_cancel_reason: Option<Option<String>>,
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// Who waits for a tool call's answer.
@@ -922,20 +564,29 @@ struct ToolRoundInput {
     expected_route: Option<RouteIdentity>,
 }
 
+impl ToolRoundInput {
+    /// A plain call: no earlier round, wherever the tool is now.
+    fn of(arguments: Option<serde_json::Map<String, serde_json::Value>>) -> Self {
+        Self {
+            arguments,
+            input_responses: None,
+            request_state: None,
+            expected_route: None,
+        }
+    }
+}
+
+/// Where one round goes. For a prompt, `target` names the prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RouteIdentity {
-    server_id: String,
-    original_name: String,
+    target: ServerTool,
     route_generation: u64,
     upstream_generation: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MaterialToolRoute {
-    server_id: String,
-    original_name: String,
-    upstream_generation: Option<u64>,
-}
+/// What a call to one listed name reaches: the tool, and which connection of
+/// its server.
+type MaterialToolRoute = (Option<ServerTool>, Option<u64>);
 
 struct NativeRound {
     binding: Option<continuations::ContinuationBinding>,
@@ -992,11 +643,9 @@ impl ReverseRequest {
     }
 }
 
-/// Abstraction for forwarding reverse requests (elicitation, sampling) to a downstream client.
-///
-/// Each transport implements this trait differently:
-/// - HTTP: sends JSON-RPC request via SSE, awaits POST response via oneshot channel
-/// - daemon IPC: sends `IpcClientRequest` to the proxy over Unix socket
+/// Carries an upstream server's reverse requests (elicitation, sampling) to a
+/// downstream client. HTTP sends them over SSE and awaits a POST; the daemon
+/// sends them to `plug connect` over the Unix socket.
 pub trait DownstreamBridge: Send + Sync {
     fn create_elicitation(
         &self,
@@ -1069,78 +718,13 @@ impl ToolRouter {
         let (protocol_notification_tx, _) = broadcast::channel(128);
         let (logging_tx, _) = broadcast::channel(512);
         let cache = Arc::new(ArcSwap::from_pointee(RouterSnapshot::default()));
-        let resource_subscriptions = subscriptions::SubscriptionRegistry::new(tracker);
-        // Drains resolve an entry's recorded owning server to a live handle
-        // at drain time — never trusting a handle resolved earlier from the
-        // route cache, which can point at the wrong server on either side
-        // of a refresh_tools snapshot publish.
-        {
-            let server_manager = Arc::clone(&server_manager);
-            resource_subscriptions.set_owner_resolver(Arc::new(move |server_id: &str| {
-                server_manager
-                    .get_upstream(server_id)
-                    .map(subscriptions::as_upstream_ops)
-            }));
-        }
-        // Post-confirm heal: a subscribe transition can confirm against an
-        // owner the published snapshot no longer routes the URI to (the
-        // publish landed mid-transition, and that pass classified before
-        // the entry existed). The registry invokes this hook from the
-        // detached transition task, so the heal fires even when the
-        // downstream caller's request future was cancelled. The hook body
-        // only spawns: the rebind acquires the same per-URI transition lock
-        // the confirming transition still holds, so it must never run
-        // inline here.
-        {
-            let server_manager = Arc::clone(&server_manager);
-            let cache = Arc::clone(&cache);
-            // The registry stores this hook, so it must capture the registry
-            // weakly. A strong capture forms registry -> hook -> registry and
-            // retains the router's subscription/cache/server graph forever.
-            let registry = Arc::downgrade(&resource_subscriptions);
-            resource_subscriptions.set_post_confirm_hook(Arc::new(
-                move |uri: String, confirmed_owner: String| {
-                    let server_manager = Arc::clone(&server_manager);
-                    let cache = Arc::clone(&cache);
-                    let Some(registry) = registry.upgrade() else {
-                        return;
-                    };
-                    tokio::spawn(async move {
-                        let published_route =
-                            completion::resolve_resource_route(&cache.load().resource_routes, &uri);
-                        let Some(new_server_id) = published_route else {
-                            // Route vanished entirely: the next refresh's
-                            // prune plus the recorded owner drain it.
-                            return;
-                        };
-                        if new_server_id == confirmed_owner {
-                            return;
-                        }
-                        tracing::debug!(
-                            uri = %uri,
-                            old_server = %confirmed_owner,
-                            new_server = %new_server_id,
-                            "subscribe confirmed against stale owner; rebinding to current owner"
-                        );
-                        if let Err(error) = Self::rebind_subscription_route_with(
-                            &server_manager,
-                            &registry,
-                            &uri,
-                            &confirmed_owner,
-                            &new_server_id,
-                        )
-                        .await
-                        {
-                            tracing::warn!(
-                                uri = %uri,
-                                error = %error,
-                                "post-confirm subscription heal failed to rebind"
-                            );
-                        }
-                    });
-                },
-            ));
-        }
+        let resource_subscriptions = subscriptions::SubscriptionRegistry::new(
+            tracker,
+            Box::new(subscriptions::PublishedOwners {
+                server_manager: Arc::clone(&server_manager),
+                cache: Arc::clone(&cache),
+            }),
+        );
         let continuation_registry =
             continuations::ContinuationRegistry::new(admission_quotas.clone(), MRTR_CHAIN_TTL);
         Self {
@@ -1155,14 +739,10 @@ impl ToolRouter {
             logging_tx,
             client_log_levels: DashMap::new(),
             effective_log_level: ArcSwap::from_pointee(LoggingLevel::Warning),
-            active_calls: DashMap::new(),
-            active_call_lookup: DashMap::new(),
+            active_calls: Default::default(),
             calls_in_flight: AtomicUsize::new(0),
             calls_settled: tokio::sync::Notify::new(),
-            upstream_request_lookup: DashMap::new(),
-            upstream_progress_lookup: DashMap::new(),
-            notification_refresh_in_progress: AtomicBool::new(false),
-            notification_refresh_pending: AtomicBool::new(false),
+            catalog_refresh_armed: AtomicBool::new(false),
             recovery,
             artifact_store: ArtifactStore::new(),
             resource_subscriptions,
@@ -1174,20 +754,16 @@ impl ToolRouter {
             disabled_tools: ArcSwap::from_pointee(Vec::new()),
             task_store: Mutex::new(TaskStore::new()),
             admission_quotas,
-            modern_downstream_enabled: AtomicBool::new(false),
             modern_downstream_watch: tokio::sync::watch::Sender::new(false),
             refresh_coordinator: RefreshCoordinator::default(),
-            #[cfg(test)]
-            refresh_request_count: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            refresh_pass_count: std::sync::atomic::AtomicUsize::new(0),
             continuation_registry,
             #[cfg(test)]
             continuation_insert_gate: std::sync::Mutex::new(None),
         }
     }
 
-    pub fn record_activity(&self, event: crate::activity::ActivityEvent) {
+    /// Record what `event` makes of its place in the log and the time.
+    pub fn record_activity(&self, event: impl FnOnce(u64, u64) -> crate::activity::ActivityEvent) {
         self.activity_store.record(event);
     }
 
@@ -1215,79 +791,6 @@ impl ToolRouter {
         self.set_disabled_tools(&config.disabled_tools)
     }
 
-    /// Take the owner's per-client blocks. Clients are told their tool list
-    /// changed only when a block did, so a rename costs them nothing.
-    pub fn set_client_access(
-        &self,
-        clients: &std::collections::BTreeMap<String, crate::config::ClientSettings>,
-    ) {
-        let next: HashMap<String, ClientAccess> = clients
-            .iter()
-            .filter(|(_, settings)| {
-                !settings.blocked_servers.is_empty()
-                    || !settings.blocked_tools.is_empty()
-                    || settings.has_allow_list()
-            })
-            .map(|(key, settings)| {
-                (
-                    key.clone(),
-                    ClientAccess {
-                        only_allowed: settings.has_allow_list(),
-                        allowed_servers: settings.allowed_servers.iter().cloned().collect(),
-                        allowed_tools: settings
-                            .allowed_tools
-                            .iter()
-                            .map(|allowed| {
-                                (allowed.server.clone(), allowed.tool.to_ascii_lowercase())
-                            })
-                            .collect(),
-                        blocked_servers: settings.blocked_servers.iter().cloned().collect(),
-                        blocked_tools: settings
-                            .blocked_tools
-                            .iter()
-                            .filter_map(|block| match block {
-                                crate::config::ToolBlock::Of { server, tool } => {
-                                    Some((server.clone(), tool.to_ascii_lowercase()))
-                                }
-                                crate::config::ToolBlock::Named(_) => None,
-                            })
-                            .collect(),
-                        named_tools: settings
-                            .blocked_tools
-                            .iter()
-                            .filter_map(|block| match block {
-                                crate::config::ToolBlock::Named(name) => {
-                                    Some(name.to_ascii_lowercase())
-                                }
-                                crate::config::ToolBlock::Of { .. } => None,
-                            })
-                            .collect(),
-                    },
-                )
-            })
-            .collect();
-        let current = self.client_access.load_full();
-        if *current == next {
-            return;
-        }
-        // A tool block touches the tool list only; a server going in or out
-        // of reach also moves that server's resources and prompts.
-        let server_blocks = |table: &HashMap<String, ClientAccess>| {
-            table
-                .iter()
-                .filter(|(_, access)| access.keeps_from_a_server())
-                .map(|(key, access)| (key.clone(), access.servers_in_reach()))
-                .collect::<HashMap<_, _>>()
-        };
-        let servers_changed = server_blocks(&current) != server_blocks(&next);
-        self.client_access.store(Arc::new(next));
-        self.publish_lists_changed(ListsChanged {
-            tools: true,
-            resources: servers_changed,
-            prompts: servers_changed,
-        });
-    }
-
     /// Take the owner's `disabled_tools`. Returns whether they changed; the
     /// catalog they filter changes at the next `refresh_tools`.
     fn set_disabled_tools(&self, patterns: &[String]) -> bool {
@@ -1302,192 +805,35 @@ impl ToolRouter {
         true
     }
 
-    /// Whether the client behind `client_key` is kept from any server, so the
-    /// lists it is served need filtering at all.
-    pub fn client_is_kept_from_a_server(&self, client_key: Option<&str>) -> bool {
-        client_key.is_some_and(|key| {
-            self.client_access
-                .load()
-                .get(key)
-                .is_some_and(ClientAccess::keeps_from_a_server)
-        })
-    }
-
+    /// The input schema of the tool a call to `name` reaches, when the
+    /// client behind `client_key` may use it.
     pub(crate) fn visible_input_schema(
         &self,
-        key: Option<&str>,
+        client_key: Option<&str>,
         name: &str,
     ) -> Option<Arc<serde_json::Map<String, serde_json::Value>>> {
         let snapshot = self.cache.load();
-        let (server, own) = snapshot.resolve_route(name)?;
-        let listed = snapshot.tool_by_name(name).or_else(|| {
-            snapshot.tools_all.iter().find(|tool| {
-                snapshot
-                    .routes
-                    .get(tool.name.as_ref())
-                    .is_some_and(|(s, n)| s == server && n == own)
-            })
-        })?;
-        if key.is_some_and(|key| {
-            self.client_access.load_full().get(key).is_some_and(|a| {
-                !a.permits_tool(&snapshot, &listed.name, &self.config.prefix_delimiter)
-            })
-        }) {
-            return None;
-        }
-        Some(listed.input_schema.clone())
-    }
-
-    /// Whether the client behind `client_key` may see and call `tool_name`.
-    /// A request with no key is Plug's own and is never blocked.
-    pub fn client_may_use_tool(&self, client_key: Option<&str>, tool_name: &str) -> bool {
-        let Some(client_key) = client_key else {
-            return true;
-        };
-        let access = self.client_access.load();
-        let Some(access) = access.get(client_key) else {
-            return true;
-        };
-        access.permits_tool(&self.cache.load(), tool_name, &self.config.prefix_delimiter)
+        let tool = snapshot.tools.resolve(name)?;
+        self.access_of(client_key)
+            .is_none_or(|access| access.permits(tool))
+            .then(|| Arc::clone(&tool.tool.input_schema))
     }
 
     /// The server and the server's own name behind `listed`, a name a call
     /// to the tool may use. Plug's own tools have neither.
     pub fn tool_behind(&self, listed: &str) -> Option<(String, String)> {
-        self.cache
-            .load()
-            .resolve_route(listed)
-            .filter(|(server, _)| server != crate::tool_naming::INTERNAL_SERVER_ID)
-            .cloned()
+        let behind = self.cache.load().tools.resolve(listed)?.behind.clone()?;
+        Some((behind.server, behind.tool))
     }
 
     /// The name Plug lists `tool` on `server` under, when it lists it.
     pub fn listed_name(&self, server: &str, tool: &str) -> Option<String> {
         let snapshot = self.cache.load();
-        snapshot
-            .tools_by_server
-            .get(server)?
-            .iter()
-            .find_map(|&index| {
-                let name = snapshot.tools_all[index].name.as_ref();
-                let (_, original) = snapshot.routes.get(name)?;
-                (original == tool).then(|| name.to_owned())
-            })
-    }
-
-    /// Whether the client behind `client_key` may read a result produced
-    /// earlier by `tool` on `server`, listed then as `listed`. Asked of what
-    /// was recorded with the result, not of today's tool list: the tool may
-    /// have been renamed or its server removed since, and the block still
-    /// holds. A result of unknown origin is kept from any client with a
-    /// block, and one whose tool was not recorded from any client with a
-    /// block on a tool of that server.
-    pub fn client_may_read_result_of(
-        &self,
-        client_key: Option<&str>,
-        server: Option<&str>,
-        tool: Option<&str>,
-        listed: &str,
-    ) -> bool {
-        let Some(client_key) = client_key else {
-            return true;
-        };
-        let access = self.client_access.load();
-        let Some(access) = access.get(client_key) else {
-            return true;
-        };
-        if !access.blocks_any_tool() && !access.keeps_from_a_server() {
-            return true;
-        }
-        let Some(server) = server else {
-            return false;
-        };
-        !access.keeps_from(server, tool, listed, &self.config.prefix_delimiter)
-    }
-
-    /// Whether the client behind `client_key` may be sent what a watch of
-    /// `tool` on `server` sees: it is kept from neither. An event carries
-    /// the tool's result, so a block on the tool covers it.
-    pub fn client_may_watch(&self, client_key: Option<&str>, server: &str, tool: &str) -> bool {
-        self.client_may_use_server(client_key, server)
-            && match self.watched_tool(server, tool) {
-                Some((name, _)) => self.client_may_use_tool(client_key, &name),
-                // Not listed now, so asked the way a kept result is: by
-                // server and the server's own name for the tool.
-                None => self.client_may_read_result_of(client_key, Some(server), Some(tool), ""),
-            }
-    }
-
-    /// Whether the client behind `client_key` may see `server_id` at all.
-    pub fn client_may_use_server(&self, client_key: Option<&str>, server_id: &str) -> bool {
-        let Some(client_key) = client_key else {
-            return true;
-        };
-        self.client_access
-            .load()
-            .get(client_key)
-            .is_none_or(|access| !access.keeps_from_server(server_id))
-    }
-
-    /// Whether the client behind `client_key` gets what `server_id` has
-    /// besides tools: its resources and prompts. A list that names single
-    /// tools of a server gives those tools and nothing else of it.
-    pub fn client_may_use_all_of_server(&self, client_key: Option<&str>, server_id: &str) -> bool {
-        let Some(client_key) = client_key else {
-            return true;
-        };
-        self.client_access
-            .load()
-            .get(client_key)
-            .is_none_or(|access| {
-                !access.keeps_from_server(server_id)
-                    && (!access.has_allow_list() || access.allowed_servers.contains(server_id))
-            })
-    }
-
-    /// Whether the client behind `client_key` may be sent `notification`, by
-    /// the rules as they stand now. Asked at every delivery on every path,
-    /// so a block added while a client is connected applies to the next
-    /// message. Word about a server's sign-in names the server and goes by
-    /// that server's block. A log line does not say which server wrote it,
-    /// so a client kept from any server gets none.
-    pub fn client_may_be_told(
-        &self,
-        client_key: Option<&str>,
-        notification: &crate::notifications::ProtocolNotification,
-    ) -> bool {
-        use crate::notifications::ProtocolNotification;
-        match notification {
-            ProtocolNotification::AuthStateChanged { server_id, .. }
-            | ProtocolNotification::TokenRefreshExchanged { server_id } => {
-                self.client_may_use_server(client_key, server_id)
-            }
-            ProtocolNotification::LoggingMessage { .. } => {
-                !self.client_is_kept_from_a_server(client_key)
-            }
-            _ => true,
-        }
-    }
-
-    fn ensure_client_may_use_tool(
-        &self,
-        downstream: Option<&DownstreamCallContext>,
-        tool_name: &str,
-    ) -> Result<(), McpError> {
-        let client_key = downstream.and_then(|context| context.client_key.as_deref());
-        if self.client_may_use_tool(client_key, tool_name) {
-            return Ok(());
-        }
-        // The same answer a tool that does not exist gets: a blocked client
-        // learns nothing about what it is kept from.
-        Err(McpError::from(ProtocolError::ToolNotFound {
-            tool_name: tool_name.to_string(),
-        }))
+        let routed = snapshot.tools.resolve_own(server, tool)?;
+        Some(routed.listed().to_string())
     }
 
     pub fn set_modern_downstream_enabled(&self, enabled: bool) {
-        self.modern_downstream_enabled
-            .store(enabled, Ordering::Release);
         self.modern_downstream_watch.send_if_modified(|current| {
             let changed = *current != enabled;
             *current = enabled;
@@ -1499,10 +845,9 @@ impl ToolRouter {
     }
 
     pub fn modern_downstream_enabled(&self) -> bool {
-        self.modern_downstream_enabled.load(Ordering::Acquire)
+        *self.modern_downstream_watch.borrow()
     }
 
-    /// Subscribe to changes of the modern downstream gate.
     pub fn watch_modern_downstream(&self) -> tokio::sync::watch::Receiver<bool> {
         self.modern_downstream_watch.subscribe()
     }
@@ -1524,22 +869,19 @@ impl ToolRouter {
     }
 
     /// The server behind `tool_name` and the era its connected upstream
-    /// speaks. `None` for a tool with no route; an era of `None` for an
+    /// speaks. `None` for a tool with no server; an era of `None` for an
     /// upstream that is not connected.
     fn tool_upstream_era(
         &self,
         tool_name: &str,
     ) -> Option<(String, Option<crate::protocol::ProtocolEra>)> {
-        let server_id = self
-            .cache
-            .load()
-            .resolve_route(tool_name)
-            .map(|(server_id, _)| server_id.clone())?;
+        let snapshot = self.cache.load();
+        let server = &snapshot.tools.resolve(tool_name)?.behind.as_ref()?.server;
         let era = self
             .server_manager
-            .get_upstream(&server_id)
+            .get_upstream(server)
             .map(|upstream| upstream.protocol_era);
-        Some((server_id, era))
+        Some((server.clone(), era))
     }
 
     /// Whether a task can carry a call to `tool_name`'s upstream as it is
@@ -1548,10 +890,8 @@ impl ToolRouter {
         task_can_carry(self.tool_upstream_era(tool_name).and_then(|(_, era)| era))
     }
 
-    /// Fail-closed MRTR admission before a tools/call can reach an upstream.
-    /// Mixed-era ownership transfer and task input are intentionally dormant
-    /// until their parked-call coordinators exist; native modern rounds may
-    /// pass through without Plug retaining continuation state.
+    /// Refuse a tools/call the pair of eras cannot carry, before it can reach
+    /// an upstream.
     pub fn ensure_tool_round_supported(
         &self,
         tool_name: &str,
@@ -1563,31 +903,24 @@ impl ToolRouter {
             && downstream.protocol_era == crate::protocol::ProtocolEra::Legacy
             && has_continuation
         {
-            return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                .into_error(downstream.protocol_era));
+            return Err(ProtocolOutcome::UnsupportedBridge.into());
         }
         self.ensure_client_may_use_tool(Some(downstream), tool_name)?;
         if PlugTool::named(tool_name).is_some() {
             if has_continuation {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(downstream.protocol_era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
             return Ok(());
         }
         let Some((server_id, upstream_era)) = self.tool_upstream_era(tool_name) else {
-            return Err(McpError::from(ProtocolError::ToolNotFound {
-                tool_name: tool_name.to_string(),
-            }));
+            return Err(tool_not_found(tool_name));
         };
         let Some(upstream_era) = upstream_era else {
-            // The task owns its later upstream-unavailable result. Synchronous
-            // calls still fail in the router before any upstream effect.
+            // The task owns its later upstream-unavailable result.
             if task_requested && task_can_carry(None) {
                 return Ok(());
             }
-            return Err(McpError::from(ProtocolError::ServerUnavailable {
-                server_id,
-            }));
+            return Err(server_unavailable(&server_id));
         };
 
         if upstream_era == crate::protocol::ProtocolEra::Modern && has_continuation {
@@ -1600,62 +933,50 @@ impl ToolRouter {
             has_continuation,
             task_requested,
         ) {
-            return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                .into_error(downstream.protocol_era));
+            return Err(ProtocolOutcome::UnsupportedBridge.into());
         }
         Ok(())
     }
 
-    fn tool_route_identity(&self, tool_name: &str) -> Result<(RouteIdentity, u64), McpError> {
-        let (resolved, global_generation) = self
+    /// Where a call to `tool_name` goes now, read in one step with the
+    /// generation a continuation is checked against.
+    fn tool_route_identity(&self, tool_name: &str) -> Result<RouteIdentity, McpError> {
+        let (resolved, route_generation) = self
             .continuation_registry
             .capture_with_global_generation(|| -> Result<_, McpError> {
-                let cache = self.cache.load_full();
-                let (server_id, original_name) =
-                    cache.resolve_route(tool_name).cloned().ok_or_else(|| {
-                        McpError::from(ProtocolError::ToolNotFound {
-                            tool_name: tool_name.to_string(),
-                        })
-                    })?;
+                let target = self
+                    .cache
+                    .load()
+                    .tools
+                    .resolve(tool_name)
+                    .and_then(|tool| tool.behind.clone())
+                    .ok_or_else(|| tool_not_found(tool_name))?;
                 let upstream = self
                     .server_manager
-                    .get_upstream(&server_id)
-                    .ok_or_else(|| {
-                        McpError::from(ProtocolError::ServerUnavailable {
-                            server_id: server_id.clone(),
-                        })
-                    })?;
-                Ok((server_id, original_name, upstream.generation()))
+                    .get_upstream(&target.server)
+                    .ok_or_else(|| server_unavailable(&target.server))?;
+                Ok((target, upstream.generation()))
             });
-        let (server_id, original_name, upstream_generation) = resolved?;
-        Ok((
-            RouteIdentity {
-                server_id,
-                original_name,
-                route_generation: global_generation,
-                upstream_generation,
-            },
-            global_generation,
-        ))
+        let (target, upstream_generation) = resolved?;
+        Ok(RouteIdentity {
+            target,
+            route_generation,
+            upstream_generation,
+        })
     }
 
-    /// Publish `snapshot`, built [`RouterSnapshot::with_indexes`].
     fn publish_route_snapshot(&self, snapshot: Arc<RouterSnapshot>) {
         let material_routes = snapshot
-            .routes
+            .tools
             .iter()
-            .map(|(name, (server_id, original_name))| {
+            .map(|tool| {
                 let upstream_generation = self
                     .server_manager
-                    .get_upstream(server_id)
+                    .get_upstream(tool.server_id())
                     .map(|upstream| upstream.generation());
                 (
-                    name.clone(),
-                    MaterialToolRoute {
-                        server_id: server_id.clone(),
-                        original_name: original_name.clone(),
-                        upstream_generation,
-                    },
+                    tool.listed().to_string(),
+                    (tool.behind.clone(), upstream_generation),
                 )
             })
             .collect::<HashMap<_, _>>();
@@ -1685,10 +1006,9 @@ impl ToolRouter {
         }
     }
 
-    /// Reserve one process-wide modern request slot before adapter code can
-    /// trigger routing, durable state, or upstream effects. Anonymous local
-    /// transports receive a stable process-scoped quota identity; durable
-    /// method policy still independently requires an authenticated principal.
+    /// Reserve one modern request slot before adapter code can cause any
+    /// effect. Anonymous local transports share one quota identity; the methods
+    /// that keep state still require an authenticated principal.
     pub fn admit_modern_request(
         &self,
         context: &DownstreamCallContext,
@@ -1702,10 +1022,8 @@ impl ToolRouter {
                 crate::admission::QuotaResource::ConcurrentModernRequests,
                 1,
             )
-            .map_err(|outcome| outcome.into_error(context.protocol_era))
+            .map_err(Into::into)
     }
-
-    // ── Logging channel ──────────────────────────────────────────────────
 
     pub fn subscribe_logging(&self) -> broadcast::Receiver<ProtocolNotification> {
         self.logging_tx.subscribe()
@@ -1715,8 +1033,7 @@ impl ToolRouter {
         self.artifact_store.prune();
     }
 
-    /// Map LoggingLevel to numeric severity (Debug=0 .. Emergency=7).
-    pub fn level_severity(level: LoggingLevel) -> u8 {
+    pub(crate) fn level_severity(level: LoggingLevel) -> u8 {
         match level {
             LoggingLevel::Debug => 0,
             LoggingLevel::Info => 1,
@@ -1729,8 +1046,8 @@ impl ToolRouter {
         }
     }
 
-    /// Route a logging message from an upstream server to all downstream clients.
-    /// Filters by current effective log level and prefixes logger with server_id.
+    /// Send a log message from an upstream server to every downstream client,
+    /// if it is at or above the effective level.
     pub fn route_upstream_logging_message(
         &self,
         server_id: &str,
@@ -1753,13 +1070,11 @@ impl ToolRouter {
         **self.effective_log_level.load()
     }
 
-    /// Set a client's requested log level and recalculate the effective level.
     pub fn set_client_log_level(&self, client_id: &str, level: LoggingLevel) {
         self.client_log_levels.insert(Arc::from(client_id), level);
         self.recalculate_effective_level();
     }
 
-    /// Remove a client's log level (on disconnect) and recalculate.
     pub(crate) fn remove_client_log_level(&self, client_id: &str) {
         self.client_log_levels.remove(client_id);
         self.recalculate_effective_level();
@@ -1769,8 +1084,7 @@ impl ToolRouter {
         self.lazy_working_sets.remove(session_key);
     }
 
-    /// Recalculate effective level as the most permissive (lowest severity) across all clients.
-    /// Defaults to Warning when no clients have set a level.
+    /// Warning when no client has set a level.
     fn recalculate_effective_level(&self) {
         let effective = self
             .client_log_levels
@@ -1781,7 +1095,6 @@ impl ToolRouter {
         self.effective_log_level.store(Arc::new(effective));
     }
 
-    /// Forward the current effective log level to all healthy upstream servers concurrently.
     pub async fn forward_set_level_to_upstreams(&self) {
         let level = self.log_level();
         let params = SetLevelRequestParams::new(level);
@@ -1808,10 +1121,7 @@ impl ToolRouter {
         futures::future::join_all(futures).await;
     }
 
-    // ── Roots cache ──────────────────────────────────────────────────────
-
-    /// Update cached roots for a downstream client. Returns true if the roots changed.
-    /// Uses `DashMap::entry()` for atomic check-and-set within a single shard lock.
+    /// Returns whether the roots changed.
     pub fn set_roots_for_target(&self, target: NotificationTarget, roots: Vec<Root>) -> bool {
         use dashmap::mapref::entry::Entry;
         match self.client_roots.entry(target) {
@@ -1829,15 +1139,13 @@ impl ToolRouter {
         }
     }
 
-    /// Remove cached roots for a disconnected client. Returns true if entry existed.
+    /// Returns whether the client had any.
     pub(crate) fn clear_roots_for_target(&self, target: &NotificationTarget) -> bool {
         self.client_roots.remove(target).is_some()
     }
 
-    /// Return the union of all connected clients' roots, deduplicated by URI.
-    /// Note: DashMap iteration is not a point-in-time snapshot; the result is
-    /// eventually consistent, which is acceptable for a roots list.
-    pub fn list_roots_union(&self) -> ListRootsResult {
+    /// The union of every connected client's roots, without repeated URIs.
+    pub(crate) fn list_roots_union(&self) -> ListRootsResult {
         let mut by_uri: HashMap<String, Root> = HashMap::new();
         for entry in self.client_roots.iter() {
             for root in entry.value().iter() {
@@ -1853,7 +1161,6 @@ impl ToolRouter {
         result
     }
 
-    /// Notify all healthy upstream servers that roots have changed.
     pub async fn forward_roots_list_changed_to_upstreams(&self) {
         let upstreams = self.server_manager.healthy_upstreams();
         let futures: Vec<_> = upstreams
@@ -1871,9 +1178,6 @@ impl ToolRouter {
         futures::future::join_all(futures).await;
     }
 
-    // ── Downstream bridge management ────────────────────────────────────
-
-    /// Register a downstream bridge for reverse-request forwarding.
     pub fn register_downstream_bridge(
         &self,
         target: NotificationTarget,
@@ -1882,64 +1186,8 @@ impl ToolRouter {
         self.downstream_bridges.insert(target, bridge);
     }
 
-    /// Unregister a downstream bridge on client disconnect.
     pub(crate) fn unregister_downstream_bridge(&self, target: &NotificationTarget) {
         self.downstream_bridges.remove(target);
-    }
-
-    fn active_call_for_upstream_request(
-        &self,
-        server_id: &str,
-        request_id: &RequestId,
-    ) -> Result<ActiveCallRecord, McpError> {
-        let key = UpstreamRequestKey {
-            server_id: server_id.to_string(),
-            request_id: request_id.clone(),
-        };
-        let Some(call_id) = self.upstream_request_lookup.get(&key).map(|entry| *entry) else {
-            return Err(McpError::internal_error(
-                format!(
-                    "no active downstream call for upstream request {server_id}:{request_id:?}"
-                ),
-                None,
-            ));
-        };
-
-        self.active_calls
-            .get(&call_id)
-            .map(|entry| entry.clone())
-            .ok_or_else(|| {
-                McpError::internal_error(
-                    format!(
-                        "active call record missing for upstream request {server_id}:{request_id:?}"
-                    ),
-                    None,
-                )
-            })
-    }
-
-    fn resolve_unique_downstream_target_for_upstream(
-        &self,
-        server_id: &str,
-    ) -> Result<NotificationTarget, McpError> {
-        let targets: HashSet<NotificationTarget> = self
-            .active_calls
-            .iter()
-            .filter(|entry| entry.upstream_server_id == server_id)
-            .map(|entry| entry.downstream.notification_target())
-            .collect();
-
-        match targets.len() {
-            0 => Err(McpError::internal_error(
-                format!("no active downstream call for upstream server {server_id}"),
-                None,
-            )),
-            1 => Ok(targets.into_iter().next().unwrap()),
-            _ => Err(McpError::internal_error(
-                format!("ambiguous downstream ownership for upstream server {server_id}"),
-                None,
-            )),
-        }
     }
 
     /// The bridge to the downstream client whose tool call made `server_id`
@@ -1950,9 +1198,28 @@ impl ToolRouter {
         server_id: &str,
         upstream_request_id: &RequestId,
     ) -> Result<Arc<dyn DownstreamBridge>, McpError> {
-        let target = match self.active_call_for_upstream_request(server_id, upstream_request_id) {
-            Ok(record) => record.downstream.notification_target(),
-            Err(_) => self.resolve_unique_downstream_target_for_upstream(server_id)?,
+        let target = match self.active_calls.by_request(server_id, upstream_request_id) {
+            Some(call) => call.downstream.notification_target(),
+            None => {
+                let mut waiting = self.active_calls.waiting_on(server_id).into_iter();
+                match (waiting.next(), waiting.next()) {
+                    (Some(only), None) => only,
+                    (None, _) => {
+                        return Err(McpError::internal_error(
+                            format!("no active downstream call for upstream server {server_id}"),
+                            None,
+                        ));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(McpError::internal_error(
+                            format!(
+                                "ambiguous downstream ownership for upstream server {server_id}"
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            }
         };
         self.downstream_bridges
             .get(&target)
@@ -1968,88 +1235,24 @@ impl ToolRouter {
     /// Refresh the catalog after an upstream says one of its lists changed,
     /// once for a burst of such notices. Clients hear about whatever list the
     /// refresh finds different.
-    pub fn schedule_catalog_refresh(self: &Arc<Self>) {
-        self.notification_refresh_pending
-            .store(true, Ordering::SeqCst);
-
-        if self
-            .notification_refresh_in_progress
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+    pub(crate) fn schedule_catalog_refresh(self: &Arc<Self>) {
+        if self.catalog_refresh_armed.swap(true, Ordering::SeqCst) {
             return;
         }
-
         let router = Arc::clone(self);
         tokio::spawn(async move {
-            // If this task exits without cleanly clearing the in-progress
-            // flag — a panic, or a cancellation — reset it so future
-            // refreshes can still be scheduled. Without this, a single
-            // abnormal exit permanently wedges `list_changed` delivery.
-            struct RefreshGuard {
-                router: Arc<ToolRouter>,
-                armed: bool,
-            }
-            impl Drop for RefreshGuard {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.router
-                            .notification_refresh_in_progress
-                            .store(false, Ordering::SeqCst);
-                    }
-                }
-            }
-            let mut guard = RefreshGuard {
-                router: Arc::clone(&router),
-                armed: true,
-            };
-
-            loop {
-                router
-                    .notification_refresh_pending
-                    .store(false, Ordering::SeqCst);
-                tokio::time::sleep(LIST_CHANGED_REFRESH_DEBOUNCE).await;
-
-                // Bound the refresh as a backstop: per-server listing is
-                // already timeout-bounded, but an unforeseen hang here must
-                // not wedge the flag. On timeout, log and continue so the
-                // task keeps making forward progress.
-                if tokio::time::timeout(LIST_CHANGED_REFRESH_MAX, router.refresh_tools())
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!(
-                        "tool refresh exceeded {}s backstop; retrying on next change",
-                        LIST_CHANGED_REFRESH_MAX.as_secs()
-                    );
-                }
-
-                if router
-                    .notification_refresh_pending
-                    .swap(false, Ordering::SeqCst)
-                {
-                    continue;
-                }
-
-                router
-                    .notification_refresh_in_progress
-                    .store(false, Ordering::SeqCst);
-
-                if router
-                    .notification_refresh_pending
-                    .swap(false, Ordering::SeqCst)
-                    && router
-                        .notification_refresh_in_progress
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
-                    continue;
-                }
-
-                // Clean exit: the flag was just cleared above, so disarm the
-                // guard to avoid a redundant store.
-                guard.armed = false;
-                break;
+            tokio::time::sleep(LIST_CHANGED_REFRESH_DEBOUNCE).await;
+            // Before the refresh reads any list, so a notice from here on arms
+            // another.
+            router.catalog_refresh_armed.store(false, Ordering::SeqCst);
+            if tokio::time::timeout(LIST_CHANGED_REFRESH_MAX, router.refresh_tools())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "tool refresh exceeded {}s backstop; retrying on next change",
+                    LIST_CHANGED_REFRESH_MAX.as_secs()
+                );
             }
         });
     }
@@ -2092,172 +1295,19 @@ impl ToolRouter {
 
     #[cfg(test)]
     pub(crate) fn replace_snapshot(&self, snapshot: RouterSnapshot) {
-        self.publish_route_snapshot(Arc::new(snapshot.with_indexes()));
+        self.publish_route_snapshot(Arc::new(snapshot));
     }
 
-    fn register_active_call(&self, call_id: u64, record: ActiveCallRecord) -> Result<(), McpError> {
-        let downstream_key = DownstreamCallKey::from(&record.downstream);
-        self.active_calls.insert(call_id, record.clone());
-        match self.active_call_lookup.entry(downstream_key) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                self.active_calls.remove(&call_id);
-                return Err(crate::protocol::ProtocolOutcome::RetryableTransition
-                    .into_error(record.downstream.protocol_era));
-            }
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                entry.insert(call_id);
-            }
-        }
-        if let Some(request_id) = record.upstream_request_id.clone() {
-            self.upstream_request_lookup.insert(
-                UpstreamRequestKey {
-                    server_id: record.upstream_server_id.clone(),
-                    request_id,
-                },
-                call_id,
-            );
-        }
-        if let Some(progress_token) = record.upstream_progress_token.clone() {
-            self.upstream_progress_lookup.insert(
-                UpstreamProgressKey {
-                    server_id: record.upstream_server_id.clone(),
-                    progress_token,
-                },
-                call_id,
-            );
-        }
-        Ok(())
-    }
-
-    fn attach_upstream_request_id(
-        &self,
-        call_id: u64,
-        server_id: &str,
-        request_id: RequestId,
-        progress_token: Option<ProgressToken>,
-    ) {
-        let mut pending_cancel = None;
-        if let Some(mut entry) = self.active_calls.get_mut(&call_id) {
-            entry.upstream_request_id = Some(request_id.clone());
-            entry.upstream_progress_token = progress_token.clone();
-            pending_cancel = entry.pending_cancel_reason.take();
-        }
-        self.upstream_request_lookup.insert(
-            UpstreamRequestKey {
-                server_id: server_id.to_string(),
-                request_id: request_id.clone(),
-            },
-            call_id,
-        );
-        if let Some(progress_token) = progress_token {
-            self.upstream_progress_lookup.insert(
-                UpstreamProgressKey {
-                    server_id: server_id.to_string(),
-                    progress_token,
-                },
-                call_id,
-            );
-        }
-        if let Some(reason) = pending_cancel
-            && let Some(upstream) = self.server_manager.get_upstream(server_id)
-        {
-            let peer = upstream.client.peer().clone();
-            let request_id = request_id.clone();
-            tokio::spawn(async move {
-                if let Err(error) = peer
-                    .notify_cancelled(CancelledNotificationParam::new(Some(request_id), reason))
-                    .await
-                {
-                    tracing::warn!(error = %error, "failed to forward pending downstream cancellation upstream");
-                }
-            });
-        }
-    }
-
-    fn remove_active_call(&self, call_id: u64) {
-        if let Some((_, record)) = self.active_calls.remove(&call_id) {
-            self.active_call_lookup.remove_if(
-                &DownstreamCallKey::from(&record.downstream),
-                |_, registered| *registered == call_id,
-            );
-            if let Some(request_id) = record.upstream_request_id {
-                self.upstream_request_lookup.remove_if(
-                    &UpstreamRequestKey {
-                        server_id: record.upstream_server_id.clone(),
-                        request_id,
-                    },
-                    |_, registered| *registered == call_id,
-                );
-            }
-            if let Some(progress_token) = record.upstream_progress_token {
-                self.upstream_progress_lookup.remove_if(
-                    &UpstreamProgressKey {
-                        server_id: record.upstream_server_id,
-                        progress_token,
-                    },
-                    |_, registered| *registered == call_id,
-                );
-            }
-        }
-    }
-
-    /// Cancel every active call owned by `session_id` and forward each
-    /// cancellation to the upstream server running it.
-    pub fn cancel_calls_for_session(&self, session_id: &str, reason: Option<String>) {
-        let contexts: Vec<DownstreamCallContext> = self
-            .active_calls
-            .iter()
-            .filter(|entry| {
-                let downstream = &entry.value().downstream;
-                downstream.transport == DownstreamTransport::Ipc
-                    && downstream.client_id.as_ref() == session_id
-            })
-            .map(|entry| entry.value().downstream.clone())
-            .collect();
-        for context in contexts {
-            self.cancel_downstream_request(&context, reason.clone());
-        }
-    }
-
-    /// Cancel the active call `context` names, and pass the cancel on to the
-    /// server running it.
-    pub fn cancel_downstream_request(
-        &self,
-        context: &DownstreamCallContext,
-        reason: Option<String>,
-    ) {
-        let Some(call_id) = self.active_call_for(context) else {
-            tracing::debug!(
-                transport = ?context.transport,
-                request_id = ?context.request_id,
-                "no active call found for downstream cancellation"
-            );
-            return;
-        };
-
-        let Some(mut record) = self.active_calls.get_mut(&call_id) else {
-            return;
-        };
-        record.downstream.cancellation.cancel();
-
-        let Some(upstream) = self.server_manager.get_upstream(&record.upstream_server_id) else {
+    /// Tell `server_id` to cancel `request_id`, without waiting for it.
+    fn forward_cancel(&self, server_id: &str, request_id: RequestId, reason: Option<String>) {
+        let Some(upstream) = self.server_manager.get_upstream(server_id) else {
             tracing::warn!(
-                server = %record.upstream_server_id,
-                request_id = ?record.upstream_request_id,
+                server = %server_id,
+                request_id = ?request_id,
                 "upstream missing during cancellation forward"
             );
             return;
         };
-
-        let Some(request_id) = record.upstream_request_id.clone() else {
-            tracing::debug!(
-                server = %record.upstream_server_id,
-                "upstream request id not attached yet for downstream cancellation"
-            );
-            record.pending_cancel_reason = Some(reason);
-            return;
-        };
-
         let peer = upstream.client.peer().clone();
         tokio::spawn(async move {
             if let Err(error) = peer
@@ -2269,33 +1319,24 @@ impl ToolRouter {
         });
     }
 
-    /// The active call `context` names. A cancel sent in an exchange of its
-    /// own names a stateless call by its request id alone, which finds it
-    /// only when no other caller under the same principal used that id.
-    fn active_call_for(&self, context: &DownstreamCallContext) -> Option<u64> {
-        let key = DownstreamCallKey::from(context);
-        if let Some(call_id) = self.active_call_lookup.get(&key) {
-            return Some(*call_id);
+    /// Cancel every active call owned by `session_id` and forward each
+    /// cancellation to the upstream server running it.
+    pub fn cancel_calls_for_session(&self, session_id: &str, reason: Option<String>) {
+        for context in self.active_calls.of_session(session_id) {
+            self.cancel_downstream_request(&context, reason.clone());
         }
-        if key.exchange.is_some() {
-            return None;
+    }
+
+    /// Cancel the active call `context` names, and pass the cancel on to the
+    /// server running it.
+    pub fn cancel_downstream_request(
+        &self,
+        context: &DownstreamCallContext,
+        reason: Option<String>,
+    ) {
+        if let Some((server_id, request_id)) = self.active_calls.cancel(context, reason.clone()) {
+            self.forward_cancel(&server_id, request_id, reason);
         }
-        let mut matching = self.active_call_lookup.iter().filter(|entry| {
-            let candidate = entry.key();
-            candidate.exchange.is_some()
-                && candidate.transport == key.transport
-                && candidate.client_id == key.client_id
-                && candidate.request_id == key.request_id
-        });
-        let call_id = *matching.next()?.value();
-        if matching.next().is_some() {
-            tracing::debug!(
-                request_id = ?context.request_id,
-                "a cancel names a request id two callers are using; cancelling neither"
-            );
-            return None;
-        }
-        Some(call_id)
     }
 
     pub(crate) fn route_upstream_progress(
@@ -2303,11 +1344,10 @@ impl ToolRouter {
         server_id: &str,
         params: ProgressNotificationParam,
     ) {
-        let key = UpstreamProgressKey {
-            server_id: server_id.to_string(),
-            progress_token: params.progress_token.clone(),
-        };
-        let Some(call_id) = self.upstream_progress_lookup.get(&key).map(|entry| *entry) else {
+        let Some(call) = self
+            .active_calls
+            .by_progress(server_id, &params.progress_token)
+        else {
             tracing::debug!(
                 server = %server_id,
                 progress_token = ?params.progress_token,
@@ -2316,17 +1356,13 @@ impl ToolRouter {
             return;
         };
 
-        let Some(record) = self.active_calls.get(&call_id).map(|entry| entry.clone()) else {
-            return;
-        };
-
         let mut downstream_params = params;
-        if let Some(token) = record.downstream_progress_token.clone() {
+        if let Some(token) = call.downstream_progress_token {
             downstream_params.progress_token = token;
         }
 
         self.publish_protocol_notification(ProtocolNotification::Progress {
-            target: record.downstream.progress_target(),
+            target: call.downstream.progress_target(),
             params: downstream_params,
         });
     }
@@ -2336,7 +1372,7 @@ impl ToolRouter {
         server_id: &str,
         params: CancelledNotificationParam,
     ) {
-        let Some(request_id) = params.request_id.clone() else {
+        let Some(request_id) = &params.request_id else {
             tracing::debug!(
                 server = %server_id,
                 reason = ?params.reason,
@@ -2344,11 +1380,7 @@ impl ToolRouter {
             );
             return;
         };
-        let key = UpstreamRequestKey {
-            server_id: server_id.to_string(),
-            request_id,
-        };
-        let Some(call_id) = self.upstream_request_lookup.get(&key).map(|entry| *entry) else {
+        let Some(call) = self.active_calls.by_request(server_id, request_id) else {
             tracing::debug!(
                 server = %server_id,
                 request_id = ?params.request_id,
@@ -2357,12 +1389,8 @@ impl ToolRouter {
             return;
         };
 
-        let Some(record) = self.active_calls.get(&call_id).map(|entry| entry.clone()) else {
-            return;
-        };
-
         self.publish_protocol_notification(ProtocolNotification::Cancelled {
-            target: record.downstream.notification_target(),
+            target: call.downstream.notification_target(),
             params,
         });
     }
@@ -2400,17 +1428,10 @@ impl ToolRouter {
             }
             answer
         };
-        answer_within(upstream_call_timeout(upstream), request).await
+        answer_within(self.server_manager.call_timeout(&upstream.name), request).await
     }
 
-    /// Refresh the merged tool list and routing table from all upstream servers.
-    ///
-    /// The whole catalog is swapped atomically to prevent torn reads. The
-    /// three live catalog
-    /// families (resources, resource templates, prompts) are fetched
-    /// concurrently; each is already server-concurrent internally, so a
-    /// refresh's upstream latency is the max of the three instead of their
-    /// sum.
+    /// Rebuild the catalog from every upstream server and publish it whole.
     pub async fn refresh_tools(&self) {
         let (target_generation, mut leader_generation) = {
             let mut state = self
@@ -2430,8 +1451,6 @@ impl ToolRouter {
                 }
             }
         };
-        #[cfg(test)]
-        self.refresh_request_count.fetch_add(1, Ordering::SeqCst);
 
         loop {
             if let Some(generation) = leader_generation.take() {
@@ -2495,749 +1514,100 @@ impl ToolRouter {
         }
     }
 
+    /// What naming `server`'s tools needs to know of it.
+    fn fetched_server(&self, server: &str) -> snapshot::FetchedServer {
+        snapshot::FetchedServer {
+            settings: self.server_manager.settings(server),
+            metadata: self.server_manager.get_upstream_metadata(server),
+        }
+    }
+
     async fn refresh_tools_once(&self) {
-        #[cfg(test)]
-        self.refresh_pass_count.fetch_add(1, Ordering::SeqCst);
-        let upstream_tools = self.server_manager.get_tools();
+        let tools = self.server_manager.get_tools();
         let (resources_result, resource_templates_result, prompts_result) = tokio::join!(
             self.server_manager.get_resources(),
             self.server_manager.get_resource_templates(),
             self.server_manager.get_prompts(),
         );
 
-        // Recompute per-server availability from this cycle's listing outcomes.
-        // A server served from last-known-good cache (its live listing was
-        // unavailable) is degraded; its carried-forward entries below keep its
-        // URI set unchanged, so the subscription prune logic leaves it untouched.
+        // A server whose live listing failed is served from its last good one.
+        // Its URIs do not change, so its subscriptions are kept.
         let mut degraded_servers = std::collections::BTreeSet::new();
         degraded_servers.extend(resources_result.degraded.iter().cloned());
         degraded_servers.extend(resource_templates_result.degraded.iter().cloned());
         degraded_servers.extend(prompts_result.degraded.iter().cloned());
         self.server_manager.update_availability(&degraded_servers);
 
-        let upstream_resources = resources_result.items;
-        let upstream_resource_templates = resource_templates_result.items;
-        let upstream_prompts = prompts_result.items;
-
-        // ── Pass 1: classify, sanitize, and try keyword stripping ──
-        struct Classified {
-            server_name: String,
-            tool: Tool,
-            prefix: String,
-            stripped_name: String,
-            full_name: String,
-        }
-
-        // Per-server data resolved at most once per refresh — the distinct
-        // server count is far smaller than the tool count, so this replaces
-        // up to 3 `server_manager` lookups (and a `tool_groups` Vec clone)
-        // PER TOOL with at most one lookup PER SERVER. Reused in pass 3 for
-        // icons so that pass doesn't re-hit `get_upstream_metadata` either.
-        struct ServerRefreshCtx {
-            settings: Option<Arc<crate::config::ServerConfig>>,
-            tool_group_rules: Option<Vec<crate::config::ToolGroupRule>>,
-            icons: Option<Vec<Icon>>,
-        }
-
-        let mut server_ctx: HashMap<String, ServerRefreshCtx> = HashMap::new();
-        let mut classified: Vec<Classified> = Vec::new();
-        let mut catalog_metadata_budget = CatalogMetadataBudget::default();
-        let resolve_server_icons = |server_ctx: &HashMap<String, ServerRefreshCtx>,
-                                    server_name: &str|
-         -> Option<Vec<Icon>> {
-            server_ctx
-                .get(server_name)
-                .and_then(|ctx| ctx.icons.clone())
-                .or_else(|| {
-                    self.server_manager
-                        .get_upstream_metadata(server_name)
-                        .and_then(|metadata| metadata.icons)
-                })
-        };
-
-        for (server_name, mut tool) in upstream_tools {
-            // Peer metadata is admitted before the descriptor enters any
-            // cache, fingerprint, or operator-observable path.
-            catalog_metadata_budget.admit(&server_name, &mut tool.meta, "tool");
-            let mut exposed_name = tool.name.to_string();
-
-            let ctx = server_ctx.entry(server_name.clone()).or_insert_with(|| {
-                let settings = self.server_manager.settings(&server_name);
-                let metadata = self.server_manager.get_upstream_metadata(&server_name);
-                let tool_group_rules = settings.as_ref().and_then(|settings| {
-                    crate::tool_naming::group_rules(
-                        &server_name,
-                        settings,
-                        metadata.as_ref().map(|metadata| metadata.name.as_str()),
-                    )
-                });
-                let icons = metadata.and_then(|metadata| metadata.icons);
-                ServerRefreshCtx {
-                    settings,
-                    tool_group_rules,
-                    icons,
-                }
-            });
-
-            if let Some(settings) = ctx.settings.as_ref()
-                && let Some(new_name) = settings.tool_renames.get(&exposed_name)
-            {
-                exposed_name = new_name.clone();
-            }
-
-            let sanitized = crate::tool_naming::sanitize_tool_name(&exposed_name);
-
-            let (prefix, full_name, stripped_name) = if let Some(ref rules) = ctx.tool_group_rules {
-                match crate::tool_naming::classify_with_rules(&sanitized, rules) {
-                    Some(result) => {
-                        let stripped = crate::tool_naming::strip_keywords(
-                            &result.name,
-                            &result.strip_keywords,
-                        );
-                        (result.prefix, result.name, stripped)
-                    }
-                    None => {
-                        let prefix = crate::tool_naming::format_server_prefix(&server_name);
-                        (prefix, sanitized.clone(), sanitized.clone())
-                    }
-                }
-            } else {
-                let prefix = crate::tool_naming::format_server_prefix(&server_name);
-                let mut name = sanitized.clone();
-
-                // Dedup: strip server_name prefix/suffix if redundant
-                if name.starts_with(&server_name) && name.len() > server_name.len() {
-                    let rest = &name[server_name.len()..];
-                    if rest.starts_with('_') || rest.starts_with('-') {
-                        name = rest[1..].to_string();
-                    }
-                }
-                if name.ends_with(&server_name) && name.len() > server_name.len() {
-                    let prefix_len = name.len() - server_name.len();
-                    let rest = &name[..prefix_len];
-                    if rest.ends_with('_') || rest.ends_with('-') {
-                        name = rest[..rest.len() - 1].to_string();
-                    }
-                }
-
-                (prefix, name.clone(), name)
-            };
-
-            classified.push(Classified {
-                server_name,
-                tool,
-                prefix,
-                stripped_name,
-                full_name,
-            });
-        }
-
-        // Two servers with one name for a tool would leave one tool. Each
-        // gets the prefix with its own name added instead.
-        let shared = crate::tool_naming::shared_prefixes(classified.iter().flat_map(|c| {
-            [&c.stripped_name, &c.full_name]
-                .map(|name| (c.server_name.as_str(), c.prefix.as_str(), name.as_str()))
-        }));
-        if !shared.is_empty() {
-            let qualified = crate::tool_naming::prefixes_for_servers(
-                classified
-                    .iter()
-                    .filter(|c| shared.contains(&c.prefix))
-                    .map(|c| (c.prefix.as_str(), c.server_name.as_str())),
-                classified
-                    .iter()
-                    .filter(|c| !shared.contains(&c.prefix))
-                    .map(|c| c.prefix.as_str()),
-            );
-            for c in &mut classified {
-                if let Some(prefix) = qualified.get(&(c.prefix.clone(), c.server_name.clone())) {
-                    c.prefix = prefix.clone();
-                }
-            }
-        }
-
-        let disabled_tools = self.disabled_tools.load_full();
-
-        // ── Pass 2: detect collisions in stripped wire names ──
-        // Count how many tools map to each (prefix, stripped_name) pair.
-        let mut wire_name_counts: HashMap<String, usize> = HashMap::new();
-        for c in &classified {
-            let wire = if self.config.enable_prefix {
-                crate::tool_naming::build_wire_name(
-                    &c.prefix,
-                    &c.stripped_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                c.stripped_name.clone()
-            };
-            *wire_name_counts.entry(wire).or_insert(0) += 1;
-        }
-
-        // ── Pass 3: build final tools with collision-safe names ──
-        let mut routes = HashMap::new();
-        let mut tools = Vec::new();
-        let mut tool_risk_inventory = HashMap::new();
-
-        for c in classified {
-            let stripped_wire = if self.config.enable_prefix {
-                crate::tool_naming::build_wire_name(
-                    &c.prefix,
-                    &c.stripped_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                c.stripped_name.clone()
-            };
-
-            // Use stripped name unless it would collide, then fall back to full name
-            let use_stripped = wire_name_counts.get(&stripped_wire).copied().unwrap_or(1) == 1;
-
-            let final_name = if use_stripped {
-                c.stripped_name.clone()
-            } else {
-                c.full_name.clone()
-            };
-
-            let prefixed_name = if self.config.enable_prefix || !use_stripped {
-                crate::tool_naming::build_wire_name(
-                    &c.prefix,
-                    &final_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                final_name.clone()
-            };
-
-            // A tool switched off stays off when a second account changes
-            // its name, or when the account that changed it is removed.
-            if !disabled_tools.is_empty()
-                && (is_disabled_tool(&disabled_tools, &prefixed_name)
-                    || crate::tool_naming::other_names(
-                        &prefixed_name,
-                        &c.server_name,
-                        &self.config.prefix_delimiter,
-                    )
-                    .iter()
-                    .any(|name| is_disabled_tool(&disabled_tools, name)))
-            {
-                continue;
-            }
-
-            // One name, one tool. A second claim is dropped and said so
-            // rather than sent to whichever server came last.
-            if let Some((other, _)) = routes.get(&prefixed_name) {
-                tracing::error!(
-                    tool = %prefixed_name,
-                    kept = %other,
-                    dropped = %c.server_name,
-                    "two servers claim one tool name; the second is left out"
-                );
-                continue;
-            }
-            routes.insert(
-                prefixed_name.clone(),
-                (c.server_name.clone(), c.tool.name.to_string()),
-            );
-
-            let upstream_annotations = c.tool.annotations.clone();
-            let mut prefixed_tool = c.tool;
-            let upstream_icons = resolve_server_icons(&server_ctx, &c.server_name);
-
-            let inferred_annotations = {
-                let mut inferred = prefixed_tool.clone();
-                inferred.name = Cow::Owned(final_name.clone());
-                inferred.annotations = None;
-                crate::enrichment::normalize_annotations(&mut inferred, &final_name);
-                inferred.annotations
-            };
-
-            crate::enrichment::normalize_annotations(&mut prefixed_tool, &final_name);
-
-            // Display titles follow the same disambiguation path as wire names.
-            let title_name = crate::tool_naming::generate_title(&c.prefix, &final_name);
-
-            prefixed_tool.name = Cow::Owned(prefixed_name.clone());
-            apply_canonical_tool_title(&mut prefixed_tool, title_name);
-            prefixed_tool.icons =
-                normalized_icons_with_fallback(prefixed_tool.icons.as_deref(), upstream_icons);
-
-            strip_optional_fields(&mut prefixed_tool, self.config.tool_description_max_chars);
-
-            tool_risk_inventory.insert(
-                prefixed_name.clone(),
-                ToolRisk {
-                    upstream_declared: upstream_annotations.clone(),
-                    plug_inferred: inferred_annotations.clone(),
-                    effective: prefixed_tool.annotations.clone(),
-                },
-            );
-            tools.push(prefixed_tool);
-        }
-
-        tools.sort_unstable_by(|a, b| priority_sort(a, b, &self.config.priority_tools));
-
-        // Add search_tools meta-tool if tool count exceeds threshold
-        if tools.len() >= self.config.tool_search_threshold
-            && !is_disabled_tool(&disabled_tools, PlugTool::SearchTools.name())
-        {
-            let meta_tool = PlugTool::SearchTools.definition();
-            routes.insert(
-                meta_tool.name.to_string(),
-                (
-                    crate::tool_naming::INTERNAL_SERVER_ID.to_string(),
-                    meta_tool.name.to_string(),
-                ),
-            );
-            tool_risk_inventory.insert(
-                meta_tool.name.to_string(),
-                ToolRisk {
-                    upstream_declared: None,
-                    plug_inferred: meta_tool.annotations.clone(),
-                    effective: meta_tool.annotations.clone(),
-                },
-            );
-            // Insert at position 0 so it's always visible
-            tools.insert(0, meta_tool);
-        }
-
-        let tool_definition_fingerprints = tools
+        let resources = resources_result.items;
+        let resource_templates = resource_templates_result.items;
+        let prompts = prompts_result.items;
+        let names: HashSet<&String> = tools
             .iter()
-            .map(|tool| (tool.name.to_string(), fingerprint_tool_definition(tool)))
-            .collect::<HashMap<_, _>>();
-
-        let previous_snapshot = self.cache.load();
-        let drifted_tools = detect_tool_definition_drift(
-            &previous_snapshot.tool_definition_fingerprints,
-            &tool_definition_fingerprints,
-        );
-
+            .map(|(server, _)| server)
+            .chain(resources.iter().map(|(server, _)| server))
+            .chain(resource_templates.iter().map(|(server, _)| server))
+            .chain(prompts.iter().map(|(server, _)| server))
+            .collect();
+        let servers = names
+            .into_iter()
+            .map(|name| (name.clone(), self.fetched_server(name)))
+            .collect();
+        let snapshot = Arc::new(snapshot::build_snapshot(
+            snapshot::Fetched {
+                tools,
+                resources,
+                resource_templates,
+                prompts,
+                servers,
+            },
+            &self.config,
+            &self.disabled_tools.load(),
+        ));
+        let drifted_tools = snapshot
+            .tools
+            .drifted_since(&self.cache.load().tools)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
         if !drifted_tools.is_empty() {
             tracing::warn!(
                 tools = ?drifted_tools,
                 "detected material tool definition drift during refresh"
             );
         }
-
         tracing::info!(
-            tool_count = tools.len(),
-            server_count = routes
-                .values()
-                .map(|(s, _)| s)
-                .collect::<std::collections::HashSet<_>>()
+            tool_count = snapshot.tools.listing().len(),
+            server_count = snapshot
+                .tools
+                .iter()
+                .map(|tool| tool.server_id())
+                .collect::<HashSet<_>>()
                 .len(),
             "refreshed tool cache"
         );
 
-        let tools_all = Arc::new(tools);
-
-        let mut resource_routes = HashMap::new();
-        let mut resources_vec = Vec::new();
-        for (server_name, mut resource) in upstream_resources {
-            catalog_metadata_budget.admit(&server_name, &mut resource.meta, "resource");
-            if let std::borrow::Cow::Owned(named) = skills::outward(&server_name, &resource.uri) {
-                resource.uri = named;
-            }
-            if let Some(existing_server) = resource_routes.get(&resource.uri)
-                && existing_server != &server_name
-            {
-                tracing::warn!(
-                    uri = %resource.uri,
-                    first_server = %existing_server,
-                    ignored_server = %server_name,
-                    "resource URI collision detected; keeping first route"
-                );
-            }
-            resource_routes
-                .entry(resource.uri.clone())
-                .or_insert_with(|| server_name.clone());
-
-            let prefix = crate::tool_naming::format_server_prefix(&server_name);
-            let original_name = resource.name.clone();
-            let routed_name = if self.config.enable_prefix {
-                crate::tool_naming::build_wire_name(
-                    &prefix,
-                    &original_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                original_name.clone()
-            };
-            if resource.title.is_none() {
-                resource.title = Some(crate::tool_naming::generate_title(&prefix, &original_name));
-            }
-            resource.icons = normalized_icons_with_fallback(
-                resource.icons.as_deref(),
-                resolve_server_icons(&server_ctx, &server_name),
-            );
-            resource.name = routed_name;
-            resources_vec.push(resource);
-        }
-        resources_vec.sort_by(|a, b| a.name.cmp(&b.name));
-        let resources_all = Arc::new(resources_vec);
-
-        let mut resource_templates_vec = Vec::new();
-        for (server_name, mut template) in upstream_resource_templates {
-            catalog_metadata_budget.admit(&server_name, &mut template.meta, "resource-template");
-            if let std::borrow::Cow::Owned(named) =
-                skills::outward(&server_name, &template.uri_template)
-            {
-                template.uri_template = named;
-            }
-            let prefix = crate::tool_naming::format_server_prefix(&server_name);
-            let original_name = template.name.clone();
-            let routed_name = if self.config.enable_prefix {
-                crate::tool_naming::build_wire_name(
-                    &prefix,
-                    &original_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                original_name.clone()
-            };
-            if template.title.is_none() {
-                template.title = Some(crate::tool_naming::generate_title(&prefix, &original_name));
-            }
-            template.icons = normalized_icons_with_fallback(
-                template.icons.as_deref(),
-                resolve_server_icons(&server_ctx, &server_name),
-            );
-            template.name = routed_name;
-            // Keep template ownership beside exact resource routes. Readers
-            // resolve exact URIs first, then match these RFC 6570-shaped keys.
-            // This makes a template advertised by Plug actually usable rather
-            // than returning `resource not found` for every expansion.
-            resource_routes
-                .entry(template.uri_template.clone())
-                .or_insert_with(|| server_name.clone());
-            resource_templates_vec.push(template);
-        }
-        resource_templates_vec.sort_by(|a, b| a.name.cmp(&b.name));
-        let resource_templates_all = Arc::new(resource_templates_vec);
-
-        let mut prompt_name_counts = HashMap::<String, usize>::new();
-        for (_, prompt) in &upstream_prompts {
-            *prompt_name_counts
-                .entry(prompt.name.to_string())
-                .or_insert(0) += 1;
-        }
-        let mut prompt_routes = HashMap::new();
-        let mut prompts_vec = Vec::new();
-        for (server_name, mut prompt) in upstream_prompts {
-            catalog_metadata_budget.admit(&server_name, &mut prompt.meta, "prompt");
-            let prefix = crate::tool_naming::format_server_prefix(&server_name);
-            let original_name = prompt.name.clone();
-            let routed_name = if self.config.enable_prefix
-                || prompt_name_counts.get(&original_name).copied().unwrap_or(1) > 1
-            {
-                crate::tool_naming::build_wire_name(
-                    &prefix,
-                    &original_name,
-                    &self.config.prefix_delimiter,
-                )
-            } else {
-                original_name.clone()
-            };
-            prompt_routes
-                .entry(routed_name.clone())
-                .or_insert_with(|| (server_name.clone(), original_name.clone()));
-            if prompt.title.is_none() {
-                prompt.title = Some(crate::tool_naming::generate_title(&prefix, &original_name));
-            }
-            prompt.icons = normalized_icons_with_fallback(
-                prompt.icons.as_deref(),
-                resolve_server_icons(&server_ctx, &server_name),
-            );
-            prompt.name = routed_name;
-            prompts_vec.push(prompt);
-        }
-        prompts_vec.sort_by(|a, b| a.name.cmp(&b.name));
-        let prompts_all = Arc::new(prompts_vec);
-
-        // The decide-and-mutate phase below (classify → prune execution →
-        // snapshot publish → rebind execution) never interleaves with another
-        // pass: `refresh_coordinator` runs one `refresh_tools_once` at a time,
-        // and a cancelled leader's future is dropped whole before a waiter
-        // can take over.
-
-        // Classify every currently-tracked subscription URI against the
-        // old/new route snapshots. Pure decision — no registry mutation, no
-        // upstream calls yet. See `SubscriptionRegistry::classify_route_changes`
-        // for the exact rebind/prune criteria.
-        let reconciliation = {
-            let old_snapshot = self.cache.load();
-            self.resource_subscriptions
-                .classify_route_changes(&old_snapshot.resource_routes, &resource_routes)
-        };
-
-        // Execute prunes for URIs that lost their route entirely
-        // (best-effort upstream unsubscribe) before publishing the new
-        // snapshot.
-        // Distinct URIs use distinct transition locks, so parallelize them
-        // (wall-clock = max RTT, not sum).
-        {
-            let prune_futs: Vec<_> = reconciliation
-                .iter()
-                .filter_map(|item| {
-                    let subscriptions::RouteReconciliation::Prune { uri, old_server_id } = item
-                    else {
-                        return None;
-                    };
-                    let registry = Arc::clone(&self.resource_subscriptions);
-                    let upstream = old_server_id
-                        .as_deref()
-                        .and_then(|server_id| self.server_manager.get_upstream(server_id))
-                        .map(subscriptions::as_upstream_ops);
-                    let uri = uri.clone();
-                    let old_server_id = old_server_id.clone();
-                    Some(async move {
-                        registry
-                            .prune(&uri, old_server_id.as_deref(), upstream)
-                            .await;
-                    })
-                })
-                .collect();
-            futures::future::join_all(prune_futs).await;
-        }
-
-        let enabled = |tools: Vec<Tool>| -> Arc<Vec<Tool>> {
-            Arc::new(
-                tools
-                    .into_iter()
-                    .filter(|tool| !is_disabled_tool(&disabled_tools, tool.name.as_ref()))
-                    .collect(),
-            )
-        };
-        let snapshot = Arc::new(
-            RouterSnapshot {
-                routes,
-                tools_all,
-                meta_tools_all: enabled(build_meta_tools()),
-                legacy_meta_tools: enabled(build_legacy_meta_tools()),
-                resources_all,
-                resource_templates_all,
-                prompts_all,
-                resource_routes,
-                prompt_routes,
-                tool_definition_fingerprints,
-                tool_risk_inventory,
-                ..Default::default()
-            }
-            .with_indexes(),
-        );
-        // Only material call-routing changes invalidate parked rounds. Tool
-        // metadata, resource, or prompt refreshes publish a fresh catalog
-        // without breaking a continuation whose exact tool route and upstream
-        // instance remain unchanged.
+        // Before publishing, so no server is left holding a subscription to a
+        // resource clients can no longer see.
+        self.resource_subscriptions
+            .prune_unrouted(&snapshot.resource_routes)
+            .await;
         self.publish_route_snapshot(snapshot);
-
-        // Rebind subscriptions whose URI still exists but ownership changed,
-        // after publishing the new snapshot.
-        Self::rebind_reconciled_routes(
-            &self.server_manager,
-            &self.resource_subscriptions,
-            reconciliation.iter(),
-            "resource subscription rebind failed during route refresh",
-        )
-        .await;
-
-        // Post-publish sweep. Entries whose subscribe transition confirmed
-        // inside this pass's classify→publish window were invisible to the
-        // classification above, leaving their recorded owner pointing at a
-        // server the published snapshot no longer routes the URI to — and
-        // with refreshes being purely event-driven, nothing else guarantees
-        // a healing pass ever runs. Re-run the classification against the
-        // published snapshot in a DETACHED task (the notification loop's
-        // refresh backstop drops this future on timeout and must not kill a
-        // heal already in flight) and await it, so normal callers — and
-        // tests — observe a fully-reconciled registry before returning.
-        let sweep = tokio::spawn(Self::sweep_subscription_routes(
-            Arc::clone(&self.cache),
-            Arc::clone(&self.resource_subscriptions),
-            Arc::clone(&self.server_manager),
-        ));
-        if sweep.await.is_err() {
-            tracing::warn!("post-publish subscription sweep task failed to complete");
-        }
-    }
-
-    /// Post-publish sweep body: classify every registry entry's recorded
-    /// owner against the CURRENT published snapshot and execute the
-    /// resulting rebinds through the same machinery `refresh_tools` uses.
-    /// Route-vanished entries are intentionally left to the existing
-    /// paths (recorded-owner drains and the next refresh's prune) so a
-    /// subscriber racing a prune keeps its grace window. Takes the Arc'd
-    /// fields it needs instead of `&self` so it can run detached from the
-    /// (cancellable) refresh future.
-    async fn sweep_subscription_routes(
-        cache: Arc<ArcSwap<RouterSnapshot>>,
-        registry: Arc<subscriptions::SubscriptionRegistry>,
-        server_manager: Arc<ServerManager>,
-    ) {
-        let snapshot = cache.load_full();
-        let reconciliation =
-            registry.classify_route_changes(&snapshot.resource_routes, &snapshot.resource_routes);
-        Self::rebind_reconciled_routes(
-            &server_manager,
-            &registry,
-            reconciliation.iter(),
-            "post-publish sweep failed to rebind resource subscription",
-        )
-        .await;
-    }
-
-    /// Execute the `Rebind` and `Resubscribe` decisions from a
-    /// reconciliation pass. `Prune` is handled separately by the caller,
-    /// before the new snapshot is published.
-    async fn rebind_reconciled_routes<'a, I>(
-        server_manager: &Arc<ServerManager>,
-        registry: &Arc<subscriptions::SubscriptionRegistry>,
-        items: I,
-        failure_message: &'static str,
-    ) where
-        I: IntoIterator<Item = &'a subscriptions::RouteReconciliation>,
-    {
-        let rebind_futs: Vec<_> = items
-            .into_iter()
-            .filter_map(|item| {
-                let (uri, old_server_id, new_server_id) = match item {
-                    subscriptions::RouteReconciliation::Rebind {
-                        uri,
-                        old_server_id,
-                        new_server_id,
-                    } => (uri, Some(old_server_id), new_server_id),
-                    // Same server, new connection: no old owner to release.
-                    subscriptions::RouteReconciliation::Resubscribe { uri, server_id } => {
-                        (uri, None, server_id)
-                    }
-                    subscriptions::RouteReconciliation::Prune { .. } => return None,
-                };
-                let server_manager = Arc::clone(server_manager);
-                let registry = Arc::clone(registry);
-                let uri = uri.clone();
-                let old_server_id = old_server_id.cloned();
-                let new_server_id = new_server_id.clone();
-                Some(async move {
-                    let new_owner = Self::resolve_rebind_owner(&server_manager, &new_server_id);
-                    let outcome = match old_server_id {
-                        Some(old_server_id) => {
-                            let old_upstream = server_manager
-                                .get_upstream(&old_server_id)
-                                .map(subscriptions::as_upstream_ops);
-                            registry
-                                .rebind(
-                                    &uri,
-                                    &old_server_id,
-                                    old_upstream,
-                                    &new_server_id,
-                                    new_owner,
-                                )
-                                .await
-                        }
-                        None => registry.resubscribe(&uri, &new_server_id, new_owner).await,
-                    };
-                    if let Err(error) = outcome {
-                        tracing::warn!(uri = %uri, error = %error, "{failure_message}");
-                    }
-                })
-            })
-            .collect();
-        futures::future::join_all(rebind_futs).await;
-    }
-
-    /// Resolve the upstream handles/capabilities for a subscription rebind
-    /// and execute it, awaiting completion and returning the transition's
-    /// outcome. Used by the post-subscribe owner/route self-check in
-    /// `subscribe_resource` (subscriptions.rs). The old owner is resolved as
-    /// a route-derived fallback (the registry prefers the entry's recorded
-    /// owner at drain time) and the new owner is gated on subscribe support.
-    async fn rebind_subscription_route(
-        &self,
-        uri: &str,
-        old_server_id: &str,
-        new_server_id: &str,
-    ) -> Result<(), McpError> {
-        Self::rebind_subscription_route_with(
-            &self.server_manager,
-            &self.resource_subscriptions,
-            uri,
-            old_server_id,
-            new_server_id,
-        )
-        .await
-    }
-
-    /// `rebind_subscription_route` without `&self`, for the registry's
-    /// post-confirm heal hook, which `build()` wires and which holds only
-    /// the Arc'd fields.
-    async fn rebind_subscription_route_with(
-        server_manager: &Arc<ServerManager>,
-        registry: &Arc<subscriptions::SubscriptionRegistry>,
-        uri: &str,
-        old_server_id: &str,
-        new_server_id: &str,
-    ) -> Result<(), McpError> {
-        let old_upstream = server_manager
-            .get_upstream(old_server_id)
-            .map(subscriptions::as_upstream_ops);
-        let new_owner = Self::resolve_rebind_owner(server_manager, new_server_id);
-        registry
-            .rebind(uri, old_server_id, old_upstream, new_server_id, new_owner)
-            .await
-    }
-
-    /// Resolve a destination server into the handle a rebind or resubscribe
-    /// should subscribe on, or the reason it isn't usable.
-    fn resolve_rebind_owner(
-        server_manager: &Arc<ServerManager>,
-        server_id: &str,
-    ) -> Result<Arc<dyn subscriptions::UpstreamResourceOps>, subscriptions::RebindSkipReason> {
-        match server_manager.get_upstream(server_id) {
-            None => Err(subscriptions::RebindSkipReason::NewOwnerMissing),
-            Some(upstream) => {
-                let supports_subscribe = upstream
-                    .capabilities
-                    .resources
-                    .as_ref()
-                    .and_then(|r| r.subscribe)
-                    .unwrap_or(false);
-                if supports_subscribe {
-                    Ok(subscriptions::as_upstream_ops(upstream))
-                } else {
-                    Err(subscriptions::RebindSkipReason::NewOwnerNoSubscribeSupport)
-                }
-            }
-        }
-    }
-
-    /// A listed tool's name on its own server, and whether that server marks
-    /// it read-only.
-    pub fn own_tool(&self, merged_name: &str) -> Option<(String, bool)> {
-        let snapshot = self.cache.load();
-        let (_, own) = snapshot.resolve_route(merged_name)?.clone();
-        let read_only = snapshot.safe_to_repeat(merged_name);
-        Some((own, read_only))
+        self.resource_subscriptions.reconcile_all().await;
     }
 
     /// The name clients call `tool` on `server` by, and whether the server
     /// marks it read-only. Used to watch a tool for change.
     pub(crate) fn watched_tool(&self, server: &str, tool: &str) -> Option<(String, bool)> {
         let snapshot = self.cache.load();
-        let name = snapshot
-            .routes
-            .iter()
-            .find(|(_, (route_server, route_tool))| route_server == server && route_tool == tool)
-            .map(|(name, _)| name.clone())?;
-        let read_only = snapshot.safe_to_repeat(&name);
-        Some((name, read_only))
+        let routed = snapshot.tools.resolve_own(server, tool)?;
+        Some((routed.listed().to_string(), routed.safe_to_repeat()))
     }
 
-    /// Call a tool by its prefixed name, routing to the correct upstream server.
+    /// Call a tool by the name Plug lists it under.
     ///
-    /// Applies: health gate → circuit breaker → semaphore → timeout.
-    /// On a session or transport error the server is reconnected. The call
-    /// is sent again only when it cannot have reached the server, or when
-    /// the server declares the tool read-only or idempotent.
+    /// On a session or transport error the server is reconnected. The call is
+    /// sent again only when it cannot have reached the server, or when the
+    /// server declares the tool read-only or idempotent.
     pub async fn call_tool(
         &self,
         tool_name: &str,
@@ -3254,41 +1624,21 @@ impl ToolRouter {
         progress_token: Option<ProgressToken>,
         downstream: Option<DownstreamCallContext>,
     ) -> Result<CallToolResult, McpError> {
-        match self
+        let answer = self
             .call_tool_inner(
                 tool_name,
-                ToolRoundInput {
-                    arguments,
-                    input_responses: None,
-                    request_state: None,
-                    expected_route: None,
-                },
+                ToolRoundInput::of(arguments),
                 progress_token,
                 downstream,
                 CallKind::Direct,
                 None,
             )
-            .await?
-        {
-            CallToolResponse::Complete(result) => Ok(result),
-            CallToolResponse::InputRequired(_) => {
-                Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(crate::protocol::ProtocolEra::Legacy))
-            }
-            CallToolResponse::Task(_) => Err(McpError::internal_error(
-                "unexpected task response from synchronous tool call".to_string(),
-                None,
-            )),
-            _ => Err(McpError::internal_error(
-                "unsupported response from synchronous tool call".to_string(),
-                None,
-            )),
-        }
+            .await?;
+        completed(answer)
     }
 
-    /// Execute one MCP 2026 tools/call round without automatically fulfilling
-    /// input requests. Continuation fields are forwarded byte-for-byte to the
-    /// same routed upstream; callers must enforce era and ownership policy.
+    /// Run one modern tools/call round. Continuation fields go byte for byte to
+    /// the same upstream; callers must enforce era and ownership policy.
     pub async fn call_tool_round_with_context(
         &self,
         mut params: CallToolRequestParams,
@@ -3300,18 +1650,12 @@ impl ToolRouter {
         })?;
         if PlugTool::named(params.name.as_ref()).is_some() {
             if params.input_responses.is_some() || params.request_state.is_some() {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
             return self
                 .call_tool_inner(
                     params.name.as_ref(),
-                    ToolRoundInput {
-                        arguments: params.arguments,
-                        input_responses: None,
-                        request_state: None,
-                        expected_route: None,
-                    },
+                    ToolRoundInput::of(params.arguments),
                     progress_token,
                     downstream,
                     CallKind::Direct,
@@ -3319,7 +1663,7 @@ impl ToolRouter {
                 )
                 .await;
         }
-        let (route, _) = self.tool_route_identity(params.name.as_ref())?;
+        let route = self.tool_route_identity(params.name.as_ref())?;
         let lease = self.begin_round(
             &context,
             route.clone(),
@@ -3348,10 +1692,9 @@ impl ToolRouter {
             return Ok(response);
         };
         context.ensure_principal_lifecycle_active()?;
-        let (current_route, _) = self.tool_route_identity(params.name.as_ref())?;
+        let current_route = self.tool_route_identity(params.name.as_ref())?;
         if current_route != route {
-            return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                .into_error(context.protocol_era));
+            return Err(ProtocolOutcome::ExpiredContinuation.into());
         }
         self.park_round(&context, lease, &mut input_required)?;
         Ok(CallToolResponse::InputRequired(input_required))
@@ -3370,7 +1713,7 @@ impl ToolRouter {
             continuations::ContinuationBinding::new(
                 principal,
                 request_digest,
-                &format!("{}\0{}", route.server_id, route.original_name),
+                &format!("{}\0{}", route.target.server, route.target.tool),
                 route.route_generation,
                 kind,
             )
@@ -3383,76 +1726,59 @@ impl ToolRouter {
             && matches!(kind, continuations::ContinuationKind::NativeToolRound);
         if responses.is_some() || state.is_some() {
             if single_round {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
             context.authorize_continuation()?;
             context.ensure_principal_lifecycle_active()?;
-            let binding = binding.as_ref().ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::AuthorizationRequired
-                    .into_error(context.protocol_era)
-            })?;
-            let token = state.as_deref().ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era)
-            })?;
-            let consumed = self
-                .continuation_registry
-                .consume(token, binding)
-                .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?;
+            let binding = binding
+                .as_ref()
+                .ok_or(ProtocolOutcome::AuthorizationRequired)?;
+            let token = state
+                .as_deref()
+                .ok_or(ProtocolOutcome::ExpiredContinuation)?;
+            let consumed = self.continuation_registry.consume(token, binding)?;
             let parked = consumed.value;
             reservation = Some(consumed.reservation);
             if parked.route != route {
-                return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::ExpiredContinuation.into());
             }
             if parked.round >= MRTR_MAX_ROUNDS {
-                return Err(crate::protocol::ProtocolOutcome::QuotaExceeded
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::QuotaExceeded.into());
             }
             if parked.chain_expires_at <= std::time::Instant::now() {
-                return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::ExpiredContinuation.into());
             }
             round = parked.round + 1;
             chain_expires_at = parked.chain_expires_at;
             let current_upstream = self
                 .server_manager
-                .get_upstream(&route.server_id)
-                .ok_or_else(|| {
-                    crate::protocol::ProtocolOutcome::ExpiredContinuation
-                        .into_error(context.protocol_era)
-                })?;
+                .get_upstream(&route.target.server)
+                .ok_or(ProtocolOutcome::ExpiredContinuation)?;
             if !Arc::ptr_eq(&current_upstream, &parked.upstream) {
-                return Err(crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era));
+                return Err(ProtocolOutcome::ExpiredContinuation.into());
             }
-            let responses = responses.ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era)
-            })?;
-            continuations::validate_input_responses(&parked.input_requests, responses)
-                .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?;
+            let responses = responses.ok_or(ProtocolOutcome::ExpiredContinuation)?;
+            continuations::validate_input_responses(&parked.input_requests, responses)?;
             *state = parked.upstream_request_state;
         } else if !single_round
             && self
                 .server_manager
-                .get_upstream(&route.server_id)
+                .get_upstream(&route.target.server)
                 .is_some_and(|upstream| {
                     upstream.protocol_era == crate::protocol::ProtocolEra::Modern
                 })
         {
             context.authorize_continuation()?;
             context.ensure_principal_lifecycle_active()?;
-            let principal = context.principal.as_ref().ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::AuthorizationRequired
-                    .into_error(context.protocol_era)
-            })?;
-            reservation = Some(
-                self.continuation_registry
-                    .reserve_at(principal, MRTR_MAX_BYTES, route.route_generation)
-                    .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?,
-            );
+            let principal = context
+                .principal
+                .as_ref()
+                .ok_or(ProtocolOutcome::AuthorizationRequired)?;
+            reservation = Some(self.continuation_registry.reserve_at(
+                principal,
+                MRTR_MAX_BYTES,
+                route.route_generation,
+            )?);
         }
 
         Ok(NativeRound {
@@ -3478,9 +1804,7 @@ impl ToolRouter {
             round,
             chain_expires_at,
         } = lease;
-        let binding = binding.ok_or_else(|| {
-            crate::protocol::ProtocolOutcome::AuthorizationRequired.into_error(context.protocol_era)
-        })?;
+        let binding = binding.ok_or(ProtocolOutcome::AuthorizationRequired)?;
         let input_requests = input_required.input_requests.clone().unwrap_or_default();
         if input_requests.is_empty()
             || input_requests.values().any(|request| {
@@ -3492,8 +1816,7 @@ impl ToolRouter {
                 )
             })
         {
-            return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                .into_error(context.protocol_era));
+            return Err(ProtocolOutcome::UnsupportedBridge.into());
         }
         if let Some(caps) = &context.round_capabilities {
             for request in input_requests.values() {
@@ -3523,17 +1846,12 @@ impl ToolRouter {
                 None,
             ));
         }
-        let reservation = reservation.ok_or_else(|| {
-            crate::protocol::ProtocolOutcome::UnsupportedBridge.into_error(context.protocol_era)
-        })?;
+        let reservation = reservation.ok_or(ProtocolOutcome::UnsupportedBridge)?;
         let upstream = self
             .server_manager
-            .get_upstream(&route.server_id)
+            .get_upstream(&route.target.server)
             .filter(|upstream| upstream.generation() == route.upstream_generation)
-            .ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::ExpiredContinuation
-                    .into_error(context.protocol_era)
-            })?;
+            .ok_or(ProtocolOutcome::ExpiredContinuation)?;
         #[cfg(test)]
         if let Some(gate) = self
             .continuation_insert_gate
@@ -3544,30 +1862,26 @@ impl ToolRouter {
             gate.entered.wait();
             gate.release.wait();
         }
-        let token = self
-            .continuation_registry
-            .insert_reserved(
-                binding,
-                NativeContinuation {
-                    upstream_request_state: input_required.request_state.take(),
-                    input_requests,
-                    route,
-                    upstream,
-                    round,
-                    chain_expires_at,
-                },
-                reservation,
-            )
-            .map_err(|error| error.protocol_outcome().into_error(context.protocol_era))?;
+        let token = self.continuation_registry.insert_reserved(
+            binding,
+            NativeContinuation {
+                upstream_request_state: input_required.request_state.take(),
+                input_requests,
+                route,
+                upstream,
+                round,
+                chain_expires_at,
+            },
+            reservation,
+        )?;
         input_required.request_state = Some(token);
         Ok(())
     }
 
-    /// Route one tool call to its server and wait for the answer. Every
-    /// tool call, a task's and a task create's included, runs through here,
-    /// so the health gate, circuit breaker, call slots, timeout, metrics,
-    /// result sanitizing and the resend rule apply to each the same way.
-    /// A safe resend after reconnect inherits the original deadline.
+    /// Route one tool call to its server and wait for the answer. Every tool
+    /// call, a task's and a task create's included, runs through here, so the
+    /// health gate, circuit breaker, call slots, timeout, metrics, result
+    /// sanitizing and the resend rule apply to each the same way.
     fn call_tool_inner<'a>(
         &'a self,
         tool_name: &'a str,
@@ -3595,9 +1909,7 @@ impl ToolRouter {
                 && let Some(plug_tool) = PlugTool::named(tool_name)
             {
                 if !self.meta_tool_visible_for_call(plug_tool, downstream.as_ref()) {
-                    return Err(McpError::from(ProtocolError::ToolNotFound {
-                        tool_name: tool_name.to_string(),
-                    }));
+                    return Err(tool_not_found(tool_name));
                 }
                 return match plug_tool {
                     PlugTool::ListServers => {
@@ -3616,60 +1928,45 @@ impl ToolRouter {
                 };
             }
 
-            let cache = self.cache.load_full();
-            let (server_id, original_name) = cache.resolve_route(tool_name).ok_or_else(|| {
-                McpError::from(ProtocolError::ToolNotFound {
-                    tool_name: tool_name.to_string(),
-                })
-            })?;
-
+            let tool = self.cache.load().tools.resolve(tool_name).cloned();
+            let behind = tool.as_ref().and_then(|tool| tool.behind.as_ref());
             // The route may have changed between discovery and dispatch.
-            if selected.is_some_and(|server| server != server_id.as_str()) {
+            if selected.is_some_and(|server| {
+                tool.is_some() && behind.is_none_or(|behind| behind.server != server)
+            }) {
                 return Err(McpError::invalid_params("unknown server tool", None));
             }
-            let server_id = server_id.clone();
-            let original_name = original_name.to_string();
-            let safe_to_repeat = cache.may_resend(tool_name);
-            drop(cache);
+            let (Some(tool), Some(behind)) = (&tool, behind) else {
+                return Err(tool_not_found(tool_name));
+            };
+            let ServerTool {
+                server: server_id,
+                tool: original_name,
+            } = behind.clone();
+            let safe_to_repeat = tool.may_resend();
 
             if selected.is_none() && matches!(kind, CallKind::Direct) {
                 self.ensure_lazy_tool_loaded_for_direct_call(downstream.as_ref(), tool_name)?;
             }
 
-            let era = downstream
-                .as_ref()
-                .map(|context| context.protocol_era)
-                .unwrap_or(crate::protocol::ProtocolEra::Legacy);
-
-            // Health gate — auth failure is actionable and must not be
-            // flattened into a generic availability failure. The existing
-            // outcome encoding tells clients not to retry until they have
-            // re-authorized, without returning any credential material.
+            // A server that needs signing in gets its own error, which tells
+            // clients not to retry until they have, and carries no credential
+            // material.
             let health = self.server_manager.health(&server_id);
             if let Some(outcome) = health.and_then(health_gate_outcome) {
-                return Err(outcome.into_error(era));
+                return Err(outcome.into());
             }
 
             if let Some(cb) = self.server_manager.circuit_breaker(&server_id) {
-                cb.call_allowed().map_err(|_: CircuitBreakerError| {
-                    McpError::from(ProtocolError::ServerUnavailable {
-                        server_id: server_id.clone(),
-                    })
-                })?;
+                cb.call_allowed()
+                    .map_err(|_: CircuitBreakerError| server_unavailable(&server_id))?;
             }
 
-            let unavailable = || {
-                McpError::from(ProtocolError::ServerUnavailable {
-                    server_id: server_id.clone(),
-                })
-            };
-            let slot_wait = Duration::from_secs(
-                self.server_manager
-                    .get_upstream(&server_id)
-                    .ok_or_else(unavailable)?
-                    .config
-                    .call_timeout_secs,
-            );
+            let unavailable = || server_unavailable(&server_id);
+            if self.server_manager.get_upstream(&server_id).is_none() {
+                return Err(unavailable());
+            }
+            let slot_wait = self.server_manager.call_timeout(&server_id);
 
             let deadline = retry_deadline
                 .or_else(|| started.checked_add(slot_wait))
@@ -3703,7 +2000,6 @@ impl ToolRouter {
             }
             upstream_params.input_responses = round.input_responses.clone();
             upstream_params.request_state = round.request_state.clone();
-            let downstream_progress_token = progress_token.clone();
             if let Some(meta) = extension_meta.clone() {
                 merge_call_extension_meta(&mut upstream_params, meta);
             }
@@ -3728,50 +2024,18 @@ impl ToolRouter {
                 ClientRequest::CallToolRequest(CallToolRequest::new(upstream_params))
             };
 
-            struct ActiveCallGuard<'a> {
-                router: &'a ToolRouter,
-                call_id: u64,
-                armed: bool,
-            }
-            impl<'a> ActiveCallGuard<'a> {
-                fn disarm(&mut self) {
-                    self.armed = false;
-                }
-            }
-            impl Drop for ActiveCallGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.router.remove_active_call(self.call_id);
-                    }
-                }
-            }
-            let mut active_call_guard = None;
-            if let Some(call_context) = downstream.clone().filter(|_| kind.downstream_cancels()) {
-                self.register_active_call(
-                    call_id,
-                    ActiveCallRecord {
-                        downstream: call_context,
-                        upstream_server_id: server_id.clone(),
-                        upstream_request_id: None,
-                        downstream_progress_token: downstream_progress_token.clone(),
-                        // RMCP owns the outgoing token provider and replaces
-                        // any token on the request. Record the actual token
-                        // from `RequestHandle` immediately after send.
-                        upstream_progress_token: None,
-                        pending_cancel_reason: None,
-                    },
-                )?;
-                active_call_guard = Some(ActiveCallGuard {
-                    router: self,
-                    call_id,
-                    armed: true,
-                });
-            }
+            let mut active_call = downstream
+                .clone()
+                .filter(|_| kind.downstream_cancels())
+                .map(|context| {
+                    self.active_calls
+                        .register(call_id, context, &server_id, progress_token.clone())
+                })
+                .transpose()?;
 
-            // A server whose connection already ended (its process exited
-            // between calls) is reconnected before the call is sent. Nothing
-            // has left Plug yet, so this can never run a tool twice. A failed
-            // reconnect falls through to the ordinary unavailable error.
+            // A server whose process exited between calls is reconnected first.
+            // Nothing has left Plug yet, so this cannot run a tool twice. A
+            // failed reconnect ends in the ordinary unavailable error.
             if !is_retry
                 && self
                     .server_manager
@@ -3793,11 +2057,9 @@ impl ToolRouter {
                 }
             }
 
-            // Reserve the downstream key before waiting for upstream
-            // concurrency. A duplicate modern request must be rejected while
-            // the first is queued or executing, rather than waiting for the
-            // semaphore and becoming a second side effect after the first
-            // call unregisters.
+            // Register the request before waiting for a call slot. A duplicate
+            // must be refused while the first is queued, or it runs as a second
+            // side effect once the first unregisters.
             let queued = tokio::time::Instant::now();
             let permit = if let Some(sem) = self.server_manager.call_slots(&server_id) {
                 let busy = || {
@@ -3827,10 +2089,10 @@ impl ToolRouter {
                                 1,
                             )
                             .map_err(|_| busy())?;
-                        // Tokio grants these permits FIFO. Cancellation drops both reservations.
+                        // Tokio grants these permits first come, first served.
                         tokio::select! {
                             biased;
-                            _ = cancelled.cancelled() => return Err(crate::protocol::ProtocolOutcome::Cancelled.into_error(era)),
+                            _ = cancelled.cancelled() => return Err(ProtocolOutcome::Cancelled.into()),
                             _ = tokio::time::sleep_until(deadline) => return Err(busy()),
                             result = sem.acquire_owned() => result.map_err(|_| unavailable())?,
                         }
@@ -3842,22 +2104,22 @@ impl ToolRouter {
             };
             let queue_ms = queued.elapsed().as_millis() as u64;
             if cancelled.is_cancelled() {
-                return Err(crate::protocol::ProtocolOutcome::Cancelled.into_error(era));
+                return Err(ProtocolOutcome::Cancelled.into());
             }
             if let Some(context) = &downstream {
                 context.ensure_principal_lifecycle_active()?;
             }
             self.ensure_client_may_use_tool(downstream.as_ref(), tool_name)?;
 
-            // Resolve the live peer only after the queue wait. A reconnect may
-            // replace the upstream while this call is waiting for a permit;
-            // retaining the pre-wait peer would dispatch onto the retired
-            // session. Continuations also need their route checked against the
-            // connection that will actually receive the resumed call.
-            // Reserve this generation before looking it up. A Slack promotion
-            // must either see this reservation or publish before the lookup.
-            let mut slack_call =
-                (server_id == "slack").then(|| self.server_manager.begin_slack_call());
+            // Look the server up only after the queue wait: a reconnect may
+            // have replaced its connection.
+            //
+            // Watched from before the lookup, so a server being handed to a new
+            // process knows of this call; see `ServerManager::begin_call`.
+            let mut watch = self.server_manager.begin_call(&server_id);
+            // `upstream` stays held until the call is answered: a server replaced
+            // meanwhile, as a token refresh does, closes its old connection at
+            // once when nothing holds it.
             let upstream = self
                 .server_manager
                 .get_upstream(&server_id)
@@ -3865,38 +2127,28 @@ impl ToolRouter {
             // The upstream may have reconnected in another era since the task
             // was admitted.
             if matches!(kind, CallKind::Task(_)) && !task_can_carry(Some(upstream.protocol_era)) {
-                return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge.into_error(era));
+                return Err(ProtocolOutcome::UnsupportedBridge.into());
             }
 
             if let Some(expected) = &round.expected_route {
-                let (actual, _) = self.tool_route_identity(tool_name)?;
+                let actual = self.tool_route_identity(tool_name)?;
                 if actual != *expected {
-                    return Err(
-                        crate::protocol::ProtocolOutcome::ExpiredContinuation.into_error(era)
-                    );
+                    return Err(ProtocolOutcome::ExpiredContinuation.into());
                 }
             }
 
-            let timeout_duration = Duration::from_secs(upstream.config.call_timeout_secs);
-            let transport_type = upstream.config.transport.clone();
-            let peer = upstream.client.peer().clone();
-            // Held until the call is answered. A server replaced meanwhile,
-            // as a token refresh does, retires its old connection at once
-            // when nothing else holds it, which cut this call off.
-            let _held_through_the_call = upstream;
+            let timeout_duration = self.server_manager.call_timeout(&server_id);
 
             // No `options.timeout`: rmcp's timeout path cancels through an
             // unbounded `send_notification`, so a wedged sink would hang the
-            // call forever. The bounds are the `tokio::time::timeout`s below,
-            // the answer's paired with a cancel bounded on its own. rmcp's
-            // peer channel is bounded too, so sending can wait before a
-            // request id exists to cancel.
+            // call forever. rmcp's peer channel is bounded, so sending can wait
+            // too, before a request id exists to cancel.
             let mut options = PeerRequestOptions::default();
             options.meta = extension_meta.clone().map(RequestMetaObject);
             let single_round = downstream
                 .as_ref()
                 .is_none_or(DownstreamCallContext::single_round_tools);
-            if _held_through_the_call.protocol_era == crate::protocol::ProtocolEra::Modern {
+            if upstream.protocol_era == crate::protocol::ProtocolEra::Modern {
                 // rmcp otherwise sends Plug's own interactive capabilities.
                 let caps = if single_round {
                     Some(ClientCapabilities::default())
@@ -3913,15 +2165,13 @@ impl ToolRouter {
                         .set_client_capabilities(caps);
                 }
             }
-            // rmcp puts its own progress token on every request it sends;
+            // rmcp puts its own progress token on every request;
             // `request_progress_token` below is the one to map back.
             let sending = tokio::time::Instant::now();
             if sending >= deadline {
                 return Err(timed_out());
             }
-            if let Some(call) = &mut slack_call {
-                call.sending();
-            }
+            watch.sending();
             let RequestHandle {
                 mut rx,
                 id: upstream_request_id,
@@ -3930,15 +2180,12 @@ impl ToolRouter {
                 ..
             } = answer_within(
                 deadline - sending,
-                peer.send_cancellable_request(request, options),
+                upstream
+                    .client
+                    .peer()
+                    .send_cancellable_request(request, options),
             )
-            .await
-            .inspect_err(|_| {
-                if let Some(ref mut guard) = active_call_guard {
-                    guard.disarm();
-                }
-                self.remove_active_call(call_id);
-            })?;
+            .await?;
 
             match &kind {
                 CallKind::Task(task_id) => {
@@ -3953,14 +2200,13 @@ impl ToolRouter {
                 }
                 CallKind::CreateTask => {}
                 CallKind::Direct | CallKind::Invoked => {
-                    self.attach_upstream_request_id(
-                        call_id,
-                        &server_id,
-                        upstream_request_id.clone(),
-                        downstream_progress_token
-                            .as_ref()
-                            .map(|_| request_progress_token),
-                    );
+                    let asked = progress_token.as_ref().map(|_| request_progress_token);
+                    if let Some(reason) = active_call
+                        .as_ref()
+                        .and_then(|call| call.sent(upstream_request_id.clone(), asked))
+                    {
+                        self.forward_cancel(&server_id, upstream_request_id.clone(), reason);
+                    }
                 }
             }
             tracing::info!(
@@ -4009,74 +2255,24 @@ impl ToolRouter {
                 }
             };
 
-            if let Some(call) = &mut slack_call
-                && let Ok(ServerResult::CallToolResult(response)) = &result
-                // An MCP reply can itself report an unresolved Slack write.
-                && !response.structured_content.as_ref().is_some_and(|v| v["error"]["code"] == "outcome_unknown")
-            {
-                let prepare = round
-                    .arguments
-                    .as_ref()
-                    .and_then(|args| args.get("action"))
-                    .and_then(|action| action.as_str())
-                    .is_some_and(|action| action.trim() == "prepare");
-                call.answered(prepare);
-            }
+            watch.answered(round.arguments.as_ref(), &result);
 
             drop(permit);
 
-            // Metrics RAII: any early exit / panic after await still records a
-            // failure unless a terminal arm settles the guard first.
-            struct MetricsCallGuard<'a> {
-                server_manager: &'a ServerManager,
-                server_id: String,
-                start: std::time::Instant,
-                settled: bool,
-            }
-            impl MetricsCallGuard<'_> {
-                fn settle(&mut self, ok: bool) {
-                    if self.settled {
-                        return;
-                    }
-                    let duration_ms = self.start.elapsed().as_millis() as u64;
-                    self.server_manager
-                        .record_call(&self.server_id, ok, duration_ms);
-                    self.settled = true;
-                }
-            }
-            impl Drop for MetricsCallGuard<'_> {
-                fn drop(&mut self) {
-                    self.settle(false);
-                }
-            }
-            let mut metrics_guard = MetricsCallGuard {
-                server_manager: &self.server_manager,
-                server_id: server_id.clone(),
-                start: call_start,
-                settled: false,
-            };
             let duration_ms = call_start.elapsed().as_millis() as u64;
 
             let cb = self.server_manager.circuit_breaker(&server_id);
 
-            // Close out this attempt's ledgers: record the circuit breaker
-            // outcome and call metrics when given, then drop the active-call
-            // registration. `None` leaves that ledger untouched.
-            let mut finish = |breaker_ok: Option<bool>, metrics_ok: Option<bool>| {
-                if let (Some(ok), Some(cb)) = (breaker_ok, &cb) {
-                    if ok {
-                        cb.on_success();
-                    } else {
-                        cb.on_failure();
-                    }
+            // Close out this attempt: count it, and tell the breaker how it
+            // went when it says something about the server.
+            let mut finish = |breaker_ok: Option<bool>, ok: bool| {
+                match (breaker_ok, &cb) {
+                    (Some(true), Some(cb)) => cb.on_success(),
+                    (Some(false), Some(cb)) => cb.on_failure(),
+                    _ => {}
                 }
-                if let Some(ok) = metrics_ok {
-                    metrics_guard.settle(ok);
-                }
-                if let Some(guard) = active_call_guard.as_mut() {
-                    guard.disarm();
-                }
-                self.remove_active_call(call_id);
+                self.server_manager.record_call(&server_id, ok, duration_ms);
+                active_call = None;
             };
 
             let lost = result.as_ref().err().and_then(LostSession::of);
@@ -4084,7 +2280,7 @@ impl ToolRouter {
                 Ok(answer) if matches!(kind, CallKind::CreateTask) => {
                     match crate::legacy_tasks::parse_create_result(answer) {
                         Ok(created) => {
-                            finish(Some(true), Some(true));
+                            finish(Some(true), true);
                             tracing::info!(
                                 call_id,
                                 trace_id = %trace_id,
@@ -4099,7 +2295,7 @@ impl ToolRouter {
                             )))
                         }
                         Err(error) => {
-                            finish(None, Some(false));
+                            finish(None, false);
                             tracing::warn!(
                                 call_id,
                                 trace_id = %trace_id,
@@ -4116,10 +2312,9 @@ impl ToolRouter {
                     }
                 }
                 Ok(ServerResult::CallToolResult(mut response)) => {
-                    // Sanitize before artifact serialization, cache/buffer
-                    // decisions, IPC conversion, or downstream encoding.
+                    // Before anything keeps or encodes the result.
                     outward_tool_result(&server_id, &mut response);
-                    finish(Some(true), Some(true));
+                    finish(Some(true), true);
                     tracing::info!(
                         call_id,
                         trace_id = %trace_id,
@@ -4136,27 +2331,18 @@ impl ToolRouter {
                         return Ok(response.into());
                     }
                     self.artifact_store
-                        .maybe_spill_result_of(
-                            Some((&server_id, &original_name)),
-                            tool_name,
-                            response,
-                        )
+                        .maybe_spill_result_of(&tool.source(), response)
                         .await
                         .map(Into::into)
                 }
                 Ok(ServerResult::InputRequiredResult(response)) => {
                     if single_round {
-                        // Never replay a possibly effectful call or expose an
-                        // upstream continuation to a client that cannot resume it.
-                        finish(Some(true), Some(false));
-                        return Err(
-                            crate::protocol::ProtocolOutcome::UnsupportedBridge.into_error(era)
-                        );
+                        // Sending the call again could repeat its effect, and
+                        // this client cannot resume it.
+                        finish(Some(true), false);
+                        return Err(ProtocolOutcome::UnsupportedBridge.into());
                     }
-                    // A modern upstream completed this round and supplied its
-                    // own continuation contract. Do not retain or replay the
-                    // old request handle; the downstream retry is a new round.
-                    finish(Some(true), Some(true));
+                    finish(Some(true), true);
                     tracing::info!(
                         call_id,
                         trace_id = %trace_id,
@@ -4168,10 +2354,9 @@ impl ToolRouter {
                     Ok(CallToolResponse::InputRequired(response))
                 }
                 Err(_) if lost == Some(LostSession::MayHaveArrived) && !safe_to_repeat => {
-                    // The connection dropped after the call was sent. The
-                    // tool may have run, so Plug does not send it again: a
-                    // second message or a second record is worse than an
-                    // error. The server is reconnected for the next call.
+                    // The tool may have run, so Plug does not send the call
+                    // again: a second message or a second record is worse than
+                    // an error. The server is reconnected for the next call.
                     tracing::warn!(
                         server = %server_id,
                         tool = %original_name,
@@ -4179,7 +2364,7 @@ impl ToolRouter {
                         trace_id = %trace_id,
                         "server connection dropped mid-call; not sending the call again"
                     );
-                    finish(None, Some(false));
+                    finish(None, false);
                     self.reconnect_server_in_background(server_id.clone());
                     Err(McpError::internal_error(
                         format!(
@@ -4202,7 +2387,9 @@ impl ToolRouter {
                         trace_id = %trace_id,
                         "session error detected, attempting reconnect"
                     );
-                    finish(None, None);
+                    // Counted, so the blip that caused the reconnect shows. The
+                    // retry counts its own outcome.
+                    finish(None, false);
 
                     match tokio::time::timeout_at(deadline, self.reconnect_server_now(&server_id))
                         .await
@@ -4215,10 +2402,6 @@ impl ToolRouter {
                                 trace_id = %trace_id,
                                 "reconnected, retrying tool call"
                             );
-                            // Count the transient failure that triggered the
-                            // reconnect so the degradation blip is visible; the
-                            // retry below records its own (terminal) outcome.
-                            metrics_guard.settle(false);
                         }
                         Err(_) => {
                             tracing::error!(
@@ -4230,7 +2413,6 @@ impl ToolRouter {
                             if let Some(cb) = &cb {
                                 cb.on_failure();
                             }
-                            metrics_guard.settle(false);
                             return Err(map_service_error(e));
                         }
                     }
@@ -4254,9 +2436,9 @@ impl ToolRouter {
                         timeout_secs = timeout.as_secs(),
                         "upstream tool call timed out"
                     );
-                    finish(None, Some(false));
+                    finish(None, false);
 
-                    if matches!(transport_type, crate::config::TransportType::Stdio) {
+                    if upstream.transport == crate::config::TransportType::Stdio {
                         self.reconnect_server_in_background(server_id.clone());
                     }
 
@@ -4272,13 +2454,11 @@ impl ToolRouter {
                         code = error.code.0,
                         "upstream tool call failed"
                     );
-                    finish(Some(false), Some(false));
+                    finish(Some(false), false);
                     Err(error)
                 }
                 Ok(_) => {
-                    // An unexpected upstream response is a terminal failure —
-                    // record it like the other terminal branches.
-                    finish(None, Some(false));
+                    finish(None, false);
                     Err(McpError::internal_error(
                         "unexpected response type from upstream tool call",
                         None,
@@ -4304,7 +2484,7 @@ impl ToolRouter {
             LazyToolSurface::Bridge => plug_tool == PlugTool::SearchTools,
             LazyToolSurface::LegacyMeta => true,
             LazyToolSurface::Standard | LazyToolSurface::Native => {
-                self.cache.load().resolve_route(plug_tool.name()).is_some()
+                self.cache.load().tools.resolve(plug_tool.name()).is_some()
             }
         }
     }
@@ -4313,11 +2493,12 @@ impl ToolRouter {
         let client_key = downstream.and_then(|context| context.client_key.as_deref());
         let snapshot = self.cache.load();
         let mut tool_counts: HashMap<&str, usize> = HashMap::new();
-        for (tool_name, (server_id, _)) in snapshot.routes.iter() {
-            if server_id != crate::tool_naming::INTERNAL_SERVER_ID
-                && self.client_may_use_tool(client_key, tool_name)
+        let access = self.access_of(client_key);
+        for tool in snapshot.tools.iter() {
+            if let Some(behind) = &tool.behind
+                && access.as_ref().is_none_or(|access| access.permits(tool))
             {
-                *tool_counts.entry(server_id.as_str()).or_insert(0) += 1;
+                *tool_counts.entry(behind.server.as_str()).or_insert(0) += 1;
             }
         }
 
@@ -4368,17 +2549,22 @@ impl ToolRouter {
             .unwrap_or(25);
 
         let snapshot = self.cache.load();
+        let access = self.access_of(client_key);
         let mut matches = Vec::new();
-        for tool in snapshot.tools_all.iter() {
-            let Some((server_id, _)) = snapshot.routes.get(tool.name.as_ref()) else {
+        for routed in snapshot.tools.iter() {
+            let Some(ServerTool {
+                server: server_id, ..
+            }) = &routed.behind
+            else {
                 continue;
             };
-            if server_id == crate::tool_naming::INTERNAL_SERVER_ID {
+            if access
+                .as_ref()
+                .is_some_and(|access| !access.permits(routed))
+            {
                 continue;
             }
-            if !self.client_may_use_tool(client_key, tool.name.as_ref()) {
-                continue;
-            }
+            let tool = &routed.tool;
             if let Some(filter) = server_filter.as_ref()
                 && server_id.to_lowercase() != *filter
             {
@@ -4416,9 +2602,8 @@ impl ToolRouter {
         )]))
     }
 
-    /// Return the search index for `snapshot`, building it on first use.
-    /// A racing search against an older snapshot builds its own index
-    /// without replacing the cached one for the newer snapshot.
+    /// The search index for `snapshot`, built on first use. A search still on
+    /// an older snapshot does not replace the newer one's index.
     fn search_index_for(&self, snapshot: &Arc<RouterSnapshot>) -> Arc<ToolSearchIndex> {
         let mut cached = self
             .search_index
@@ -4436,7 +2621,6 @@ impl ToolRouter {
         index
     }
 
-    /// Handle the `plug__search_tools` meta-tool call.
     fn handle_search_tools(
         &self,
         arguments: Option<serde_json::Map<String, serde_json::Value>>,
@@ -4502,27 +2686,26 @@ impl ToolRouter {
             .unwrap_or(5);
         let client_key = downstream.and_then(|context| context.client_key.as_deref());
         let snapshot = self.cache.load_full();
-        let access = self.client_access.load();
-        let policy = client_key.and_then(|key| access.get(key));
+        let access = self.access_of(client_key);
         let index = self.search_index_for(&snapshot);
         let mut groups = vec![Vec::new(); queries.len()];
         for entry in &index.entries {
-            if scope.is_some_and(|id| id != entry.server_id)
-                || policy.is_some_and(|rules| {
-                    !rules.permits_tool(&snapshot, &entry.tool_name, &self.config.prefix_delimiter)
-                })
+            if scope.is_some_and(|id| id != entry.tool.server_id())
+                || access
+                    .as_ref()
+                    .is_some_and(|access| !access.permits(&entry.tool))
             {
                 continue;
             }
             for ((phrase, terms), group) in queries.iter().zip(&mut groups) {
                 if let Some(score) = score_normalized_match(&entry.text, phrase, terms) {
-                    group.push((score, entry.server_id.as_str(), entry.tool_name.as_str()));
+                    group.push((score, &*entry.tool));
                 }
             }
         }
         for group in &mut groups {
-            let order = |a: &(i64, &str, &str), b: &(i64, &str, &str)| {
-                b.0.cmp(&a.0).then_with(|| a.2.cmp(b.2))
+            let order = |a: &(i64, &RoutedTool), b: &(i64, &RoutedTool)| {
+                b.0.cmp(&a.0).then_with(|| a.1.listed().cmp(b.1.listed()))
             };
             if group.len() > limit {
                 group.select_nth_unstable_by(limit, order);
@@ -4535,9 +2718,11 @@ impl ToolRouter {
         while ranked.len() < limit {
             let before = ranked.len();
             for group in &mut groups {
-                if let Some(hit) =
-                    group.find(|hit| !ranked.iter().any(|&(_, _, name)| name == hit.2))
-                {
+                if let Some(hit) = group.find(|(_, tool)| {
+                    !ranked
+                        .iter()
+                        .any(|(_, taken): &(i64, &RoutedTool)| taken.listed() == tool.listed())
+                }) {
                     ranked.push(hit);
                     if ranked.len() == limit {
                         break;
@@ -4564,10 +2749,9 @@ impl ToolRouter {
         let mut matches = Vec::new();
         let mut tools = Vec::new();
         let mut available_tools = Vec::new();
-        for (score, server_id, tool_name) in ranked {
-            let Some(tool) = snapshot.tool_by_name(tool_name) else {
-                continue;
-            };
+        for (score, routed) in ranked {
+            let tool = &routed.tool;
+            let server_id = routed.server_id();
             let canonical_name = tool.name.to_string();
             let description = tool.description.as_deref().unwrap_or("");
             let mut hit =
@@ -4588,20 +2772,17 @@ impl ToolRouter {
                 tools.push(tool.clone());
             }
         }
-        drop(snapshot);
 
         let mut newly_loaded_tools = Vec::new();
         let mut evicted_tools = Vec::new();
         let mut visible_set_changed = false;
-        if let Some(downstream) = downstream
-            && matches!(
-                self.config.lazy_surface_for_client(downstream.client_type),
-                LazyToolSurface::Bridge
-            )
+        if let Some(downstream) = downstream.filter(|_| bridge)
             && !available_tools.is_empty()
         {
-            let session_key = self.lazy_session_key_from_context(Some(downstream))?;
-            let mut loaded = self.lazy_working_sets.entry(session_key).or_default();
+            let mut loaded = self
+                .lazy_working_sets
+                .entry(downstream.lazy_session_key())
+                .or_default();
 
             for tool_name in &available_tools {
                 if let Some(position) = loaded.iter().position(|name| name == tool_name) {
@@ -4680,67 +2861,33 @@ impl ToolRouter {
             if let Some(context) = downstream.as_ref() {
                 self.ensure_tool_round_supported(target, context, false, false)?;
                 if !context.single_round_tools() {
-                    let (route, _) = self.tool_route_identity(target)?;
+                    let route = self.tool_route_identity(target)?;
                     if self
                         .server_manager
-                        .get_upstream(&route.server_id)
+                        .get_upstream(&route.target.server)
                         .is_some_and(|upstream| {
                             upstream.protocol_era == crate::protocol::ProtocolEra::Modern
                         })
                     {
-                        // `plug__invoke_tool` returns a legacy-shaped complete
-                        // result and has nowhere to carry requestState/inputRequests.
-                        // Modern callers must use the direct route for native rounds.
-                        return Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                            .into_error(context.protocol_era));
+                        // `plug__invoke_tool` returns a complete result and has
+                        // nowhere to carry a question. Modern callers must call
+                        // the tool directly for that.
+                        return Err(ProtocolOutcome::UnsupportedBridge.into());
                     }
                 }
             }
 
             self.call_tool_inner(
                 target,
-                ToolRoundInput {
-                    arguments: forwarded_arguments,
-                    input_responses: None,
-                    request_state: None,
-                    expected_route: None,
-                },
+                ToolRoundInput::of(forwarded_arguments),
                 progress_token,
                 downstream,
                 CallKind::Invoked,
                 None,
             )
             .await
-            .and_then(|response| match response {
-                CallToolResponse::Complete(result) => Ok(result),
-                CallToolResponse::InputRequired(_) => {
-                    Err(crate::protocol::ProtocolOutcome::UnsupportedBridge
-                        .into_error(crate::protocol::ProtocolEra::Legacy))
-                }
-                CallToolResponse::Task(_) => Err(McpError::internal_error(
-                    "unexpected task response from plug__invoke_tool".to_string(),
-                    None,
-                )),
-                _ => Err(McpError::internal_error(
-                    "unsupported response from plug__invoke_tool".to_string(),
-                    None,
-                )),
-            })
+            .and_then(completed)
         })
-    }
-
-    fn lazy_session_key_from_context(
-        &self,
-        downstream: Option<&DownstreamCallContext>,
-    ) -> Result<String, McpError> {
-        let Some(downstream) = downstream else {
-            return Err(McpError::from(ProtocolError::InvalidRequest {
-                detail: "lazy tool working-set actions require a downstream session".to_string(),
-            }));
-        };
-        Ok(downstream
-            .transport
-            .lazy_session_key(downstream.client_id.as_ref()))
     }
 
     fn json_tool_result(&self, value: serde_json::Value) -> Result<CallToolResult, McpError> {
@@ -4763,30 +2910,27 @@ impl ToolRouter {
         ) {
             return Ok(());
         }
-        let session_key = downstream
-            .transport
-            .lazy_session_key(downstream.client_id.as_ref());
-        let Some(mut loaded) = self.lazy_working_sets.get_mut(&session_key) else {
+        let mut loaded = self
+            .lazy_working_sets
+            .get_mut(&downstream.lazy_session_key());
+        let found = loaded.as_mut().and_then(|loaded| {
+            let at = loaded
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(tool_name))?;
+            Some((at, loaded))
+        });
+        let Some((at, loaded)) = found else {
             return Err(McpError::from(ProtocolError::InvalidRequest {
                 detail: format!(
                     "{tool_name} is hidden in this lazy tool session; call plug__search_tools first"
                 ),
             }));
         };
-        if let Some(position) = loaded
-            .iter()
-            .position(|loaded_name| loaded_name.eq_ignore_ascii_case(tool_name))
-        {
-            if let Some(loaded_name) = loaded.remove(position) {
-                loaded.push_back(loaded_name);
-            }
-            return Ok(());
+        // Used now, so the last to be put away.
+        if let Some(name) = loaded.remove(at) {
+            loaded.push_back(name);
         }
-        Err(McpError::from(ProtocolError::InvalidRequest {
-            detail: format!(
-                "{tool_name} is hidden in this lazy tool session; call plug__search_tools first"
-            ),
-        }))
+        Ok(())
     }
 
     pub fn server_manager(&self) -> &Arc<ServerManager> {
@@ -4799,7 +2943,8 @@ impl ToolRouter {
     pub(crate) fn linked(config: RouterConfig) -> Arc<Self> {
         Arc::new_cyclic(|router: &Weak<Self>| {
             let events: Weak<dyn crate::server::UpstreamEvents> = router.clone();
-            Self::new(Arc::new(ServerManager::reporting_to(events)), config)
+            let servers = ServerManager::reporting_to(events, crate::paths::default_config_path());
+            Self::new(Arc::new(servers), config)
         })
     }
 }
@@ -4852,7 +2997,7 @@ impl crate::server::UpstreamEvents for ToolRouter {
     }
 
     fn resource_updated(&self, server: &str, mut params: ResourceUpdatedNotificationParam) {
-        self.name_skill_server(server, &mut params.uri);
+        skills::name_server_in(server, &mut params.uri);
         self.route_upstream_resource_updated(server, params);
     }
 
@@ -4877,27 +3022,40 @@ enum LostSession {
 }
 
 impl LostSession {
-    /// rmcp reports transport failures only as text: an HTTP 404 "Session
-    /// not found" and refused or reset connections arrive as
-    /// `TransportSend` with the cause in its message. Tool errors
-    /// (`McpError`), timeouts and cancels are not lost sessions.
+    /// Tool errors, timeouts and cancels are not lost sessions, nor is a
+    /// refusal that does not deny the session.
     fn of(error: &rmcp::service::ServiceError) -> Option<Self> {
-        match error {
-            rmcp::service::ServiceError::TransportSend(error) => {
-                let msg = error.to_string().to_lowercase();
-                let has = |needles: &[&str]| needles.iter().any(|needle| msg.contains(needle));
-                if has(&["404", "session not found", "connection refused"]) {
-                    Some(Self::NeverArrived)
-                } else if has(&["connection reset", "broken pipe"]) {
-                    Some(Self::MayHaveArrived)
-                } else {
-                    None
-                }
-            }
-            rmcp::service::ServiceError::TransportClosed => Some(Self::MayHaveArrived),
-            _ => None,
+        match Fault::of(error)? {
+            Fault::SessionGone | Fault::NeverConnected => Some(Self::NeverArrived),
+            Fault::Broke => Some(Self::MayHaveArrived),
+            Fault::Refused { .. } => None,
         }
     }
+}
+
+/// The result of a call whose caller has nowhere to carry a question back or
+/// a task.
+fn completed(answer: CallToolResponse) -> Result<CallToolResult, McpError> {
+    match answer {
+        CallToolResponse::Complete(result) => Ok(result),
+        CallToolResponse::InputRequired(_) => Err(ProtocolOutcome::UnsupportedBridge.into()),
+        _ => Err(McpError::internal_error(
+            "unexpected response from a direct tool call",
+            None,
+        )),
+    }
+}
+
+fn tool_not_found(tool_name: &str) -> McpError {
+    McpError::from(ProtocolError::ToolNotFound {
+        tool_name: tool_name.to_string(),
+    })
+}
+
+fn server_unavailable(server_id: &str) -> McpError {
+    McpError::from(ProtocolError::ServerUnavailable {
+        server_id: server_id.to_string(),
+    })
 }
 
 fn map_service_error(error: rmcp::service::ServiceError) -> McpError {
@@ -4911,10 +3069,6 @@ fn map_service_error(error: rmcp::service::ServiceError) -> McpError {
         }
         other => McpError::internal_error(other.to_string(), None),
     }
-}
-
-fn upstream_call_timeout(upstream: &crate::server::UpstreamServer) -> Duration {
-    Duration::from_secs(upstream.config.call_timeout_secs)
 }
 
 /// Wait at most `timeout` for an upstream's answer. rmcp waits for one
@@ -4952,10 +3106,10 @@ async fn cancel_upstream_request(
     }
 }
 
-fn health_gate_outcome(health: ServerHealth) -> Option<crate::protocol::ProtocolOutcome> {
+fn health_gate_outcome(health: ServerHealth) -> Option<ProtocolOutcome> {
     match health {
-        ServerHealth::AuthRequired => Some(crate::protocol::ProtocolOutcome::AuthorizationRequired),
-        ServerHealth::Failed => Some(crate::protocol::ProtocolOutcome::UpstreamUnavailable),
+        ServerHealth::AuthRequired => Some(ProtocolOutcome::AuthorizationRequired),
+        ServerHealth::Failed => Some(ProtocolOutcome::UpstreamUnavailable),
         ServerHealth::Healthy | ServerHealth::Degraded => None,
     }
 }
@@ -4999,110 +3153,6 @@ mod lifecycle_regression_tests {
     }
 
     #[test]
-    fn concurrent_duplicate_downstream_key_never_evicts_the_winner() {
-        let router = Arc::new(ToolRouter::new(
-            Arc::new(ServerManager::new()),
-            RouterConfig::default(),
-        ));
-        let mut notifications = router.subscribe_notifications();
-        let context = DownstreamCallContext::ipc(
-            "same-principal",
-            RequestId::from(NumberOrString::Number(77)),
-            crate::types::ClientType::Unknown,
-            None,
-        )
-        .with_protocol(
-            crate::protocol::ProtocolEra::Modern,
-            crate::protocol::SUPPORTED_PROTOCOL_VERSION,
-        );
-        let start = Arc::new(std::sync::Barrier::new(3));
-        let (send, receive) = std::sync::mpsc::channel();
-
-        std::thread::scope(|scope| {
-            for call_id in [41_u64, 42_u64] {
-                let router = Arc::clone(&router);
-                let context = context.clone();
-                let start = Arc::clone(&start);
-                let send = send.clone();
-                scope.spawn(move || {
-                    start.wait();
-                    let result = router.register_active_call(
-                        call_id,
-                        ActiveCallRecord {
-                            downstream: context,
-                            upstream_server_id: "upstream".to_string(),
-                            upstream_request_id: Some(RequestId::from(NumberOrString::Number(
-                                call_id as i64,
-                            ))),
-                            downstream_progress_token: None,
-                            upstream_progress_token: None,
-                            pending_cancel_reason: None,
-                        },
-                    );
-                    send.send((call_id, result))
-                        .expect("send registration result");
-                });
-            }
-            start.wait();
-        });
-
-        let results = [receive.recv().unwrap(), receive.recv().unwrap()];
-        let winner = results
-            .iter()
-            .find_map(|(call_id, result)| result.is_ok().then_some(*call_id))
-            .expect("exactly one registration wins");
-        let loser = results
-            .iter()
-            .find_map(|(call_id, result)| result.is_err().then_some(*call_id))
-            .expect("duplicate registration is rejected");
-        assert_ne!(winner, loser);
-        let loser_error = results
-            .iter()
-            .find(|(call_id, _)| *call_id == loser)
-            .unwrap()
-            .1
-            .as_ref()
-            .unwrap_err();
-        assert_eq!(
-            loser_error.code,
-            rmcp::model::ErrorCode(
-                crate::protocol::ProtocolOutcome::RetryableTransition
-                    .encode(crate::protocol::ProtocolEra::Modern)
-                    .code
-            )
-        );
-
-        // A losing guard/drop must not remove the winning key or record.
-        router.remove_active_call(loser);
-        let key = DownstreamCallKey::from(&context);
-        assert_eq!(
-            router.active_call_lookup.get(&key).map(|entry| *entry),
-            Some(winner)
-        );
-        assert!(router.active_calls.contains_key(&winner));
-        assert!(!router.active_calls.contains_key(&loser));
-
-        // A cancellation carrying the rejected call's would-be upstream id
-        // must not resolve to or notify the winning downstream call.
-        router.route_upstream_cancelled(
-            "upstream",
-            CancelledNotificationParam::new(
-                Some(RequestId::from(NumberOrString::Number(loser as i64))),
-                Some("loser cancelled".to_string()),
-            ),
-        );
-        assert!(matches!(
-            notifications.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
-        assert!(router.active_calls.contains_key(&winner));
-
-        router.remove_active_call(winner);
-        assert!(!router.active_call_lookup.contains_key(&key));
-        assert!(router.active_calls.is_empty());
-    }
-
-    #[test]
     fn cancel_calls_for_session_cancels_only_that_sessions_calls() {
         let router = ToolRouter::new(Arc::new(ServerManager::new()), RouterConfig::default());
         let make = |session_id: &str, id: i64| {
@@ -5112,23 +3162,23 @@ mod lifecycle_regression_tests {
                 crate::types::ClientType::ClaudeCode,
                 None,
             );
-            let token = downstream.cancellation.clone();
-            let record = ActiveCallRecord {
-                downstream,
-                upstream_server_id: "upstream".to_string(),
-                upstream_request_id: None,
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: None,
-            };
-            (token, record)
+            (downstream.cancellation.clone(), downstream)
         };
         let (a1, rec_a1) = make("session-a", 1);
         let (a2, rec_a2) = make("session-a", 2);
         let (b1, rec_b1) = make("session-b", 1);
-        router.register_active_call(1, rec_a1).unwrap();
-        router.register_active_call(2, rec_a2).unwrap();
-        router.register_active_call(3, rec_b1).unwrap();
+        let _rec_a1 = router
+            .active_calls
+            .register(1, rec_a1, "upstream", None)
+            .unwrap();
+        let _rec_a2 = router
+            .active_calls
+            .register(2, rec_a2, "upstream", None)
+            .unwrap();
+        let _rec_b1 = router
+            .active_calls
+            .register(3, rec_b1, "upstream", None)
+            .unwrap();
 
         router.cancel_calls_for_session("session-a", Some("client dropped".to_string()));
 
@@ -5157,42 +3207,32 @@ mod lifecycle_regression_tests {
                 None => context,
             }
         };
-        let record = |downstream: DownstreamCallContext| ActiveCallRecord {
-            downstream,
-            upstream_server_id: "upstream".to_string(),
-            upstream_request_id: None,
-            downstream_progress_token: None,
-            upstream_progress_token: None,
-            pending_cancel_reason: None,
-        };
         let (first, second) = (call(Some(1)), call(Some(2)));
-        router
-            .register_active_call(1, record(first.clone()))
-            .unwrap();
-        router
-            .register_active_call(2, record(second.clone()))
-            .expect("the same id from another exchange is another call");
-        assert_ne!(first.notification_target(), second.notification_target());
-        let cancelled = |call_id: u64| {
+        let register = |id, context: &DownstreamCallContext| {
             router
                 .active_calls
-                .get(&call_id)
-                .unwrap()
-                .downstream
-                .cancellation
-                .is_cancelled()
+                .register(id, context.clone(), "upstream", None)
+        };
+        let _first = register(1, &first).unwrap();
+        let ends = register(2, &second).expect("the same id from another exchange is another call");
+        assert_ne!(first.notification_target(), second.notification_target());
+        let cancelled = || {
+            (
+                first.cancellation.is_cancelled(),
+                second.cancellation.is_cancelled(),
+            )
         };
 
         // A cancel by request id alone cannot tell the two apart.
         router.cancel_downstream_request(&call(None), None);
-        assert!(!cancelled(1) && !cancelled(2));
+        assert_eq!(cancelled(), (false, false));
         // An exchange that ends cancels only the call it carried.
         router.cancel_downstream_request(&second, None);
-        assert!(!cancelled(1) && cancelled(2));
-        router.remove_active_call(2);
+        assert_eq!(cancelled(), (false, true));
+        drop(ends);
         // With one call left under that id, the cancel finds it.
         router.cancel_downstream_request(&call(None), None);
-        assert!(cancelled(1));
+        assert_eq!(cancelled(), (true, true));
     }
 }
 
@@ -5221,15 +3261,20 @@ mod call_metadata_regression_tests {
     }
 }
 
+mod access;
+mod calls;
 mod catalog;
 mod completion;
 pub mod continuations;
 mod sessions;
 mod skills;
+mod snapshot;
 mod subscriptions;
 mod tasks;
 pub(crate) use catalog::*;
 pub use sessions::{ConnectorAfter, EndedSession};
+pub use snapshot::RoutedTool;
+pub(crate) use snapshot::{RouterSnapshot, ToolTable};
 
 #[cfg(test)]
 pub(crate) mod tests;

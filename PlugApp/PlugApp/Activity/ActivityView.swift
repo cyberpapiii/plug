@@ -1,10 +1,8 @@
 import PlugIPC
 import SwiftUI
 
-/// What Plug has been doing. A log table answered "what fields exist"; this
-/// answers "what happened, and is anything going wrong repeatedly?" — so
-/// failures are countable and grouped by day, every row has a real time on
-/// it, and the selected row says what happened and what to do about it.
+/// What Plug has been doing: calls grouped by day, failures countable, and the
+/// selected one in full.
 struct ActivityView: View {
     let model: AppModel
     @Bindable var router: Router
@@ -20,11 +18,11 @@ struct ActivityView: View {
         // Filtered and sorted once for each time the page is drawn; the
         // list, its groups and the selection all read the same result.
         let visible = self.visible
-        let selected = visible.first { $0.sequence == router.selectedCall }
+        let selected = visible.first { $0.sequence == router.place.call }
         return SectionPage(
             model: model,
             loading: "Loading activity",
-            isEmpty: model.activities.isEmpty,
+            isEmpty: AppSection.activity.isEmpty(in: model),
             hasNoMatches: visible.isEmpty,
             run: run
         ) {
@@ -44,7 +42,7 @@ struct ActivityView: View {
             }
         } content: {
             ListDetail {
-                List(selection: $router.selectedCall) {
+                List(selection: $router.place.call) {
                     ForEach(Self.groups(of: visible), id: \.title) { group in
                         ListGroupHeader(group.title)
                         ForEach(group.events) { event in
@@ -70,8 +68,7 @@ struct ActivityView: View {
         }
         .pageSubtitle(model.activitySummary)
         .toolbar {
-            // The window draws a section once per column; the filter sits
-            // beside the search field.
+            // The window draws a section once per column.
             if pane != .list {
                 ToolbarItem(placement: .primaryAction) {
                     Picker("Show", selection: $router.activityScope) {
@@ -80,16 +77,12 @@ struct ActivityView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .disabled(model.activities.isEmpty)
+                    .disabled(AppSection.activity.isEmpty(in: model))
                     .help("Show every call, or only the ones that failed")
                 }
             }
         }
-        .keepSelectionVisible(in: visible.map(\.sequence), selection: $router.selectedCall)
-    }
-
-    private var selected: ActivityEvent? {
-        visible.first { $0.sequence == router.selectedCall }
+        .keepSelectionVisible(in: visible.map(\.sequence), selection: $router.place.call)
     }
 
     private var serverNames: Set<String> { Set(model.situation.servers.map(\.name)) }
@@ -107,7 +100,6 @@ struct ActivityView: View {
         let events: [ActivityEvent]
     }
 
-    /// Grouped by day so a long list stays legible without a date column.
     private static func groups(of visible: [ActivityEvent]) -> [DayGroup] {
         let calendar = Calendar.current
         var order: [String] = []
@@ -139,15 +131,10 @@ private struct ActivityRow: View, Equatable {
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.call == rhs.call }
 
-    /// The tool has the first line to itself, in the same face as the
-    /// detail's title; where it ran, who asked and when go under it. The list
-    /// column can be 200 points wide, and a name set in code type beside the
-    /// time came out as four letters.
+    /// The tool has the first line to itself: the list column can be 200 points
+    /// wide, and a name beside the time was cut to four letters.
     var body: some View {
         HStack(alignment: .top, spacing: Metric.tight) {
-            // Who called what, as two pictures: the server's icon, with the
-            // client's on its corner. A long list can be scanned without
-            // reading it.
             ZStack(alignment: .bottomTrailing) {
                 if let server = call.server {
                     ServerGlyph(name: server, size: Metric.rowGlyph)
@@ -168,11 +155,9 @@ private struct ActivityRow: View, Equatable {
                 HStack(alignment: .firstTextBaseline, spacing: Metric.tight) {
                     Text(context)
                         .lineLimit(1)
-                        // Or the stack shares the room with the spacer.
+                        // Without it the stack shares the room with the spacer.
                         .layoutPriority(1)
                     Spacer(minLength: Metric.tight)
-                    // A failure is marked beside the time, so it shows at a
-                    // glance. A call the client stopped is not a failure.
                     if call.failed {
                         PlugIcon(.stopped, size: 12)
                             .foregroundStyle(StatusColor.stopped)
@@ -192,7 +177,6 @@ private struct ActivityRow: View, Equatable {
         )
     }
 
-    /// Which server, then who called.
     private var context: String {
         [call.server, call.callerAndPlace].compactMap { $0 }.joined(separator: " · ")
     }
@@ -202,8 +186,6 @@ private struct ActivityRow: View, Equatable {
     }
 }
 
-/// One call in full: what ran, who asked, when, how long, and the result. A
-/// failure says why and what to do next.
 private struct CallDetail: View {
     let call: CallFacts
     let canShowServer: Bool
@@ -273,7 +255,6 @@ private struct CallDetail: View {
     }
 
     @ViewBuilder private var glyph: some View {
-        // The call's outcome as a state disc, the size of any header's picture.
         if call.succeeded {
             StatusDisc(.worked, color: StatusColor.working, size: Metric.glyphSlot)
         } else if call.cancelled {

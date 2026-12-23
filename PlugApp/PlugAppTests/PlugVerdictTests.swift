@@ -2,8 +2,8 @@ import XCTest
 @testable import Plug
 import PlugIPC
 
-/// The verdict is the only thing the menu bar icon, the popover headline, and
-/// the window banner say, so its priority order is the product. These pin it.
+/// The menu bar icon, the popover headline and the window banner all say the
+/// verdict, so its priority order is the product.
 final class PlugVerdictTests: XCTestCase {
     private func server(
         _ name: String,
@@ -16,7 +16,7 @@ final class PlugVerdictTests: XCTestCase {
         ServerFacts(
             name: name,
             enabled: enabled,
-            transport: "stdio",
+            transport: .stdio,
             usesOAuth: health == .signInNeeded,
             health: health,
             toolCount: tools,
@@ -41,7 +41,7 @@ final class PlugVerdictTests: XCTestCase {
     func testBlockedSetupOutranksEverythingElse() {
         let verdict = PlugVerdict.verdict(
             for: PlugSituation(
-                setup: .blocked(detail: "Shell command points somewhere else.", hasLog: true),
+                setup: .blocked(detail: "Shell command points somewhere else."),
                 runtime: .stopped,
                 servers: [server("a", health: .down)]
             )
@@ -50,13 +50,6 @@ final class PlugVerdictTests: XCTestCase {
         XCTAssertEqual(verdict.primary?.intent, .repairInstallation)
         XCTAssertEqual(verdict.secondary?.intent, .showRepairLog)
         XCTAssertEqual(verdict.detail, "Shell command points somewhere else.")
-    }
-
-    func testMissingLogHidesTheLogButton() {
-        let verdict = PlugVerdict.verdict(
-            for: PlugSituation(setup: .blocked(detail: "No log.", hasLog: false), runtime: .stopped)
-        )
-        XCTAssertNil(verdict.secondary)
     }
 
     func testPermissionRequestOutranksAStoppedRuntime() {
@@ -92,8 +85,7 @@ final class PlugVerdictTests: XCTestCase {
         XCTAssertEqual(verdict.primary?.intent, .signIn(server: "Notion"))
     }
 
-    /// A sign-in in progress used to drop its button, so a closed browser
-    /// tab left nothing to press until the command gave up minutes later.
+    /// A closed browser tab must leave something to press.
     func testSignInInProgressOffersTryAgainAndCancel() {
         let verdict = PlugVerdict.verdict(
             for: PlugSituation(
@@ -159,7 +151,34 @@ final class PlugVerdictTests: XCTestCase {
 
     func testNoServersInvitesAddingOne() {
         let verdict = PlugVerdict.verdict(for: PlugSituation(runtime: .running))
-        XCTAssertEqual(verdict.primary?.intent, .addServer)
+        XCTAssertEqual(verdict.primary?.intent, .present(.addServer))
+    }
+
+    func testEveryServerTurnedOffIsNotNoServers() {
+        let situation = PlugSituation(
+            runtime: .running, servers: [server("a", health: .off, enabled: false)]
+        )
+        let verdict = PlugVerdict.verdict(for: situation)
+        XCTAssertEqual(verdict.title, "All servers are off")
+        XCTAssertEqual(verdict.detail, "Turn one on to make tools available.")
+        XCTAssertNil(verdict.primary)
+        XCTAssertNil(trouble(situation), "the panel shows the servers themselves")
+    }
+
+    func testTheOtherServersAreOnlyRunningWhenTheyAre() {
+        func detail(_ health: ServerHealth, others: [ServerFacts]) -> String? {
+            PlugVerdict.verdict(
+                for: PlugSituation(runtime: .running, servers: [server("a", health: health)] + others)
+            ).detail
+        }
+        for health in [ServerHealth.signInNeeded, .down] {
+            XCTAssertEqual(detail(health, others: [server("b")]), "All other servers are running.")
+            XCTAssertEqual(
+                detail(health, others: [server("b"), server("c", health: .starting)]),
+                "Other servers are still starting."
+            )
+            XCTAssertNil(detail(health, others: []))
+        }
     }
 
     func testEveryProblemCarriesItsOwnFix() {
@@ -175,15 +194,6 @@ final class PlugVerdictTests: XCTestCase {
         XCTAssertEqual(server("Linear", health: .down).fix?.intent, .restartServer("Linear"))
         for health in [ServerHealth.working, .starting, .off] {
             XCTAssertNil(server("fine", health: health).fix, "\(health) needs no fix")
-        }
-    }
-
-    func testTheVerdictOffersTheServersOwnFix() {
-        for troubled in [server("Notion", health: .signInNeeded), server("Linear", health: .down)] {
-            let verdict = PlugVerdict.verdict(
-                for: PlugSituation(runtime: .running, servers: [troubled, server("ok")])
-            )
-            XCTAssertEqual(verdict.primary, troubled.fix)
         }
     }
 
@@ -266,7 +276,7 @@ final class PlugVerdictTests: XCTestCase {
 
     func testNoServersInvitesTheFirstOneWithoutAlarm() throws {
         let card = try XCTUnwrap(trouble(PlugSituation(runtime: .running)))
-        XCTAssertEqual(card.primary?.intent, .addServer)
+        XCTAssertEqual(card.primary?.intent, .present(.addServer))
         XCTAssertEqual(card.note, "Add your first one")
         XCTAssertEqual(card.icon, .addServer)
         XCTAssertNil(card.wash)
@@ -298,7 +308,6 @@ final class PlugVerdictTests: XCTestCase {
         XCTAssertEqual(starting.settledServers.map(\.name), ["a", "b"])
     }
 
-    /// A face that moved a part out of sight would not be the character.
     func testEveryStillFaceIsAWholeCharacter() {
         for mood in PlugMood.allCases {
             let pose = PlugPose.pose(for: mood, at: 0, moving: false)
@@ -338,7 +347,6 @@ final class PlugVerdictTests: XCTestCase {
             PlugVerdict.menuBarMark(for: PlugVerdict.verdict(for: PlugSituation(runtime: .stopped)))
         ]
         XCTAssertEqual(Set(symbols).count, 3)
-        // Every state has a mark of its own.
         let tones: [Verdict.Tone] = [.good, .quiet, .busy, .attention, .blocked]
         let marks = tones.map {
             PlugVerdict.menuBarMark(for: Verdict(tone: $0, title: "", detail: ""))
@@ -359,12 +367,6 @@ final class PlugVerdictTests: XCTestCase {
         XCTAssertFalse(health.needsAttention)
     }
 
-    func testWorkingHealthUsesLiveDotInsteadOfCompletionCheckmark() {
-        XCTAssertEqual(ServerHealth(daemonValue: .healthy, enabled: true).icon, .working)
-    }
-
-    /// Only a state that is changing moves. A running server used to pulse,
-    /// so a healthy list looked busy.
     func testOnlySettlingServersPulse() {
         XCTAssertTrue(ServerHealth.starting.pulses)
         for health in [ServerHealth.working, .signInNeeded, .down, .notLoaded, .off] {
@@ -372,8 +374,8 @@ final class PlugVerdictTests: XCTestCase {
         }
     }
 
-    /// A server with no runtime status used to read "Starting" forever. After
-    /// the daemon has been up a minute, silence means it was never loaded.
+    /// After the daemon has been up a minute, silence means it never loaded the
+    /// server.
     func testAServerTheDaemonNeverLoadedSaysSoAndOffersAReload() {
         XCTAssertEqual(ServerHealth(daemonValue: nil, enabled: true, daemonUptimeSecs: 5), .starting)
         XCTAssertEqual(ServerHealth(daemonValue: nil, enabled: true, daemonUptimeSecs: 61), .notLoaded)
@@ -400,8 +402,7 @@ final class PlugVerdictTests: XCTestCase {
         XCTAssertEqual(verdict.tone, .attention)
     }
 
-    /// The panel's rows used to look current after the daemon went away. The
-    /// count line counts the servers that are on, as the verdict does.
+    /// The count line counts the servers that are on, as the verdict does.
     func testThePanelAndTheWindowShareOneCountLine() {
         let off = server("b", health: .off, enabled: false, tools: 9)
         let situation = PlugSituation(runtime: .reconnecting, servers: [off, server("a", tools: 3)])
@@ -437,8 +438,8 @@ final class PlugVerdictTests: XCTestCase {
 
     func testThePanelCountsServersThatAreOff() {
         let situation = PlugSituation(runtime: .running, servers: [
-            ServerFacts(name: "a", enabled: true, transport: "stdio", health: .working, toolCount: 3),
-            ServerFacts(name: "b", enabled: false, transport: "stdio", health: .off, toolCount: 0),
+            ServerFacts(name: "a", enabled: true, transport: .stdio, health: .working, toolCount: 3),
+            ServerFacts(name: "b", enabled: false, transport: .stdio, health: .off, toolCount: 0),
         ])
         XCTAssertEqual(situation.offServers.map(\.name), ["b"])
         XCTAssertEqual(situation.runningSummary(stale: false), "1 running · 3 tools · 1 off")

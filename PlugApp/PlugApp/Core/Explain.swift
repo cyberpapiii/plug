@@ -13,14 +13,10 @@ extension AdvisedError {
     var advice: String { Explain.fallback }
 }
 
-/// What to do about a failure, in plain words.
-///
-/// Errors reach the app as text from a server, the system, or Plug's own
-/// service. That text says what went wrong in its author's words and almost
-/// never says what to do. This reads the reason and names the next step, so no
-/// raw error is ever the only thing on screen.
+/// What to do about a failure, in plain words. Errors reach the app as text from
+/// a server, the system or Plug's own service, which says what went wrong and
+/// almost never what to do, so no raw error is shown without this beside it.
 enum Explain {
-    /// The fallback when Plug cannot tell what went wrong.
     static let fallback = "Try again. If it keeps happening, run a checkup in Settings."
 
     static let starting = "Plug is starting. Wait a moment, then try again."

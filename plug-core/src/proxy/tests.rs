@@ -17,9 +17,8 @@ fn expected_legacy_meta_tool_names() -> Vec<&'static str> {
 
 #[test]
 fn http_call_contexts_are_untrusted_until_an_adapter_opts_in() {
-    // HTTP is the internet-reachable transport. A context that reaches policy
-    // without an adapter having declared how the caller authenticated must be
-    // able to do nothing, not everything.
+    // HTTP is the internet-reachable transport. A context whose adapter never
+    // said how the caller signed in must be able to do nothing.
     for context in [
         DownstreamCallContext::http("bare-session", RequestId::Number(2), ClientType::Unknown),
         DownstreamCallContext::http("bare-session", RequestId::Number(3), ClientType::Unknown)
@@ -37,7 +36,6 @@ fn http_call_contexts_are_untrusted_until_an_adapter_opts_in() {
         );
     }
 
-    // The two explicit opt-ins still work, so no legitimate caller regresses.
     let bearer = DownstreamCallContext::http(
         "oauth-session",
         RequestId::Number(4),
@@ -77,7 +75,6 @@ fn http_call_contexts_are_untrusted_until_an_adapter_opts_in() {
         "a loopback listener that requires no auth keeps full local access"
     );
 
-    // IPC is local by construction and must stay trusted.
     let context = DownstreamCallContext::ipc(
         "ipc-client",
         RequestId::Number(7),
@@ -89,21 +86,6 @@ fn http_call_contexts_are_untrusted_until_an_adapter_opts_in() {
         context
             .authorize(crate::admission::MethodFamily::ToolsCall)
             .is_ok()
-    );
-}
-
-#[test]
-fn downstream_context_preserves_supplied_http_trace_id() {
-    let context = DownstreamCallContext::http(
-        "session-a",
-        RequestId::from(NumberOrString::Number(1)),
-        ClientType::ClaudeCode,
-    )
-    .with_trace_id(Arc::<str>::from("4bf92f3577b34da6a3ce929d0e0e4736"));
-
-    assert_eq!(
-        context.trace_id.as_ref(),
-        "4bf92f3577b34da6a3ce929d0e0e4736"
     );
 }
 
@@ -123,6 +105,20 @@ fn client_metadata_never_changes_principal_identity() {
     assert_ne!(original.client_metadata, changed.client_metadata);
 }
 
+/// What a client the owner set no rule for is served.
+impl ToolRouter {
+    pub(crate) fn synthesized_capabilities_for_client(
+        &self,
+        client_type: ClientType,
+    ) -> ServerCapabilities {
+        self.capabilities_for_view(client_type, None)
+    }
+
+    pub(crate) fn list_tools_for_client(&self, client_type: ClientType) -> Arc<Vec<Tool>> {
+        self.list_tools_for_client_session(client_type, None, None)
+    }
+}
+
 pub(super) fn router_with_git_commit_tool() -> ToolRouter {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
@@ -131,46 +127,54 @@ pub(super) fn router_with_git_commit_tool() -> ToolRouter {
         "git__commit".to_string(),
         ("git".to_string(), "commit".to_string()),
     );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router.cache.store(Arc::new(RouterSnapshot::for_test(
+        routes,
+        vec![Tool::new(
+            Cow::Borrowed("git__commit"),
+            Cow::Borrowed("Create a git commit"),
+            Arc::new(serde_json::Map::new()),
+        )],
+    )));
     router
+}
+
+/// `git__commit` with these annotations.
+fn git_commit_hinted(
+    declared: Option<ToolAnnotations>,
+    inferred: Option<ToolAnnotations>,
+) -> RouterSnapshot {
+    let mut tool = Tool::new("git__commit", "Create a git commit", Arc::default());
+    tool.annotations = inferred.clone();
+    RouterSnapshot {
+        tools: ToolTable::new(vec![RoutedTool {
+            tool,
+            behind: Some(ServerTool::new("git", "commit")),
+            declared,
+            inferred,
+        }]),
+        ..Default::default()
+    }
 }
 
 #[test]
 fn a_listed_tool_gives_its_own_name_and_says_when_it_is_not_read_only() {
     let router = router_with_git_commit_tool();
+    let snapshot = router.cache.load();
     // The merged name carries Plug's prefix; a watch is written without it.
-    assert_eq!(
-        router.own_tool("git__commit"),
-        Some(("commit".to_string(), false))
-    );
-    assert_eq!(router.own_tool("git__missing"), None);
+    let tool = snapshot.tools.resolve("git__commit").unwrap();
+    assert_eq!((tool.own_name(), tool.safe_to_repeat()), ("commit", false));
+    assert!(snapshot.tools.resolve("git__missing").is_none());
 }
 
 #[test]
 fn a_lost_call_is_sent_again_only_on_the_servers_word() {
-    use rmcp::model::ToolAnnotations;
+    // Whichever of the tool's names the call used.
     let resend = |declared: Option<ToolAnnotations>, inferred: Option<ToolAnnotations>| {
-        let mut snapshot = (**router_with_git_commit_tool().cache.load()).clone();
-        snapshot.tool_risk_inventory.insert(
-            "git__commit".to_string(),
-            ToolRisk {
-                upstream_declared: declared,
-                plug_inferred: inferred.clone(),
-                effective: inferred,
-            },
-        );
-        snapshot.may_resend("git__commit")
+        let snapshot = git_commit_hinted(declared, inferred);
+        let [listed, cased, own] = ["git__commit", "GIT__Commit", "commit"]
+            .map(|name| snapshot.tools.resolve(name).unwrap().may_resend());
+        assert!(listed == cased && cased == own);
+        listed
     };
     let mut read_only = ToolAnnotations::default();
     read_only.read_only_hint = Some(true);
@@ -186,7 +190,6 @@ fn a_lost_call_is_sent_again_only_on_the_servers_word() {
 
 #[test]
 fn a_watch_takes_the_servers_word_over_the_tools_name() {
-    use rmcp::model::ToolAnnotations;
     let hint = |read_only| {
         let mut annotations = ToolAnnotations::default();
         annotations.read_only_hint = Some(read_only);
@@ -194,16 +197,7 @@ fn a_watch_takes_the_servers_word_over_the_tools_name() {
     };
     let with = |declared: Option<bool>, effective: Option<bool>| {
         let router = router_with_git_commit_tool();
-        let mut snapshot = (**router.cache.load()).clone();
-        snapshot.tool_risk_inventory.insert(
-            "git__commit".to_string(),
-            ToolRisk {
-                upstream_declared: declared.map(hint),
-                plug_inferred: None,
-                effective: effective.map(hint),
-            },
-        );
-        router.cache.store(Arc::new(snapshot));
+        router.replace_snapshot(git_commit_hinted(declared.map(hint), effective.map(hint)));
         router
             .watched_tool("git", "commit")
             .map(|(_, read_only)| read_only)
@@ -224,7 +218,7 @@ async fn router_with_resource_server(
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(resources);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "mock",
         connect_subscribable_upstream("mock", Arc::clone(&state)).await,
     )
@@ -268,35 +262,45 @@ async fn a_burst_of_upstream_list_notices_refreshes_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refresh_task_releases_in_progress_flag_for_subsequent_refresh() {
+async fn a_notice_after_a_refresh_starts_another() {
     let (router, state) = router_with_resource_server(&["memory://a"]).await;
     let mut rx = router.subscribe_notifications();
 
-    // First refresh cycle.
     state.set_resources(&["memory://b"]);
     router.schedule_catalog_refresh();
     tokio::time::advance(LIST_CHANGED_REFRESH_DEBOUNCE).await;
     let first = rx.recv().await.expect("first notification");
     assert_eq!(first, ProtocolNotification::ResourceListChanged);
 
-    // After the cycle completes the in-progress flag must be released —
-    // a wedged flag (the regression) would silently drop every future
-    // refresh.
-    tokio::task::yield_now().await;
-    assert!(
-        !router
-            .notification_refresh_in_progress
-            .load(Ordering::SeqCst),
-        "in-progress flag must be cleared after a refresh cycle"
-    );
-
-    // A second schedule must therefore spawn a fresh task and publish
-    // again.
+    // A flag left set would drop every later refresh.
     state.set_resources(&["memory://c"]);
     router.schedule_catalog_refresh();
     tokio::time::advance(LIST_CHANGED_REFRESH_DEBOUNCE).await;
     let second = rx.recv().await.expect("second notification");
     assert_eq!(second, ProtocolNotification::ResourceListChanged);
+}
+
+/// The lists were already read when the notice came, so the running refresh
+/// cannot show the change.
+#[tokio::test(start_paused = true)]
+async fn a_notice_during_a_refresh_is_not_lost() {
+    let (router, state) = router_with_resource_server(&["memory://a"]).await;
+    let gate = state.close_list_gate();
+    let entered = state.list_entered.notified();
+    router.schedule_catalog_refresh();
+    soon(entered).await;
+
+    router.schedule_catalog_refresh();
+    tokio::time::sleep(LIST_CHANGED_REFRESH_DEBOUNCE * 2).await;
+    state.set_resources(&["memory://b"]);
+    state.clear_list_gate();
+    let mut rx = router.subscribe_notifications();
+    gate.open();
+    let heard = soon(rx.recv()).await.expect("the change is told");
+    assert_eq!(heard, ProtocolNotification::ResourceListChanged);
+    // The first listing, the one the notice met, and the one it asked for.
+    assert_eq!(state.list_count(), 3);
+    assert_eq!(router.list_resources_for_client(None)[0].uri, "memory://b");
 }
 
 /// An upstream's notice that turns out to change nothing tells no client
@@ -391,16 +395,12 @@ fn priority_sort_orders_correctly() {
         Arc::new(serde_json::Map::new()),
     );
 
-    // Priority tool should come before non-priority
     assert_eq!(priority_sort(&a, &b, &priority), std::cmp::Ordering::Less);
-    // Non-priority after priority
     assert_eq!(
         priority_sort(&b, &a, &priority),
         std::cmp::Ordering::Greater
     );
-    // Higher priority before lower priority
     assert_eq!(priority_sort(&a, &c, &priority), std::cmp::Ordering::Less);
-    // Same priority: alphabetical
     assert_eq!(priority_sort(&b, &b, &priority), std::cmp::Ordering::Equal);
 
     let d = Tool::new(
@@ -601,14 +601,9 @@ fn store_plain_tools_snapshot(router: &ToolRouter, tools: Vec<Tool>) {
             (name.clone(), (server.to_string(), original.to_string()))
         })
         .collect();
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 }
 
 /// A start or reload that finds a server needs sign-in tells clients, as
@@ -626,14 +621,12 @@ fn a_start_that_needs_sign_in_tells_clients() {
         ..Default::default()
     };
 
-    router.server_manager.record_start_failure(
-        "notion",
-        &config,
-        &anyhow::anyhow!("connection refused"),
-    );
+    router
+        .server_manager
+        .start_failed("notion", &config, &anyhow::anyhow!("connection refused"));
     assert!(rx.try_recv().is_err());
 
-    router.server_manager.record_start_failure(
+    router.server_manager.start_failed(
         "notion",
         &config,
         &anyhow::anyhow!(
@@ -666,9 +659,8 @@ async fn catalog_revisions_of_two_daemons_never_meet() {
 
 #[test]
 fn standard_client_sees_full_catalog_when_filtering_disabled_and_unknown_is_lazy() {
-    // A client whose own lazy policy is Standard must get the full catalog
-    // when filtering is disabled, even if the global policy (which the
-    // Unknown client resolves to) hides tools behind the search bridge.
+    // The Unknown client resolves to the global policy, which hides tools
+    // behind the search bridge.
     let sm = Arc::new(ServerManager::new());
     let mut lazy_tools = LazyToolsConfig {
         mode: crate::types::LazyToolSetting::Bridge,
@@ -704,7 +696,6 @@ fn standard_client_sees_full_catalog_when_filtering_disabled_and_unknown_is_lazy
         names,
         vec!["fixture__tool_0", "fixture__tool_1", "fixture__tool_2"]
     );
-    // The bridge client itself still gets the bridge surface.
     let bridge_names = router
         .list_tools_for_client_session(ClientType::Unknown, None, None)
         .iter()
@@ -750,14 +741,9 @@ fn search_tools_returns_matches() {
         ("slack".to_string(), "send".to_string()),
     );
 
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 
     let find = |args: serde_json::Value| {
         let result = router
@@ -791,7 +777,6 @@ fn search_tools_returns_matches() {
                 .is_err()
         );
     }
-    // Search by name
     let mut args = serde_json::Map::new();
     args.insert("query".to_string(), serde_json::json!("git"));
     let result = router.handle_search_tools(Some(args), None).unwrap();
@@ -799,14 +784,12 @@ fn search_tools_returns_matches() {
     assert!(text.contains("git__commit"));
     assert!(text.contains("git__push"));
 
-    // Search by natural multi-token description
     let mut args = serde_json::Map::new();
     args.insert("query".to_string(), serde_json::json!("send slack message"));
     let result = router.handle_search_tools(Some(args), None).unwrap();
     let text = format!("{result:?}");
     assert!(text.contains("slack__send"));
 
-    // No matches
     let mut args = serde_json::Map::new();
     args.insert("query".to_string(), serde_json::json!("nonexistent"));
     let result = router.handle_search_tools(Some(args), None).unwrap();
@@ -816,7 +799,7 @@ fn search_tools_returns_matches() {
 }
 
 #[test]
-fn search_index_scores_match_direct_scoring_and_follow_the_snapshot() {
+fn the_search_index_is_reused_until_the_snapshot_changes() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
     let mut titled = Tool::new(
@@ -833,7 +816,7 @@ fn search_index_scores_match_direct_scoring_and_follow_the_snapshot() {
             Arc::new(serde_json::Map::new()),
         ),
     ];
-    store_plain_tools_snapshot(&router, tools.clone());
+    store_plain_tools_snapshot(&router, tools);
 
     let snapshot = router.cache.load_full();
     let index = router.search_index_for(&snapshot);
@@ -844,27 +827,19 @@ fn search_index_scores_match_direct_scoring_and_follow_the_snapshot() {
     let indexed = index
         .entries
         .iter()
-        .map(|entry| entry.tool_name.as_str())
+        .map(|entry| entry.tool.listed())
         .collect::<Vec<_>>();
     assert_eq!(indexed, vec!["Git_Hub__Create-PR", "slack__send"]);
 
-    for query in [
-        "pull request",
-        "git hub",
-        "send slack message",
-        "create",
-        "x",
-    ] {
-        let tokens = tokenize_search_query(query);
-        let phrase = tokens.join(" ");
-        for (entry, tool) in index.entries.iter().zip(&tools) {
-            assert_eq!(
-                score_normalized_match(&entry.text, &phrase, &tokens),
-                score_tool_match(tool, &entry.server_id, &phrase, &tokens),
-                "query {query:?} tool {}",
-                entry.tool_name
-            );
-        }
+    let search = |query: &str| {
+        let args = serde_json::json!({"query": query});
+        let result = router.handle_search_tools(args.as_object().cloned(), None);
+        format!("{:?}", result.unwrap())
+    };
+    for query in ["pull request", "git hub"] {
+        let found = search(query);
+        assert!(found.contains("Git_Hub__Create-PR"), "{query}: {found}");
+        assert!(!found.contains("slack__send"), "{query}: {found}");
     }
 
     store_plain_tools_snapshot(
@@ -880,13 +855,7 @@ fn search_index_scores_match_direct_scoring_and_follow_the_snapshot() {
         !Arc::ptr_eq(&index, &next),
         "a new snapshot rebuilds the index"
     );
-    let mut args = serde_json::Map::new();
-    args.insert("query".to_string(), serde_json::json!("ticket"));
-    let text = format!(
-        "{:?}",
-        router.handle_search_tools(Some(args), None).unwrap()
-    );
-    assert!(text.contains("jira__file"));
+    assert!(search("ticket").contains("jira__file"));
 }
 
 #[test]
@@ -910,14 +879,9 @@ fn meta_tool_mode_lists_only_meta_tools() {
         ("git".to_string(), "commit".to_string()),
     );
 
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 
     let visible_tools = router.list_tools_for_client(ClientType::ClaudeCode);
     let names = visible_tools
@@ -928,8 +892,8 @@ fn meta_tool_mode_lists_only_meta_tools() {
 
     let full_tools = router.list_all_tools_with_risk();
     assert_eq!(full_tools.len(), 1);
-    assert_eq!(full_tools[0].0, "git");
-    assert_eq!(full_tools[0].1.name.as_ref(), "git__commit");
+    assert_eq!(full_tools[0].server_id(), "git");
+    assert_eq!(full_tools[0].listed(), "git__commit");
 }
 
 #[test]
@@ -937,17 +901,14 @@ fn client_lazy_bridge_policy_lists_meta_tools_for_opencode() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
 
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router.cache.store(Arc::new(RouterSnapshot::for_test(
+        HashMap::new(),
+        vec![Tool::new(
+            Cow::Borrowed("git__commit"),
+            Cow::Borrowed("Create a git commit"),
+            Arc::new(serde_json::Map::new()),
+        )],
+    )));
 
     let visible_tools = router.list_tools_for_client(ClientType::OpenCode);
     let names = visible_tools
@@ -971,18 +932,17 @@ fn scoped_discovery_applies_visibility_before_the_client_limit() {
             ..Default::default()
         },
     );
-    let mut snapshot = RouterSnapshot::default();
+    let mut routes = HashMap::new();
     let mut tools = Vec::new();
     for i in 0..150 {
         let server = if i < 130 { "other" } else { "mine" };
         let name = format!("{server}__find_{i}");
-        snapshot
-            .routes
-            .insert(name.clone(), (server.to_owned(), format!("find_{i}")));
+        routes.insert(name.clone(), (server.to_owned(), format!("find_{i}")));
         tools.push(Tool::new(name, "Find a document", Arc::default()));
     }
-    snapshot.tools_all = Arc::new(tools);
-    router.cache.store(Arc::new(snapshot.with_indexes()));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
     router.set_client_access(&std::collections::BTreeMap::from([(
         "restricted".into(),
         crate::config::ClientSettings {
@@ -1015,13 +975,11 @@ fn scoped_discovery_applies_visibility_before_the_client_limit() {
 #[test]
 fn bridge_search_loads_schemas_once_and_can_return_them_explicitly() {
     let router = ToolRouter::new(Arc::new(ServerManager::new()), RouterConfig::default());
-    let mut snapshot = RouterSnapshot::default();
+    let mut routes = HashMap::new();
     let mut tools = Vec::new();
     for i in 0..5 {
         let name = format!("docs__find_{i}");
-        snapshot
-            .routes
-            .insert(name.clone(), ("docs".into(), format!("find_{i}")));
+        routes.insert(name.clone(), ("docs".into(), format!("find_{i}")));
         let schema = serde_json::json!({"type":"object","properties":{
             "query":{"type":"string","description":"Search text"},
             "collections":{"type":"array","items":{"type":"string"},"description":"Collections to search"},
@@ -1033,8 +991,9 @@ fn bridge_search_loads_schemas_once_and_can_return_them_explicitly() {
             Arc::new(schema.as_object().unwrap().clone()),
         ));
     }
-    snapshot.tools_all = Arc::new(tools);
-    router.cache.store(Arc::new(snapshot.with_indexes()));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
     let ctx = DownstreamCallContext::ipc("docs", RequestId::Number(1), ClientType::OpenCode, None);
     let search = |include| {
         let args = serde_json::json!({"query":"find","include_schemas":include});
@@ -1057,26 +1016,7 @@ fn bridge_search_loads_schemas_once_and_can_return_them_explicitly() {
 
 #[test]
 fn bridge_search_tools_adds_real_tools_to_session_visible_set() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let mut routes = HashMap::new();
-    routes.insert(
-        "git__commit".to_string(),
-        ("git".to_string(), "commit".to_string()),
-    );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    let router = router_with_git_commit_tool();
 
     let session_key = DownstreamTransport::Ipc.lazy_session_key("client-a");
     assert_eq!(
@@ -1120,14 +1060,9 @@ fn bridge_search_keeps_session_working_set_bounded() {
             )
         })
         .collect::<Vec<_>>();
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 
     let downstream =
         DownstreamCallContext::ipc("client-a", RequestId::Number(1), ClientType::OpenCode, None);
@@ -1160,26 +1095,7 @@ fn bridge_search_keeps_session_working_set_bounded() {
 
 #[test]
 fn bridge_search_publish_tool_list_changed_for_newly_loaded_matches() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let mut routes = HashMap::new();
-    routes.insert(
-        "git__commit".to_string(),
-        ("git".to_string(), "commit".to_string()),
-    );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    let router = router_with_git_commit_tool();
 
     let mut notifications = router.subscribe_notifications();
     let downstream =
@@ -1211,66 +1127,27 @@ fn bridge_search_publish_tool_list_changed_for_newly_loaded_matches() {
 
 #[tokio::test]
 async fn bridge_session_rejects_unloaded_direct_tool_call() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
+    let router = router_with_git_commit_tool();
+    let call = || {
+        router.call_tool_with_context(
+            "git__commit",
+            None,
+            None,
+            Some(DownstreamCallContext::ipc(
+                "client-a",
+                RequestId::Number(1),
+                ClientType::OpenCode,
+                None,
+            )),
+        )
+    };
 
-    let mut routes = HashMap::new();
-    routes.insert(
-        "git__commit".to_string(),
-        ("git".to_string(), "commit".to_string()),
-    );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(vec![Tool::new(
-                Cow::Borrowed("git__commit"),
-                Cow::Borrowed("Create a git commit"),
-                Arc::new(serde_json::Map::new()),
-            )]),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    let err = call().await.expect_err("rejected before tools/list");
+    assert!(err.to_string().contains("plug__search_tools"));
 
     let session_key = DownstreamTransport::Ipc.lazy_session_key("client-a");
     router.list_tools_for_client_session(ClientType::OpenCode, Some(&session_key), None);
-
-    let err = router
-        .call_tool_with_context(
-            "git__commit",
-            None,
-            None,
-            Some(DownstreamCallContext::ipc(
-                "client-a",
-                RequestId::Number(1),
-                ClientType::OpenCode,
-                None,
-            )),
-        )
-        .await
-        .expect_err("unloaded direct call should be rejected");
-    assert!(err.to_string().contains("plug__search_tools"));
-}
-
-#[tokio::test]
-async fn bridge_session_rejects_unloaded_direct_tool_call_before_tools_list() {
-    let router = router_with_git_commit_tool();
-
-    let err = router
-        .call_tool_with_context(
-            "git__commit",
-            None,
-            None,
-            Some(DownstreamCallContext::ipc(
-                "client-a",
-                RequestId::Number(1),
-                ClientType::OpenCode,
-                None,
-            )),
-        )
-        .await
-        .expect_err("unloaded direct call should be rejected before tools/list");
-
+    let err = call().await.expect_err("rejected after tools/list");
     assert!(err.to_string().contains("plug__search_tools"));
 }
 
@@ -1396,14 +1273,9 @@ fn synthesized_capabilities_include_tasks_when_tools_exist() {
         Cow::Borrowed("Echo a value"),
         Arc::new(serde_json::Map::new()),
     )];
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, tools)));
 
     let caps = router.synthesized_capabilities_for_client(ClientType::Unknown);
     assert!(crate::protocol::legacy_tasks_capability(&caps));
@@ -1421,54 +1293,136 @@ fn synthesized_capabilities_suppress_tasks_for_bridge_clients() {
 
 #[test]
 fn detect_tool_definition_drift_reports_changed_tools_only() {
-    let previous = HashMap::from([
-        ("git__commit".to_string(), 1_u64),
-        ("git__push".to_string(), 2_u64),
-    ]);
-    let current = HashMap::from([
-        ("git__commit".to_string(), 3_u64),
-        ("git__push".to_string(), 2_u64),
-        ("git__status".to_string(), 4_u64),
+    let table = |tools: &[(&'static str, &'static str)]| {
+        let tools = tools
+            .iter()
+            .map(|(name, description)| Tool::new(*name, *description, Arc::default()))
+            .collect();
+        RouterSnapshot::for_test(HashMap::new(), tools).tools
+    };
+    let previous = table(&[("git__commit", "old"), ("git__push", "same")]);
+    let current = table(&[
+        ("git__commit", "new"),
+        ("git__push", "same"),
+        ("git__status", "added"),
     ]);
 
-    assert_eq!(
-        detect_tool_definition_drift(&previous, &current),
-        vec!["git__commit".to_string()]
-    );
+    assert_eq!(current.drifted_since(&previous), ["git__commit"]);
 }
 
-#[test]
-fn only_a_lost_connection_is_a_lost_session_and_only_a_refused_one_proves_the_call_never_arrived() {
+/// What sending to `url` fails with.
+async fn failed_send(url: &str) -> reqwest::Error {
+    crate::tls::http_client_builder()
+        .build()
+        .unwrap()
+        .post(url)
+        .body("{}")
+        .send()
+        .await
+        .expect_err("nothing answers here")
+}
+
+#[tokio::test]
+async fn only_a_lost_connection_is_a_lost_session_and_only_a_refused_one_proves_the_call_never_arrived()
+ {
     use rmcp::service::ServiceError;
-    let send_failure = |message: &str| {
+    use rmcp::transport::streamable_http_client::{HttpStatusError, StreamableHttpError};
+    use std::io::ErrorKind;
+
+    use crate::transport::sse_client::LegacySseError;
+
+    type HttpError = StreamableHttpError<reqwest::Error>;
+    fn send_failure(error: impl std::error::Error + Send + Sync + 'static) -> ServiceError {
         ServiceError::TransportSend(rmcp::transport::DynamicTransportError::from_parts(
             "test",
             std::any::TypeId::of::<()>(),
-            message.to_string().into(),
+            Box::new(error),
         ))
+    }
+    let answered =
+        |text: &'static str| send_failure(HttpError::UnexpectedServerResponse(text.into()));
+    let sse_refused = |status, body: &str| {
+        send_failure(LegacySseError::UnexpectedStatus {
+            status,
+            challenge: None,
+            body: body.into(),
+        })
     };
+
+    // One port nothing listens on, and one where every connection is taken
+    // and dropped once the request is in.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nobody = format!("http://{}/mcp", listener.local_addr().unwrap());
+    drop(listener);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hangs_up = format!("http://{}/404/mcp", listener.local_addr().unwrap());
+    let hanging_up = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut [0; 4096]).await;
+        }
+    });
+
     let cases = [
         (
-            send_failure("HTTP 404: Session not found"),
+            send_failure(HttpError::SessionExpired),
             Some(LostSession::NeverArrived),
         ),
         (
-            send_failure("Connection refused (os error 61)"),
+            answered("HTTP 404 Not Found: Session not found"),
             Some(LostSession::NeverArrived),
         ),
         (
-            send_failure("connection reset by peer"),
+            answered("HTTP 400 Bad Request: Session not found"),
+            Some(LostSession::NeverArrived),
+        ),
+        (
+            sse_refused(reqwest::StatusCode::NOT_FOUND, ""),
+            Some(LostSession::NeverArrived),
+        ),
+        (
+            send_failure(HttpError::Client(failed_send(&nobody).await)),
+            Some(LostSession::NeverArrived),
+        ),
+        (
+            send_failure(LegacySseError::Reqwest(failed_send(&nobody).await)),
+            Some(LostSession::NeverArrived),
+        ),
+        (
+            send_failure(std::io::Error::from(ErrorKind::ConnectionRefused)),
+            Some(LostSession::NeverArrived),
+        ),
+        // The address has a 404 in it; the server has not said one.
+        (
+            send_failure(HttpError::Client(failed_send(&hangs_up).await)),
             Some(LostSession::MayHaveArrived),
         ),
         (
-            send_failure("Broken pipe"),
+            send_failure(std::io::Error::from(ErrorKind::ConnectionReset)),
+            Some(LostSession::MayHaveArrived),
+        ),
+        (
+            send_failure(std::io::Error::from(ErrorKind::BrokenPipe)),
             Some(LostSession::MayHaveArrived),
         ),
         (
             ServiceError::TransportClosed,
             Some(LostSession::MayHaveArrived),
         ),
-        (send_failure("invalid header value"), None),
+        // The tool ran, and its unreadable answer mentions a 404.
+        (answered("could not parse JSON response: page 404"), None),
+        (answered("HTTP 400 Bad Request: no such page (404)"), None),
+        (
+            sse_refused(reqwest::StatusCode::BAD_REQUEST, "no such page (404)"),
+            None,
+        ),
+        (
+            send_failure(HttpError::HttpStatus(HttpStatusError::new(503, None))),
+            None,
+        ),
+        (
+            send_failure(std::io::Error::from(ErrorKind::InvalidData)),
+            None,
+        ),
         (
             ServiceError::McpError(McpError::internal_error("tool failed", None)),
             None,
@@ -1482,8 +1436,9 @@ fn only_a_lost_connection_is_a_lost_session_and_only_a_refused_one_proves_the_ca
         (ServiceError::UnexpectedResponse, None),
     ];
     for (error, expected) in cases {
-        assert_eq!(LostSession::of(&error), expected, "{error}");
+        assert_eq!(LostSession::of(&error), expected, "{error:?}");
     }
+    hanging_up.abort();
 }
 
 #[test]
@@ -1500,21 +1455,18 @@ fn case_insensitive_route_lookup() {
         ),
     );
 
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, Vec::new())));
 
     let snapshot = router.cache.load();
-    assert!(snapshot.routes.contains_key("Slack__search_messages"));
     let found = snapshot
-        .resolve_route("slack__search_messages")
+        .tools
+        .resolve("slack__search_messages")
         .expect("case-insensitive route lookup");
-    assert_eq!(found.0, "slack");
-    assert_eq!(found.1, "conversations_search_messages");
+    assert_eq!(found.listed(), "Slack__search_messages");
+    assert_eq!(found.server_id(), "slack");
+    assert_eq!(found.own_name(), "conversations_search_messages");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1524,7 +1476,9 @@ async fn call_tool_times_out_waiting_for_semaphore() {
 
     let upstream =
         connect_subscribable_upstream("busy-server", SubscribableUpstreamState::new(&[])).await;
-    server_manager.replace_server("busy-server", upstream).await;
+    server_manager
+        .replace_server_for_tests("busy-server", upstream)
+        .await;
 
     server_manager.apply_live_settings(
         "busy-server",
@@ -1539,13 +1493,9 @@ async fn call_tool_times_out_waiting_for_semaphore() {
         "Busy__tool".to_string(),
         ("busy-server".to_string(), "tool".to_string()),
     );
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            routes,
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(routes, Vec::new())));
 
     let call = router.call_tool("Busy__tool", None);
     tokio::pin!(call);
@@ -1564,7 +1514,7 @@ async fn cancellation_while_queued_releases_the_call_without_sending_it() {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(sm.clone(), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(&[]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "busy",
         connect_subscribable_upstream("busy", state.clone()).await,
     )
@@ -1600,7 +1550,7 @@ async fn queued_tool_call_resolves_reconnected_upstream_after_permit() {
     let old_state = SubscribableUpstreamState::new(&[]);
     let old_upstream = connect_subscribable_upstream("queued-server", Arc::clone(&old_state)).await;
     server_manager
-        .replace_server("queued-server", old_upstream)
+        .replace_server_for_tests("queued-server", old_upstream)
         .await;
 
     server_manager.apply_live_settings(
@@ -1639,7 +1589,7 @@ async fn queued_tool_call_resolves_reconnected_upstream_after_permit() {
     let replacement =
         connect_subscribable_upstream("queued-server", Arc::clone(&replacement_state)).await;
     server_manager
-        .replace_server("queued-server", replacement)
+        .replace_server_for_tests("queued-server", replacement)
         .await;
     semaphore.add_permits(1);
 
@@ -1671,13 +1621,9 @@ fn list_tools_page_for_client_uses_cursor_pagination() {
             )
         })
         .collect();
-    router.cache.store(Arc::new(
-        RouterSnapshot {
-            tools_all: Arc::new(tools),
-            ..Default::default()
-        }
-        .with_indexes(),
-    ));
+    router
+        .cache
+        .store(Arc::new(RouterSnapshot::for_test(HashMap::new(), tools)));
 
     let first = router
         .list_tools_page_for_client_session(
@@ -1701,6 +1647,8 @@ fn list_tools_page_for_client_uses_cursor_pagination() {
         )
         .unwrap();
     assert_eq!(second.tools.len(), 250);
+    assert_eq!(second.tools[0].name, "tool_500");
+    assert_eq!(second.tools[249].name, "tool_749");
     assert!(second.next_cursor.is_none());
     router.cache.store(Arc::new(RouterSnapshot::default()));
     assert!(
@@ -1713,23 +1661,6 @@ fn list_tools_page_for_client_uses_cursor_pagination() {
             )
             .is_err()
     );
-}
-
-#[test]
-fn paginated_result_returns_mid_cursor_page_from_borrowed_slice() {
-    let items: Vec<i32> = (0..750).collect();
-
-    let mut request = PaginatedRequestParams::default();
-    request.cursor = Some("500".to_string());
-
-    let (page, next_cursor) =
-        paginated_result("tools/list", &items, Some(request), |page, next_cursor| {
-            (page, next_cursor)
-        })
-        .unwrap();
-
-    assert_eq!(page, items[500..750].to_vec());
-    assert!(next_cursor.is_none());
 }
 
 /// A cursor Plug never gave out is refused, so a client that follows it is
@@ -1749,57 +1680,6 @@ fn a_page_for_an_unknown_cursor_is_refused_and_one_past_the_end_is_empty() {
     let error = page("not-a-cursor").unwrap_err();
     assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     assert_eq!(page("500").unwrap(), (Vec::new(), None));
-}
-
-#[tokio::test]
-async fn route_upstream_progress_publishes_targeted_notification() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-    let mut rx = router.subscribe_notifications();
-    let progress_token = ProgressToken(NumberOrString::String(Arc::from("progress-1")));
-
-    router
-        .register_active_call(
-            42,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-1"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "upstream".to_string(),
-                upstream_request_id: None,
-                downstream_progress_token: Some(progress_token.clone()),
-                upstream_progress_token: Some(progress_token.clone()),
-                pending_cancel_reason: None,
-            },
-        )
-        .expect("register active call");
-
-    router.route_upstream_progress(
-        "upstream",
-        ProgressNotificationParam::new(progress_token.clone(), 0.5).with_message("halfway"),
-    );
-
-    let notification = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("notification arrives")
-        .expect("notification channel open");
-
-    match notification {
-        ProtocolNotification::Progress { target, params } => {
-            assert_eq!(
-                target,
-                NotificationTarget::Ipc {
-                    client_id: Arc::from("client-1"),
-                }
-            );
-            assert_eq!(params.progress_token, progress_token);
-            assert_eq!(params.message.as_deref(), Some("halfway"));
-        }
-        other => panic!("unexpected notification: {other:?}"),
-    }
 }
 
 #[test]
@@ -1883,7 +1763,7 @@ fn route_upstream_logging_message_filters_below_threshold() {
     let router = ToolRouter::new(sm, RouterConfig::default());
     let mut rx = router.subscribe_logging();
 
-    // Default level is Warning — debug should be filtered
+    // The default level is Warning.
     router.route_upstream_logging_message(
         "github",
         LoggingMessageNotificationParam::new(LoggingLevel::Debug, serde_json::json!("debug noise")),
@@ -1902,7 +1782,7 @@ fn set_client_log_level_changes_effective_level() {
     router.set_client_log_level("client-a", LoggingLevel::Debug);
     assert_eq!(router.log_level(), LoggingLevel::Debug);
 
-    // Client B sets Error — most permissive (Debug) should win
+    // The most permissive level wins.
     router.set_client_log_level("client-b", LoggingLevel::Error);
     assert_eq!(router.log_level(), LoggingLevel::Debug);
 
@@ -1970,9 +1850,6 @@ fn logging_channel_is_separate_from_control_channel() {
     );
 }
 
-// ── Roots cache tests ──────────────────────────────────────────────
-
-/// Helper to construct `Root`, which rmcp marks `#[non_exhaustive]`.
 fn make_root(uri: &str, name: Option<&str>) -> Root {
     serde_json::from_value(serde_json::json!({
         "uri": uri,
@@ -1982,79 +1859,19 @@ fn make_root(uri: &str, name: Option<&str>) -> Root {
 }
 
 #[test]
-fn list_roots_union_empty_when_no_clients() {
+fn setting_a_clients_roots_says_whether_they_changed() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let result = router.list_roots_union();
-    assert!(result.roots.is_empty());
-}
-
-#[test]
-fn set_roots_for_target_returns_true_on_first_insert() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let target = NotificationTarget::Ipc {
-        client_id: Arc::from("client-1"),
+    let set = |uri: &str| {
+        let target = NotificationTarget::Ipc {
+            client_id: Arc::from("client-1"),
+        };
+        router.set_roots_for_target(target, vec![make_root(uri, Some("Project"))])
     };
-    let roots = vec![make_root("file:///project-a", Some("Project A"))];
 
-    assert!(router.set_roots_for_target(target, roots));
-}
-
-#[test]
-fn set_roots_for_target_returns_false_when_unchanged() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let target = NotificationTarget::Ipc {
-        client_id: Arc::from("client-1"),
-    };
-    let roots = vec![make_root("file:///project-a", Some("Project A"))];
-
-    router.set_roots_for_target(target.clone(), roots.clone());
-    assert!(!router.set_roots_for_target(target, roots));
-}
-
-#[test]
-fn set_roots_for_target_returns_true_when_changed() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let target = NotificationTarget::Ipc {
-        client_id: Arc::from("client-1"),
-    };
-    let roots_a = vec![make_root("file:///project-a", Some("Project A"))];
-    let roots_b = vec![make_root("file:///project-b", Some("Project B"))];
-
-    router.set_roots_for_target(target.clone(), roots_a);
-    assert!(router.set_roots_for_target(target, roots_b));
-}
-
-#[test]
-fn clear_roots_for_target_returns_true_when_existed() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let target = NotificationTarget::Ipc {
-        client_id: Arc::from("client-1"),
-    };
-    let roots = vec![make_root("file:///project-a", None)];
-
-    router.set_roots_for_target(target.clone(), roots);
-    assert!(router.clear_roots_for_target(&target));
-}
-
-#[test]
-fn clear_roots_for_target_returns_false_when_not_existed() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let target = NotificationTarget::Ipc {
-        client_id: Arc::from("client-nonexistent"),
-    };
-    assert!(!router.clear_roots_for_target(&target));
+    assert!(set("file:///project-a"), "first");
+    assert!(!set("file:///project-a"), "same again");
+    assert!(set("file:///project-b"), "changed");
 }
 
 #[test]
@@ -2134,87 +1951,18 @@ fn clear_roots_removes_from_union() {
         session_id: Arc::from("session-2"),
     };
 
+    assert!(router.list_roots_union().roots.is_empty());
+    assert!(!router.clear_roots_for_target(&target1), "nothing to clear");
+
     router.set_roots_for_target(target1.clone(), vec![make_root("file:///project-1", None)]);
     router.set_roots_for_target(target2, vec![make_root("file:///project-2", None)]);
 
     assert_eq!(router.list_roots_union().roots.len(), 2);
 
-    router.clear_roots_for_target(&target1);
+    assert!(router.clear_roots_for_target(&target1));
     let result = router.list_roots_union();
     assert_eq!(result.roots.len(), 1);
     assert_eq!(result.roots[0].uri, "file:///project-2");
-}
-
-// ── Upstream request ownership tests ───────────────────────────────
-
-#[test]
-fn test_upstream_request_lookup_requires_active_call() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    let result = router.active_call_for_upstream_request(
-        "unknown-server",
-        &RequestId::from(NumberOrString::Number(1)),
-    );
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.message.contains("no active downstream call"),
-        "expected 'no active downstream call' in error message, got: {}",
-        err.message,
-    );
-}
-
-#[test]
-fn test_upstream_request_lookup_uses_request_id_not_server_uniqueness() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    router
-        .register_active_call(
-            1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(101))),
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: None,
-            },
-        )
-        .expect("register first active call");
-    router
-        .register_active_call(
-            2,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::http(
-                    Arc::from("session-b"),
-                    RequestId::from(NumberOrString::Number(2)),
-                    crate::types::ClientType::Unknown,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(202))),
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: None,
-            },
-        )
-        .expect("register second active call");
-
-    let result = router
-        .active_call_for_upstream_request("s1", &RequestId::from(NumberOrString::Number(202)));
-    assert!(result.is_ok(), "expected Ok, got: {result:?}");
-    assert_eq!(
-        result.unwrap().downstream.notification_target(),
-        NotificationTarget::Http {
-            session_id: Arc::from("session-b"),
-        },
-    );
 }
 
 #[test]
@@ -2223,36 +1971,48 @@ fn test_route_upstream_progress_restores_downstream_token() {
     let router = Arc::new(ToolRouter::new(sm, RouterConfig::default()));
     let mut rx = router.subscribe_notifications();
 
-    router
-        .register_active_call(
+    let call = router
+        .active_calls
+        .register(
             1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(101))),
-                downstream_progress_token: Some(ProgressToken(NumberOrString::String(Arc::from(
-                    "downstream-token",
-                )))),
-                upstream_progress_token: Some(ProgressToken(NumberOrString::String(Arc::from(
-                    "upstream-token",
-                )))),
-                pending_cancel_reason: None,
-            },
+            DownstreamCallContext::ipc(
+                Arc::from("client-a"),
+                RequestId::from(NumberOrString::Number(1)),
+                crate::types::ClientType::Unknown,
+                None,
+            ),
+            "s1",
+            Some(ProgressToken(NumberOrString::String(Arc::from(
+                "downstream-token",
+            )))),
         )
         .expect("register active call");
+    assert_eq!(
+        call.sent(
+            RequestId::from(NumberOrString::Number(101)),
+            Some(ProgressToken(NumberOrString::String(Arc::from(
+                "upstream-token",
+            ))))
+        ),
+        None
+    );
 
+    // The client's own token means nothing from the server.
+    router.route_upstream_progress(
+        "s1",
+        ProgressNotificationParam::new(
+            ProgressToken(NumberOrString::String(Arc::from("downstream-token"))),
+            0.1,
+        ),
+    );
     router.route_upstream_progress(
         "s1",
         ProgressNotificationParam::new(
             ProgressToken(NumberOrString::String(Arc::from("upstream-token"))),
             0.5,
         )
-        .with_total(1.0),
+        .with_total(1.0)
+        .with_message("halfway"),
     );
 
     let notification = rx.try_recv().expect("progress notification");
@@ -2268,6 +2028,7 @@ fn test_route_upstream_progress_restores_downstream_token() {
                 params.progress_token,
                 ProgressToken(NumberOrString::String(Arc::from("downstream-token")))
             );
+            assert_eq!(params.message.as_deref(), Some("halfway"));
         }
         other => panic!("expected progress notification, got {other:?}"),
     }
@@ -2278,24 +2039,24 @@ fn test_anonymous_upstream_cancellation_preserves_active_call() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(sm, RouterConfig::default());
 
-    router
-        .register_active_call(
+    let call = router
+        .active_calls
+        .register(
             1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(101))),
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: None,
-            },
+            DownstreamCallContext::ipc(
+                Arc::from("client-a"),
+                RequestId::from(NumberOrString::Number(1)),
+                crate::types::ClientType::Unknown,
+                None,
+            ),
+            "s1",
+            None,
         )
         .expect("register active call");
+    assert_eq!(
+        call.sent(RequestId::from(NumberOrString::Number(101)), None),
+        None
+    );
 
     router.route_upstream_cancelled(
         "s1",
@@ -2303,108 +2064,6 @@ fn test_anonymous_upstream_cancellation_preserves_active_call() {
     );
 
     assert_eq!(router.active_call_count(), 1);
-    assert!(router.active_calls.contains_key(&1));
-}
-
-#[test]
-fn test_attach_upstream_request_id_preserves_pending_cancel_reason() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    router
-        .register_active_call(
-            1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: None,
-                downstream_progress_token: None,
-                upstream_progress_token: None,
-                pending_cancel_reason: Some(Some("cancelled".to_string())),
-            },
-        )
-        .expect("register active call");
-
-    let progress_token = ProgressToken(NumberOrString::Number(43));
-    router.attach_upstream_request_id(
-        1,
-        "s1",
-        RequestId::from(NumberOrString::Number(42)),
-        Some(progress_token.clone()),
-    );
-    let record = router.active_calls.get(&1).expect("active call").clone();
-    assert_eq!(
-        record.upstream_request_id,
-        Some(RequestId::from(NumberOrString::Number(42)))
-    );
-    assert!(record.pending_cancel_reason.is_none());
-    assert_eq!(record.upstream_progress_token, Some(progress_token.clone()));
-    assert_eq!(
-        router
-            .upstream_progress_lookup
-            .get(&UpstreamProgressKey {
-                server_id: "s1".to_string(),
-                progress_token,
-            })
-            .map(|entry| *entry),
-        Some(1)
-    );
-}
-
-#[test]
-fn test_register_active_call_uses_upstream_progress_token_for_lookup() {
-    let sm = Arc::new(ServerManager::new());
-    let router = ToolRouter::new(sm, RouterConfig::default());
-
-    router
-        .register_active_call(
-            1,
-            ActiveCallRecord {
-                downstream: DownstreamCallContext::ipc(
-                    Arc::from("client-a"),
-                    RequestId::from(NumberOrString::Number(1)),
-                    crate::types::ClientType::Unknown,
-                    None,
-                ),
-                upstream_server_id: "s1".to_string(),
-                upstream_request_id: Some(RequestId::from(NumberOrString::Number(42))),
-                downstream_progress_token: Some(ProgressToken(NumberOrString::String(Arc::from(
-                    "downstream-token",
-                )))),
-                upstream_progress_token: Some(ProgressToken(NumberOrString::String(Arc::from(
-                    "upstream-token",
-                )))),
-                pending_cancel_reason: None,
-            },
-        )
-        .expect("register active call");
-
-    assert_eq!(
-        router
-            .upstream_progress_lookup
-            .get(&UpstreamProgressKey {
-                server_id: "s1".to_string(),
-                progress_token: ProgressToken(NumberOrString::String(Arc::from("upstream-token",))),
-            })
-            .map(|entry| *entry),
-        Some(1)
-    );
-    assert!(
-        router
-            .upstream_progress_lookup
-            .get(&UpstreamProgressKey {
-                server_id: "s1".to_string(),
-                progress_token: ProgressToken(NumberOrString::String(Arc::from(
-                    "downstream-token",
-                ))),
-            })
-            .is_none()
-    );
 }
 
 #[test]
@@ -2421,13 +2080,6 @@ fn mrtr_pair_policy_activates_only_native_modern_rounds() {
     assert!(!mrtr_pair_supported(Legacy, Modern, true, false));
     assert!(!mrtr_pair_supported(Modern, Modern, false, true));
 }
-
-// ─── refresh_tools ↔ subscription race tests ────────────────────────────────
-//
-// These drive `refresh_tools` itself against in-process duplex-connected
-// upstreams whose `unsubscribe` handlers can be parked on per-URI gates,
-// letting a test deterministically place a racing downstream subscribe or
-// unsubscribe inside a refresh pass's prune/rebind window.
 
 use rmcp::ServiceExt as _;
 
@@ -2453,9 +2105,8 @@ impl TestGate {
     }
 }
 
-/// Shared state backing a `SubscribableUpstreamHandler`: the resource list
-/// it serves (mutable between refreshes to flip routes) and per-URI
-/// subscribe/unsubscribe call logs plus gates.
+/// What a `SubscribableUpstreamHandler` serves and was asked, with gates that
+/// park its subscribe and unsubscribe handlers by URI.
 pub(crate) struct SubscribableUpstreamState {
     resources: std::sync::Mutex<Vec<String>>,
     templates: std::sync::Mutex<Vec<String>>,
@@ -2521,8 +2172,6 @@ impl SubscribableUpstreamState {
         self.list_calls.load(Ordering::SeqCst)
     }
 
-    /// All subsequent `resources/subscribe` calls for `uri` park until the
-    /// returned gate is opened.
     fn close_subscribe_gate(&self, uri: &str) -> Arc<TestGate> {
         let gate = Arc::new(TestGate::new(false));
         self.subscribe_gates
@@ -2532,8 +2181,6 @@ impl SubscribableUpstreamState {
         gate
     }
 
-    /// All subsequent `resources/unsubscribe` calls for `uri` park until the
-    /// returned gate is opened.
     fn close_unsubscribe_gate(&self, uri: &str) -> Arc<TestGate> {
         let gate = Arc::new(TestGate::new(false));
         self.unsubscribe_gates
@@ -2543,8 +2190,7 @@ impl SubscribableUpstreamState {
         gate
     }
 
-    /// All subsequent `resources/subscribe` calls for `uri` fail (after
-    /// still being logged/counted) until `clear_subscribe_failure`.
+    /// Until `clear_subscribe_failure`.
     fn fail_subscribe(&self, uri: &str) {
         self.subscribe_errors
             .lock()
@@ -2762,8 +2408,6 @@ impl ServerHandler for SubscribableUpstreamHandler {
     }
 }
 
-/// Build a real, duplex-connected `UpstreamServer` backed by the given
-/// state, mirroring the pattern in `server::tests`.
 async fn connect_subscribable_upstream(
     name: &str,
     state: Arc<SubscribableUpstreamState>,
@@ -2846,12 +2490,19 @@ fn sub_target(id: &str) -> NotificationTarget {
     }
 }
 
+/// Wait for `event`, and fail rather than hang when it never comes.
+pub(super) async fn soon<T>(event: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), event)
+        .await
+        .expect("the awaited step never happened")
+}
+
 #[tokio::test]
 async fn overlapping_refreshes_share_one_trailing_pass_and_publish_fresh_catalog() {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(&["memory://old"]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "mock",
         connect_subscribable_upstream("mock", Arc::clone(&state)).await,
     )
@@ -2863,37 +2514,17 @@ async fn overlapping_refreshes_share_one_trailing_pass_and_publish_fresh_catalog
     let entered = state.list_entered.notified();
     let leader_router = Arc::clone(&router);
     let leader = tokio::spawn(async move { leader_router.refresh_tools().await });
-    entered.await;
+    soon(entered).await;
 
-    let followers_router = Arc::clone(&router);
-    let followers = tokio::spawn(async move {
-        futures::future::join_all((0..8).map(|_| followers_router.refresh_tools())).await;
-    });
-    for _ in 0..100 {
-        if router.refresh_request_count.load(Ordering::SeqCst) == 10 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(router.refresh_request_count.load(Ordering::SeqCst), 10);
-    assert!(
-        router
-            .refresh_coordinator
-            .state
-            .lock()
-            .unwrap()
-            .trailing_requested,
-        "overlapping callers must request one trailing refresh"
-    );
+    let mut followers = futures::future::join_all((0..8).map(|_| router.refresh_tools()));
+    assert!(futures::poll!(&mut followers).is_pending());
 
     state.set_resources(&["memory://new"]);
     state.clear_list_gate();
     gate.open();
     leader.await.unwrap();
-    followers.await.unwrap();
+    followers.await;
 
-    assert_eq!(router.refresh_request_count.load(Ordering::SeqCst), 10);
-    assert_eq!(router.refresh_pass_count.load(Ordering::SeqCst), 3);
     assert_eq!(state.list_count(), 3, "initial + active + trailing");
     assert!(
         router
@@ -2915,7 +2546,7 @@ async fn cancelled_refresh_leader_does_not_wedge_waiting_refresh() {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(&["memory://old"]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "mock",
         connect_subscribable_upstream("mock", Arc::clone(&state)).await,
     )
@@ -2926,7 +2557,7 @@ async fn cancelled_refresh_leader_does_not_wedge_waiting_refresh() {
     let entered = state.list_entered.notified();
     let leader_router = Arc::clone(&router);
     let leader = tokio::spawn(async move { leader_router.refresh_tools().await });
-    entered.await;
+    soon(entered).await;
 
     let waiter_router = Arc::clone(&router);
     let waiter = tokio::spawn(async move { waiter_router.refresh_tools().await });
@@ -2960,14 +2591,64 @@ async fn cancelled_refresh_leader_does_not_wedge_waiting_refresh() {
     );
 }
 
-/// Publish a snapshot whose `resource_routes` maps exactly `uri -> server`,
-/// simulating a `refresh_tools` publish landing without running a pass (so
-/// none of the pass's own reconciliation — classify, rebind, sweep — runs).
+/// Publish a snapshot whose only resource route is `uri -> server`, without the
+/// reconcile a refresh runs.
 fn publish_route_snapshot(router: &ToolRouter, uri: &str, server_id: &str) {
     router.replace_snapshot(RouterSnapshot {
         resource_routes: HashMap::from([(uri.to_string(), server_id.to_string())]),
         ..Default::default()
     });
+}
+
+/// Serve `Modern__tool` through `router`, from a modern upstream that answers
+/// as `state` says.
+async fn serve_modern_tool(router: &ToolRouter, state: &Arc<SubscribableUpstreamState>) {
+    let upstream = connect_modern_tool_upstream("modern", Arc::clone(state)).await;
+    router
+        .server_manager()
+        .replace_server_for_tests("modern", upstream)
+        .await;
+    publish_tool_route_snapshot(router, "Modern__tool", "modern");
+}
+
+async fn modern_tool_router(
+    config: RouterConfig,
+) -> (Arc<ToolRouter>, Arc<SubscribableUpstreamState>) {
+    let router = Arc::new(ToolRouter::new(Arc::new(ServerManager::new()), config));
+    let state = SubscribableUpstreamState::new(&[]);
+    serve_modern_tool(&router, &state).await;
+    (router, state)
+}
+
+fn router_with_room_for_one_continuation() -> Arc<ToolRouter> {
+    let quotas = crate::admission::AdmissionQuotas::new(crate::admission::AdmissionQuotaConfig {
+        continuations: 1,
+        continuation_bytes: MRTR_MAX_BYTES,
+        per_principal_divisor: 1,
+        ..Default::default()
+    });
+    Arc::new(ToolRouter::new_with_quotas(
+        Arc::new(ServerManager::new()),
+        RouterConfig::default(),
+        quotas,
+    ))
+}
+
+fn modern_ipc_context(
+    principal: crate::types::PrincipalId,
+    request_id: i64,
+) -> DownstreamCallContext {
+    DownstreamCallContext::ipc(
+        "modern-client",
+        RequestId::Number(request_id),
+        ClientType::Unknown,
+        None,
+    )
+    .with_local_principal(principal)
+    .with_protocol(
+        crate::protocol::ProtocolEra::Modern,
+        crate::protocol::MODERN_PROTOCOL_VERSION,
+    )
 }
 
 fn publish_tool_route_snapshot(router: &ToolRouter, tool: &str, server_id: &str) {
@@ -2980,13 +2661,13 @@ fn publish_tool_route_snapshot_with_original(
     server_id: &str,
     original_name: &str,
 ) {
-    router.replace_snapshot(RouterSnapshot {
-        routes: HashMap::from([(
+    router.replace_snapshot(RouterSnapshot::for_test(
+        HashMap::from([(
             tool.to_string(),
             (server_id.to_string(), original_name.to_string()),
         )]),
-        ..Default::default()
-    });
+        Vec::new(),
+    ));
 }
 
 pub(crate) fn publish_tool_route_snapshot_with_metadata(
@@ -2995,18 +2676,17 @@ pub(crate) fn publish_tool_route_snapshot_with_metadata(
     server_id: &str,
     description: &'static str,
 ) {
-    router.replace_snapshot(RouterSnapshot {
-        routes: HashMap::from([(
+    router.replace_snapshot(RouterSnapshot::for_test(
+        HashMap::from([(
             tool.to_string(),
             (server_id.to_string(), "tool".to_string()),
         )]),
-        tools_all: Arc::new(vec![Tool::new(
+        vec![Tool::new(
             Cow::Owned(tool.to_string()),
             Cow::Borrowed(description),
             Arc::new(serde_json::Map::new()),
-        )]),
-        ..Default::default()
-    });
+        )],
+    ));
 }
 
 #[tokio::test]
@@ -3016,7 +2696,7 @@ async fn native_continuation_rejects_route_replacement_before_second_invocation(
     let state = SubscribableUpstreamState::new(&[]);
     let mut first = connect_subscribable_upstream("modern", Arc::clone(&state)).await;
     first.protocol_era = crate::protocol::ProtocolEra::Modern;
-    sm.replace_server("modern", first).await;
+    sm.replace_server_for_tests("modern", first).await;
     publish_tool_route_snapshot(&router, "Modern__tool", "modern");
 
     let principal = crate::types::PrincipalId::daemon_ipc(uuid::Uuid::from_u128(99));
@@ -3033,11 +2713,11 @@ async fn native_continuation_rejects_route_replacement_before_second_invocation(
         )),
     )]);
     let old = sm.get_upstream("modern").unwrap();
-    let (route, _) = router.tool_route_identity("Modern__tool").unwrap();
+    let route = router.tool_route_identity("Modern__tool").unwrap();
     let binding = continuations::ContinuationBinding::new(
         &principal,
         continuations::canonical_tool_request_digest(&params),
-        &format!("{}\0{}", route.server_id, route.original_name),
+        &format!("{}\0{}", route.target.server, route.target.tool),
         route.route_generation,
         continuations::ContinuationKind::NativeToolRound,
     );
@@ -3065,19 +2745,9 @@ async fn native_continuation_rejects_route_replacement_before_second_invocation(
 
     let mut replacement = connect_subscribable_upstream("modern", state).await;
     replacement.protocol_era = crate::protocol::ProtocolEra::Modern;
-    sm.replace_server("modern", replacement).await;
+    sm.replace_server_for_tests("modern", replacement).await;
 
-    let context = DownstreamCallContext::ipc(
-        "modern-client",
-        RequestId::from(NumberOrString::Number(2)),
-        ClientType::Unknown,
-        None,
-    )
-    .with_local_principal(principal)
-    .with_protocol(
-        crate::protocol::ProtocolEra::Modern,
-        crate::protocol::MODERN_PROTOCOL_VERSION,
-    );
+    let context = modern_ipc_context(principal, 2);
     let error = router
         .call_tool_round_with_context(params, None, Some(context))
         .await
@@ -3091,11 +2761,7 @@ async fn native_continuation_rejects_route_replacement_before_second_invocation(
 
 #[tokio::test]
 async fn native_continuation_rejects_same_upstream_arc_tool_remap_before_invocation() {
-    let sm = Arc::new(ServerManager::new());
-    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-    let state = SubscribableUpstreamState::new(&[]);
-    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
+    let (router, state) = modern_tool_router(RouterConfig::default()).await;
     publish_tool_route_snapshot_with_original(&router, "Modern__tool", "modern", "old_tool");
 
     let principal = crate::types::PrincipalId::daemon_ipc(uuid::Uuid::from_u128(100));
@@ -3111,12 +2777,12 @@ async fn native_continuation_rejects_same_upstream_arc_tool_remap_before_invocat
             },
         )),
     )]);
-    let upstream = sm.get_upstream("modern").unwrap();
-    let (route, _) = router.tool_route_identity("Modern__tool").unwrap();
+    let upstream = router.server_manager().get_upstream("modern").unwrap();
+    let route = router.tool_route_identity("Modern__tool").unwrap();
     let binding = continuations::ContinuationBinding::new(
         &principal,
         continuations::canonical_tool_request_digest(&params),
-        &format!("{}\0{}", route.server_id, route.original_name),
+        &format!("{}\0{}", route.target.server, route.target.tool),
         route.route_generation,
         continuations::ContinuationKind::NativeToolRound,
     );
@@ -3142,19 +2808,8 @@ async fn native_continuation_rejects_same_upstream_arc_tool_remap_before_invocat
         serde_json::json!({"action": "accept"}),
     )]));
 
-    // The server Arc is unchanged; only the exposed-name mapping moved.
     publish_tool_route_snapshot_with_original(&router, "Modern__tool", "modern", "new_tool");
-    let context = DownstreamCallContext::ipc(
-        "modern-client",
-        RequestId::from(NumberOrString::Number(3)),
-        ClientType::Unknown,
-        None,
-    )
-    .with_local_principal(principal)
-    .with_protocol(
-        crate::protocol::ProtocolEra::Modern,
-        crate::protocol::MODERN_PROTOCOL_VERSION,
-    );
+    let context = modern_ipc_context(principal, 3);
     let error = router
         .call_tool_round_with_context(params, None, Some(context))
         .await
@@ -3168,39 +2823,16 @@ async fn native_continuation_rejects_same_upstream_arc_tool_remap_before_invocat
 
 #[tokio::test]
 async fn full_continuation_count_and_byte_capacity_prevents_upstream_invocation() {
-    let sm = Arc::new(ServerManager::new());
-    let quotas = crate::admission::AdmissionQuotas::new(crate::admission::AdmissionQuotaConfig {
-        continuations: 1,
-        continuation_bytes: MRTR_MAX_BYTES,
-        per_principal_divisor: 1,
-        ..Default::default()
-    });
-    let router = Arc::new(ToolRouter::new_with_quotas(
-        Arc::clone(&sm),
-        RouterConfig::default(),
-        quotas,
-    ));
+    let router = router_with_room_for_one_continuation();
     let state = SubscribableUpstreamState::new(&[]);
-    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
-    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
+    serve_modern_tool(&router, &state).await;
 
     let principal = crate::types::PrincipalId::daemon_ipc(uuid::Uuid::from_u128(101));
     let _full = router
         .continuation_registry
         .reserve(&principal, MRTR_MAX_BYTES)
         .unwrap();
-    let context = DownstreamCallContext::ipc(
-        "modern-client",
-        RequestId::from(NumberOrString::Number(4)),
-        ClientType::Unknown,
-        None,
-    )
-    .with_local_principal(principal)
-    .with_protocol(
-        crate::protocol::ProtocolEra::Modern,
-        crate::protocol::MODERN_PROTOCOL_VERSION,
-    );
+    let context = modern_ipc_context(principal, 4);
     let error = router
         .call_tool_round_with_context(
             CallToolRequestParams::new("Modern__tool"),
@@ -3218,12 +2850,7 @@ async fn full_continuation_count_and_byte_capacity_prevents_upstream_invocation(
 
 #[tokio::test]
 async fn tools_only_oauth_grant_allows_modern_calls_but_never_continuations() {
-    let sm = Arc::new(ServerManager::new());
-    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-    let state = SubscribableUpstreamState::new(&[]);
-    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
-    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
+    let (router, state) = modern_tool_router(RouterConfig::default()).await;
 
     let principal =
         crate::types::PrincipalId::downstream_oauth("https://issuer.example", "client", "plug");
@@ -3278,12 +2905,7 @@ async fn tools_only_oauth_grant_allows_modern_calls_but_never_continuations() {
 
 #[tokio::test]
 async fn default_oauth_grant_allows_plain_tool_call_to_modern_upstream() {
-    let sm = Arc::new(ServerManager::new());
-    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-    let state = SubscribableUpstreamState::new(&[]);
-    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
-    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
+    let (router, state) = modern_tool_router(RouterConfig::default()).await;
 
     let principal =
         crate::types::PrincipalId::downstream_oauth("https://issuer.example", "client", "plug");
@@ -3320,28 +2942,13 @@ async fn default_oauth_grant_allows_plain_tool_call_to_modern_upstream() {
 
 #[tokio::test]
 async fn native_modern_upstream_completes_a_real_two_round_tool_call() {
-    let sm = Arc::new(ServerManager::new());
-    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-    let state = SubscribableUpstreamState::new(&[]);
+    let (router, state) = modern_tool_router(RouterConfig::default()).await;
     state
         .tool_requires_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
-    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
 
     let principal = crate::types::PrincipalId::daemon_ipc(uuid::Uuid::from_u128(102));
-    let context = DownstreamCallContext::ipc(
-        "modern-client",
-        RequestId::from(NumberOrString::Number(5)),
-        ClientType::Unknown,
-        None,
-    )
-    .with_local_principal(principal.clone())
-    .with_protocol(
-        crate::protocol::ProtocolEra::Modern,
-        crate::protocol::MODERN_PROTOCOL_VERSION,
-    );
+    let context = modern_ipc_context(principal.clone(), 5);
     let first = router
         .call_tool_round_with_context(
             CallToolRequestParams::new("Modern__tool"),
@@ -3356,8 +2963,7 @@ async fn native_modern_upstream_completes_a_real_two_round_tool_call() {
     let plug_state = first.request_state.expect("Plug continuation state");
     assert_ne!(plug_state, "raw-upstream-state");
 
-    // A catalog refresh that allocates a new snapshot but preserves the exact
-    // tool route and upstream instance must not strand the parked round.
+    // Same tool route and connection, new snapshot.
     publish_tool_route_snapshot_with_metadata(
         &router,
         "Modern__tool",
@@ -3385,31 +2991,16 @@ async fn native_modern_upstream_completes_a_real_two_round_tool_call() {
 
 #[tokio::test]
 async fn continuation_keeps_max_byte_reservation_across_larger_second_input_required() {
-    let sm = Arc::new(ServerManager::new());
-    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-    let state = SubscribableUpstreamState::new(&[]);
+    let (router, state) = modern_tool_router(RouterConfig::default()).await;
     state
         .tool_requires_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
     state
         .tool_growing_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
-    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
 
     let principal = crate::types::PrincipalId::daemon_ipc(uuid::Uuid::from_u128(103));
-    let context = DownstreamCallContext::ipc(
-        "modern-client",
-        RequestId::from(NumberOrString::Number(8)),
-        ClientType::Unknown,
-        None,
-    )
-    .with_local_principal(principal)
-    .with_protocol(
-        crate::protocol::ProtocolEra::Modern,
-        crate::protocol::MODERN_PROTOCOL_VERSION,
-    );
+    let context = modern_ipc_context(principal, 8);
 
     let first = router
         .call_tool_round_with_context(
@@ -3464,17 +3055,12 @@ async fn continuation_keeps_max_byte_reservation_across_larger_second_input_requ
 
 #[tokio::test]
 async fn oauth_revocation_while_upstream_response_is_paused_cannot_park_state() {
-    let sm = Arc::new(ServerManager::new());
-    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-    let state = SubscribableUpstreamState::new(&[]);
+    let (router, state) = modern_tool_router(RouterConfig::default()).await;
     state
         .tool_requires_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let gate = Arc::new(TestGate::new(false));
     *state.tool_gate.lock().unwrap() = Some(Arc::clone(&gate));
-    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
-    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
 
     let principal =
         crate::types::PrincipalId::downstream_oauth("https://issuer.example", "client", "plug");
@@ -3506,7 +3092,7 @@ async fn oauth_revocation_while_upstream_response_is_paused_cannot_park_state() 
             )
             .await
     });
-    state.tool_entered.notified().await;
+    soon(state.tool_entered.notified()).await;
     lifecycle.deactivate_for_tests();
     router
         .cleanup_tasks_for_owner(&crate::tasks::TaskOwner::new(principal.owner_key()))
@@ -3523,24 +3109,12 @@ async fn oauth_revocation_while_upstream_response_is_paused_cannot_park_state() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_refresh_after_final_precheck_cannot_publish_parked_state() {
-    let sm = Arc::new(ServerManager::new());
-    let quotas = crate::admission::AdmissionQuotas::new(crate::admission::AdmissionQuotaConfig {
-        continuations: 1,
-        continuation_bytes: MRTR_MAX_BYTES,
-        per_principal_divisor: 1,
-        ..Default::default()
-    });
-    let router = Arc::new(ToolRouter::new_with_quotas(
-        Arc::clone(&sm),
-        RouterConfig::default(),
-        quotas,
-    ));
+    let router = router_with_room_for_one_continuation();
     let state = SubscribableUpstreamState::new(&[]);
     state
         .tool_requires_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let upstream = connect_modern_tool_upstream("modern", state).await;
-    sm.replace_server("modern", upstream).await;
+    serve_modern_tool(&router, &state).await;
     publish_tool_route_snapshot_with_original(&router, "Modern__tool", "modern", "old_tool");
     let gate = Arc::new(ContinuationInsertGate {
         entered: Arc::new(std::sync::Barrier::new(2)),
@@ -3548,17 +3122,7 @@ async fn snapshot_refresh_after_final_precheck_cannot_publish_parked_state() {
     });
     router.set_continuation_insert_gate(Some(Arc::clone(&gate)));
     let principal = crate::types::PrincipalId::daemon_ipc(uuid::Uuid::from_u128(105));
-    let context = DownstreamCallContext::ipc(
-        "modern-client",
-        RequestId::from(NumberOrString::Number(10)),
-        ClientType::Unknown,
-        None,
-    )
-    .with_local_principal(principal.clone())
-    .with_protocol(
-        crate::protocol::ProtocolEra::Modern,
-        crate::protocol::MODERN_PROTOCOL_VERSION,
-    );
+    let context = modern_ipc_context(principal.clone(), 10);
     let request_router = Arc::clone(&router);
     let request = tokio::spawn(async move {
         request_router
@@ -3590,42 +3154,19 @@ async fn snapshot_refresh_after_final_precheck_cannot_publish_parked_state() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ipc_principal_cleanup_after_final_precheck_cannot_publish_parked_state() {
-    let sm = Arc::new(ServerManager::new());
-    let quotas = crate::admission::AdmissionQuotas::new(crate::admission::AdmissionQuotaConfig {
-        continuations: 1,
-        continuation_bytes: MRTR_MAX_BYTES,
-        per_principal_divisor: 1,
-        ..Default::default()
-    });
-    let router = Arc::new(ToolRouter::new_with_quotas(
-        Arc::clone(&sm),
-        RouterConfig::default(),
-        quotas,
-    ));
+    let router = router_with_room_for_one_continuation();
     let state = SubscribableUpstreamState::new(&[]);
     state
         .tool_requires_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let upstream = connect_modern_tool_upstream("modern", state).await;
-    sm.replace_server("modern", upstream).await;
-    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
+    serve_modern_tool(&router, &state).await;
     let gate = Arc::new(ContinuationInsertGate {
         entered: Arc::new(std::sync::Barrier::new(2)),
         release: Arc::new(std::sync::Barrier::new(2)),
     });
     router.set_continuation_insert_gate(Some(Arc::clone(&gate)));
     let principal = crate::downstream_identity::ipc_registry_principal("ipc-client-race");
-    let context = DownstreamCallContext::ipc(
-        "modern-client",
-        RequestId::from(NumberOrString::Number(11)),
-        ClientType::Unknown,
-        None,
-    )
-    .with_local_principal(principal.clone())
-    .with_protocol(
-        crate::protocol::ProtocolEra::Modern,
-        crate::protocol::MODERN_PROTOCOL_VERSION,
-    );
+    let context = modern_ipc_context(principal.clone(), 11);
     let request_router = Arc::clone(&router);
     let request = tokio::spawn(async move {
         request_router
@@ -3662,7 +3203,7 @@ async fn legacy_task_to_modern_upstream_is_rejected_before_task_or_tool_effect()
     let state = SubscribableUpstreamState::new(&[]);
     let mut upstream = connect_subscribable_upstream("modern", Arc::clone(&state)).await;
     upstream.protocol_era = crate::protocol::ProtocolEra::Modern;
-    sm.replace_server("modern", upstream).await;
+    sm.replace_server_for_tests("modern", upstream).await;
     publish_tool_route_snapshot(&router, "Modern__tool", "modern");
     let downstream = DownstreamCallContext::ipc(
         "test-client",
@@ -3683,16 +3224,11 @@ async fn legacy_task_to_modern_upstream_is_rejected_before_task_or_tool_effect()
 
 #[tokio::test]
 async fn legacy_invoke_runs_a_single_round_on_a_modern_target() {
-    let sm = Arc::new(ServerManager::new());
-    let config = RouterConfig {
+    let (router, state) = modern_tool_router(RouterConfig {
         meta_tool_mode: true,
         ..Default::default()
-    };
-    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), config));
-    let state = SubscribableUpstreamState::new(&[]);
-    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
-    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
+    })
+    .await;
     let context = DownstreamCallContext::ipc(
         "legacy-client",
         RequestId::from(NumberOrString::Number(7)),
@@ -3721,7 +3257,7 @@ async fn legacy_client_on_modern_upstream_never_parks_or_replays_input() {
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
     let state = SubscribableUpstreamState::new(&[]);
     let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
+    sm.replace_server_for_tests("modern", upstream).await;
     let tool = "Modern__tool";
     publish_tool_route_snapshot(&router, tool, "modern");
     let context =
@@ -3760,31 +3296,17 @@ async fn legacy_client_on_modern_upstream_never_parks_or_replays_input() {
 
 #[tokio::test]
 async fn invoke_meta_tool_suppresses_modern_to_modern_input_required_before_invocation() {
-    let sm = Arc::new(ServerManager::new());
-    let config = RouterConfig {
+    let (router, state) = modern_tool_router(RouterConfig {
         meta_tool_mode: true,
         ..Default::default()
-    };
-    let router = Arc::new(ToolRouter::new(Arc::clone(&sm), config));
-    let state = SubscribableUpstreamState::new(&[]);
+    })
+    .await;
     state
         .tool_requires_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let upstream = connect_modern_tool_upstream("modern", Arc::clone(&state)).await;
-    sm.replace_server("modern", upstream).await;
-    publish_tool_route_snapshot(&router, "Modern__tool", "modern");
-    let context = DownstreamCallContext::ipc(
-        "modern-client",
-        RequestId::from(NumberOrString::Number(9)),
-        ClientType::Unknown,
-        None,
-    )
-    .with_local_principal(crate::types::PrincipalId::daemon_ipc(
-        uuid::Uuid::from_u128(104),
-    ))
-    .with_protocol(
-        crate::protocol::ProtocolEra::Modern,
-        crate::protocol::MODERN_PROTOCOL_VERSION,
+    let context = modern_ipc_context(
+        crate::types::PrincipalId::daemon_ipc(uuid::Uuid::from_u128(104)),
+        9,
     );
     let arguments = serde_json::Map::from_iter([
         ("tool_name".to_string(), serde_json::json!("Modern__tool")),
@@ -3814,7 +3336,7 @@ async fn templated_and_skill_uris_subscribe_and_complete_where_they_read() {
         .lock()
         .unwrap()
         .push("memory://notes/{id}".to_string());
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "notes",
         connect_subscribable_upstream("notes", Arc::clone(&state)).await,
     )
@@ -3839,9 +3361,8 @@ async fn templated_and_skill_uris_subscribe_and_complete_where_they_read() {
     let unsubscribed = state.unsubscribe_entered.notified();
     router
         .unsubscribe_resource("memory://notes/7", &sub_target("a"))
-        .await
         .unwrap();
-    unsubscribed.await;
+    soon(unsubscribed).await;
     assert_eq!(state.unsubscribe_count("memory://notes/7"), 1);
 
     for uri in ["memory://notes/7", "skill://notes/refunds/notes.md"] {
@@ -3865,12 +3386,9 @@ async fn templated_and_skill_uris_subscribe_and_complete_where_they_read() {
     );
 }
 
-/// Race manifestation 1 (rebind side): a last-member unsubscribe lands
-/// while a `refresh_tools` pass that will rebind the URI is still inside
-/// its (pre-publish) prune phase, so the rebind reaches a zero-member
-/// entry whose drain is still in flight. Without the empty-entry guard,
-/// rebind revived the entry onto the new owner: a zero-member Active entry
-/// holding a live new-owner subscription nothing would ever drain.
+/// The last member leaves `x` while a refresh that moves it is parked before
+/// publishing. The move must not bring the empty entry back on the new owner,
+/// where nothing would ever release it.
 #[tokio::test]
 async fn refresh_rebind_with_racing_last_unsubscribe_leaves_no_orphan() {
     let sm = Arc::new(ServerManager::new());
@@ -3878,12 +3396,12 @@ async fn refresh_rebind_with_racing_last_unsubscribe_leaves_no_orphan() {
 
     let old_state = SubscribableUpstreamState::new(&["memory://x", "memory://y"]);
     let new_state = SubscribableUpstreamState::new(&[]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "old",
         connect_subscribable_upstream("old", Arc::clone(&old_state)).await,
     )
     .await;
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "new",
         connect_subscribable_upstream("new", Arc::clone(&new_state)).await,
     )
@@ -3905,36 +3423,27 @@ async fn refresh_rebind_with_racing_last_unsubscribe_leaves_no_orphan() {
         .unwrap();
     assert_eq!(old_state.subscribe_count("memory://x"), 1);
 
-    // Flip the routes: x migrates old -> new (Rebind), y vanishes (Prune).
     old_state.set_resources(&[]);
     new_state.set_resources(&["memory://x"]);
     let gate_y = old_state.close_unsubscribe_gate("memory://y");
     let gate_x = old_state.close_unsubscribe_gate("memory://x");
 
-    // Start the refresh; its prune(y) drain parks inside the old server's
-    // unsubscribe handler, holding the pass in its pre-publish window.
+    // Dropping y parks inside the old server, before the refresh publishes.
     let entered_y = old_state.unsubscribe_entered.notified();
     let refresh_router = Arc::clone(&router);
     let refresh = tokio::spawn(async move { refresh_router.refresh_tools().await });
-    entered_y.await;
+    soon(entered_y).await;
 
-    // The last member of x unsubscribes inside the window. The entry
-    // empties and its drain is gated; when the refresh proceeds to
-    // rebind(x), the entry is still present with zero members.
     let entered_x = old_state.unsubscribe_entered.notified();
     router
         .unsubscribe_resource("memory://x", &sub_target("a"))
-        .await
         .unwrap();
 
     gate_y.open();
-    // Whichever drain generation performs the upstream call (the member's
-    // gated drain, or the guard's drain queued behind it) enters here.
-    entered_x.await;
+    soon(entered_x).await;
     gate_x.open();
     refresh.await.unwrap();
 
-    // Let any superseded drain finish its no-op before asserting.
     for _ in 0..50 {
         if router.resource_subscriptions.is_empty() {
             break;
@@ -3964,11 +3473,8 @@ async fn refresh_rebind_with_racing_last_unsubscribe_leaves_no_orphan() {
     assert_eq!(old_state.unsubscribe_count("memory://y"), 1);
 }
 
-/// Shared setup for the prune-side race (manifestation 3): a downstream
-/// subscribe lands while a `refresh_tools` pass is draining the URI's
-/// prune (pre-publish), resolves the OLD route, and supersedes the drain;
-/// the published snapshot then has no route for the URI. Returns with the
-/// racing subscriber tracked on the old owner and the route gone.
+/// A subscriber lands on the old server while a refresh is dropping the URI.
+/// Returns with it tracked there and no route left.
 async fn setup_subscribe_racing_prune() -> (
     Arc<ServerManager>,
     Arc<ToolRouter>,
@@ -3978,7 +3484,7 @@ async fn setup_subscribe_racing_prune() -> (
     let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
 
     let old_state = SubscribableUpstreamState::new(&["memory://x"]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "old",
         connect_subscribable_upstream("old", Arc::clone(&old_state)).await,
     )
@@ -3990,18 +3496,13 @@ async fn setup_subscribe_racing_prune() -> (
         .await
         .unwrap();
 
-    // The route vanishes; the refresh's prune drain parks inside the old
-    // server's unsubscribe handler, pre-publish.
     old_state.set_resources(&[]);
     let gate_x = old_state.close_unsubscribe_gate("memory://x");
     let entered_x = old_state.unsubscribe_entered.notified();
     let refresh_router = Arc::clone(&router);
     let refresh = tokio::spawn(async move { refresh_router.refresh_tools().await });
-    entered_x.await;
+    soon(entered_x).await;
 
-    // B subscribes in the window: the wrapper resolves the still-published
-    // OLD snapshot, and the registry replaces the Draining entry with a
-    // fresh generation queued behind the parked drain.
     let subscribe_router = Arc::clone(&router);
     let b = tokio::spawn(async move {
         subscribe_router
@@ -4017,8 +3518,6 @@ async fn setup_subscribe_racing_prune() -> (
     refresh.await.unwrap();
     assert!(b.await.unwrap().is_ok(), "racing subscriber must get Ok");
 
-    // The racing subscriber is correctly tracked on the old owner while the
-    // published snapshot has no route for the URI.
     assert!(
         !router
             .cache
@@ -4039,15 +3538,13 @@ async fn setup_subscribe_racing_prune() -> (
     (sm, router, old_state)
 }
 
-/// Prune-side race, downstream-unsubscribe ending: B's later unsubscribe,
-/// with the route gone, drains via the recorded owner.
+/// The later unsubscribe has no route to go by, only the recorded owner.
 #[tokio::test]
 async fn racing_subscriber_unsubscribes_cleanly_after_route_vanishes() {
     let (_sm, router, old_state) = setup_subscribe_racing_prune().await;
 
     router
         .unsubscribe_resource("memory://x", &sub_target("b"))
-        .await
         .expect("unsubscribe of a tracked routeless entry must succeed");
 
     for _ in 0..50 {
@@ -4066,15 +3563,12 @@ async fn racing_subscriber_unsubscribes_cleanly_after_route_vanishes() {
     // With neither an entry nor a route left, it is an error.
     let err = router
         .unsubscribe_resource("memory://x", &sub_target("b"))
-        .await
         .expect_err("no entry and no route must still be an error");
     assert!(err.message.contains("resource not found"));
 }
 
-/// Prune-side race, next-refresh ending: the following refresh pass
-/// classifies the surviving routeless entry as a prune with no old server
-/// id (upstream fallback `None`). The recorded owner must drain it, so an
-/// upstream unsubscribe is sent.
+/// The next refresh finds an entry with no route and must release its recorded
+/// owner.
 #[tokio::test]
 async fn next_refresh_prunes_routeless_entry_via_recorded_owner() {
     let (_sm, router, old_state) = setup_subscribe_racing_prune().await;
@@ -4089,11 +3583,8 @@ async fn next_refresh_prunes_routeless_entry_via_recorded_owner() {
     );
 }
 
-/// Shared setup for the first-subscribe-during-refresh skew: routes are
-/// flipping x old -> new in a refresh whose prune of y is parked on a gate
-/// (holding the pass pre-publish). Returns with the refresh spawned and
-/// parked inside the old server's `unsubscribe(y)` handler, after classify
-/// ran — so an entry created for x from here on is invisible to the pass.
+/// Returns with a refresh parked before it publishes x's move from old to new.
+/// A subscription to x made from here on lands on the old server.
 async fn setup_refresh_parked_pre_publish() -> (
     Arc<ServerManager>,
     Arc<ToolRouter>,
@@ -4107,12 +3598,12 @@ async fn setup_refresh_parked_pre_publish() -> (
 
     let old_state = SubscribableUpstreamState::new(&["memory://x", "memory://y"]);
     let new_state = SubscribableUpstreamState::new(&[]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "old",
         connect_subscribable_upstream("old", Arc::clone(&old_state)).await,
     )
     .await;
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "new",
         connect_subscribable_upstream("new", Arc::clone(&new_state)).await,
     )
@@ -4124,45 +3615,32 @@ async fn setup_refresh_parked_pre_publish() -> (
         Some(&"old".to_string())
     );
 
-    // Give the refresh a second URI to prune so the pass can be parked
-    // pre-publish. No subscription for x exists yet.
+    // Something to drop, so the refresh has a call to park on.
     router
         .subscribe_resource("memory://y", sub_target("c"), None)
         .await
         .unwrap();
 
-    // Flip the routes: x migrates old -> new, y vanishes (Prune).
     old_state.set_resources(&[]);
     new_state.set_resources(&["memory://x"]);
     let gate_y = old_state.close_unsubscribe_gate("memory://y");
 
-    // Start the refresh; classify runs (seeing only y), then the prune(y)
-    // drain parks inside the old server's unsubscribe handler.
     let entered_y = old_state.unsubscribe_entered.notified();
     let refresh_router = Arc::clone(&router);
     let refresh = tokio::spawn(async move { refresh_router.refresh_tools().await });
-    entered_y.await;
+    soon(entered_y).await;
 
     (sm, router, old_state, new_state, gate_y, refresh)
 }
 
-/// Owner/route drift: a FIRST subscriber for x
-/// lands entirely inside the parked pass's pre-publish window, resolves
-/// the OLD snapshot, and binds to the old owner. The pass classified
-/// before the entry existed, so pure old-vs-new route diffing would
-/// compare new==new forever after — and with refreshes being purely
-/// event-driven, "the next refresh heals it" is a guarantee that may
-/// never fire. The TRIGGERING pass's own post-publish sweep must heal the
-/// skew before `refresh_tools` returns: rebound onto "new", old owner
-/// unsubscribed, members (and their notification fan-out) intact, no
-/// zero-member entry left anywhere. No second refresh is invoked.
+/// A first subscriber lands on the old server while a refresh is parked before
+/// publishing. Refreshes are event-driven, so another may never come: this one
+/// must move the subscription before it returns.
 #[tokio::test]
 async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
     let (_sm, router, old_state, new_state, gate_y, refresh) =
         setup_refresh_parked_pre_publish().await;
 
-    // First subscriber for x arrives inside the window and completes fully
-    // pre-publish: it binds to the old owner (the still-published route).
     router
         .subscribe_resource("memory://x", sub_target("a"), None)
         .await
@@ -4170,9 +3648,8 @@ async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
     assert_eq!(old_state.subscribe_count("memory://x"), 1);
     assert_eq!(new_state.subscribe_count("memory://x"), 0);
 
-    // Drain the entry's post-confirm hook task against the still-published
-    // OLD snapshot (owner == route, so it no-ops) before releasing the
-    // pass, so the heal below is attributable to the pass's own sweep.
+    // Let the subscribe's own reconcile finish against the old routes, so the
+    // move below is the refresh's.
     for _ in 0..5 {
         tokio::task::yield_now().await;
     }
@@ -4180,9 +3657,6 @@ async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
     gate_y.open();
     refresh.await.unwrap();
 
-    // The pass classified before the entry existed, but its post-publish
-    // sweep re-classified the recorded owner ("old") against the published
-    // snapshot ("new") and healed the skew before refresh_tools returned.
     assert_eq!(
         router.cache.load().resource_routes.get("memory://x"),
         Some(&"new".to_string())
@@ -4212,8 +3686,6 @@ async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
         "no zero-member entry may survive (y pruned, x healed)"
     );
 
-    // Notification-relevant invariant: an upstream resources/updated for x
-    // still fans out to the surviving member.
     let mut rx = router.subscribe_notifications();
     router.route_upstream_resource_updated(
         "new",
@@ -4228,20 +3700,13 @@ async fn first_subscribe_during_refresh_window_heals_in_same_refresh() {
     }
 }
 
-/// Post-subscribe self-check: the first subscriber for x
-/// resolves the OLD snapshot pre-publish, but its upstream subscribe call
-/// is still parked on the old server when the refresh publishes the new
-/// snapshot (x -> "new"). When the call lands, the entry's owner is
-/// confirmed as "old" while the current route says "new" — the running
-/// pass never saw the entry, so nothing else reconciles it in this test.
-/// `subscribe_resource`'s one-shot self-check must re-load the snapshot
-/// and migrate the subscription to "new" before returning.
+/// The subscribe is still parked on the old server when the new routes are
+/// published. It must move the subscription before it reports success.
 #[tokio::test]
-async fn first_subscribe_straddling_publish_rebinds_via_self_check() {
+async fn first_subscribe_straddling_publish_moves_to_the_new_owner() {
     let (_sm, router, old_state, new_state, gate_y, refresh) =
         setup_refresh_parked_pre_publish().await;
 
-    // The first subscriber's upstream subscribe(x) parks on the old server.
     let gate_sub_x = old_state.close_subscribe_gate("memory://x");
     let entered_sub_x = old_state.subscribe_entered.notified();
     let subscribe_router = Arc::clone(&router);
@@ -4250,10 +3715,9 @@ async fn first_subscribe_straddling_publish_rebinds_via_self_check() {
             .subscribe_resource("memory://x", sub_target("a"), None)
             .await
     });
-    entered_sub_x.await;
+    soon(entered_sub_x).await;
     assert_eq!(old_state.subscribe_count("memory://x"), 1);
 
-    // Publish happens while the subscribe is still in flight.
     gate_y.open();
     refresh.await.unwrap();
     assert_eq!(
@@ -4262,8 +3726,6 @@ async fn first_subscribe_straddling_publish_rebinds_via_self_check() {
     );
     assert!(!a.is_finished(), "subscribe must still be parked upstream");
 
-    // The subscribe lands on "old" post-publish; the self-check must see
-    // the moved route and rebind to "new" before returning Ok.
     gate_sub_x.open();
     a.await.unwrap().unwrap();
 
@@ -4290,16 +3752,14 @@ async fn first_subscribe_straddling_publish_rebinds_via_self_check() {
     assert_eq!(new_state.unsubscribe_count("memory://x"), 0);
 }
 
-/// Routeless-entry-gains-route-elsewhere variant: the racing-subscriber
-/// setup leaves an entry recorded on "old" with no route at all. When a
-/// later refresh routes the URI to a DIFFERENT server ("c"), the recorded
-/// owner must drive a rebind onto "c".
+/// The entry is on the old server with no route, and a later refresh routes the
+/// URI to a third server.
 #[tokio::test]
 async fn routeless_entry_gaining_route_elsewhere_is_rebound() {
     let (sm, router, old_state) = setup_subscribe_racing_prune().await;
 
     let c_state = SubscribableUpstreamState::new(&["memory://x"]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "c",
         connect_subscribable_upstream("c", Arc::clone(&c_state)).await,
     )
@@ -4332,8 +3792,7 @@ async fn routeless_entry_gaining_route_elsewhere_is_rebound() {
     assert_eq!(router.resource_subscriptions.len(), 1);
 }
 
-/// Shared setup for the post-confirm-hook and self-check heal tests: two
-/// subscribable upstreams, routes published with x -> "old".
+/// Two servers, with x routed to the old one.
 async fn setup_two_owner_router() -> (
     Arc<ServerManager>,
     Arc<ToolRouter>,
@@ -4345,12 +3804,12 @@ async fn setup_two_owner_router() -> (
 
     let old_state = SubscribableUpstreamState::new(&["memory://x"]);
     let new_state = SubscribableUpstreamState::new(&[]);
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "old",
         connect_subscribable_upstream("old", Arc::clone(&old_state)).await,
     )
     .await;
-    sm.replace_server(
+    sm.replace_server_for_tests(
         "new",
         connect_subscribable_upstream("new", Arc::clone(&new_state)).await,
     )
@@ -4365,18 +3824,12 @@ async fn setup_two_owner_router() -> (
     (sm, router, old_state, new_state)
 }
 
-/// Caller cancellation: the heal must not ride the caller's
-/// cancellable request future. A subscribe whose upstream confirmation is
-/// still parked when a refresh publish moves the URI — and whose
-/// downstream caller is then aborted — has no self-check left to run. The
-/// registry's post-confirm hook fires from the detached transition task
-/// and must heal the skew anyway: new owner subscribed, old owner
-/// unsubscribed, recorded owner updated to the published route.
+/// The caller is gone when its subscribe lands on a server the resource has
+/// left. The move must happen all the same.
 #[tokio::test]
-async fn caller_cancelled_subscribe_still_heals_via_post_confirm_hook() {
+async fn caller_cancelled_subscribe_still_moves_to_the_new_owner() {
     let (_sm, router, old_state, new_state) = setup_two_owner_router().await;
 
-    // The subscriber's upstream subscribe(x) parks on the old server.
     let gate_sub_x = old_state.close_subscribe_gate("memory://x");
     let entered_sub_x = old_state.subscribe_entered.notified();
     let subscribe_router = Arc::clone(&router);
@@ -4385,20 +3838,14 @@ async fn caller_cancelled_subscribe_still_heals_via_post_confirm_hook() {
             .subscribe_resource("memory://x", sub_target("a"), None)
             .await
     });
-    entered_sub_x.await;
+    soon(entered_sub_x).await;
     assert_eq!(old_state.subscribe_count("memory://x"), 1);
 
-    // A refresh publish lands mid-subscribe: x now routes to "new".
     publish_route_snapshot(&router, "memory://x", "new");
 
-    // The downstream caller disconnects; its request future is dropped
-    // before the transition confirms, so no post-subscribe self-check will
-    // ever run for this call.
     a.abort();
     let _ = a.await;
 
-    // The detached transition confirms against the stale owner. The
-    // post-confirm hook must spawn the heal with no caller left alive.
     gate_sub_x.open();
 
     for _ in 0..500 {
@@ -4436,11 +3883,8 @@ async fn caller_cancelled_subscribe_still_heals_via_post_confirm_hook() {
     );
 }
 
-/// A retry or second subscriber against an
-/// already-skewed entry resolves the NEW route, so a self-check comparing
-/// the caller-resolved server against the published route sees nothing
-/// wrong. The self-check must compare the entry's RECORDED owner instead
-/// and heal the skew before returning Ok.
+/// The second subscriber resolves the new route and makes no upstream call, so
+/// only the recorded owner shows that the subscription is on the wrong server.
 #[tokio::test]
 async fn retry_subscribe_heals_stale_recorded_owner() {
     let (_sm, router, old_state, new_state) = setup_two_owner_router().await;
@@ -4455,13 +3899,8 @@ async fn retry_subscribe_heals_stale_recorded_owner() {
         Some(Some("old".to_string()))
     );
 
-    // A refresh publish moved x to "new" while nothing reconciled the
-    // entry (simulated skew: recorded owner "old", published route "new").
     publish_route_snapshot(&router, "memory://x", "new");
 
-    // A second subscriber piggybacks on the Active entry (no upstream
-    // transition, so no post-confirm hook fires). Its self-check must
-    // detect owner != route via the RECORDED owner and heal before Ok.
     router
         .subscribe_resource("memory://x", sub_target("b"), None)
         .await
@@ -4492,11 +3931,8 @@ async fn retry_subscribe_heals_stale_recorded_owner() {
     );
 }
 
-/// A failed migration is not a silent success: the self-check heal
-/// unsubscribes the stale owner and, when the new owner's subscribe fails,
-/// the transition prunes the entry, leaving no live subscription anywhere.
-/// The caller must get an error, and a fresh subscribe afterwards must
-/// succeed cleanly against the new owner.
+/// A failed move leaves no subscription, so the caller must get an error, and a
+/// fresh subscribe must work.
 #[tokio::test]
 async fn failed_heal_migration_propagates_error_to_subscriber() {
     let (_sm, router, old_state, new_state) = setup_two_owner_router().await;
@@ -4506,8 +3942,6 @@ async fn failed_heal_migration_propagates_error_to_subscriber() {
         .await
         .unwrap();
 
-    // Skew the entry (recorded owner "old", published route "new") and
-    // make the new owner reject the migration's subscribe.
     publish_route_snapshot(&router, "memory://x", "new");
     new_state.fail_subscribe("memory://x");
 
@@ -4527,11 +3961,10 @@ async fn failed_heal_migration_propagates_error_to_subscriber() {
         "the failed migration attempt was made"
     );
     assert!(
-        !router.resource_subscriptions.has_entry("memory://x"),
+        router.resource_subscriptions.is_empty(),
         "the failed migration must prune the entry"
     );
 
-    // A retry after the failure heals cleanly against the current owner.
     new_state.clear_subscribe_failure("memory://x");
     router
         .subscribe_resource("memory://x", sub_target("b"), None)
@@ -4564,8 +3997,6 @@ fn dropping_router_releases_subscription_registry() {
         "the registry-owned post-confirm hook must not retain the registry itself"
     );
 }
-
-// ── Per-client blocks ───────────────────────────────────────────────────────
 
 fn plain_tool(name: &'static str) -> Tool {
     Tool::new(
@@ -5116,6 +4547,57 @@ fn a_block_on_a_tool_covers_a_watch_of_it_and_survives_a_rename() {
     assert!(!router.client_is_kept_from_a_server(None));
 }
 
+/// A call may use a tool's name in any casing, or its server's own name for
+/// it. A rule by listed name holds for each.
+#[tokio::test]
+async fn a_wildcard_block_holds_for_every_name_a_call_may_use() {
+    let router = router_with_git_commit_tool();
+    let block = |name: &str| {
+        router.set_client_access(&std::collections::BTreeMap::from([(
+            "cursor".to_string(),
+            crate::config::ClientSettings {
+                blocked_tools: vec![name.into()],
+                ..Default::default()
+            },
+        )]));
+    };
+    let key = Some("cursor");
+    for rule in ["git__com*", "git__commit"] {
+        block(rule);
+        for name in ["git__commit", "GIT__Commit", "commit"] {
+            assert!(!router.client_may_use_tool(key, name), "{rule}: {name}");
+            let error = router
+                .call_tool_with_context(name, None, None, Some(context_for(key)))
+                .await
+                .expect_err("blocked");
+            assert_eq!(
+                error,
+                McpError::from(ProtocolError::ToolNotFound {
+                    tool_name: name.to_string()
+                }),
+                "{rule}: {name}"
+            );
+        }
+    }
+    block("git__push*");
+    assert!(router.client_may_use_tool(key, "commit"));
+
+    // A watch outlives the listing of its tool, and so does the rule.
+    router.replace_snapshot(RouterSnapshot::default());
+    block("git__com*");
+    assert!(!router.client_may_watch(key, "git", "commit"));
+    assert!(router.client_may_watch(key, "git", "push"));
+    // Under the group its server's tools are sorted into, too.
+    router.server_manager.start_failed(
+        "workspace",
+        &crate::config::ServerConfig::default(),
+        &anyhow::anyhow!("down"),
+    );
+    block("Gmail__*");
+    assert!(!router.client_may_watch(key, "workspace", "search_gmail_messages"));
+    assert!(router.client_may_watch(key, "workspace", "search_drive_files"));
+}
+
 #[test]
 fn applying_settings_says_when_the_catalog_must_be_rebuilt() {
     let router = ToolRouter::new(Arc::new(ServerManager::new()), RouterConfig::default());
@@ -5471,7 +4953,7 @@ async fn connect_silent_upstream(name: &str) -> UpstreamServer {
 async fn waiting_for_capacity_spends_the_same_deadline_as_the_reply() {
     let sm = Arc::new(ServerManager::new());
     let router = Arc::new(ToolRouter::new(sm.clone(), RouterConfig::default()));
-    sm.replace_server("silent", connect_silent_upstream("silent").await)
+    sm.replace_server_for_tests("silent", connect_silent_upstream("silent").await)
         .await;
     publish_tool_route_snapshot(&router, "Silent__tool", "silent");
     let slots = sm.call_slots("silent").unwrap();
@@ -5497,7 +4979,7 @@ async fn waiting_for_capacity_spends_the_same_deadline_as_the_reply() {
 async fn requests_to_an_upstream_that_never_answers_end_at_its_call_timeout() {
     let sm = Arc::new(ServerManager::new());
     let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
-    sm.replace_server("silent", connect_silent_upstream("silent").await)
+    sm.replace_server_for_tests("silent", connect_silent_upstream("silent").await)
         .await;
     let mut snapshot = (*router.cache.load_full()).clone();
     snapshot.prompt_routes.insert(
@@ -5525,8 +5007,12 @@ async fn requests_to_an_upstream_that_never_answers_end_at_its_call_timeout() {
     router.forward_set_level_to_upstreams().await;
     assert_eq!(started.elapsed(), call_timeout);
 
-    use subscriptions::UpstreamResourceOps as _;
-    let upstream = sm.get_upstream("silent").expect("silent upstream");
+    use subscriptions::ResourceOwners as _;
+    let owners = subscriptions::PublishedOwners {
+        server_manager: Arc::clone(&sm),
+        cache: Arc::clone(&router.cache),
+    };
+    let upstream = owners.connection("silent").expect("silent upstream");
     for answer in [
         upstream.subscribe_resource("file:///notes").await,
         upstream.unsubscribe_resource("file:///notes").await,
@@ -5593,4 +5079,13 @@ fn bridge_preview_bounds_unicode_and_preserves_full_definition() {
     assert_eq!(full["tools"][0]["description"], description);
     assert!(size < original / 5);
     eprintln!("long description compact={size}, full={original}");
+}
+
+#[test]
+fn a_new_trace_id_is_valid_and_random_throughout() {
+    let ids = [new_trace_id(), new_trace_id()];
+    for id in &ids {
+        assert!(crate::extension_envelope::valid_trace_id(id), "{id}");
+    }
+    assert_ne!(ids[0][..16], ids[1][..16]);
 }

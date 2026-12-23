@@ -1,36 +1,31 @@
 import PlugIPC
 import SwiftUI
 
-/// One server, in full. This absorbed the old Auth and Tools sections: an
-/// account that needs signing in and the tools a server offers both belong to
-/// that server, so they are shown, fixed, and switched here.
+/// One server in full. Its account and its tools are shown, fixed and switched
+/// here, because both belong to it.
 struct ServerDetailView: View {
     let model: AppModel
     let server: ServerFacts
-    /// The window's search. It narrows the tool list below.
     let query: String
     let router: Router
     let run: (PlugIntent) -> Void
     /// Asks the list to confirm removing this server; the list owns the question.
     let onRemove: () -> Void
     @State private var confirmSignOut = false
-    /// Where this server's own settings are. Nil until Plug has read them.
     @State private var settingsPlace: ServerSettingsPlace?
-    /// What was read last time, by server. A page that is opened again shows
-    /// its Settings row at once instead of a moment later, which moved every
-    /// row below it.
+    /// What was read last time, by server, so a page opened again shows its
+    /// Settings row at once and the rows below it do not move.
     private static var knownSettingsPlaces: [String: ServerSettingsPlace] = [:]
 
     var body: some View {
         DetailForm {
             Section {
                 header
-                if let base = model.snapshot.clientAddress, let url = URL(string: base)?.appending(path: server.name) {
+                if let address = model.snapshot.clientAddress.flatMap({ ServerName.address(of: server.name, under: $0) }) {
                     LabeledContent("Server address") {
-                        Text(url.absoluteString).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                        Text(address).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
                         Button("Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                            NSPasteboard.copy(address)
                         }
                     }
                 }
@@ -71,8 +66,6 @@ struct ServerDetailView: View {
         }
     }
 
-    // MARK: - Header
-
     private var header: some View {
         DetailHeader(title: server.name, subtitle: statusLine) {
             ServerGlyph(
@@ -82,14 +75,14 @@ struct ServerDetailView: View {
             )
             .opacity(server.enabled ? 1 : 0.5)
         } controls: {
-            Button("Edit…") { run(.editServer(server.name)) }
+            Button("Edit…") { run(.present(.editServer(server.name))) }
             Menu {
                 if server.enabled {
                     Button("Restart") { run(.restartServer(server.name)) }
                     Divider()
                 }
-                Button("Rename…") { run(.renameServer(server.name)) }
-                Button("Add Another Account…") { run(.addAccount(server: server.name)) }
+                Button("Rename…") { run(.present(.renameServer(server.name))) }
+                Button("Add Another Account…") { run(.present(.addAccount(server.name))) }
                 if server.usesOAuth, server.health != .signInNeeded {
                     Button("Sign Out…") { confirmSignOut = true }
                 }
@@ -124,8 +117,6 @@ struct ServerDetailView: View {
         }
     }
 
-    // MARK: - Problem
-
     @ViewBuilder private var signInNote: some View {
         if server.isSigningIn {
             VStack(alignment: .leading, spacing: Metric.snug) {
@@ -144,8 +135,6 @@ struct ServerDetailView: View {
         }
     }
 
-    // MARK: - Details
-
     private var details: some View {
         // Worked out once: it walks every tool the server has.
         let groups = toolGroups
@@ -163,8 +152,7 @@ struct ServerDetailView: View {
                         Text(settingsPlace.label())
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        // Settings kept in Plug open from Edit… at the top of
-                        // the page; a second Edit… here said it twice.
+                        // Settings kept in Plug open from Edit at the top of the page.
                         if settingsPlace != .plug {
                             Button(settingsPlace.actionTitle) { settingsPlace.open() }
                         }
@@ -208,14 +196,12 @@ struct ServerDetailView: View {
     private var accountLabel: String {
         guard let seconds = server.tokenExpiresInSecs else { return "Signed in" }
         if seconds >= 86_400 {
-            let days = seconds / 86_400
-            return "Signed in · renews in \(days) \(days == 1 ? "day" : "days")"
+            return "Signed in · renews in \((seconds / 86_400).counted("day"))"
         }
         if seconds >= 3_600 { return "Signed in · renews in \(seconds / 3_600) hr" }
         return "Signed in · renews soon"
     }
 
-    /// The groups this server's tools are split into, when there are several.
     private var toolGroups: [String] {
         ToolCatalog.groups(
             ofNames: model.toolCatalog.tools(for: server.name).map(\.name),
@@ -224,8 +210,8 @@ struct ServerDetailView: View {
     }
 }
 
-/// A server's latest calls. A view of its own, so a call arriving redraws
-/// these few rows and not the page around them.
+/// A view of its own, so a call arriving redraws these few rows and not the
+/// page around them.
 private struct ServerRecentCalls: View {
     let model: AppModel
     let server: String
@@ -262,13 +248,12 @@ private struct ServerRecentCalls: View {
     }
 }
 
-/// A server's tools. A view of its own that is equal while what it shows is
-/// the same, so the rest of the page changing does not rebuild every row.
+/// A view of its own that is equal while what it shows is the same, so the rest
+/// of the page changing does not rebuild every row.
 private struct ServerTools: View, Equatable {
     let model: AppModel
     let server: String
     let isWorking: Bool
-    /// The window's search. It narrows the list.
     let query: String
     let router: Router
     let run: (PlugIntent) -> Void
@@ -318,7 +303,6 @@ private struct ServerTools: View, Equatable {
             }
         } header: {
             HStack(alignment: .firstTextBaseline, spacing: Metric.snug) {
-                // In the one heading style, as every other group's name.
                 Text("Tools")
                     .font(.headline)
                     .foregroundStyle(.primary)
@@ -343,8 +327,7 @@ private struct ServerTools: View, Equatable {
         }
     }
 
-    /// Nil when every tool is on and shown: the header above already gives
-    /// the count.
+    /// Nil when every tool is on and shown: the header already gives the count.
     private func summary(total: Int, shown: Int, off: Int) -> String? {
         if shown < total, !showsOffOnly { return "\(shown) of \(total)" }
         if off > 0 { return "\(total - off) of \(total) on" }
@@ -358,13 +341,10 @@ private struct ServerTools: View, Equatable {
     }
 }
 
-/// One tool on a server's page, with the details it opens. Equal while the
-/// tool and what may be done to it are the same.
 private struct ServerToolRow: View, Equatable {
     let tool: ToolFacts
     let canManage: Bool
     let isBusy: Bool
-    /// Whether this is the tool whose details are open.
     let showsDetails: Bool
     let model: AppModel
     let router: Router
@@ -385,8 +365,8 @@ private struct ServerToolRow: View, Equatable {
             run: run
         )
         .accessibilityAction(named: "Show Details") { router.selectedTool = tool.name }
-        // Only the open row carries a popover. It sits behind the row, the
-        // row's own size, so the arrow points where it always did.
+        // Only the open row carries a popover. It sits behind the row, the row's own
+        // size, so the arrow points at the row.
         .background {
             if showsDetails { detailsAnchor }
         }

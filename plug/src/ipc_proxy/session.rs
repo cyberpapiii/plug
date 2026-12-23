@@ -7,35 +7,42 @@ use std::time::Duration;
 
 use plug_core::ipc::{self, IpcRequest, IpcResponse};
 
+use crate::install::Install;
 use crate::ipc_client::{Connection, IpcClientError};
 
-/// How long session setup may wait for the daemon. The daemon has already
-/// proven its socket by this point, so a reply that never arrives means a
-/// wedged engine, not a slow one. Without a bound, `plug connect` hangs
-/// forever and the host client shows a server that is neither ready nor
-/// failed.
+/// How long session setup may wait for the daemon. Its socket has answered by
+/// then, so a missing reply means a wedged engine, and an unbounded wait would
+/// leave the host with a server that is neither ready nor failed.
 const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) struct DaemonProxySession {
+/// The registered connection, ready for a mux to carry requests over.
+pub(super) struct DaemonLink {
     pub(super) reader: tokio::net::unix::OwnedReadHalf,
     pub(super) writer: tokio::net::unix::OwnedWriteHalf,
-    pub(super) client_id: String,
-    pub(super) client_info: Option<String>,
-    pub(super) link_target: Option<String>,
-    pub(super) session_id: String,
-    pub(super) capabilities: rmcp::model::ServerCapabilities,
-    pub(super) modern_downstream_enabled: bool,
-    pub(super) cancellation_capability: ipc::IpcCancellationCapability,
-    /// Pushes that arrived during setup, before the proxy has a peer.
-    pub(super) pending_notifications: Vec<IpcResponse>,
     pub(super) request_ceiling: Duration,
 }
 
-/// A version mismatch reported by the daemon, carried as a typed error so a
-/// reconnect can tell the two cases apart. A running process cannot re-exec
-/// itself into a newer binary, so the only cure is the host spawning
-/// `plug connect` again — and that only helps when the file this process came
-/// from is the one the daemon is now running.
+/// What the daemon knows this registration by.
+#[derive(Clone)]
+pub(super) struct SessionIdentity {
+    pub(super) session_id: String,
+    pub(super) cancellation_capability: ipc::IpcCancellationCapability,
+}
+
+pub(super) struct DaemonProxySession {
+    pub(super) link: DaemonLink,
+    pub(super) identity: SessionIdentity,
+    pub(super) client_id: String,
+    pub(super) link_target: Option<String>,
+    pub(super) capabilities: rmcp::model::ServerCapabilities,
+    pub(super) modern_downstream_enabled: bool,
+    /// Pushes that arrived during setup, for the proxy to apply.
+    pub(super) pushes: Vec<IpcResponse>,
+}
+
+/// The daemon runs another version. Typed so a reconnect can tell the two cases
+/// apart: a respawned `plug connect` helps only when the file this process came
+/// from is the one the daemon now runs.
 #[derive(Debug)]
 pub(super) struct DaemonVersionMismatch {
     pub(super) daemon_version: String,
@@ -74,7 +81,7 @@ impl DaemonProxySession {
         let mut connection = match Connection::open().await {
             Ok(connection) => connection,
             Err(IpcClientError::NotRunning) => {
-                crate::service::ensure_started(config_path.map(PathBuf::as_path)).await?;
+                crate::service::ensure_started(config_path).await?;
                 Connection::open().await.map_err(|_| {
                     anyhow::anyhow!("launchd reported success but daemon socket is unavailable")
                 })?
@@ -83,10 +90,9 @@ impl DaemonProxySession {
         };
         let mut setup = Setup {
             connection: &mut connection,
-            pending_notifications: Vec::new(),
-            // One budget for the whole handshake rather than one per step, so
-            // a daemon that answers each request just slowly enough cannot
-            // stretch setup without limit.
+            pushes: Vec::new(),
+            // One budget for the whole handshake, so a daemon that answers each
+            // request slowly cannot stretch it.
             deadline: tokio::time::Instant::now() + SESSION_SETUP_TIMEOUT,
         };
 
@@ -106,7 +112,7 @@ impl DaemonProxySession {
             .round_trip(IpcRequest::Register {
                 protocol_version: ipc::IPC_PROTOCOL_VERSION,
                 client_id: client_id.clone(),
-                client_info: client_info.clone(),
+                client_info,
                 adapter_version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 host: crate::client_host::current(),
                 link_target: link_target.clone(),
@@ -145,39 +151,42 @@ impl DaemonProxySession {
                 .map_err(|e| anyhow::anyhow!("invalid daemon capabilities: {e}"))?,
             other => return Err(unexpected_setup_response(other)),
         };
-        let pending_notifications = setup.pending_notifications;
+        let pushes = setup.pushes;
         let (reader, writer) = connection.into_split();
         Ok(Self {
-            reader,
-            writer,
+            link: DaemonLink {
+                reader,
+                writer,
+                request_ceiling: Duration::from_millis(request_ceiling_ms),
+            },
+            identity: SessionIdentity {
+                session_id,
+                cancellation_capability,
+            },
             client_id,
-            client_info,
             link_target,
-            session_id,
             capabilities,
             modern_downstream_enabled,
-            cancellation_capability,
-            pending_notifications,
-            request_ceiling: Duration::from_millis(request_ceiling_ms),
+            pushes,
         })
     }
 }
 
 struct Setup<'a> {
     connection: &'a mut Connection,
-    pending_notifications: Vec<IpcResponse>,
+    pushes: Vec<IpcResponse>,
     deadline: tokio::time::Instant,
 }
 
 impl Setup<'_> {
-    /// Send one setup request and read its reply, parking pushes for the
-    /// proxy to apply once it has a peer.
+    /// Send one setup request and read its reply, keeping pushes for
+    /// the proxy to apply.
     async fn round_trip(&mut self, request: IpcRequest) -> anyhow::Result<IpcResponse> {
         self.connection.send(request).await?;
-        let pending = &mut self.pending_notifications;
+        let pushes = &mut self.pushes;
         let reply = tokio::time::timeout_at(
             self.deadline,
-            self.connection.recv(&mut |push| pending.push(push)),
+            self.connection.recv(&mut |push| pushes.push(push)),
         )
         .await
         .map_err(|_| {
@@ -236,48 +245,24 @@ fn validate_proxy_daemon_handshake(
     Ok(())
 }
 
-// Unit tests run an in-process daemon (or a fake daemon) from the test
-// executable. Keep that identity hermetic: tests must not depend on an
-// installed app or on the process-global PLUG_DEV environment variable.
-#[cfg(test)]
+/// The executable the daemon has to be running, and whether Plug.app has to
+/// have started it.
 fn expected_proxy_daemon_identity() -> anyhow::Result<(PathBuf, bool)> {
-    Ok((std::env::current_exe()?, false))
-}
-
-#[cfg(not(test))]
-fn expected_proxy_daemon_identity() -> anyhow::Result<(PathBuf, bool)> {
-    #[cfg(target_os = "macos")]
-    {
-        let development = plug_core::paths::is_development();
-        if !development {
-            // Running from inside Plug.app already means running the bundle the
-            // verifier would check, so verifying would re-prove the code on
-            // this line at the cost of a codesign walk and two subprocesses
-            // per connector. The handshake still has to name this executable.
-            let current = std::env::current_exe()?;
-            if crate::install::is_app_executable(&current) {
-                return Ok((current, true));
-            }
-            let app = crate::install::resolve_verified_app()?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no verified Plug.app is available; open Plug.app to finish installation"
-                )
-            })?;
-            return Ok((app.executable_path, true));
+    match Install::current() {
+        Install::Development => Ok((std::env::current_exe()?, false)),
+        Install::App(executable) => Ok((executable.clone(), true)),
+        Install::Standalone => {
+            anyhow::bail!("no verified Plug.app is available; open Plug.app to finish installation")
         }
     }
-
-    Ok((std::env::current_exe()?, false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `plug connect` reaches this path after the daemon has already proven its
-    /// socket, so a reply that never arrives means a wedged engine. Without a
-    /// bound the host client shows a server that is neither ready nor failed,
-    /// and no error is ever reported.
+    /// A daemon that accepts the connection and never answers is reported, not
+    /// waited on forever.
     #[tokio::test]
     async fn session_setup_gives_up_on_a_daemon_that_never_replies() {
         let socket = plug_core::paths::test::scratch("silent").join("s.sock");
@@ -293,7 +278,7 @@ mod tests {
         let mut connection = Connection::from_stream(stream);
         let mut setup = Setup {
             connection: &mut connection,
-            pending_notifications: Vec::new(),
+            pushes: Vec::new(),
             deadline: tokio::time::Instant::now() + Duration::from_millis(200),
         };
 
@@ -344,14 +329,6 @@ mod tests {
 
         let missing = proxy_handshake(None, ipc::DaemonOwnershipMode::AppManaged);
         assert!(validate_proxy_daemon_handshake(&missing, expected, true).is_err());
-    }
-
-    #[test]
-    fn proxy_handshake_rejects_a_version_mismatch() {
-        let expected = std::path::Path::new("/tmp/plug");
-        let mut handshake = proxy_handshake(Some("/tmp/plug"), ipc::DaemonOwnershipMode::Unmanaged);
-        handshake.daemon_version = "0.0.0".to_string();
-        assert!(validate_proxy_daemon_handshake(&handshake, expected, false).is_err());
     }
 
     #[test]

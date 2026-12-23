@@ -43,7 +43,7 @@ impl ToolRouter {
             EndedSession::Ipc { session_id, .. } => (DownstreamTransport::Ipc, session_id),
         };
         let target = transport.notification_target(&Arc::from(session_id));
-        self.cleanup_subscriptions_for_target(&target).await;
+        self.cleanup_subscriptions_for_target(&target);
         self.unregister_downstream_bridge(&target);
         if self.clear_roots_for_target(&target) {
             self.forward_roots_list_changed_to_upstreams().await;

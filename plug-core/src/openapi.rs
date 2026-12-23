@@ -29,6 +29,9 @@ use crate::response_body::read_up_to;
 /// operations it wants, so one document cannot flood every client's tool list.
 pub const MAX_OPERATIONS: usize = 50;
 
+/// Calls a newly added API server takes at once.
+pub const CALLS_AT_ONCE: usize = 4;
+
 /// Largest document Plug reads.
 const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 /// Largest response body handed back to a client; the rest is cut off.
@@ -244,7 +247,7 @@ fn http_client() -> anyhow::Result<crate::upstream_http::Client> {
 /// address. `url_override` replaces the address the document gives.
 /// `selected` narrows the operations; each entry is a tool name, an
 /// `operationId`, or either with `*` wildcards.
-pub fn parse_document(
+fn parse_document(
     text: &str,
     spec: &str,
     url_override: Option<&str>,

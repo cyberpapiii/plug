@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 # Build Plug.app and run its app and PlugIPC suites in one Xcode test action.
 #
-# One implementation, two callers: the CI `Test (Plug.app)` job and the local
-# `scripts/dev.sh` gate. This exists because the correct invocation used to live
-# only in ci.yml, and a plain `xcodebuild test` run by hand fails five fixture
-# tests with an unhelpful `NSCocoaErrorDomain Code=259`. The unit suite compares
-# the host bundle version against the embedded daemon, so the build has to carry
-# the workspace version the way a release build does. Nobody should have to know
-# that to run the tests.
+# The CI `Test (Plug.app)` job and `scripts/dev.sh` both call it. The unit suite
+# compares the host bundle's version with the embedded daemon's, so the build
+# has to carry the workspace version; a plain `xcodebuild test` fails five
+# fixture tests with `NSCocoaErrorDomain Code=259`.
 #
 # Usage:
 #   scripts/test-app.sh              signed local build, every test
@@ -15,11 +12,7 @@
 #
 # --unsigned is what CI passes. `UnifiedReconciliationFixtureTests` needs a
 # Developer ID host bundle and an embedded SMAppService, which an ephemeral
-# runner cannot provide, so signing and those fixtures are one condition rather
-# than two flags that can be set inconsistently.
-#
-# The build number defaults to 1 and comes from PLUG_APP_BUILD_NUMBER when set;
-# CI passes the run number so its bundles are ordered.
+# runner cannot provide.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,7 +23,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --unsigned) unsigned=true ;;
     -h | --help)
-      sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,/^[^#]/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *)
@@ -50,9 +43,8 @@ fi
 source "$repo_root/scripts/lib/app-build.sh"
 lock_app_build
 prepare_app_build dev
-build_number="${PLUG_APP_BUILD_NUMBER:-1}"
 
-test_settings=(MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$build_number" PLUG_RELEASE_BINARY="$daemon")
+test_settings=(MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION=1 PLUG_RELEASE_BINARY="$daemon")
 skip=()
 if [[ "$unsigned" == true ]]; then
   test_settings+=(CODE_SIGNING_ALLOWED=NO)

@@ -7,10 +7,130 @@ use dialoguer::console::style;
 use rmcp::transport::auth::{CredentialStore, StoredCredentials};
 
 use plug_core::config;
+use plug_core::ipc::{IpcResponse, OperatorRequest};
 use plug_core::oauth;
 
 use crate::OutputFormat;
+use crate::ipc_client::{IpcClientError, unexpected};
 use crate::ui;
+
+#[derive(clap::Subcommand)]
+pub(crate) enum AuthCommands {
+    /// Authenticate with an OAuth-protected upstream server
+    Login {
+        /// Server name from config
+        #[arg(long)]
+        server: String,
+        /// Print auth URL instead of opening browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Inject pre-obtained OAuth tokens for a server
+    Inject {
+        /// Server name
+        #[arg(long)]
+        server: String,
+        /// Access token value
+        #[arg(long)]
+        access_token: String,
+        /// Refresh token value (enables auto-renewal)
+        #[arg(long)]
+        refresh_token: Option<String>,
+        /// Token lifetime in seconds
+        #[arg(long)]
+        expires_in: Option<u64>,
+    },
+    /// Store or remove the Slack Events signing secret in the OS Keychain
+    SlackEvents {
+        #[command(subcommand)]
+        command: SlackEventCredentialCommands,
+    },
+    /// Show OAuth authentication status for all servers
+    Status,
+    /// Complete an OAuth flow non-interactively with a pre-obtained code
+    Complete {
+        /// Server name from config
+        #[arg(long)]
+        server: String,
+        /// Authorization code from the OAuth callback
+        #[arg(long)]
+        code: String,
+        /// CSRF state parameter from the OAuth callback
+        #[arg(long)]
+        state: String,
+        /// Optional RFC 9207 issuer parameter from the OAuth callback
+        #[arg(long)]
+        issuer: Option<String>,
+    },
+    /// Clear stored OAuth credentials for a server
+    Logout {
+        /// Server name
+        #[arg(long)]
+        server: String,
+    },
+    /// List or revoke downstream OAuth client registrations
+    Clients {
+        #[command(subcommand)]
+        command: DownstreamOauthClientCommands,
+    },
+    /// Enroll or administer downstream OAuth owner passkeys
+    Owner {
+        #[command(subcommand)]
+        command: OwnerCommands,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum SlackEventCredentialCommands {
+    /// Enter the source app signing secret interactively without echo
+    Set {
+        #[arg(long)]
+        team_id: String,
+        #[arg(long)]
+        app_id: String,
+    },
+    /// Remove the stored signing secret; first disable events and restart through Plug.app
+    Remove {
+        #[arg(long)]
+        team_id: String,
+        #[arg(long)]
+        app_id: String,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum DownstreamOauthClientCommands {
+    /// List registered downstream OAuth clients without exposing credentials
+    List,
+    /// Revoke a client and every code or token issued to it
+    Revoke {
+        /// Registered client ID
+        client_id: String,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum OwnerCommands {
+    /// Enroll a new owner passkey
+    Enroll {
+        /// Print enrollment URL instead of opening browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// List enrolled owner passkeys
+    List,
+    /// Remove an enrolled owner passkey
+    Remove {
+        /// Owner credential ID
+        credential_id: String,
+        /// Skip confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+}
 
 fn auth_recovery_hint(
     name: &str,
@@ -84,7 +204,10 @@ fn persisted_oauth_client_state(
 
     PersistedOauthClientState {
         reusable_registration,
-        has_persisted_credentials: persisted_store.credential_snapshot().credentials.is_some(),
+        has_persisted_credentials: persisted_store
+            .snapshot(oauth::KeychainRead::Always)
+            .credentials
+            .is_some(),
     }
 }
 
@@ -116,42 +239,37 @@ async fn bind_reusable_callback_listener(
         .map_err(|e| anyhow::anyhow!("failed to bind stored callback listener: {e}"))
 }
 
+/// Restart the server so the running daemon uses its new credentials. False
+/// when no daemon is running.
 async fn refresh_live_daemon_server(server_name: &str) -> anyhow::Result<bool> {
-    if !plug_core::paths::socket_path().exists() {
-        return Ok(false);
-    }
-
     let request = plug_core::ipc::OperatorRequest::RestartServer {
         server_id: server_name.to_string(),
     };
 
     match crate::ipc_client::operator(request).await {
-        Ok(plug_core::ipc::IpcResponse::Ok) => Ok(true),
-        Ok(plug_core::ipc::IpcResponse::Error { code, message }) => {
-            anyhow::bail!("{code}: {message}");
-        }
-        Ok(other) => anyhow::bail!("unexpected daemon response: {other:?}"),
-        Err(crate::ipc_client::IpcClientError::Token { .. }) => Ok(false),
+        Ok(IpcResponse::Ok) => Ok(true),
+        Ok(other) => Err(unexpected(other)),
+        Err(IpcClientError::NotRunning) => Ok(false),
         Err(err) => Err(err.into()),
     }
 }
 
 pub(crate) async fn cmd_auth(
     config_path: Option<&PathBuf>,
-    command: crate::AuthCommands,
+    command: AuthCommands,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
     match command {
-        crate::AuthCommands::Login { server, no_browser } => {
+        AuthCommands::Login { server, no_browser } => {
             cmd_auth_login(config_path, &server, no_browser).await
         }
-        crate::AuthCommands::Complete {
+        AuthCommands::Complete {
             server,
             code,
             state,
             issuer,
         } => cmd_auth_complete(config_path, &server, &code, &state, issuer.as_deref()).await,
-        crate::AuthCommands::Inject {
+        AuthCommands::Inject {
             server,
             access_token,
             refresh_token,
@@ -166,13 +284,13 @@ pub(crate) async fn cmd_auth(
             )
             .await
         }
-        crate::AuthCommands::SlackEvents { command } => cmd_slack_event_credential(command),
-        crate::AuthCommands::Status => cmd_auth_status(config_path, output).await,
-        crate::AuthCommands::Logout { server } => cmd_auth_logout(&server).await,
-        crate::AuthCommands::Clients { command } => {
+        AuthCommands::SlackEvents { command } => cmd_slack_event_credential(command),
+        AuthCommands::Status => cmd_auth_status(config_path, output).await,
+        AuthCommands::Logout { server } => cmd_auth_logout(&server).await,
+        AuthCommands::Clients { command } => {
             cmd_downstream_oauth_clients(config_path, command, output).await
         }
-        crate::AuthCommands::Owner { command } => {
+        AuthCommands::Owner { command } => {
             cmd_downstream_oauth_owner(config_path, command, output).await
         }
     }
@@ -189,11 +307,11 @@ fn require_interactive_signing_secret_entry(
     Ok(())
 }
 
-fn cmd_slack_event_credential(command: crate::SlackEventCredentialCommands) -> anyhow::Result<()> {
-    use plug_core::slack_events::credentials::{KeychainSigningSecrets, SigningCredential};
+fn cmd_slack_event_credential(command: SlackEventCredentialCommands) -> anyhow::Result<()> {
+    use plug_core::slack_events::credentials::SigningCredential;
     use std::io::IsTerminal;
     match command {
-        crate::SlackEventCredentialCommands::Set { team_id, app_id } => {
+        SlackEventCredentialCommands::Set { team_id, app_id } => {
             let credential = SigningCredential::new(&team_id, &app_id)?;
             require_interactive_signing_secret_entry(
                 std::io::stdin().is_terminal(),
@@ -203,13 +321,13 @@ fn cmd_slack_event_credential(command: crate::SlackEventCredentialCommands) -> a
                 .with_prompt("Slack MCP signing secret (input hidden)")
                 .with_confirmation("Confirm signing secret", "Inputs do not match")
                 .interact()?;
-            credential.save(&KeychainSigningSecrets, &secret.into())?;
+            credential.save(&secret.into())?;
             ui::print_success_line(
                 "Stored Slack Events signing secret in the OS Keychain. Enable configuration and restart only through Plug.app when ready.",
             );
         }
-        crate::SlackEventCredentialCommands::Remove { team_id, app_id } => {
-            SigningCredential::new(&team_id, &app_id)?.remove(&KeychainSigningSecrets)?;
+        SlackEventCredentialCommands::Remove { team_id, app_id } => {
+            SigningCredential::new(&team_id, &app_id)?.remove()?;
             ui::print_success_line(
                 "Removed stored Slack Events signing secret. A running receiver keeps its loaded secret until the managed restart.",
             );
@@ -218,122 +336,37 @@ fn cmd_slack_event_credential(command: crate::SlackEventCredentialCommands) -> a
     Ok(())
 }
 
-struct LocalOperatorClient {
-    client: reqwest::Client,
-    endpoint: reqwest::Url,
-    host_authority: String,
-    operator_token: String,
-    public_base_url: String,
+/// Make sure the daemon can answer. It is reached over its socket whichever
+/// file it was started with; only a plain command may start one.
+async fn ensure_daemon(config_path: Option<&PathBuf>) -> anyhow::Result<()> {
+    if config_path.is_none() {
+        crate::service::ensure_started(None).await?;
+    }
+    Ok(())
 }
 
-impl LocalOperatorClient {
-    fn child_endpoint(&self, segment: &str) -> anyhow::Result<reqwest::Url> {
-        let mut url = self.endpoint.clone();
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("invalid local operator URL"))?
-            .push(segment);
-        Ok(url)
+async fn daemon_snapshot() -> anyhow::Result<plug_core::ipc::OperatorSnapshot> {
+    match crate::ipc_client::operator(OperatorRequest::Snapshot).await? {
+        IpcResponse::OperatorSnapshot { snapshot } => Ok(*snapshot),
+        other => Err(unexpected(other)),
     }
-
-    async fn send_authenticated(
-        &self,
-        method: reqwest::Method,
-        child_segment: Option<&str>,
-        allow_empty: bool,
-    ) -> anyhow::Result<reqwest::Response> {
-        let endpoint = match child_segment {
-            Some(segment) => self.child_endpoint(segment)?,
-            None => self.endpoint.clone(),
-        };
-        crate::operator_http::send_authenticated_operator_request(
-            &self.client,
-            endpoint,
-            &self.host_authority,
-            &self.operator_token,
-            method,
-            allow_empty,
-        )
-        .await
-    }
-}
-
-fn local_operator_client(
-    config_path: Option<&PathBuf>,
-    endpoint_path: &str,
-) -> anyhow::Result<LocalOperatorClient> {
-    let cfg = config::load_config(config_path)?;
-    if cfg.http.auth_mode != plug_core::config::DownstreamAuthMode::Oauth {
-        anyhow::bail!("downstream OAuth is not enabled");
-    }
-    let token_path = plug_core::auth::http_operator_token_path(cfg.http.port);
-    let operator_token = std::fs::read_to_string(&token_path)
-        .map_err(|error| anyhow::anyhow!("cannot read the local operator token: {error}"))?;
-    let operator_token = operator_token.trim().to_string();
-    if operator_token.is_empty() {
-        anyhow::bail!("the local operator token is empty");
-    }
-    let scheme = if cfg.http.tls_enabled() {
-        "https"
-    } else {
-        "http"
-    };
-    let host_authority =
-        crate::operator_http::local_operator_authority(&cfg.http.bind_address, cfg.http.port);
-    let connection_authority = crate::operator_http::local_operator_connection_authority(
-        &cfg.http.bind_address,
-        cfg.http.port,
-    );
-    let endpoint =
-        reqwest::Url::parse(&format!("{scheme}://{connection_authority}{endpoint_path}"))?;
-    let client = plug_core::tls::http_client_builder()
-        .timeout(Duration::from_secs(5))
-        // Never let proxy configuration or redirects carry operator headers
-        // outside the loopback request boundary.
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        // Operator requests terminate on Plug's local listener. Public TLS
-        // certificates commonly omit its numeric loopback address.
-        .danger_accept_invalid_certs(scheme == "https")
-        .build()?;
-    Ok(LocalOperatorClient {
-        client,
-        endpoint,
-        host_authority,
-        operator_token,
-        public_base_url: cfg
-            .http
-            .public_base_url
-            .ok_or_else(|| anyhow::anyhow!("downstream OAuth public base URL is missing"))?,
-    })
 }
 
 async fn cmd_downstream_oauth_clients(
     config_path: Option<&PathBuf>,
-    command: crate::DownstreamOauthClientCommands,
+    command: DownstreamOauthClientCommands,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
-    // `--config` names a Plug served from that file, reached over its
-    // operator routes; without it, the daemon answers.
-    let operator = match config_path {
-        Some(_) => Some(local_operator_client(
-            config_path,
-            crate::operator_http::OPERATOR_OAUTH_CLIENTS_PATH,
-        )?),
-        None => {
-            crate::runtime::ensure_daemon_with_feedback(None, false).await?;
-            None
-        }
-    };
-
+    ensure_daemon(config_path).await?;
     match command {
-        crate::DownstreamOauthClientCommands::List => {
-            let clients = list_registered_clients(operator.as_ref()).await?;
+        DownstreamOauthClientCommands::List => {
+            let clients = daemon_snapshot().await?.downstream_clients;
             match output {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&clients)?),
                 OutputFormat::Text => print_registered_clients(&clients),
             }
         }
-        crate::DownstreamOauthClientCommands::Revoke { client_id, yes } => {
+        DownstreamOauthClientCommands::Revoke { client_id, yes } => {
             if !yes
                 && !dialoguer::Confirm::new()
                     .with_prompt(format!("Revoke {client_id} and all of its Plug tokens?"))
@@ -343,7 +376,7 @@ async fn cmd_downstream_oauth_clients(
                 ui::print_info_line("Revocation cancelled");
                 return Ok(());
             }
-            revoke_registered_client(operator.as_ref(), &client_id).await?;
+            revoke_registered_client(&client_id).await?;
             ui::print_success_line(format!(
                 "Revoked {client_id} and all of its downstream OAuth grants"
             ));
@@ -352,58 +385,13 @@ async fn cmd_downstream_oauth_clients(
     Ok(())
 }
 
-async fn list_registered_clients(
-    operator: Option<&LocalOperatorClient>,
-) -> anyhow::Result<Vec<plug_core::downstream_oauth::RegisteredClientSummary>> {
-    let Some(operator) = operator else {
-        return match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await? {
-            plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot } => {
-                Ok(snapshot.downstream_clients)
-            }
-            plug_core::ipc::IpcResponse::Error { code, message } => {
-                anyhow::bail!("{code}: {message}")
-            }
-            other => anyhow::bail!("unexpected daemon response: {other:?}"),
-        };
+async fn revoke_registered_client(client_id: &str) -> anyhow::Result<()> {
+    let request = OperatorRequest::RevokeDownstreamClient {
+        client_id: client_id.to_string(),
     };
-    let response = operator
-        .send_authenticated(reqwest::Method::GET, None, false)
-        .await?;
-    if !response.status().is_success() {
-        anyhow::bail!(
-            "the running Plug service rejected the client-list request ({})",
-            response.status()
-        );
-    }
-    Ok(response.json().await?)
-}
-
-async fn revoke_registered_client(
-    operator: Option<&LocalOperatorClient>,
-    client_id: &str,
-) -> anyhow::Result<()> {
-    let Some(operator) = operator else {
-        return match crate::ipc_client::operator(
-            plug_core::ipc::OperatorRequest::RevokeDownstreamClient {
-                client_id: client_id.to_string(),
-            },
-        )
-        .await?
-        {
-            plug_core::ipc::IpcResponse::DownstreamClientRevoked { .. } => Ok(()),
-            plug_core::ipc::IpcResponse::Error { code, message } => {
-                anyhow::bail!("{code}: {message}")
-            }
-            other => anyhow::bail!("unexpected daemon response: {other:?}"),
-        };
-    };
-    let response = operator
-        .send_authenticated(reqwest::Method::DELETE, Some(client_id), false)
-        .await?;
-    match response.status() {
-        reqwest::StatusCode::NO_CONTENT => Ok(()),
-        reqwest::StatusCode::NOT_FOUND => anyhow::bail!("registered client not found"),
-        status => anyhow::bail!("the running Plug service rejected the revocation ({status})"),
+    match crate::ipc_client::operator(request).await? {
+        IpcResponse::DownstreamClientRevoked { .. } => Ok(()),
+        other => Err(unexpected(other)),
     }
 }
 
@@ -457,11 +445,6 @@ fn registered_client_timeline(
     )
 }
 
-#[derive(serde::Deserialize)]
-struct OwnerBootstrapResponse {
-    enrollment_url: String,
-}
-
 fn owner_enrollment_manual_url(
     enrollment_url: &str,
     no_browser: bool,
@@ -507,76 +490,98 @@ fn owner_removal_prompt(label: &str, removing_final: bool) -> String {
     }
 }
 
-async fn fetch_owner_credentials(
-    operator: &LocalOperatorClient,
-) -> anyhow::Result<Vec<plug_core::downstream_oauth::OwnerCredentialSummary>> {
-    let response = operator
-        .send_authenticated(reqwest::Method::GET, None, false)
-        .await?;
-    if !response.status().is_success() {
-        anyhow::bail!(
-            "the running Plug service rejected the owner credential request ({})",
-            response.status()
-        );
+/// Where owners sign in, from the config file; fails unless it turns
+/// downstream OAuth on.
+fn owner_sign_in_base_url(config_path: Option<&PathBuf>) -> anyhow::Result<String> {
+    let http = config::load_config(config_path)?.http;
+    if http.auth_mode != config::DownstreamAuthMode::Oauth {
+        anyhow::bail!("downstream OAuth is not enabled");
     }
-    Ok(response.json().await?)
+    http.public_base_url
+        .ok_or_else(|| anyhow::anyhow!("downstream OAuth public base URL is missing"))
+}
+
+async fn owner_enrollment_url(public_base_url: &str) -> anyhow::Result<String> {
+    let url = match crate::ipc_client::operator(OperatorRequest::EnrollOwnerPasskey).await {
+        Ok(IpcResponse::OwnerEnrollment { url }) => url,
+        Ok(other) => return Err(unexpected(other)),
+        Err(IpcClientError::Refused { message, .. }) => {
+            anyhow::bail!("the running Plug service rejected owner enrollment ({message})")
+        }
+        Err(error) => return Err(error.into()),
+    };
+    validate_owner_enrollment_url(public_base_url, &url)?;
+    Ok(url)
+}
+
+/// Remove one owner passkey, asking through `confirm` unless `yes`. Removing
+/// the last one takes a warning of its own, also when it only became the last
+/// one while the first question was open. False when the answer was no.
+async fn remove_owner_passkey(
+    credential_id: &str,
+    yes: bool,
+    mut confirm: impl FnMut(String) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    let passkeys = daemon_snapshot().await?.owner_passkeys;
+    let Some(passkey) = passkeys
+        .iter()
+        .find(|passkey| passkey.credential_id == credential_id)
+    else {
+        anyhow::bail!("owner credential not found");
+    };
+    let mut last = passkeys.len() == 1;
+    loop {
+        if !yes && !confirm(owner_removal_prompt(&passkey.label, last))? {
+            return Ok(false);
+        }
+        let request = OperatorRequest::RemoveOwnerPasskey {
+            credential_id: credential_id.to_string(),
+            allow_last: yes || last,
+        };
+        let (code, message) = match crate::ipc_client::operator(request).await {
+            Ok(IpcResponse::Ok) => return Ok(true),
+            Ok(other) => return Err(unexpected(other)),
+            Err(IpcClientError::Refused { code, message }) => (code, message),
+            Err(error) => return Err(error.into()),
+        };
+        match code.as_str() {
+            "LAST_OWNER_PASSKEY" if !last => last = true,
+            "UNKNOWN_OWNER_PASSKEY" => anyhow::bail!("owner credential not found"),
+            _ => anyhow::bail!(
+                "the running Plug service rejected owner credential removal ({message})"
+            ),
+        }
+    }
 }
 
 async fn cmd_downstream_oauth_owner(
     config_path: Option<&PathBuf>,
-    command: crate::OwnerCommands,
+    command: OwnerCommands,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {
+    let public_base_url = owner_sign_in_base_url(config_path)?;
+    ensure_daemon(config_path).await?;
     match command {
-        crate::OwnerCommands::Enroll { no_browser } => {
-            let operator = local_operator_client(
-                config_path,
-                crate::operator_http::OPERATOR_OWNER_BOOTSTRAP_PATH,
-            )?;
-            let response = operator
-                .send_authenticated(reqwest::Method::POST, None, false)
-                .await?;
-            if !response.status().is_success() {
-                anyhow::bail!(
-                    "the running Plug service rejected owner enrollment ({})",
-                    response.status()
-                );
-            }
-            let response: OwnerBootstrapResponse = response.json().await?;
-            validate_owner_enrollment_url(&operator.public_base_url, &response.enrollment_url)?;
-            let browser_opened = if no_browser {
-                false
-            } else {
-                match open::that(&response.enrollment_url) {
-                    Ok(()) => true,
-                    Err(_) => {
+        OwnerCommands::Enroll { no_browser } => {
+            let enrollment_url = owner_enrollment_url(&public_base_url).await?;
+            let browser_opened = !no_browser
+                && open::that(&enrollment_url)
+                    .inspect_err(|_| {
                         eprintln!("Could not open browser. Open enrollment URL manually.");
-                        false
-                    }
-                }
-            };
-
+                    })
+                    .is_ok();
+            let manual_url =
+                owner_enrollment_manual_url(&enrollment_url, no_browser, browser_opened);
             match output {
-                OutputFormat::Json => {
-                    let manual_url = owner_enrollment_manual_url(
-                        &response.enrollment_url,
-                        no_browser,
-                        browser_opened,
-                    );
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "browser_opened": browser_opened,
-                            "enrollment_url": manual_url,
-                        }))?
-                    );
-                }
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "browser_opened": browser_opened,
+                        "enrollment_url": manual_url,
+                    }))?
+                ),
                 OutputFormat::Text => {
-                    if let Some(url) = owner_enrollment_manual_url(
-                        &response.enrollment_url,
-                        no_browser,
-                        browser_opened,
-                    ) {
+                    if let Some(url) = manual_url {
                         println!("Open this URL in your browser to enroll an owner passkey:\n");
                         println!("  {url}");
                     } else {
@@ -585,12 +590,8 @@ async fn cmd_downstream_oauth_owner(
                 }
             }
         }
-        crate::OwnerCommands::List => {
-            let operator = local_operator_client(
-                config_path,
-                crate::operator_http::OPERATOR_OWNER_CREDENTIALS_PATH,
-            )?;
-            let credentials = fetch_owner_credentials(&operator).await?;
+        OwnerCommands::List => {
+            let credentials = daemon_snapshot().await?.owner_passkeys;
             match output {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&credentials)?),
                 OutputFormat::Text => {
@@ -610,83 +611,23 @@ async fn cmd_downstream_oauth_owner(
                 }
             }
         }
-        crate::OwnerCommands::Remove { credential_id, yes } => {
-            let operator = local_operator_client(
-                config_path,
-                crate::operator_http::OPERATOR_OWNER_CREDENTIALS_PATH,
-            )?;
-            let credentials = fetch_owner_credentials(&operator).await?;
-            let Some(credential) = credentials
-                .iter()
-                .find(|credential| credential.credential_id == credential_id)
-            else {
-                anyhow::bail!("owner credential not found");
-            };
-            let removing_final = credentials.len() == 1;
-            let prompt = owner_removal_prompt(&credential.label, removing_final);
-            if !yes
-                && !dialoguer::Confirm::new()
+        OwnerCommands::Remove { credential_id, yes } => {
+            let removed = remove_owner_passkey(&credential_id, yes, |prompt| {
+                Ok(dialoguer::Confirm::new()
                     .with_prompt(prompt)
                     .default(false)
-                    .interact()?
-            {
-                match output {
-                    OutputFormat::Json => println!(
-                        "{}",
-                        serde_json::json!({"credential_id": credential_id, "removed": false})
-                    ),
-                    OutputFormat::Text => ui::print_info_line("Owner passkey removal cancelled"),
-                }
-                return Ok(());
-            }
-
-            let mut allow_empty = yes || removing_final;
-            let mut response = operator
-                .send_authenticated(reqwest::Method::DELETE, Some(&credential_id), allow_empty)
-                .await?;
-            if response.status() == reqwest::StatusCode::CONFLICT && !allow_empty {
-                let current = fetch_owner_credentials(&operator).await?;
-                if !current
-                    .iter()
-                    .any(|credential| credential.credential_id == credential_id)
-                {
-                    anyhow::bail!("owner credential not found");
-                }
-                if !dialoguer::Confirm::new()
-                    .with_prompt(owner_removal_prompt(&credential.label, true))
-                    .default(false)
-                    .interact()?
-                {
-                    match output {
-                        OutputFormat::Json => println!(
-                            "{}",
-                            serde_json::json!({"credential_id": credential_id, "removed": false})
-                        ),
-                        OutputFormat::Text => {
-                            ui::print_info_line("Owner passkey removal cancelled")
-                        }
-                    }
-                    return Ok(());
-                }
-                allow_empty = true;
-                response = operator
-                    .send_authenticated(reqwest::Method::DELETE, Some(&credential_id), allow_empty)
-                    .await?;
-            }
-            match response.status() {
-                reqwest::StatusCode::NO_CONTENT => match output {
-                    OutputFormat::Json => println!(
-                        "{}",
-                        serde_json::json!({"credential_id": credential_id, "removed": true})
-                    ),
-                    OutputFormat::Text => {
-                        ui::print_success_line(format!("Removed owner passkey {credential_id}"))
-                    }
-                },
-                reqwest::StatusCode::NOT_FOUND => anyhow::bail!("owner credential not found"),
-                status => anyhow::bail!(
-                    "the running Plug service rejected owner credential removal ({status})"
+                    .interact()?)
+            })
+            .await?;
+            match output {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::json!({"credential_id": credential_id, "removed": removed})
                 ),
+                OutputFormat::Text if removed => {
+                    ui::print_success_line(format!("Removed owner passkey {credential_id}"))
+                }
+                OutputFormat::Text => ui::print_info_line("Owner passkey removal cancelled"),
             }
         }
     }
@@ -849,10 +790,9 @@ async fn cmd_auth_login(
         has_persisted_credentials,
     } = persisted_oauth_client_state(server_config, server_name);
 
-    // Bind the callback listener early so we know the port for the redirect URI.
-    // For reusable registrations, bind the previously registered loopback port when possible.
-    // If that redirect cannot be rebound, fall back to manual code entry so we can still
-    // preserve registration compatibility without minting a new provider-side integration.
+    // Bind first, so the redirect URI has a port. A kept registration needs its
+    // own port back; when that fails the code is entered by hand, which keeps
+    // the registration.
     let callback_listener = if no_browser {
         None
     } else if let Some(registration) = reusable_registration.as_ref() {
@@ -941,7 +881,6 @@ async fn cmd_auth_login(
         ui::print_info_line("Waiting for OAuth callback on localhost...");
         await_oauth_callback(listener, Duration::from_secs(120)).await?
     } else {
-        // Manual entry fallback for --no-browser / headless environments.
         use std::io::Write;
         println!("After authorizing, paste the authorization code from the callback URL:");
         print!("> ");
@@ -973,10 +912,8 @@ async fn cmd_auth_login(
         .await
 }
 
-/// Non-interactive OAuth code exchange for agents that obtained an authorization
-/// code through an external mechanism (e.g. a separate browser step orchestrated
-/// by an agent). Completes the token exchange without any browser or stdin
-/// interaction.
+/// For agents that got the authorization code through a browser step of their
+/// own.
 async fn cmd_auth_complete(
     config_path: Option<&PathBuf>,
     server_name: &str,
@@ -1070,7 +1007,7 @@ async fn inject_credentials(
         token.set_expires_in(Some(&std::time::Duration::from_secs(secs)));
     }
 
-    let snapshot = store.credential_snapshot();
+    let snapshot = store.snapshot(oauth::KeychainRead::Always);
     let existing_client_id = snapshot
         .credentials
         .as_ref()
@@ -1152,7 +1089,7 @@ fn resolve_auth_server_row(
     live: Option<&plug_core::ipc::IpcAuthServerInfo>,
 ) -> AuthServerRow {
     let snapshot = if live.is_none() {
-        Some(oauth::get_or_create_store(name).fallback_auth_snapshot())
+        Some(oauth::get_or_create_store(name).snapshot(oauth::KeychainRead::IfNeeded))
     } else {
         None
     };
@@ -1224,10 +1161,9 @@ async fn cmd_auth_status(
                 ),
                 None,
             ),
-            Err(crate::ipc_client::IpcClientError::NotRunning) => (None, None),
-            Ok(plug_core::ipc::IpcResponse::Error { message, .. }) => (None, Some(message)),
             Ok(_) => (None, Some("unexpected reply".to_string())),
-            Err(error) => (None, Some(error.to_string())),
+            Err(IpcClientError::NotRunning) => (None, None),
+            Err(error) => (None, Some(error.without_code().to_string())),
         };
 
     match output {
@@ -1360,17 +1296,14 @@ async fn cmd_auth_status(
     Ok(())
 }
 
-/// Accepts a single GET request to `/callback`, extracts `code` and `state`
-/// query parameters, returns a success page to the browser, and shuts down.
-///
-/// Returns `(code, state, issuer)` or an error if the timeout expires or parameters
-/// are missing.
+/// Wait for the provider's redirect to `/callback`, answer the browser, and
+/// return `(code, state, issuer)`.
 async fn await_oauth_callback(
     listener: tokio::net::TcpListener,
     timeout: Duration,
 ) -> anyhow::Result<(String, String, Option<String>)> {
-    // Wrap the entire accept + read + respond cycle in the timeout so a
-    // slow or malicious connection cannot hang the CLI indefinitely.
+    // Around the whole exchange, so a slow or hostile connection cannot hang
+    // the CLI.
     tokio::time::timeout(timeout, await_oauth_callback_inner(listener))
         .await
         .map_err(|_| {
@@ -1391,9 +1324,7 @@ async fn await_oauth_callback_inner(
         .await
         .map_err(|e| anyhow::anyhow!("failed to accept callback connection: {e}"))?;
 
-    // Read the HTTP request in a loop until we see the end-of-headers
-    // marker (\r\n\r\n). A single read() is not guaranteed to return the
-    // full request on a TCP stream.
+    // One read may not return the whole request.
     let mut buf = vec![0u8; 4096];
     let mut total = 0;
     loop {
@@ -1421,8 +1352,7 @@ async fn await_oauth_callback_inner(
         .unwrap_or("")
         .to_string();
 
-    // Extract query parameters using standard URL decoding. OAuth callback
-    // values are opaque and must be forwarded exactly as decoded from the URL.
+    // The values are opaque and go on exactly as decoded from the URL.
     let request_url = format!("http://localhost{path}");
     let params = reqwest::Url::parse(&request_url)
         .map_err(|e| anyhow::anyhow!("invalid callback URL: {e}"))?;
@@ -1489,7 +1419,6 @@ fn callback_page(title: &str, message_html: &str) -> String {
     )
 }
 
-/// Minimal HTML escaping for values interpolated into HTML responses.
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1514,16 +1443,15 @@ async fn cmd_auth_logout(server_name: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plug_core::downstream_oauth::DownstreamOauthManager;
+    use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn issuer_required_callback_reaches_token_endpoint_only_for_correct_issuer() {
         use axum::{Json, Router, routing::post};
         use rmcp::transport::auth::{AuthorizationMetadata, OAuthClientConfig};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", socket.local_addr().unwrap());
@@ -1627,10 +1555,10 @@ mod tests {
     }
 
     #[test]
-    fn default_dynamic_oauth_redirect_uri_uses_real_loopback_port() {
+    fn the_default_redirect_uri_is_one_the_callback_listener_accepts() {
         assert_eq!(
-            default_dynamic_oauth_redirect_uri(),
-            format!("http://localhost:{DEFAULT_MANUAL_OAUTH_CALLBACK_PORT}/callback")
+            loopback_callback_port(&default_dynamic_oauth_redirect_uri()).unwrap(),
+            DEFAULT_MANUAL_OAUTH_CALLBACK_PORT
         );
     }
 
@@ -1708,54 +1636,6 @@ mod tests {
     }
 
     #[test]
-    fn injected_client_identity_requires_configured_oauth_client_for_refresh() {
-        let server = plug_core::config::ServerConfig {
-            transport: plug_core::config::TransportType::Http,
-            url: Some("https://example.com/mcp".to_string()),
-            auth: Some("oauth".to_string()),
-            oauth_client_id: Some("client-123".to_string()),
-            ..Default::default()
-        };
-
-        let (client_id, refreshable) = oauth::injected_client_identity(
-            server.is_oauth(),
-            server.oauth_client_id.as_deref(),
-            None,
-            true,
-        );
-        assert_eq!(client_id, "client-123");
-        assert!(refreshable);
-
-        let (fallback_client_id, fallback_refreshable) = oauth::injected_client_identity(
-            server.is_oauth(),
-            server.oauth_client_id.as_deref(),
-            None,
-            false,
-        );
-        assert_eq!(fallback_client_id, "injected");
-        assert!(!fallback_refreshable);
-    }
-
-    #[test]
-    fn injected_client_identity_reuses_existing_oauth_client_for_refresh() {
-        let server = plug_core::config::ServerConfig {
-            transport: plug_core::config::TransportType::Http,
-            url: Some("https://example.com/mcp".to_string()),
-            auth: Some("oauth".to_string()),
-            ..Default::default()
-        };
-
-        let (client_id, refreshable) = oauth::injected_client_identity(
-            server.is_oauth(),
-            server.oauth_client_id.as_deref(),
-            Some("dynamic-client-123"),
-            true,
-        );
-        assert_eq!(client_id, "dynamic-client-123");
-        assert!(refreshable);
-    }
-
-    #[test]
     fn auth_status_source_text_distinguishes_live_from_fallback() {
         assert!(auth_status_source_text(true).contains("live daemon"));
         assert!(auth_status_source_text(false).contains("stored credentials"));
@@ -1785,23 +1665,6 @@ mod tests {
         assert_eq!(json["status_source"], "stored_credentials_only");
         assert!(json["servers"].as_array().is_some());
         assert_eq!(json["servers"].as_array().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn auth_owner_json_contains_summaries_only() {
-        let credentials = vec![plug_core::downstream_oauth::OwnerCredentialSummary {
-            credential_id: "credential-1".to_string(),
-            label: "Plug owner passkey".to_string(),
-            created_at: 1,
-            last_used_at: None,
-        }];
-
-        let json = serde_json::to_value(&credentials).unwrap();
-        let item = &json.as_array().expect("array")[0];
-        assert_eq!(item["credential_id"], "credential-1");
-        assert!(item.get("passkey").is_none());
-        assert!(item.get("public_key").is_none());
-        assert!(item.get("ceremony").is_none());
     }
 
     #[test]
@@ -1844,168 +1707,399 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn auth_owner_rogue_listener_never_receives_reusable_operator_token() {
-        plug_core::tls::ensure_rustls_provider_installed();
-        let protected_route_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let protected_route_state = protected_route_hit.clone();
-        let app = axum::Router::new()
-            .route(
-                crate::operator_http::OPERATOR_PROOF_PATH,
-                axum::routing::post(|headers: axum::http::HeaderMap| async move {
-                    assert!(!headers.contains_key("x-plug-operator-token"));
-                    axum::Json(serde_json::json!({
-                        "server_nonce": "22".repeat(32),
-                        "proof": "00".repeat(32),
-                    }))
-                }),
-            )
-            .route(
-                crate::operator_http::OPERATOR_OWNER_CREDENTIALS_PATH,
-                axum::routing::get(move |headers: axum::http::HeaderMap| {
-                    let protected_route_state = protected_route_state.clone();
-                    async move {
-                        protected_route_state.store(true, std::sync::atomic::Ordering::SeqCst);
-                        assert!(!headers.contains_key("x-plug-operator-token"));
-                        axum::Json(serde_json::json!([]))
-                    }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = plug_core::tls::http_client_builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let operator = LocalOperatorClient {
-            client,
-            endpoint: reqwest::Url::parse(&format!("http://{addr}/_plug/oauth/owner/credentials"))
-                .unwrap(),
-            host_authority: addr.to_string(),
-            operator_token: "operator-secret".to_string(),
-            public_base_url: "https://plug.example.com".to_string(),
-        };
-
-        let error = operator
-            .send_authenticated(reqwest::Method::GET, None, false)
+    /// A daemon on this test's socket that signs remote clients in, and its
+    /// issuer.
+    async fn start_oauth_daemon(
+        config: plug_core::config::Config,
+        manager: DownstreamOauthManager,
+    ) -> Arc<plug_core::engine::Engine> {
+        let engine = plug_core::engine::Engine::new(config);
+        engine.start().await;
+        let http = plug_core::http::server::HttpState::new(
+            Arc::clone(engine.tool_router()),
+            Arc::new(plug_core::session::SessionStore::new(1800, 100)),
+            engine.cancel_token().clone(),
+        )
+        .with_auth(plug_core::http::server::HttpAuth::Oauth(manager));
+        let lock = crate::daemon::RuntimeLock::acquire().expect("runtime lock");
+        let endpoint = crate::daemon::Endpoint::bind(&lock)
             .await
-            .expect_err("rogue proof must fail");
-        assert!(
-            error
-                .to_string()
-                .contains("authenticate local Plug service")
+            .expect("daemon socket");
+        let serving = crate::daemon::serve(
+            endpoint,
+            Arc::clone(&engine),
+            Arc::new(http),
+            plug_core::ipc::DaemonOwnershipMode::Unknown,
+            tokio_util::sync::CancellationToken::new(),
         );
-        assert!(!protected_route_hit.load(std::sync::atomic::Ordering::SeqCst));
-        server.abort();
+        let mut daemon = tokio::spawn(async move {
+            let _lock = lock;
+            serving.await;
+            anyhow::Ok(())
+        });
+        crate::ipc_client::wait_for_daemon(&mut daemon).await;
+        engine
     }
 
-    /// listener. Proves the happy path extracts both parameters correctly.
-    #[tokio::test]
-    async fn callback_extracts_code_and_state() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+    fn oauth_manager(state_path: std::path::PathBuf) -> DownstreamOauthManager {
+        DownstreamOauthManager::new_with_state_path(
+            plug_core::downstream_oauth::DownstreamOauthConfig {
+                public_base_url: "https://plug.example.com".to_string(),
+                oauth_scopes: vec!["tools:read".to_string(), "tasks:use".to_string()],
+            },
+            state_path,
+        )
+        .expect("OAuth manager")
+    }
 
-        let handle =
-            tokio::spawn(
-                async move { await_oauth_callback(listener, Duration::from_secs(5)).await },
-            );
-
-        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+    /// Enroll a passkey through the URL `plug auth owner enroll` prints.
+    async fn enroll_passkey(manager: &DownstreamOauthManager) -> String {
+        let url = owner_enrollment_url("https://plug.example.com")
             .await
-            .unwrap();
-        client
-            .write_all(
-                b"GET /callback?code=abc123&state=xyz789&iss=https%3A%2F%2Fauth.example HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            .expect("enrollment URL");
+        let (_, bootstrap) = url.split_once("#bootstrap=").expect("bootstrap");
+        let challenge = manager
+            .start_owner_registration(bootstrap)
+            .await
+            .expect("start enrollment");
+        let mut authenticator =
+            plug_core::downstream_oauth::test_owner::BrowserAuthenticator::new();
+        authenticator.credential_id = uuid::Uuid::new_v4().into_bytes().to_vec();
+        let response = authenticator.registration_response(
+            &challenge.public_key.challenge,
+            "plug.example.com",
+            "https://plug.example.com",
+            true,
+        );
+        manager
+            .finish_owner_registration(&challenge.ceremony_id, response)
+            .await
+            .expect("finish enrollment")
+            .credential_id
+    }
+
+    #[tokio::test]
+    async fn owner_passkeys_are_enrolled_listed_and_removed_over_the_socket() {
+        let manager = oauth_manager(plug_core::paths::test::scratch("owner").join("oauth.json"));
+        let engine = start_oauth_daemon(Default::default(), manager.clone()).await;
+        let first = enroll_passkey(&manager).await;
+        let second = enroll_passkey(&manager).await;
+        let listed = daemon_snapshot().await.unwrap().owner_passkeys;
+        assert_eq!(listed.len(), 2);
+
+        let mut asked = Vec::new();
+        let removed = remove_owner_passkey(&first, false, |prompt| {
+            asked.push(prompt);
+            Ok(false)
+        })
+        .await
+        .unwrap();
+        assert!(!removed);
+        assert_eq!(asked.len(), 1);
+        assert!(!asked[0].contains("final"), "{asked:?}");
+        assert_eq!(manager.list_owner_credentials().await.len(), 2);
+
+        assert!(
+            remove_owner_passkey(&first, false, |_| Ok(true))
+                .await
+                .unwrap()
+        );
+        let error = remove_owner_passkey(&first, true, |_| unreachable!())
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "owner credential not found");
+
+        // The last one is asked about as the last one, once.
+        asked = Vec::new();
+        assert!(
+            remove_owner_passkey(&second, false, |prompt| {
+                asked.push(prompt);
+                Ok(true)
+            })
+            .await
+            .unwrap()
+        );
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("final"), "{asked:?}");
+        assert!(manager.list_owner_credentials().await.is_empty());
+        engine.shutdown().await;
+    }
+
+    /// The other passkey goes while the question is open, so the answer was
+    /// not about the last one: ask again before removing it.
+    #[tokio::test]
+    async fn a_passkey_that_became_the_last_one_is_asked_about_again() {
+        let manager = oauth_manager(plug_core::paths::test::scratch("owner").join("oauth.json"));
+        let engine = start_oauth_daemon(Default::default(), manager.clone()).await;
+        let first = enroll_passkey(&manager).await;
+        let second = enroll_passkey(&manager).await;
+
+        let mut asked = Vec::new();
+        let removed = remove_owner_passkey(&second, false, |prompt| {
+            asked.push(prompt);
+            if asked.len() == 1 {
+                // The question blocks this thread, so the other removal
+                // happens on one of its own.
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            tokio::runtime::Runtime::new()
+                                .unwrap()
+                                .block_on(manager.remove_owner_credential(&first, false))
+                        })
+                        .join()
+                        .unwrap()
+                })?;
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .await
+        .unwrap();
+
+        assert!(!removed);
+        assert_eq!(asked.len(), 2);
+        assert!(!asked[0].contains("final"), "{asked:?}");
+        assert!(asked[1].contains("final"), "{asked:?}");
+        assert_eq!(manager.list_owner_credentials().await.len(), 1);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn revoking_over_the_socket_ends_a_url_valued_metadata_client_and_its_token() {
+        plug_core::tls::ensure_rustls_provider_installed();
+        let state_path = plug_core::paths::test::scratch("operator-cimd-revoke").join("oauth.json");
+        let initial = oauth_manager(state_path.clone());
+        let registered = initial
+            .register_client(
+                plug_core::downstream_oauth::ClientRegistrationRequest {
+                    redirect_uris: vec!["https://client.example/callback".to_string()],
+                    client_name: Some("metadata client".to_string()),
+                    token_endpoint_auth_method: Some("none".to_string()),
+                    grant_types: Some(vec!["authorization_code".to_string()]),
+                    response_types: Some(vec!["code".to_string()]),
+                    scope: None,
+                },
+                "operator-cimd-revoke",
             )
             .await
+            .expect("register fixture client");
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let consent = initial
+            .begin_authorization(plug_core::downstream_oauth::AuthorizationRequest {
+                response_type: "code",
+                client_id: &registered.client_id,
+                redirect_uri: &registered.redirect_uris[0],
+                state: "operator-cimd-revoke-state",
+                code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                code_challenge_method: "S256",
+                scope: Some("tools:read"),
+                resource: "https://plug.example.com/mcp",
+            })
+            .await
+            .expect("begin authorization");
+        let redirect =
+            plug_core::downstream_oauth::test_owner::approve_consent(&initial, &consent.consent_id)
+                .await
+                .expect("approve fixture consent");
+        let code = reqwest::Url::parse(&redirect.location)
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .map(|(_, value)| value.into_owned())
             .unwrap();
+        let tokens = initial
+            .exchange_authorization_code(
+                &registered.client_id,
+                &code,
+                &registered.redirect_uris[0],
+                verifier,
+                "https://plug.example.com/mcp",
+            )
+            .await
+            .expect("issue fixture token");
+        drop(initial);
 
-        let (code, state, issuer) = handle.await.unwrap().unwrap();
+        let cimd_client_id = "https://client.example/oauth/metadata.json";
+        let persisted = std::fs::read_to_string(&state_path)
+            .expect("read persisted OAuth fixture")
+            .replace(&registered.client_id, cimd_client_id)
+            .replace("dynamic_registration", "metadata_document");
+        std::fs::write(&state_path, persisted).expect("write CIMD fixture");
+        let manager = oauth_manager(state_path);
+        let engine = start_oauth_daemon(Default::default(), manager.clone()).await;
+
+        revoke_registered_client(cimd_client_id)
+            .await
+            .expect("revoke over the socket");
+        assert!(
+            manager
+                .validate_access_token_for(&tokens.access_token, &manager.resource(),)
+                .await
+                .is_none()
+        );
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_revoke_blocks_a_request_validated_before_revocation_from_creating_task() {
+        let mut config = plug_core::config::Config::default();
+        config.servers.insert(
+            "mock".to_string(),
+            plug_core::test_helpers::mock_server("echo"),
+        );
+        let manager = oauth_manager(plug_core::paths::test::scratch("revoke").join("oauth.json"));
+        let engine = start_oauth_daemon(config, manager.clone()).await;
+        let tool_router = engine.tool_router().clone();
+
+        let client = manager
+            .register_client(
+                plug_core::downstream_oauth::ClientRegistrationRequest {
+                    redirect_uris: vec!["https://client.example/callback".to_string()],
+                    client_name: Some("race client".to_string()),
+                    token_endpoint_auth_method: Some("none".to_string()),
+                    grant_types: Some(vec!["authorization_code".to_string()]),
+                    response_types: Some(vec!["code".to_string()]),
+                    scope: None,
+                },
+                "runtime-revoke-test",
+            )
+            .await
+            .expect("register client");
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let consent = manager
+            .begin_authorization(plug_core::downstream_oauth::AuthorizationRequest {
+                response_type: "code",
+                client_id: &client.client_id,
+                redirect_uri: &client.redirect_uris[0],
+                state: "runtime-revoke-state",
+                code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                code_challenge_method: "S256",
+                scope: Some("tools:read tasks:use"),
+                resource: "https://plug.example.com/mcp",
+            })
+            .await
+            .expect("begin authorization");
+        let redirect =
+            plug_core::downstream_oauth::test_owner::approve_consent(&manager, &consent.consent_id)
+                .await
+                .expect("approve consent");
+        let code = reqwest::Url::parse(&redirect.location)
+            .expect("redirect URL")
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .map(|(_, value)| value.into_owned())
+            .expect("authorization code");
+        let tokens = manager
+            .exchange_authorization_code(
+                &client.client_id,
+                &code,
+                &client.redirect_uris[0],
+                verifier,
+                "https://plug.example.com/mcp",
+            )
+            .await
+            .expect("exchange code");
+
+        // Barrier: middleware validation has completed and captured the old
+        // client generation, but task dispatch has not begun.
+        let claims = manager
+            .validate_access_token_for(&tokens.access_token, &manager.resource())
+            .await
+            .expect("token must validate before revocation");
+        let principal = plug_core::types::PrincipalId::downstream_oauth(
+            manager.base_url(),
+            claims.client_id.clone(),
+            claims.resource.clone(),
+        );
+        let owner = plug_core::tasks::TaskOwner::new(principal.owner_key());
+        let context = plug_core::proxy::DownstreamCallContext::http(
+            "validated-before-revoke",
+            rmcp::model::RequestId::from(rmcp::model::NumberOrString::Number(1)),
+            plug_core::types::ClientType::Unknown,
+        )
+        .with_trace_id(Arc::<str>::from("00000000000000000000000000000001"))
+        .with_authorization(principal, claims.scopes)
+        .with_principal_lifecycle(claims.principal_lifecycle);
+
+        revoke_registered_client(&client.client_id)
+            .await
+            .expect("revoke over the socket");
+
+        let error = tool_router
+            .enqueue_tool_task("Mock__echo", None, None, owner.clone(), None, Some(context))
+            .await
+            .expect_err("a pre-revocation validation cannot create after the revocation");
+        assert_eq!(error.code, rmcp::model::ErrorCode(-32001));
+        assert_eq!(tool_router.task_count_for_owner(&owner).await, 0);
+
+        engine.shutdown().await;
+    }
+
+    /// What the listener makes of a browser asking for `target`, and the page
+    /// it answers with.
+    async fn callback_result(
+        target: &str,
+    ) -> (anyhow::Result<(String, String, Option<String>)>, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let browser = async {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut page = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut client, &mut page)
+                .await
+                .unwrap();
+            page
+        };
+        tokio::join!(
+            await_oauth_callback(listener, Duration::from_secs(5)),
+            browser
+        )
+    }
+
+    #[tokio::test]
+    async fn callback_extracts_code_and_state() {
+        let (result, page) =
+            callback_result("/callback?code=abc123&state=xyz789&iss=https%3A%2F%2Fauth.example")
+                .await;
+
+        let (code, state, issuer) = result.unwrap();
         assert_eq!(code, "abc123");
         assert_eq!(state, "xyz789");
         assert_eq!(issuer.as_deref(), Some("https://auth.example"));
-        let mut response = String::new();
-        tokio::io::AsyncReadExt::read_to_string(&mut client, &mut response)
-            .await
-            .unwrap();
-        assert!(response.contains("Response received"));
-        assert!(!response.contains("Authentication successful"));
+        assert!(page.contains("Response received"));
+        assert!(!page.contains("Authentication successful"));
     }
 
-    /// token exchange.
     #[tokio::test]
     async fn callback_decodes_percent_encoded_code_and_state() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (result, _) =
+            callback_result("/callback?code=abc%2F123%2Bxyz%3D&state=hello%20world").await;
 
-        let handle =
-            tokio::spawn(
-                async move { await_oauth_callback(listener, Duration::from_secs(5)).await },
-            );
-
-        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        client
-            .write_all(
-                b"GET /callback?code=abc%2F123%2Bxyz%3D&state=hello%20world HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            )
-            .await
-            .unwrap();
-
-        let (code, state, issuer) = handle.await.unwrap().unwrap();
+        let (code, state, issuer) = result.unwrap();
         assert_eq!(code, "abc/123+xyz=");
         assert_eq!(state, "hello world");
         assert_eq!(issuer, None);
     }
 
-    /// redirects with an error parameter instead of a code.
     #[tokio::test]
     async fn callback_returns_error_on_oauth_error() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (result, _) =
+            callback_result("/callback?error=access_denied&error_description=user+refused").await;
 
-        let handle =
-            tokio::spawn(
-                async move { await_oauth_callback(listener, Duration::from_secs(5)).await },
-            );
-
-        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        client
-            .write_all(
-                b"GET /callback?error=access_denied&error_description=user+refused HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            )
-            .await
-            .unwrap();
-
-        let err = handle.await.unwrap().unwrap_err();
+        let err = result.unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("access_denied"), "got: {msg}");
     }
 
     #[tokio::test]
     async fn callback_rejects_missing_code() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (result, _) = callback_result("/callback?state=xyz789").await;
 
-        let handle =
-            tokio::spawn(
-                async move { await_oauth_callback(listener, Duration::from_secs(5)).await },
-            );
-
-        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
-            .await
-            .unwrap();
-        client
-            .write_all(b"GET /callback?state=xyz789 HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-
-        let err = handle.await.unwrap().unwrap_err();
+        let err = result.unwrap_err();
         assert!(err.to_string().contains("missing 'code'"), "got: {}", err);
     }
 
@@ -2019,10 +2113,8 @@ mod tests {
         assert!(err.to_string().contains("timed out"), "got: {}", err);
     }
 
-    /// `plug auth inject` on a store with no prior login used to save an
-    /// unbound legacy record. The runtime only admits issuer/resource-bound
-    /// pairs, so the injected token was never used and the server stayed
-    /// AuthRequired.
+    /// With no earlier login, `plug auth inject` still has to bind the record:
+    /// the runtime only admits issuer/resource-bound pairs.
     #[tokio::test]
     async fn inject_on_an_empty_store_is_usable_by_the_runtime() {
         plug_core::tls::ensure_rustls_provider_installed();

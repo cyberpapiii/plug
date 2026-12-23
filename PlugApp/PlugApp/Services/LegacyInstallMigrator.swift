@@ -1,7 +1,6 @@
 import Darwin
 import Foundation
 import CryptoKit
-import Security
 
 /// A `cargo install` copy of Plug signed by Plug's team, by its contents, so
 /// a file swapped in after inspection is never the one removed.
@@ -10,11 +9,11 @@ struct LegacyBinaryIdentity: Equatable, Sendable {
 }
 
 struct LegacyInstallSnapshot: Equatable, Sendable {
-    let formulaInstalled: Bool
+    var formulaInstalled: Bool
     let cargoBinary: URL?
     let cargoBinaryIdentity: LegacyBinaryIdentity?
-    let shellLink: ShellLinkState
-    let recognizedPaths: Set<URL>
+    var shellLink: ShellLinkState
+    var recognizedPaths: Set<URL>
     let unknownPaths: Set<URL>
 
     init(
@@ -218,11 +217,10 @@ struct LegacyInstallMigrator: LegacyInstallMigrating {
         return nil
     }
 
-    /// Asking brew costs about a second a call, more at login, and a launch
-    /// used to ask two or three times. An installed formula always leaves
-    /// `opt/plug` or `Cellar/plug` under its prefix (`/opt/homebrew` or
-    /// `/usr/local`, the directory above brew's `bin`), so with neither there
-    /// is no formula to ask about. With either, brew still has the final word.
+    /// Asking brew costs about a second a call, more at login. An installed formula
+    /// always leaves `opt/plug` or `Cellar/plug` under its prefix (the directory
+    /// above brew's `bin`), so with neither there is no formula to ask about. With
+    /// either, brew still has the final word.
     private func formulaMayBeInstalled(beside brew: URL) -> Bool {
         let prefix = brew.deletingLastPathComponent().deletingLastPathComponent()
         return ["opt/plug", "Cellar/plug"].contains {
@@ -277,29 +275,13 @@ struct LegacyInstallMigrator: LegacyInstallMigrating {
     }
 
     private static func readLegacyBinaryIdentity(at url: URL) -> LegacyBinaryIdentity? {
+        let identifier = "plug"
         guard isRegularFileWithoutFollowing(at: url),
-              FileManager.default.isExecutableFile(atPath: url.path)
-        else { return nil }
-
-        var staticCode: SecStaticCode?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
-              let staticCode
-        else { return nil }
-
-        let requirementText = AppInstallationInspector.signingRequirement(identifier: "plug")
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(requirementText as CFString, [], &requirement) == errSecSuccess,
-              let requirement,
-              SecStaticCodeCheckValidity(staticCode, [], requirement) == errSecSuccess
-        else { return nil }
-
-        var signingInformation: CFDictionary?
-        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &signingInformation) == errSecSuccess,
-              let information = signingInformation as? [String: Any],
-              let identifier = information[kSecCodeInfoIdentifier as String] as? String,
-              let teamID = information[kSecCodeInfoTeamIdentifier as String] as? String,
-              teamID == AppInstallationInspector.teamID,
-              identifier == "plug",
+              FileManager.default.isExecutableFile(atPath: url.path),
+              let signature = try? AppInstallationInspector.readSignature(at: url, identifier: identifier),
+              signature.valid,
+              signature.bundleIdentifier == identifier,
+              signature.teamID == AppInstallationInspector.teamID,
               let data = try? Data(contentsOf: url)
         else { return nil }
 

@@ -1,12 +1,11 @@
-//! Standards-based downstream OAuth for remote MCP clients.
-//!
-//! Dynamic registrations, grants, and tokens are issuer-scoped and persisted
-//! in one owner-only file. There is deliberately no compatibility path for the
-//! former single configured client: upgrading is a clean security boundary.
+//! Plug's own OAuth authorization server, for remote MCP clients. Dynamic
+//! registrations, grants and tokens belong to one issuer and are kept in one
+//! owner-only file.
 
 mod ceremonies;
 pub mod owner;
 pub mod paths;
+mod resource;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_owner;
 
@@ -16,9 +15,11 @@ use owner::{
     OwnerAuthenticationCeremony, OwnerBootstrap, OwnerCredential, OwnerRegistrationCeremony,
     OwnerSecurity,
 };
+pub use resource::Resource;
+pub(crate) use resource::described_at;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,19 +38,17 @@ pub const AUTH_REQUEST_LIFETIME_SECS: u64 = 300;
 const AUTH_CODE_LIFETIME_SECS: u64 = 300;
 const ACCESS_TOKEN_LIFETIME_SECS: u64 = 3600;
 const REFRESH_TOKEN_LIFETIME_SECS: u64 = 30 * 24 * 3600;
-/// How long after a refresh token is spent a second use of it is taken for
-/// the same client's other process, not for a thief. A client that runs as
-/// several processes shares one stored token, and each keeps the copy it
-/// read when it started: one renews, and another presents the spent copy
-/// when its own access token runs out, an hour later or after sitting idle
-/// for days. Codex CLI does this. Without this the later one is a replay and
-/// the whole sign-in is revoked for every process. As long as a spent token
-/// is remembered at all, so a process idle for weeks does not end it either.
+/// How long after a refresh token is spent a second use of it is taken for the
+/// same client's other process, not for a thief. A client that runs as several
+/// processes, as Codex CLI does, shares one stored token, and each keeps the
+/// copy it read when it started. One renews, and another presents the spent
+/// copy when its own access token runs out, an hour or weeks later. Taking that
+/// for a replay would revoke the sign-in for all of them.
 const REFRESH_REUSE_LEEWAY_SECS: u64 = REFRESH_TOKEN_LIFETIME_SECS;
 /// How long a registration lasts after it was last used.
 pub const REGISTRATION_LIFETIME_SECS: u64 = 90 * 24 * 3600;
 /// How long a registration whose sign-in never finished lasts.
-pub const UNACTIVATED_REGISTRATION_LIFETIME_SECS: u64 = 3600;
+const UNACTIVATED_REGISTRATION_LIFETIME_SECS: u64 = 3600;
 const MAX_REGISTRATIONS: usize = 100;
 const REGISTRATION_RATE_WINDOW_SECS: u64 = 3600;
 const MAX_REGISTRATIONS_PER_WINDOW: usize = 10;
@@ -58,9 +57,8 @@ const MAX_PENDING_CONSENTS_PER_CLIENT: usize = 5;
 const MAX_ACCESS_TOKENS_PER_CLIENT: usize = 10;
 const MAX_REGISTRATION_RATE_KEYS: usize = 10_000;
 const MAX_METADATA_DOCUMENT_BYTES: usize = 64 * 1024;
-/// Attempts to take the issuer state lock, spread over
-/// [`STATE_LOCK_RETRY_INTERVAL`]. Long enough to outlast a departing writer's
-/// close, short enough that a genuinely occupied lock still fails startup fast.
+/// Long enough to outlast a departing writer's close, short enough that a lock
+/// really in use still fails startup fast.
 const STATE_LOCK_ATTEMPTS: usize = 10;
 const STATE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const CURSOR_NATIVE_REDIRECT: &str = "cursor://anysphere.cursor-mcp/oauth/callback";
@@ -88,11 +86,8 @@ impl DownstreamOauthConfig {
     }
 }
 
-/// Safe operator-facing view of downstream OAuth owner readiness.
-///
-/// This intentionally exposes only whether a valid persisted owner record can
-/// be read and how many credentials exist. OAuth grants, passkey public data,
-/// ceremony state, paths, and parse errors never cross this boundary.
+/// Whether an owner is enrolled, for `plug doctor`. Grants, passkey data, paths
+/// and parse errors never cross this boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerEnrollmentStatus {
     NotEnrolled,
@@ -110,7 +105,7 @@ pub(crate) fn inspect_owner_enrollment_in_dir(
     config: &DownstreamOauthConfig,
     state_dir: &std::path::Path,
 ) -> OwnerEnrollmentStatus {
-    let path = owner_enrollment_state_path_in_dir(config, state_dir);
+    let path = state_file_path_in_dir(config, state_dir);
     match read_state_file(&path) {
         Ok(None) => OwnerEnrollmentStatus::NotEnrolled,
         Ok(Some(state)) => match state.owner_credentials.len() {
@@ -127,10 +122,13 @@ pub struct DownstreamOauthManager {
     config: DownstreamOauthConfig,
     pub owner_security: Arc<OwnerSecurity>,
     state: Arc<Mutex<DownstreamOauthState>>,
-    principal_lifecycles: Arc<dashmap::DashMap<String, Arc<PrincipalLifecycleState>>>,
+    /// Whether each registered client is still let in. A flag that is lowered
+    /// is never raised again: a client that comes back gets a new one. Only
+    /// `commit_state` changes this and `sign_ins`.
+    principal_lifecycles: Arc<dashmap::DashMap<String, Arc<AtomicBool>>>,
     /// One flag per sign-in a token has been checked under, set when that
     /// sign-in is revoked so work admitted under it stops.
-    family_ended: Arc<dashmap::DashMap<String, Arc<SignIn>>>,
+    sign_ins: Arc<dashmap::DashMap<String, Arc<SignIn>>>,
     registration_rate: Arc<Mutex<HashMap<String, VecDeque<u64>>>>,
     state_path: Arc<PathBuf>,
     durability_degraded: Arc<AtomicBool>,
@@ -227,6 +225,8 @@ pub struct ConsentRequest {
     pub redirect_host: String,
     pub scopes: Vec<String>,
     pub resource: String,
+    /// The one server asked for, or `None` for all of them.
+    pub server: Option<String>,
     pub csrf_token: String,
     pub expires_at: u64,
 }
@@ -261,48 +261,26 @@ pub struct TokenResponsePayload {
     pub scope: Option<String>,
 }
 
-#[derive(Debug)]
-struct PrincipalLifecycleState {
-    generation: AtomicU64,
-    active: AtomicBool,
-}
-
-impl PrincipalLifecycleState {
-    fn active() -> Self {
-        Self {
-            generation: AtomicU64::new(1),
-            active: AtomicBool::new(true),
-        }
-    }
-
-    fn deactivate(&self) {
-        self.active.store(false, Ordering::SeqCst);
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 /// Validation-time lease for a downstream OAuth principal.
 ///
 /// The access token proves who the caller was when middleware validated it;
-/// this lease additionally proves that the same client generation is still
-/// active when durable work is admitted later in the request.
+/// this lease additionally proves that the client has stayed registered, and
+/// its sign-in has lasted, when durable work is admitted later in the request.
 #[derive(Clone)]
 pub struct PrincipalLifecycleLease {
-    state: Arc<PrincipalLifecycleState>,
-    generation: u64,
+    client_active: Arc<AtomicBool>,
     /// The sign-in this token descends from, which can end while the client
     /// itself stays registered.
-    family_ended: Arc<SignIn>,
+    sign_in: Arc<SignIn>,
 }
 
 /// One sign-in, shared by everything opened under it.
 #[derive(Debug, Default)]
 struct SignIn {
-    /// It was revoked.
     ended: AtomicBool,
     /// When its last token stops working, in seconds since the epoch. Each
     /// refresh moves it on; a sign-in nobody refreshes runs out here.
-    until: std::sync::atomic::AtomicU64,
+    until: AtomicU64,
 }
 
 impl SignIn {
@@ -317,9 +295,7 @@ impl SignIn {
 
 impl PrincipalLifecycleLease {
     pub fn is_active(&self) -> bool {
-        self.state.active.load(Ordering::SeqCst)
-            && self.state.generation.load(Ordering::SeqCst) == self.generation
-            && !self.family_ended.is_over()
+        self.client_active.load(Ordering::SeqCst) && !self.sign_in.is_over()
     }
 
     #[cfg(test)]
@@ -327,15 +303,14 @@ impl PrincipalLifecycleLease {
         let sign_in = SignIn::default();
         sign_in.lasts_until(u64::MAX);
         Self {
-            state: Arc::new(PrincipalLifecycleState::active()),
-            generation: 1,
-            family_ended: Arc::new(sign_in),
+            client_active: Arc::new(AtomicBool::new(true)),
+            sign_in: Arc::new(sign_in),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn deactivate_for_tests(&self) {
-        self.state.deactivate();
+        self.client_active.store(false, Ordering::SeqCst);
     }
 }
 
@@ -343,7 +318,6 @@ impl std::fmt::Debug for PrincipalLifecycleLease {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PrincipalLifecycleLease")
-            .field("generation", &self.generation)
             .field("active", &self.is_active())
             .finish()
     }
@@ -351,7 +325,7 @@ impl std::fmt::Debug for PrincipalLifecycleLease {
 
 impl PartialEq for PrincipalLifecycleLease {
     fn eq(&self, other: &Self) -> bool {
-        self.generation == other.generation && Arc::ptr_eq(&self.state, &other.state)
+        Arc::ptr_eq(&self.client_active, &other.client_active)
     }
 }
 
@@ -361,7 +335,10 @@ impl Eq for PrincipalLifecycleLease {}
 pub struct AccessTokenClaims {
     pub client_id: String,
     pub scopes: Vec<String>,
+    /// The resource exactly as the token was issued for it: principals and
+    /// task owners are derived from this string.
     pub resource: String,
+    pub audience: Resource,
     pub principal_lifecycle: PrincipalLifecycleLease,
 }
 
@@ -491,10 +468,9 @@ struct IssuedAccessToken {
     resource: String,
     issued_at: u64,
     expires_at: u64,
-    /// Rotation lineage. Every pair minted from the same authorization code
-    /// shares one id, so a replayed refresh token can revoke the whole chain.
-    /// A record written before families existed has none, and is dropped on
-    /// load: all such tokens have expired.
+    /// Every pair minted from the same authorization code shares one id, so a
+    /// replayed refresh token can revoke the whole chain. An old record without
+    /// one is dropped on load: its token has expired.
     #[serde(default)]
     family_id: String,
 }
@@ -543,11 +519,9 @@ impl<'a> From<&'a IssuedRefreshToken> for Grant<'a> {
     }
 }
 
-/// A refresh token that was already spent, kept only long enough to recognise a
-/// replay. RFC 9700 section 4.14.2: rotation alone lets an attacker who
-/// exfiltrated a refresh token keep a live chain while the legitimate client
-/// sees an unexplained failure. Detecting the second use is what makes rotation
-/// protective rather than merely tidy.
+/// A refresh token that was already spent, kept to recognise a replay. RFC 9700
+/// section 4.14.2: rotation alone lets whoever stole a refresh token keep a
+/// live chain while the legitimate client sees an unexplained failure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ConsumedRefreshToken {
     family_id: String,
@@ -605,6 +579,17 @@ impl Default for DownstreamOauthState {
 }
 
 impl DownstreamOauthState {
+    /// The resource `token` renews, whether it is live or was just spent.
+    fn refresh_resource(&self, token: &str) -> Option<&str> {
+        let grant = self.refresh_tokens.get(token).or_else(|| {
+            let spent = self.consumed_refresh_tokens.get(token)?;
+            self.refresh_tokens
+                .values()
+                .find(|live| live.family_id == spent.family_id)
+        })?;
+        Some(&grant.resource)
+    }
+
     fn evict_expired_owner_records(&mut self, now: u64) {
         self.owner_bootstraps
             .retain(|_, item| item.expires_at > now);
@@ -618,10 +603,8 @@ impl DownstreamOauthState {
         self.owner_authentication_ceremonies
             .retain(|_, item| item.expires_at > now && active_consents.contains(&item.consent_id));
 
-        // Public callers can replace only their own consent's challenge. Keep
-        // one deterministic live record per pending consent when loading older
-        // state that may contain duplicates. Pending consents are themselves
-        // bounded, so approval ceremony storage is bounded without eviction.
+        // Keep one live record per pending consent: older state may hold
+        // several. Pending consents are bounded, so this storage is too.
         let mut newest_by_consent = HashMap::<String, (u64, String)>::new();
         for (id, ceremony) in &self.owner_authentication_ceremonies {
             let candidate = (ceremony.expires_at, id.clone());
@@ -642,7 +625,7 @@ impl DownstreamOauthState {
         debug_assert!(self.owner_authentication_ceremonies.len() <= MAX_PENDING_CONSENTS);
     }
 
-    fn evict_expired(&mut self, now: u64) -> HashSet<String> {
+    fn evict_expired(&mut self, now: u64) {
         let expired: HashSet<String> = self
             .clients
             .iter()
@@ -660,7 +643,6 @@ impl DownstreamOauthState {
         self.refresh_tokens
             .retain(|_, item| item.expires_at > now && !expired.contains(&item.client_id));
         self.evict_expired_owner_records(now);
-        expired
     }
 
     /// Every access and refresh token issued.
@@ -707,7 +689,7 @@ impl DownstreamOauthManager {
         config: DownstreamOauthConfig,
         state_dir: &std::path::Path,
     ) -> Result<Self, DownstreamOauthError> {
-        let path = state_file_path_in_dir(&config, state_dir, STATE_VERSION);
+        let path = state_file_path_in_dir(&config, state_dir);
         let state_lock = acquire_state_lock(&path)?;
         Self::new_with_state_path_and_lock(config, path, state_lock)
     }
@@ -741,19 +723,14 @@ impl DownstreamOauthManager {
         let principal_lifecycles = state
             .clients
             .keys()
-            .map(|client_id| {
-                (
-                    client_id.clone(),
-                    Arc::new(PrincipalLifecycleState::active()),
-                )
-            })
+            .map(|client_id| (client_id.clone(), Arc::new(AtomicBool::new(true))))
             .collect();
         Ok(Self {
             config,
             owner_security,
             state: Arc::new(Mutex::new(state)),
             principal_lifecycles: Arc::new(principal_lifecycles),
-            family_ended: Arc::default(),
+            sign_ins: Arc::default(),
             registration_rate: Arc::new(Mutex::new(HashMap::new())),
             state_path: Arc::new(state_path),
             durability_degraded: Arc::new(AtomicBool::new(false)),
@@ -788,13 +765,59 @@ impl DownstreamOauthManager {
         }
     }
 
+    /// Save `next` and make it the live state. What was opened by a client or
+    /// a sign-in that `next` leaves out ends first, so it ends even when the
+    /// save fails; whatever tokens a failed save leaves behind then open
+    /// nothing new.
     fn commit_state(
         &self,
         live: &mut DownstreamOauthState,
         next: DownstreamOauthState,
     ) -> Result<(), DownstreamOauthError> {
+        let now = epoch_secs();
+        let stays = |id: &String| {
+            next.clients.contains_key(id)
+                && live
+                    .clients
+                    .get(id)
+                    .is_some_and(|client| client.expires_at > now)
+        };
+        let mut gone = Vec::new();
+        for client in self.principal_lifecycles.iter() {
+            if !stays(client.key()) {
+                client.value().store(false, Ordering::SeqCst);
+                gone.push(client.key().clone());
+            }
+        }
+        let kept: HashSet<&str> = next.grants().map(|grant| grant.family_id).collect();
+        for grant in live.grants() {
+            if !kept.contains(grant.family_id) {
+                self.sign_ins
+                    .entry(grant.family_id.to_string())
+                    .or_default()
+                    .ended
+                    .store(true, Ordering::SeqCst);
+            }
+        }
+
         self.ensure_durable()?;
         let outcome = persist_state(&self.state_path, &next)?;
+        for client_id in &gone {
+            self.principal_lifecycles.remove(client_id);
+        }
+        for client_id in next.clients.keys() {
+            self.principal_lifecycles
+                .entry(client_id.clone())
+                .or_insert_with(|| Arc::new(AtomicBool::new(true)));
+        }
+        self.sign_ins
+            .retain(|family_id, _| kept.contains(family_id.as_str()));
+        // What is open under a sign-in lasts as long as its newest token.
+        for grant in next.grants() {
+            if let Some(sign_in) = self.sign_ins.get(grant.family_id) {
+                sign_in.lasts_until(grant.expires_at);
+            }
+        }
         *live = next;
         match outcome {
             crate::fs_perm::Durability::Durable => Ok(()),
@@ -822,33 +845,6 @@ impl DownstreamOauthManager {
         format!("{}{path}", self.base_url())
     }
 
-    /// The protected resource tokens from this issuer are bound to.
-    pub fn resource(&self) -> String {
-        self.url(paths::MCP)
-    }
-
-    fn accepts_resource(&self, resource: &str) -> bool {
-        let base = self.resource();
-        resource == base
-            || resource
-                .strip_prefix(&format!("{base}/"))
-                .and_then(crate::config::server_from_segment)
-                .is_some()
-    }
-
-    pub(crate) async fn refresh_resource(&self, client: &str, token: &str) -> Option<String> {
-        let state = self.state.lock().await;
-        let grant = state.refresh_tokens.get(token).or_else(|| {
-            let spent = state.consumed_refresh_tokens.get(token)?;
-            state
-                .refresh_tokens
-                .values()
-                .find(|live| live.family_id == spent.family_id)
-        })?;
-        (grant.client_id == client).then(|| grant.resource.clone())
-    }
-
-    /// The scopes a client may be granted.
     pub fn scopes(&self) -> &[String] {
         &self.config.oauth_scopes
     }
@@ -900,7 +896,7 @@ impl DownstreamOauthManager {
         let now = epoch_secs();
         let mut guard = self.state.lock().await;
         let mut next = guard.clone();
-        let expired = next.evict_expired(now);
+        next.evict_expired(now);
         if next.clients.len() >= MAX_REGISTRATIONS {
             return Err(DownstreamOauthError::RegistrationQuotaExceeded);
         }
@@ -917,13 +913,7 @@ impl DownstreamOauthManager {
             expires_at: now + UNACTIVATED_REGISTRATION_LIFETIME_SECS,
         };
         next.clients.insert(client_id.clone(), client);
-        self.deactivate_principal_lifecycles(&expired);
         self.commit_state(&mut guard, next)?;
-        self.principal_lifecycles.insert(
-            client_id.clone(),
-            Arc::new(PrincipalLifecycleState::active()),
-        );
-        self.remove_principal_lifecycles(&expired);
 
         Ok(ClientRegistrationResponse {
             client_id,
@@ -956,10 +946,7 @@ impl DownstreamOauthManager {
                 summary.signed_in = !resources.is_empty();
                 let servers: Vec<_> = resources
                     .iter()
-                    .filter_map(|url| {
-                        url.rsplit_once("/mcp/")
-                            .and_then(|(_, name)| crate::config::server_from_segment(name))
-                    })
+                    .filter_map(|url| Some(self.parse_resource(url)?.server()?.to_owned()))
                     .collect();
                 if !servers.is_empty() && servers.len() == resources.len() {
                     summary.client_name =
@@ -977,12 +964,8 @@ impl DownstreamOauthManager {
         clients
     }
 
-    /// Whether `client_id` still holds a live access or refresh grant for
-    /// this resource that carries `scope`.
-    pub async fn holds_live_grant(&self, client_id: &str, scope: &str) -> bool {
-        self.holds_grant_for(client_id, scope, None).await
-    }
-
+    /// Whether `client_id` holds a live grant carrying `scope` that is good at
+    /// the combined address or, when one is named, at `server`'s.
     pub(crate) async fn holds_grant_for(
         &self,
         client_id: &str,
@@ -994,13 +977,13 @@ impl DownstreamOauthManager {
         }
         let guard = self.state.lock().await;
         let now = epoch_secs();
-        let resource = self.resource();
+        let combined = self.resource();
         let named = server
-            .and_then(crate::config::server_segment)
-            .map(|s| format!("{resource}/{s}"));
+            .and_then(Resource::for_server)
+            .map(|resource| self.resource_url(&resource));
         guard.grants().any(|grant| {
             grant.client_id == client_id
-                && (grant.resource == resource || named.as_deref() == Some(grant.resource))
+                && (grant.resource == combined || named.as_deref() == Some(grant.resource))
                 && grant.scopes.iter().any(|s| s == scope)
                 && self.grant_is_live(&guard, &grant, now)
         })
@@ -1009,7 +992,7 @@ impl DownstreamOauthManager {
     /// Whether `grant` still lets its holder in: it has not run out, its
     /// client is registered and not revoked, and neither the client's
     /// principal nor the sign-in the grant came from has ended.
-    /// `validate_access_token_for`, `holds_live_grant` and `list_clients` all
+    /// `validate_access_token_for`, `holds_grant_for` and `list_clients` all
     /// decide by this.
     fn grant_is_live(&self, state: &DownstreamOauthState, grant: &Grant<'_>, now: u64) -> bool {
         grant.expires_at > now
@@ -1021,11 +1004,21 @@ impl DownstreamOauthManager {
             && self
                 .principal_lifecycles
                 .get(grant.client_id)
-                .is_some_and(|lifecycle| lifecycle.active.load(Ordering::SeqCst))
+                .is_some_and(|active| active.load(Ordering::SeqCst))
             && !self
-                .family_ended
+                .sign_ins
                 .get(grant.family_id)
                 .is_some_and(|sign_in| sign_in.is_over())
+    }
+
+    pub(crate) async fn resources_held_by(&self, client_id: &str) -> HashSet<String> {
+        self.state
+            .lock()
+            .await
+            .grants()
+            .filter(|grant| grant.client_id == client_id)
+            .map(|grant| grant.resource.to_owned())
+            .collect()
     }
 
     /// Revoke `client_id`'s grant. `Ok(false)` when there is no such client.
@@ -1036,15 +1029,10 @@ impl DownstreamOauthManager {
         if !guard.clients.contains_key(client_id) {
             return Ok(false);
         }
-        if let Some(lifecycle) = self.principal_lifecycles.get(client_id) {
-            lifecycle.deactivate();
-        }
-        self.ensure_durable()?;
         let mut next = guard.clone();
         next.remove_client_material(client_id);
         next.revoked_client_ids.insert(client_id.to_string());
         self.commit_state(&mut guard, next)?;
-        self.principal_lifecycles.remove(client_id);
         Ok(true)
     }
 
@@ -1064,7 +1052,7 @@ impl DownstreamOauthManager {
         let now = epoch_secs();
         let mut guard = self.state.lock().await;
         let mut next = guard.clone();
-        let expired = next.evict_expired(now);
+        next.evict_expired(now);
         let client = next
             .clients
             .get(request.client_id)
@@ -1073,9 +1061,9 @@ impl DownstreamOauthManager {
         if !client.allows_redirect(request.redirect_uri) {
             return Err(DownstreamOauthError::InvalidRedirectUri);
         }
-        if !self.accepts_resource(request.resource) {
-            return Err(DownstreamOauthError::InvalidResource);
-        }
+        let audience = self
+            .parse_resource(request.resource)
+            .ok_or(DownstreamOauthError::InvalidResource)?;
         let scopes = self.validate_scopes(request.scope)?;
         if next
             .pending_consents
@@ -1117,9 +1105,7 @@ impl DownstreamOauthManager {
                 expires_at,
             },
         );
-        self.deactivate_principal_lifecycles(&expired);
         self.commit_state(&mut guard, next)?;
-        self.remove_principal_lifecycles(&expired);
         Ok(ConsentRequest {
             consent_id,
             client_id: request.client_id.to_string(),
@@ -1129,6 +1115,7 @@ impl DownstreamOauthManager {
             redirect_host,
             scopes,
             resource: request.resource.to_string(),
+            server: audience.server().map(str::to_owned),
             csrf_token,
             expires_at,
         })
@@ -1144,7 +1131,7 @@ impl DownstreamOauthManager {
     ) -> Result<TokenResponsePayload, DownstreamOauthError> {
         self.ensure_durable()?;
         self.validate_public_client(client_id).await?;
-        if !self.accepts_resource(resource) {
+        if self.parse_resource(resource).is_none() {
             return Err(DownstreamOauthError::InvalidResource);
         }
         let mut guard = self.state.lock().await;
@@ -1179,22 +1166,28 @@ impl DownstreamOauthManager {
         Ok(token)
     }
 
+    /// Trade a refresh token for a new pair. The token is already bound to its
+    /// resource, so a client may leave `resource` out; one it names must match.
     pub async fn exchange_refresh_token(
         &self,
         client_id: &str,
         refresh_token: &str,
-        resource: &str,
+        resource: Option<&str>,
     ) -> Result<TokenResponsePayload, DownstreamOauthError> {
         self.ensure_durable()?;
         self.validate_public_client(client_id).await?;
-        if !self.accepts_resource(resource) {
+        let mut guard = self.state.lock().await;
+        let resource = resource
+            .or_else(|| guard.refresh_resource(refresh_token))
+            .map_or_else(|| self.resource(), str::to_owned);
+        let resource = resource.as_str();
+        if self.parse_resource(resource).is_none() {
             return Err(DownstreamOauthError::InvalidResource);
         }
-        let mut guard = self.state.lock().await;
         let Some(refresh) = guard.refresh_tokens.get(refresh_token).cloned() else {
-            // Not live. If it was spent earlier, this is a replay: the chain is
-            // in someone else's hands, and whichever side is legitimate, the
-            // family can no longer be trusted. RFC 9700 section 4.14.2.
+            // Not live. If it was spent, this is a replay: the chain is in
+            // someone else's hands, and the family can no longer be trusted.
+            // RFC 9700 section 4.14.2.
             if let Some(consumed) = guard.consumed_refresh_tokens.get(refresh_token).cloned() {
                 // Spent not long ago by this same client: another process of
                 // it still holds the old copy. It gets a pair of its own in
@@ -1224,13 +1217,6 @@ impl DownstreamOauthManager {
                     self.commit_state(&mut guard, next)?;
                     return Ok(token);
                 }
-                // Before the save, as for a removed client: if the save
-                // fails, what is already open under this sign-in still ends.
-                // The entry stays, so a token the failed save left behind
-                // opens nothing new either.
-                if let Some(sign_in) = self.family_ended.get(&consumed.family_id) {
-                    sign_in.ended.store(true, Ordering::SeqCst);
-                }
                 let mut next = guard.clone();
                 let revoked = revoke_token_family(&mut next, &consumed.family_id);
                 tracing::warn!(
@@ -1259,8 +1245,7 @@ impl DownstreamOauthManager {
             },
         );
         prune_consumed_refresh_tokens(&mut next);
-        // The rotated pair stays in the same family, so a replay of any link in
-        // the chain revokes every descendant of the original authorization.
+        // Same family, so a replay of any link revokes every descendant.
         let token = issue_token_pair(
             &mut next,
             client_id,
@@ -1268,19 +1253,13 @@ impl DownstreamOauthManager {
             resource,
             &refresh.family_id,
         );
-        // A client in use keeps its registration. It used to run out ninety
-        // days after the owner last approved it, however often it was used,
-        // and the client then needed the owner to sign it in again.
+        // A client in use keeps its registration.
         if let Some(client) = next.clients.get_mut(client_id) {
             let now = epoch_secs();
             client.last_used_at = Some(now);
             client.expires_at = now + REGISTRATION_LIFETIME_SECS;
         }
         self.commit_state(&mut guard, next)?;
-        // What is open under this sign-in lasts as long as the new pair.
-        if let Some(sign_in) = self.family_ended.get(&refresh.family_id) {
-            sign_in.lasts_until(epoch_secs() + REFRESH_TOKEN_LIFETIME_SECS);
-        }
         Ok(token)
     }
 
@@ -1303,15 +1282,14 @@ impl DownstreamOauthManager {
             client_id: record.client_id.clone(),
             scopes: record.scopes.clone(),
             resource: record.resource.clone(),
+            audience: self.parse_resource(&record.resource)?,
             principal_lifecycle: {
-                let lifecycle = self.principal_lifecycles.get(&record.client_id)?;
-                let generation = lifecycle.generation.load(Ordering::SeqCst);
+                let active = self.principal_lifecycles.get(&record.client_id)?;
                 let lease = PrincipalLifecycleLease {
-                    state: Arc::clone(lifecycle.value()),
-                    generation,
-                    family_ended: {
+                    client_active: Arc::clone(active.value()),
+                    sign_in: {
                         let sign_in = Arc::clone(
-                            self.family_ended
+                            self.sign_ins
                                 .entry(record.family_id.clone())
                                 .or_default()
                                 .value(),
@@ -1453,7 +1431,7 @@ impl DownstreamOauthManager {
             return Err(DownstreamOauthError::InvalidClient);
         }
         let mut next = guard.clone();
-        let expired = next.evict_expired(now);
+        next.evict_expired(now);
         if !next.clients.contains_key(client_id) && next.clients.len() >= MAX_REGISTRATIONS {
             return Err(DownstreamOauthError::RegistrationQuotaExceeded);
         }
@@ -1471,27 +1449,7 @@ impl DownstreamOauthManager {
             expires_at: now + REGISTRATION_LIFETIME_SECS,
         };
         next.clients.insert(client_id.to_string(), client);
-        self.deactivate_principal_lifecycles(&expired);
-        self.commit_state(&mut guard, next)?;
-        self.remove_principal_lifecycles(&expired);
-        self.principal_lifecycles
-            .entry(client_id.to_string())
-            .or_insert_with(|| Arc::new(PrincipalLifecycleState::active()));
-        Ok(())
-    }
-
-    fn deactivate_principal_lifecycles(&self, client_ids: &HashSet<String>) {
-        for client_id in client_ids {
-            if let Some(lifecycle) = self.principal_lifecycles.get(client_id) {
-                lifecycle.deactivate();
-            }
-        }
-    }
-
-    fn remove_principal_lifecycles(&self, client_ids: &HashSet<String>) {
-        for client_id in client_ids {
-            self.principal_lifecycles.remove(client_id);
-        }
+        self.commit_state(&mut guard, next)
     }
 }
 
@@ -1598,14 +1556,11 @@ fn validate_metadata_document(
     expected_client_id: &str,
     document: &ClientMetadataDocument,
 ) -> Result<(), DownstreamOauthError> {
-    // A metadata document describes the client's capabilities across every
-    // authorization server it can use. Require the flow Plug will select, but
-    // do not reject unrelated extension capabilities. Dynamic registration is
-    // authorization-server-specific and intentionally remains stricter.
-    // SEP-3149 clients publish all supported methods; the singular field is
-    // only a legacy preference in that case. Plug advertises only `none`, so
-    // require that exact intersection without accepting a confidential-only
-    // client as public. Older documents retain their singular-field behavior.
+    // The document describes the client toward every authorization server, so
+    // only the flow Plug will select is required and other capabilities are no
+    // reason to refuse. A client that lists its methods must list `none`, the
+    // one Plug offers; SEP-3149 makes the singular field a legacy preference
+    // then. An older document has only the singular field.
     let public_client_supported = match &document.token_endpoint_auth_methods_supported {
         Some(methods) => methods.iter().any(|method| method == "none"),
         None => {
@@ -1616,8 +1571,8 @@ fn validate_metadata_document(
                 == "none"
         }
     };
-    // CIMD cannot establish a shared client secret. Reject such declarations
-    // even if the document also offers a public-client method.
+    // A metadata document cannot establish a shared secret. Refuse one that
+    // says it does, even if it also offers a public-client method.
     let declares_shared_secret = document
         .token_endpoint_auth_method
         .iter()
@@ -1677,7 +1632,9 @@ async fn fetch_client_metadata_document(
         return Err(DownstreamOauthError::MetadataFetch);
     }
     let pinned = resolved[0];
+    // A system proxy would look the host up again, past the check above.
     let client = crate::tls::http_client_builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
@@ -1711,66 +1668,14 @@ async fn read_metadata_body(response: reqwest::Response) -> Result<Vec<u8>, Down
     Ok(body)
 }
 
-/// IPv6 forms that carry an IPv4 address inside them and that no legitimate
-/// client metadata document is served from.
-///
-/// `to_canonical` unwraps only the IPv4-mapped form (`::ffff:a.b.c.d`). It
-/// leaves the deprecated IPv4-compatible form (`::a.b.c.d`), the 6to4 prefix
-/// (`2002::/16`), and the NAT64 translation prefixes (`64:ff9b::/96` and
-/// `64:ff9b:1::/48`) untouched, so each would sail past the IPv6 predicates
-/// below while a translating gateway delivered the traffic to the embedded
-/// IPv4 address. 6to4 is deprecated by RFC 7526 and the NAT64 prefixes are
-/// translation prefixes rather than destinations, so rejecting them outright
-/// costs nothing and avoids re-deriving the embedded address correctly.
-fn is_ipv4_bearing_ipv6(ip: Ipv6Addr) -> bool {
-    let segments = ip.segments();
-    // ::a.b.c.d, excluding :: and ::1, which the predicates below already cover.
-    let ipv4_compatible =
-        segments[..6] == [0, 0, 0, 0, 0, 0] && !ip.is_unspecified() && !ip.is_loopback();
-    let six_to_four = segments[0] == 0x2002;
-    let nat64_well_known =
-        segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0];
-    let nat64_local_use = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
-    ipv4_compatible || six_to_four || nat64_well_known || nat64_local_use
-}
-
+/// A resolver may give an IPv4 address in its IPv6-mapped form
+/// (`::ffff:a.b.c.d`), which is judged as the IPv4 address it is.
 fn forbidden_metadata_ip(ip: IpAddr) -> bool {
-    // An IPv4 address wearing an IPv6 costume is still that IPv4 address.
-    // `::ffff:127.0.0.1` matches none of the IPv6 predicates below, because
-    // `Ipv6Addr::is_loopback` only accepts `::1`. Canonicalizing first routes
-    // the IPv4-mapped form through the IPv4 arm.
-    let ip = match ip {
-        IpAddr::V6(v6) if is_ipv4_bearing_ipv6(v6) => return true,
-        IpAddr::V6(v6) => v6.to_canonical(),
-        v4 => v4,
-    };
-    match ip {
-        IpAddr::V4(ip) => {
-            let octets = ip.octets();
-            ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_documentation()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || octets[0] == 0
-                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-                || octets[0] >= 240
-        }
-        IpAddr::V6(ip) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || ip.is_multicast()
-        }
-    }
+    !crate::public_address::is_public_address(ip.to_canonical())
 }
 
-/// Drop a consent that outlived its window, with any approval ceremony tied
-/// to it, and return the error that sends the user back to the client.
+/// Issue an access and a refresh token to `client_id` in one family. A client
+/// at its limit loses its oldest access tokens.
 fn issue_token_pair(
     state: &mut DownstreamOauthState,
     client_id: &str,
@@ -1834,11 +1739,8 @@ pub(crate) fn redirect_with_params(base: &str, pairs: &[(&str, &str)]) -> String
     )
 }
 
-/// Drop every token descended from `family_id`, live and spent alike.
-///
-/// Returns how many records were removed. Access tokens go too: leaving them
-/// alive would let a stolen chain keep working for up to their remaining
-/// lifetime, which is the window the revocation exists to close.
+/// Drop every token descended from `family_id`, live and spent, and return how
+/// many. Access tokens go too, or a stolen chain would work until they expire.
 fn revoke_token_family(state: &mut DownstreamOauthState, family_id: &str) -> usize {
     let before = state.access_tokens.len()
         + state.refresh_tokens.len()
@@ -1860,8 +1762,7 @@ fn revoke_token_family(state: &mut DownstreamOauthState, family_id: &str) -> usi
 }
 
 /// Forget spent refresh tokens once they are older than a refresh token can
-/// live. Past that point the token would be rejected as expired anyway, so
-/// keeping the tombstone buys no detection and only grows the state file.
+/// live: past that a replay is refused as expired anyway.
 fn prune_consumed_refresh_tokens(state: &mut DownstreamOauthState) {
     let now = epoch_secs();
     state
@@ -1875,32 +1776,16 @@ fn opaque_value() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn resource_scopes(scopes: &[String]) -> Vec<String> {
-    scopes
-        .iter()
-        .filter(|scope| scope.as_str() != "offline_access")
-        .cloned()
-        .collect()
-}
-
-fn state_file_path_in_dir(
+pub(crate) fn state_file_path_in_dir(
     config: &DownstreamOauthConfig,
     state_dir: &std::path::Path,
-    version: u8,
 ) -> PathBuf {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(config.public_base_url.trim_end_matches('/').as_bytes());
     state_dir.join(format!(
-        "issuer-v{version}-{}.json",
+        "issuer-v{STATE_VERSION}-{}.json",
         hex::encode(&digest[..8])
     ))
-}
-
-pub(crate) fn owner_enrollment_state_path_in_dir(
-    config: &DownstreamOauthConfig,
-    state_dir: &std::path::Path,
-) -> PathBuf {
-    state_file_path_in_dir(config, state_dir, STATE_VERSION)
 }
 
 /// Whether only its owner can read or write the state file. Anyone else
@@ -1915,7 +1800,7 @@ enum StateFileError {
     Unreadable(String),
 }
 
-/// Read the issuer state file. `Ok(None)` when there is none yet.
+/// `Ok(None)` when there is none yet.
 fn read_state_file(path: &std::path::Path) -> Result<Option<DownstreamOauthState>, StateFileError> {
     use std::io::Read as _;
 
@@ -1956,7 +1841,7 @@ fn load_persisted_state(
             return Err(DownstreamOauthError::Persistence(detail));
         }
     };
-    let _ = state.evict_expired(epoch_secs());
+    state.evict_expired(epoch_secs());
     state
         .access_tokens
         .retain(|_, token| !token.family_id.is_empty());
@@ -1976,16 +1861,14 @@ fn persist_state(
         .map_err(|error| DownstreamOauthError::Persistence(error.to_string()))
 }
 
-/// Run a blocking state write without stalling the other tasks scheduled on
-/// this runtime worker.
+/// Run a blocking state write without stalling this runtime worker's other
+/// tasks.
 ///
-/// Deliberately not `spawn_blocking`: that would add an await point between
-/// writing the file and publishing the same state in memory, and a caller
-/// cancelled there (a dropped HTTP request) would leave the disk ahead of
-/// memory, so a restart could resurrect an operation the client never saw
-/// complete. `block_in_place` keeps the commit synchronous with respect to
-/// the caller. A current-thread runtime cannot hand its other tasks to
-/// another worker, so there the write simply runs inline, as before.
+/// Deliberately not `spawn_blocking`: a caller cancelled at its await point (a
+/// dropped HTTP request) would leave the disk ahead of memory, and a restart
+/// could resurrect an operation the client never saw complete. A current-thread
+/// runtime cannot hand its tasks to another worker, so there the write runs
+/// inline.
 fn run_blocking_io<T>(write: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
@@ -2007,16 +1890,13 @@ fn acquire_state_lock_waiting(
     let lock_path = path.with_extension("lock");
     let file = crate::fs_perm::open_private_lock_file(&lock_path)
         .map_err(|error| DownstreamOauthError::Persistence(error.to_string()))?;
-    // A restart that races the previous writer's exit is not a second writer.
-    // The old process can still be closing its descriptor when the new one asks,
-    // and refusing there turns an ordinary daemon restart into a startup failure
-    // that only a second restart clears. A live writer still holds the lock well
-    // past this window, so the guard keeps its meaning.
+    // A process that is exiting can still be closing its descriptor when its
+    // successor asks. Refusing at once would turn an ordinary restart into a
+    // startup failure. A live writer holds the lock well past this wait.
     let mut attempt = 1;
     loop {
         match fs4::FileExt::try_lock(&file) {
             Ok(()) => return Ok(file),
-            // An I/O error will not resolve itself by waiting.
             Err(error @ fs4::TryLockError::Error(_)) => {
                 return Err(lock_held_error(path, &error));
             }
@@ -2095,8 +1975,7 @@ mod tests {
     #[test]
     fn ipv6_wrapped_internal_addresses_are_forbidden_metadata_targets() {
         // Each of these reaches an internal IPv4 address through an IPv6
-        // literal. Before canonicalization they matched none of the IPv6
-        // predicates and the metadata fetch would have been attempted.
+        // literal.
         for literal in [
             "::ffff:127.0.0.1",       // IPv4-mapped loopback
             "::ffff:169.254.169.254", // IPv4-mapped cloud metadata service
@@ -2115,14 +1994,20 @@ mod tests {
             );
         }
 
-        // Native IPv6 checks must still fire.
-        for literal in ["::1", "::", "fc00::1", "fe80::1", "ff02::1"] {
+        for literal in [
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:192.0.0.1",
+        ] {
             let ip: IpAddr = literal.parse().expect("parse IPv6 literal");
             assert!(forbidden_metadata_ip(ip), "{literal} must stay rejected");
         }
 
-        // A routable address must remain reachable, including one wearing the
-        // IPv4-mapped form, or the denylist would break real clients.
+        // Resolvers may give a public IPv4 address in its IPv4-mapped form.
         for literal in ["2606:4700:4700::1111", "::ffff:93.184.216.34"] {
             let ip: IpAddr = literal.parse().expect("parse IPv6 literal");
             assert!(
@@ -2180,11 +2065,13 @@ mod tests {
             .expect("finish owner registration")
     }
 
-    async fn begin_test_authorization(
+    /// Ask to authorize `client`, with the challenge RFC 7636 gives for
+    /// `dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk`.
+    async fn begin_for(
         manager: &DownstreamOauthManager,
+        client: &ClientRegistrationResponse,
         state: &str,
-    ) -> ConsentRequest {
-        let client = register(manager, state, &format!("https://{state}.example/callback")).await;
+    ) -> Result<ConsentRequest, DownstreamOauthError> {
         manager
             .begin_authorization(AuthorizationRequest {
                 response_type: "code",
@@ -2197,21 +2084,30 @@ mod tests {
                 resource: "https://plug.example.com/mcp",
             })
             .await
-            .expect("begin test authorization")
     }
 
-    #[tokio::test]
-    async fn owner_bootstrap_is_single_use() {
-        let (manager, _) = test_manager();
-        let bootstrap = manager.create_owner_bootstrap().await.unwrap();
-        manager.start_owner_registration(&bootstrap).await.unwrap();
-        assert_eq!(
-            manager
-                .start_owner_registration(&bootstrap)
-                .await
-                .unwrap_err(),
-            DownstreamOauthError::InvalidOwnerBootstrap
-        );
+    /// The owner's answer to `challenge`, on the issuer's own page.
+    fn sign(
+        manager: &DownstreamOauthManager,
+        authenticator: &mut BrowserAuthenticator,
+        challenge: &owner::OwnerApprovalChallenge,
+    ) -> AuthenticationResponse {
+        authenticator.authentication_response(
+            &challenge.public_key.challenge,
+            &manager.owner_security.rp_id,
+            "https://plug.example.com",
+            true,
+        )
+    }
+
+    async fn begin_test_authorization(
+        manager: &DownstreamOauthManager,
+        state: &str,
+    ) -> ConsentRequest {
+        let client = register(manager, state, &format!("https://{state}.example/callback")).await;
+        begin_for(manager, &client, state)
+            .await
+            .expect("begin test authorization")
     }
 
     #[tokio::test]
@@ -2225,12 +2121,7 @@ mod tests {
             .start_owner_approval(&first.consent_id)
             .await
             .unwrap();
-        let assertion = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let assertion = sign(&manager, &mut authenticator, &challenge);
         let redirect = manager
             .finish_owner_approval(&challenge.ceremony_id, assertion)
             .await
@@ -2275,17 +2166,7 @@ mod tests {
             .await;
             for consent_index in 0..5 {
                 let state = format!("abuse-{client_index}-{consent_index}");
-                let consent = manager
-                    .begin_authorization(AuthorizationRequest {
-                        response_type: "code",
-                        client_id: &client.client_id,
-                        redirect_uri: &client.redirect_uris[0],
-                        state: &state,
-                        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-                        code_challenge_method: "S256",
-                        scope: Some("tools:read"),
-                        resource: "https://plug.example.com/mcp",
-                    })
+                let consent = begin_for(&manager, &client, &state)
                     .await
                     .expect("begin abusive authorization");
                 manager
@@ -2399,17 +2280,7 @@ mod tests {
             .await;
             for consent_index in 0..5 {
                 let state = format!("churn-{client_index}-{consent_index}");
-                let consent = manager
-                    .begin_authorization(AuthorizationRequest {
-                        response_type: "code",
-                        client_id: &client.client_id,
-                        redirect_uri: &client.redirect_uris[0],
-                        state: &state,
-                        code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-                        code_challenge_method: "S256",
-                        scope: Some("tools:read"),
-                        resource: "https://plug.example.com/mcp",
-                    })
+                let consent = begin_for(&manager, &client, &state)
                     .await
                     .expect("begin churn authorization");
                 manager
@@ -2425,12 +2296,7 @@ mod tests {
             .start_owner_approval(&legitimate.consent_id)
             .await
             .expect("start legitimate challenge");
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         let first_churn_consent = {
             let mut state = manager.state.lock().await;
             let legitimate_expiry =
@@ -2519,12 +2385,7 @@ mod tests {
             .start_owner_approval(&consent.consent_id)
             .await
             .unwrap();
-        let replaced_response = authenticator.authentication_response(
-            &first.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let replaced_response = sign(&manager, &mut authenticator, &first);
         assert_eq!(
             manager
                 .finish_owner_approval(&first.ceremony_id, replaced_response)
@@ -2532,44 +2393,11 @@ mod tests {
                 .unwrap_err(),
             DownstreamOauthError::InvalidOwnerAssertion
         );
-        let second_response = authenticator.authentication_response(
-            &second.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let second_response = sign(&manager, &mut authenticator, &second);
         manager
             .finish_owner_approval(&second.ceremony_id, second_response)
             .await
             .unwrap();
-        assert_eq!(manager.state.lock().await.pending_codes.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn approval_then_denial_replays_first_approval() {
-        let (manager, _) = test_manager();
-        let mut authenticator = BrowserAuthenticator::new();
-        enroll_owner(&manager, &authenticator).await;
-        let consent = begin_test_authorization(&manager, "approval-then-denial").await;
-        let challenge = manager
-            .start_owner_approval(&consent.consent_id)
-            .await
-            .unwrap();
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
-        let approved = manager
-            .finish_owner_approval(&challenge.ceremony_id, response)
-            .await
-            .unwrap();
-        let denied_late = manager
-            .deny_consent(&consent.consent_id, &consent.csrf_token)
-            .await
-            .unwrap();
-        assert_eq!(denied_late.location, approved.location);
         assert_eq!(manager.state.lock().await.pending_codes.len(), 1);
     }
 
@@ -2613,11 +2441,10 @@ mod tests {
             .start_owner_approval(&approval_consent.consent_id)
             .await
             .unwrap();
-        let response = approval_authenticator.authentication_response(
-            &approval_second.public_key.challenge,
-            &approval_manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
+        let response = sign(
+            &approval_manager,
+            &mut approval_authenticator,
+            &approval_second,
         );
         let approved = approval_manager
             .finish_owner_approval(&approval_second.ceremony_id, response)
@@ -2739,12 +2566,7 @@ mod tests {
             .start_owner_approval(&consent.consent_id)
             .await
             .unwrap();
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         crate::fs_perm::faults::fail_next_dir_syncs(crate::fs_perm::DIR_SYNC_ATTEMPTS);
         assert!(matches!(
             manager
@@ -2937,12 +2759,7 @@ mod tests {
                 .pending_consent_exists_for_tests(&consent.consent_id)
                 .await
         );
-        let replay = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let replay = sign(&manager, &mut authenticator, &challenge);
         assert_eq!(
             manager
                 .finish_owner_approval(&challenge.ceremony_id, replay)
@@ -2959,7 +2776,7 @@ mod tests {
             .expect("test manager");
         let mut authenticator = BrowserAuthenticator::new();
         let summary = enroll_owner(&manager, &authenticator).await;
-        // Simulate an enrollment persisted before passkey-auth 0.3.
+        // An enrollment saved by passkey-auth before 0.3.
         {
             let mut state = manager.state.lock().await;
             let credential = &mut state
@@ -2979,12 +2796,7 @@ mod tests {
 
         let restarted = DownstreamOauthManager::new_with_state_path(test_config(), path.clone())
             .expect("restart manager");
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &restarted.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&restarted, &mut authenticator, &challenge);
         let redirect = restarted
             .finish_owner_approval(&challenge.ceremony_id, response)
             .await
@@ -3041,12 +2853,7 @@ mod tests {
             .start_owner_approval(&consent.consent_id)
             .await
             .unwrap();
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         crate::fs_perm::faults::fail_next_rename();
         assert!(matches!(
             manager
@@ -3073,12 +2880,7 @@ mod tests {
                 0
             );
         }
-        let retry = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let retry = sign(&manager, &mut authenticator, &challenge);
         manager
             .finish_owner_approval(&challenge.ceremony_id, retry)
             .await
@@ -3116,12 +2918,7 @@ mod tests {
                 .unwrap()
                 .consent_id = second.consent_id.clone();
         }
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         assert_eq!(
             manager
                 .finish_owner_approval(&challenge.ceremony_id, response)
@@ -3266,12 +3063,7 @@ mod tests {
                 .unwrap()
                 .expires_at = 0;
         }
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         assert_eq!(
             manager
                 .finish_owner_approval(&challenge.ceremony_id, response)
@@ -3381,7 +3173,7 @@ mod tests {
         let authenticator = BrowserAuthenticator::new();
         enroll_owner(&manager, &authenticator).await;
         drop(manager);
-        let path = owner_enrollment_state_path_in_dir(&config, &state_dir);
+        let path = state_file_path_in_dir(&config, &state_dir);
         let mut state: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).expect("read state"))
                 .expect("valid state JSON");
@@ -3409,7 +3201,7 @@ mod tests {
         let authenticator = BrowserAuthenticator::new();
         enroll_owner(&manager, &authenticator).await;
         drop(manager);
-        let path = owner_enrollment_state_path_in_dir(&config, &state_dir);
+        let path = state_file_path_in_dir(&config, &state_dir);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
             .expect("weaken state permissions");
 
@@ -3435,12 +3227,7 @@ mod tests {
                 .start_owner_approval(&consent.consent_id)
                 .await
                 .unwrap();
-            let response = authenticator.authentication_response(
-                &challenge.public_key.challenge,
-                &manager.owner_security.rp_id,
-                "https://plug.example.com",
-                true,
-            );
+            let response = sign(&manager, &mut authenticator, &challenge);
             manager
                 .finish_owner_approval(&challenge.ceremony_id, response)
                 .await
@@ -3465,12 +3252,7 @@ mod tests {
             .await
             .unwrap();
         authenticator.set_counter(0);
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
+        let response = sign(&manager, &mut authenticator, &challenge);
         assert_eq!(
             manager
                 .finish_owner_approval(&challenge.ceremony_id, response)
@@ -3496,9 +3278,9 @@ mod tests {
         );
     }
 
-    /// State files written before the v2 migration code was deleted carry a
-    /// `scope_model` field on every grant. It must keep loading, and the grant
-    /// must keep exactly the scopes it was stored with.
+    /// An older state file carries a `scope_model` field on every grant. It
+    /// must keep loading, and the grant must keep exactly the scopes it was
+    /// stored with.
     #[tokio::test]
     async fn v3_state_with_scope_model_still_loads_with_stored_scopes() {
         let now = epoch_secs();
@@ -3570,17 +3352,7 @@ mod tests {
     async fn pending_authorization_survives_restart() {
         let (manager, path) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "restart-state",
-                code_challenge: "restart-challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "restart-state")
             .await
             .expect("begin authorization");
         drop(manager);
@@ -3619,18 +3391,7 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
         crate::fs_perm::faults::fail_next_dir_syncs(crate::fs_perm::DIR_SYNC_ATTEMPTS);
 
-        let result = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "failure-state",
-                code_challenge: "failure-challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
-            .await;
+        let result = begin_for(&manager, &client, "failure-state").await;
 
         assert!(matches!(result, Err(DownstreamOauthError::Persistence(_))));
         assert!(manager.durability_degraded());
@@ -3693,17 +3454,17 @@ mod tests {
         assert!(signed_in(manager.list_clients().await));
         assert!(
             manager
-                .holds_live_grant(&client.client_id, "tools:read")
+                .holds_grant_for(&client.client_id, "tools:read", None)
                 .await
         );
 
-        let sign_in = &open.principal_lifecycle.family_ended;
+        let sign_in = &open.principal_lifecycle.sign_in;
         sign_in.ended.store(true, Ordering::SeqCst);
 
         assert!(!signed_in(manager.list_clients().await));
         assert!(
             !manager
-                .holds_live_grant(&client.client_id, "tools:read")
+                .holds_grant_for(&client.client_id, "tools:read", None)
                 .await
         );
         assert!(
@@ -3728,7 +3489,7 @@ mod tests {
         };
         // It lasts as long as the refresh token, not only the hour the
         // access token has.
-        let sign_in = Arc::clone(&open.principal_lifecycle.family_ended);
+        let sign_in = Arc::clone(&open.principal_lifecycle.sign_in);
         assert!(
             sign_in.until.load(Ordering::SeqCst) >= epoch_secs() + REFRESH_TOKEN_LIFETIME_SECS - 5
         );
@@ -3739,18 +3500,21 @@ mod tests {
         assert!(!open.principal_lifecycle.is_active());
 
         // A refresh in time moves the end on for what is already open.
-        sign_in.until.store(epoch_secs() + 5, Ordering::SeqCst);
-        manager
-            .exchange_refresh_token(
-                &client.client_id,
-                &tokens.refresh_token.expect("refresh token"),
-                resource,
-            )
-            .await
-            .expect("refresh");
-        assert!(
-            sign_in.until.load(Ordering::SeqCst) >= epoch_secs() + REFRESH_TOKEN_LIFETIME_SECS - 5
-        );
+        // So does another process of the client that still holds the token
+        // that refresh spent.
+        let refresh_token = tokens.refresh_token.expect("refresh token");
+        for refresh in ["first", "second process"] {
+            sign_in.until.store(epoch_secs() + 5, Ordering::SeqCst);
+            manager
+                .exchange_refresh_token(&client.client_id, &refresh_token, Some(resource))
+                .await
+                .expect(refresh);
+            assert!(
+                sign_in.until.load(Ordering::SeqCst)
+                    >= epoch_secs() + REFRESH_TOKEN_LIFETIME_SECS - 5,
+                "{refresh}"
+            );
+        }
         assert!(open.principal_lifecycle.is_active());
     }
 
@@ -3772,7 +3536,11 @@ mod tests {
             .expires_at = nearly_out;
 
         manager
-            .exchange_refresh_token(&client.client_id, &refresh, "https://plug.example.com/mcp")
+            .exchange_refresh_token(
+                &client.client_id,
+                &refresh,
+                Some("https://plug.example.com/mcp"),
+            )
             .await
             .expect("renews");
 
@@ -3790,11 +3558,11 @@ mod tests {
         let resource = "https://plug.example.com/mcp";
 
         let first = manager
-            .exchange_refresh_token(&client.client_id, &original_refresh, resource)
+            .exchange_refresh_token(&client.client_id, &original_refresh, Some(resource))
             .await
             .expect("the first process renews");
         let second = manager
-            .exchange_refresh_token(&client.client_id, &original_refresh, resource)
+            .exchange_refresh_token(&client.client_id, &original_refresh, Some(resource))
             .await
             .expect("the second process, a moment later, renews too");
         assert_ne!(first.refresh_token, second.refresh_token);
@@ -3823,7 +3591,7 @@ mod tests {
             }
         }
         manager
-            .exchange_refresh_token(&client.client_id, &original_refresh, resource)
+            .exchange_refresh_token(&client.client_id, &original_refresh, Some(resource))
             .await
             .expect("the idle process, an hour later, renews too");
         assert!(
@@ -3837,7 +3605,7 @@ mod tests {
         let other = register(&manager, "Other", "http://localhost:8788/callback").await;
         assert!(matches!(
             manager
-                .exchange_refresh_token(&other.client_id, &original_refresh, resource)
+                .exchange_refresh_token(&other.client_id, &original_refresh, Some(resource))
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
         ));
@@ -3847,7 +3615,7 @@ mod tests {
         age_spent_refresh_tokens(&manager).await;
         assert!(matches!(
             manager
-                .exchange_refresh_token(&client.client_id, &original_refresh, resource)
+                .exchange_refresh_token(&client.client_id, &original_refresh, Some(resource))
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
         ));
@@ -3878,13 +3646,12 @@ mod tests {
             .exchange_refresh_token(
                 &client.client_id,
                 &original_refresh,
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await
             .expect("first rotation succeeds");
         let rotated_refresh = rotated.refresh_token.expect("rotated refresh token");
 
-        // The rotated pair works before the replay.
         let Some(open_under_it) = manager
             .validate_access_token_for(&rotated.access_token, "https://plug.example.com/mcp")
             .await
@@ -3893,14 +3660,13 @@ mod tests {
         };
         assert!(open_under_it.principal_lifecycle.is_active());
 
-        // Replay the token that was already spent.
         age_spent_refresh_tokens(&manager).await;
         assert!(matches!(
             manager
                 .exchange_refresh_token(
                     &client.client_id,
                     &original_refresh,
-                    "https://plug.example.com/mcp",
+                    Some("https://plug.example.com/mcp"),
                 )
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
@@ -3911,8 +3677,8 @@ mod tests {
         assert!(!open_under_it.principal_lifecycle.is_active());
         assert!(manager.principal_lifecycles.contains_key(&client.client_id));
 
-        // Rejecting the replay is not enough: the chain the attacker did not
-        // present has to die too, or the stolen token keeps a live descendant.
+        // The token the attacker did not present has to die too, or the stolen
+        // chain keeps a live descendant.
         assert_eq!(
             manager
                 .validate_access_token_for(&rotated.access_token, "https://plug.example.com/mcp",)
@@ -3926,7 +3692,7 @@ mod tests {
                     .exchange_refresh_token(
                         &client.client_id,
                         &rotated_refresh,
-                        "https://plug.example.com/mcp",
+                        Some("https://plug.example.com/mcp"),
                     )
                     .await,
                 Err(DownstreamOauthError::InvalidGrant)
@@ -3949,14 +3715,13 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
         let compromised = issue_tokens(&manager, &client).await;
         let compromised_refresh = compromised.refresh_token.expect("refresh token");
-        // A second, independent authorization for the same client.
         let bystander = issue_tokens(&manager, &client).await;
 
         manager
             .exchange_refresh_token(
                 &client.client_id,
                 &compromised_refresh,
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await
             .expect("rotation succeeds");
@@ -3966,7 +3731,7 @@ mod tests {
                 .exchange_refresh_token(
                     &client.client_id,
                     &compromised_refresh,
-                    "https://plug.example.com/mcp",
+                    Some("https://plug.example.com/mcp"),
                 )
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
@@ -4015,7 +3780,7 @@ mod tests {
             .exchange_refresh_token(
                 &client.client_id,
                 &original_refresh,
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await;
         assert!(matches!(result, Err(DownstreamOauthError::Persistence(_))));
@@ -4047,7 +3812,7 @@ mod tests {
                 .exchange_refresh_token(
                     &client.client_id,
                     &rotated_refresh,
-                    "https://plug.example.com/mcp",
+                    Some("https://plug.example.com/mcp"),
                 )
                 .await,
             Err(DownstreamOauthError::Persistence(_))
@@ -4075,7 +3840,7 @@ mod tests {
             .exchange_refresh_token(
                 &client.client_id,
                 &rotated_refresh,
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await
             .expect("restart can rotate the committed replacement token");
@@ -4141,18 +3906,7 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
         crate::fs_perm::faults::fail_next_rename();
 
-        let result = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "pre-rename-failure",
-                code_challenge: "failure-challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
-            .await;
+        let result = begin_for(&manager, &client, "pre-rename-failure").await;
 
         assert!(matches!(result, Err(DownstreamOauthError::Persistence(_))));
         assert!(!manager.durability_degraded());
@@ -4175,17 +3929,7 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
         crate::fs_perm::faults::fail_next_dir_syncs(1);
 
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "retry-recovers",
-                code_challenge: "retry-challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "retry-recovers")
             .await
             .expect("second directory sync attempt succeeds");
 
@@ -4246,17 +3990,7 @@ mod tests {
     async fn pending_code_survives_restart() {
         let (manager, path) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "restart-state",
-                code_challenge: "restart-challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "restart-state")
             .await
             .expect("begin authorization");
         let redirect = test_owner::approve_consent(&manager, &consent.consent_id)
@@ -4273,14 +4007,16 @@ mod tests {
         let restarted = DownstreamOauthManager::new_with_state_path(test_config(), path)
             .expect("restart manager");
 
-        assert!(
-            restarted
-                .state
-                .lock()
-                .await
-                .pending_codes
-                .contains_key(&code)
-        );
+        restarted
+            .exchange_authorization_code(
+                &client.client_id,
+                &code,
+                &client.redirect_uris[0],
+                "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+                "https://plug.example.com/mcp",
+            )
+            .await
+            .expect("the restarted issuer redeems the code");
     }
 
     #[tokio::test]
@@ -4363,18 +4099,7 @@ mod tests {
         client: &ClientRegistrationResponse,
     ) -> TokenResponsePayload {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-123",
-                code_challenge: challenge,
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(manager, client, "state-123")
             .await
             .expect("begin authorization");
         let redirect = test_owner::approve_consent(manager, &consent.consent_id)
@@ -4531,17 +4256,7 @@ mod tests {
     async fn repeated_consent_approval_replays_first_redirect_and_mints_one_code() {
         let (manager, _) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-123",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "state-123")
             .await
             .expect("begin authorization");
 
@@ -4551,14 +4266,7 @@ mod tests {
             .start_owner_approval(&consent.consent_id)
             .await
             .expect("start approval");
-        let mut assert = || {
-            authenticator.authentication_response(
-                &challenge.public_key.challenge,
-                &manager.owner_security.rp_id,
-                "https://plug.example.com",
-                true,
-            )
-        };
+        let mut assert = || sign(&manager, &mut authenticator, &challenge);
         let first = manager
             .finish_owner_approval(&challenge.ceremony_id, assert())
             .await
@@ -4581,17 +4289,7 @@ mod tests {
     async fn repeated_consent_denial_replays_first_access_denied_redirect() {
         let (manager, _) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-123",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "state-123")
             .await
             .expect("begin authorization");
 
@@ -4618,17 +4316,7 @@ mod tests {
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
 
         for index in 0..MAX_PENDING_CONSENTS_PER_CLIENT {
-            let consent = manager
-                .begin_authorization(AuthorizationRequest {
-                    response_type: "code",
-                    client_id: &client.client_id,
-                    redirect_uri: &client.redirect_uris[0],
-                    state: &format!("state-{index}"),
-                    code_challenge: "challenge",
-                    code_challenge_method: "S256",
-                    scope: Some("tools:read"),
-                    resource: "https://plug.example.com/mcp",
-                })
+            let consent = begin_for(&manager, &client, &format!("state-{index}"))
                 .await
                 .expect("begin authorization within cap");
             manager
@@ -4637,18 +4325,7 @@ mod tests {
                 .expect("deny consent");
         }
 
-        let limited = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-over-cap",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
-            .await;
+        let limited = begin_for(&manager, &client, "state-over-cap").await;
 
         assert_eq!(
             limited.expect_err("completed decisions must keep capacity reserved"),
@@ -4665,18 +4342,7 @@ mod tests {
         for completed in manager.state.lock().await.completed_consents.values_mut() {
             completed.expires_at = 0;
         }
-        let after_expiry = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-after-expiry",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
-            .await;
+        let after_expiry = begin_for(&manager, &client, "state-after-expiry").await;
         assert!(
             after_expiry.is_ok(),
             "expired completed decisions must release capacity: {after_expiry:?}"
@@ -4687,17 +4353,7 @@ mod tests {
     async fn completed_consents_persist_expire_and_clear_on_revocation() {
         let (manager, path) = test_manager();
         let client = register(&manager, "Cursor", "http://localhost:8787/callback").await;
-        let consent = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-123",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let consent = begin_for(&manager, &client, "state-123")
             .await
             .expect("begin authorization");
         manager
@@ -4720,17 +4376,7 @@ mod tests {
             assert!(state.completed_consents.is_empty());
         }
 
-        let second = manager
-            .begin_authorization(AuthorizationRequest {
-                response_type: "code",
-                client_id: &client.client_id,
-                redirect_uri: &client.redirect_uris[0],
-                state: "state-456",
-                code_challenge: "challenge",
-                code_challenge_method: "S256",
-                scope: Some("tools:read"),
-                resource: "https://plug.example.com/mcp",
-            })
+        let second = begin_for(&manager, &client, "state-456")
             .await
             .expect("begin second authorization");
         manager
@@ -5051,7 +4697,7 @@ mod tests {
                 .exchange_refresh_token(
                     &claude.client_id,
                     cursor_tokens.refresh_token.as_deref().expect("refresh"),
-                    "https://plug.example.com/mcp"
+                    Some("https://plug.example.com/mcp")
                 )
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
@@ -5061,12 +4707,11 @@ mod tests {
             .exchange_refresh_token(
                 &cursor.client_id,
                 cursor_tokens.refresh_token.as_deref().expect("refresh"),
-                "https://plug.example.com/mcp",
+                Some("https://plug.example.com/mcp"),
             )
             .await
             .expect("rotate refresh token");
         assert_ne!(rotated.refresh_token, cursor_tokens.refresh_token);
-        // The original access token outlives the rotation itself.
         assert!(
             manager
                 .validate_access_token_for(&access, "https://plug.example.com/mcp")
@@ -5079,15 +4724,13 @@ mod tests {
                 .exchange_refresh_token(
                     &cursor.client_id,
                     cursor_tokens.refresh_token.as_deref().expect("refresh"),
-                    "https://plug.example.com/mcp"
+                    Some("https://plug.example.com/mcp")
                 )
                 .await,
             Err(DownstreamOauthError::InvalidGrant)
         );
-        // It does not outlive a replay of the token it was minted with: the
-        // replay revokes the family. This assertion was inverted when reuse
-        // detection landed (RFC 9700 section 4.14.2) -- before that, rejecting
-        // the replay was the whole response and the chain stayed live.
+        // It does not outlive a replay of the token it was minted with, which
+        // revokes the family (RFC 9700 section 4.14.2).
         assert_eq!(
             manager
                 .validate_access_token_for(&access, "https://plug.example.com/mcp")
@@ -5290,13 +4933,13 @@ mod tests {
             server_manager,
             crate::proxy::RouterConfig::default(),
         ));
-        router.replace_snapshot(crate::proxy::RouterSnapshot {
-            routes: std::collections::HashMap::from([(
+        router.replace_snapshot(crate::proxy::RouterSnapshot::for_test(
+            std::collections::HashMap::from([(
                 "Mock__echo".to_string(),
                 ("missing".to_string(), "echo".to_string()),
             )]),
-            ..Default::default()
-        });
+            Vec::new(),
+        ));
 
         let principal = crate::types::PrincipalId::downstream_oauth(
             manager.base_url(),

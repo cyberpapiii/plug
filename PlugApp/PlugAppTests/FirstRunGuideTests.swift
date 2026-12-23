@@ -1,8 +1,6 @@
 import XCTest
 @testable import Plug
 
-/// The guide ticks a step off when it is done and opens by itself only for a
-/// newcomer, so these pin both.
 final class FirstRunGuideTests: XCTestCase {
     func testTheGuidePointsAtTheFirstStepNotDone() {
         var guide = FirstRunGuide(serverCount: 0, clientCount: 0, hasActivity: false)

@@ -1,17 +1,12 @@
 import Foundation
 import PlugIPC
 
-/// A server someone can add by picking its name.
-///
-/// Adding a server used to start from a paste box, which is a dead end for a
-/// person who has nothing to paste. These are servers their makers run at a
-/// public address and that let Plug sign in on its own, so picking one needs
-/// no setup block, no key, and no account with the maker's developer program.
+/// A server someone can add by picking its name, for a person with nothing to
+/// paste. Its maker runs it at a public address and it lets Plug sign in on its
+/// own, so it needs no setup block and no key.
 struct KnownServer: Equatable, Sendable, Identifiable {
-    /// The name the server gets in Plug.
     let id: String
     let title: String
-    /// What a person can do with it, in a few words.
     let summary: String
     let address: String
     /// False for the few that answer without an account.

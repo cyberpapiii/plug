@@ -1,6 +1,5 @@
 import Foundation
 
-/// The three things a newcomer does, and how far along they are.
 struct FirstRunGuide: Equatable, Sendable {
     enum Step: String, CaseIterable, Identifiable, Sendable {
         case server, client, activity
@@ -26,7 +25,6 @@ struct FirstRunGuide: Equatable, Sendable {
             }
         }
 
-        /// What Plug says the first time this step is done.
         var firstTitle: String {
             switch self {
             case .server: "Your first server is in"
@@ -56,7 +54,6 @@ struct FirstRunGuide: Equatable, Sendable {
         }
     }
 
-    /// The first step not done yet, which is the one the guide points at.
     var next: Step? { Step.allCases.first { !isDone($0) } }
 
     var isComplete: Bool { next == nil }
@@ -85,7 +82,6 @@ struct FirstMoments: Equatable, Sendable {
         marked = stored.map { Set($0.split(separator: ",").compactMap { FirstRunGuide.Step(rawValue: String($0)) }) }
     }
 
-    /// What to keep between launches.
     var stored: String? {
         marked.map { steps in FirstRunGuide.Step.allCases.filter(steps.contains).map(\.rawValue).joined(separator: ",") }
     }
@@ -100,27 +96,25 @@ struct FirstMoments: Equatable, Sendable {
             return nil
         }
         self.marked = marked.union(done)
-        // Two at once say the later one.
         return FirstRunGuide.Step.allCases.last { done.contains($0) && !marked.contains($0) }
     }
 }
 
-/// How much is set up: what the owner has added to Plug. When any of the
-/// three goes up, something was just added, and Plug's character cheers.
+/// What the owner has added to Plug. When any of the three goes up, Plug's
+/// character cheers.
 struct SetupCount: Equatable, Sendable {
     var servers: Int
     var clients: Int
     var events: Int
 
-    /// Whether anything was added between two looks.
     func grew(from earlier: SetupCount) -> Bool {
         servers > earlier.servers || clients > earlier.clients || events > earlier.events
     }
 }
 
 extension AppModel {
-    /// What has been added, by kind. Clients are the ones set up to use
-    /// Plug, not the ones connected this minute, which come and go.
+    /// Clients are the ones set up to use Plug, not the ones connected this minute,
+    /// which come and go.
     var setupCount: SetupCount {
         SetupCount(
             servers: snapshot.configuredServers.count,

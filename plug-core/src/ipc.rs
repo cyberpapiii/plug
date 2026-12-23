@@ -5,7 +5,6 @@
 //! Wire format: 4-byte big-endian u32 length prefix + JSON payload.
 
 use base64::Engine as _;
-use std::borrow::Cow;
 use std::fmt;
 
 use rmcp::model::{
@@ -17,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::downstream_identity::ClientHost;
 use crate::types::{SecretString, ServerHealth, ServerStatus, UpstreamServerMetadata};
 
-/// Maximum IPC message size (4 MB). Reject before allocating buffer.
+/// A larger frame is refused before a buffer is allocated for it.
 pub const MAX_FRAME_SIZE: u32 = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Raw payload bytes per chunk when a logical daemon response exceeds one frame.
@@ -61,6 +60,10 @@ pub const IPC_PROTOCOL_VERSION: u16 = 4;
 /// rather than queueing it, so the proxy keeps to the same limit. Requests
 /// for which [`IpcRequest::runs_inline`] holds do not count.
 pub const MAX_CONCURRENT_REQUESTS_PER_CONNECTION: usize = 32;
+
+/// Most URIs one [`IpcRequest::RestoreResourceSubscriptions`] may carry. The
+/// daemon refuses more, so a proxy with more sends several.
+pub const MAX_RESTORED_SUBSCRIPTIONS: usize = 256;
 
 /// Longest a proxy waits for one reply before it gives up on the request.
 ///
@@ -209,12 +212,9 @@ pub struct OperatorSnapshot {
     /// within one start, so a reader holding calls from another start reads
     /// again from the beginning.
     pub started_id: u64,
-    /// Changes when the tool catalog could look different to a reader.
-    ///
-    /// The snapshot is polled every couple of seconds; the tool list is nearly
-    /// a megabyte and almost never changes between two polls. Carrying the
-    /// revision on the cheap request lets a reader refetch the expensive one
-    /// only when it would return something new.
+    /// Changes when the tool catalog could look different to a reader. The
+    /// snapshot is polled every couple of seconds, so this tells a reader when
+    /// the tool list, nearly a megabyte, is worth fetching again.
     #[serde(default)]
     pub tool_catalog_revision: u64,
     pub ownership: DaemonOwnershipMode,
@@ -310,11 +310,12 @@ pub struct ModernProtocol {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum IpcRequest {
-    /// Query daemon status (servers, client count, uptime).
     Status,
 
     /// Ask which daemon this is, before anything else.
-    OperatorHandshake { client_version: String },
+    OperatorHandshake {
+        client_version: String,
+    },
 
     /// A request only the holder of the daemon token may make.
     Operator {
@@ -322,14 +323,11 @@ pub enum IpcRequest {
         request: OperatorRequest,
     },
 
-    /// Register a new proxy client session with the daemon.
-    /// Returns `Registered` with an assigned session ID.
     Register {
-        /// Daemon/client IPC protocol version.
         protocol_version: u16,
-        /// Stable logical client identity across reconnects.
+        /// Stays the same across reconnects.
         client_id: String,
-        /// Client type from MCP initialize (e.g., "claude-code", "cursor").
+        /// The name from MCP initialize, such as `claude-code`.
         client_info: Option<String>,
         /// Connector binary version. Absent for older adapters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,30 +343,29 @@ pub enum IpcRequest {
         link_target: Option<String>,
     },
 
-    /// Update a session's client info (sent after MCP initialize handshake).
+    /// Sent after the MCP initialize handshake.
     UpdateSession {
         session_id: String,
         client_info: String,
     },
 
-    /// Liveness probe for long-lived proxy connections.
-    Ping { session_id: String },
+    Ping {
+        session_id: String,
+    },
 
-    /// List all available tools across all servers.
     ListTools,
-    /// List live downstream sessions.
     ListLiveSessions,
     /// Get the daemon runtime's synthesized MCP capabilities.
-    Capabilities { session_id: String },
-    /// Query the daemon-authoritative modern downstream gate.
-    ModernDownstreamGate { session_id: String },
+    Capabilities {
+        session_id: String,
+    },
+    ModernDownstreamGate {
+        session_id: String,
+    },
 
-    /// Proxy an MCP JSON-RPC request through the daemon's shared Engine.
     McpRequest {
         session_id: String,
-        /// Raw MCP JSON-RPC method name (e.g., "tools/list", "tools/call").
         method: String,
-        /// JSON-RPC params object.
         params: Option<serde_json::Value>,
         /// The downstream request this forwards. `None` for one the proxy
         /// makes itself, such as replaying the log level after a reconnect.
@@ -385,26 +382,24 @@ pub enum IpcRequest {
         reason: Option<String>,
     },
 
-    /// Push updated workspace roots from a downstream client to the daemon.
     UpdateRoots {
         session_id: String,
-        /// Serialized `Vec<Root>` from the downstream client.
+        /// A serialized `Vec<Root>`.
         roots: serde_json::Value,
     },
 
-    /// Update a session's MCP client capabilities after initialize.
     UpdateCapabilities {
         session_id: String,
         capabilities: Box<ClientCapabilities>,
     },
 
-    /// Restore many resource subscriptions in one IPC round-trip (reconnect replay).
+    /// Restore up to [`MAX_RESTORED_SUBSCRIPTIONS`] resource subscriptions in
+    /// one IPC round-trip (reconnect replay).
     RestoreResourceSubscriptions {
         session_id: String,
         uris: Vec<String>,
     },
 
-    /// Query OAuth authentication status for all configured servers.
     AuthStatus,
 }
 
@@ -462,9 +457,7 @@ pub enum OperatorRequest {
     RestartServer {
         server_id: String,
     },
-    /// Reload configuration from disk.
     Reload,
-    /// Graceful daemon shutdown.
     Shutdown,
 }
 
@@ -802,7 +795,6 @@ pub enum CatalogMethod {
     ToolsList,
 }
 
-/// Responses sent from daemon → CLI over Unix socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum IpcResponse {
@@ -843,7 +835,6 @@ pub enum IpcResponse {
         result: crate::operator::OperatorMutationResult,
         reload: crate::reload::ReloadReport,
     },
-    /// Status response with server info, client count, and uptime.
     Status {
         servers: Vec<ServerStatus>,
         clients: usize,
@@ -855,7 +846,6 @@ pub enum IpcResponse {
         #[serde(default)]
         resource_subscriptions: usize,
     },
-    /// List of all tools available.
     Tools {
         tools: Vec<IpcToolInfo>,
     },
@@ -863,34 +853,26 @@ pub enum IpcResponse {
     LiveSessions {
         sessions: Vec<IpcLiveSessionInfo>,
     },
-    /// Synthesized MCP capabilities for the daemon-backed shared runtime.
     Capabilities {
         capabilities: serde_json::Value,
     },
-    /// Current daemon-authoritative modern downstream gate.
     ModernDownstreamGate {
         enabled: bool,
     },
-    /// Success acknowledgement for mutating commands.
     Ok,
-    /// Config reload result with restart-required warnings.
     Reloaded {
         report: crate::reload::ReloadReport,
     },
-    /// Liveness acknowledgement for long-lived proxy connections.
     Pong,
-    /// Error with machine-parseable code and human-readable message.
     Error {
         code: String,
         message: String,
     },
 
-    /// Registration acknowledgement with assigned session ID.
     Registered {
         protocol_version: u16,
         client_id: String,
         session_id: String,
-        /// Shared, daemon-authoritative modern downstream gate.
         #[serde(default)]
         modern_downstream_enabled: bool,
         /// Secret capability for auxiliary cancellation sockets.
@@ -900,9 +882,8 @@ pub enum IpcResponse {
         request_ceiling_ms: u64,
     },
 
-    /// MCP JSON-RPC response from the daemon's shared Engine.
     McpResponse {
-        /// The JSON-RPC result payload.
+        /// The JSON-RPC result, or an error told apart by its `code` field.
         payload: serde_json::Value,
     },
 
@@ -914,59 +895,39 @@ pub enum IpcResponse {
         payload: ListToolsResult,
     },
 
-    /// Push notification: logging message from an upstream server.
-    ///
-    /// Sent asynchronously by the daemon (interleaved with responses) after
-    /// a proxy client registers. The payload is a serialized
-    /// `LoggingMessageNotificationParam`.
+    /// A push. The payload is a serialized `LoggingMessageNotificationParam`.
     LoggingNotification {
         params: serde_json::Value,
     },
 
-    // ── Protocol push notifications ──────────────────────────────────────
-    /// Push notification: the tool list changed (upstream server added/removed tools).
     ToolListChangedNotification,
-    /// Push notification: the resource list changed.
     ResourceListChangedNotification,
-    /// Push notification: a subscribed resource changed.
-    /// Payload is a serialized `ResourceUpdatedNotificationParam`.
+    /// The payload is a serialized `ResourceUpdatedNotificationParam`.
     ResourceUpdatedNotification {
         params: serde_json::Value,
     },
-    /// Push notification: the prompt list changed.
     PromptListChangedNotification,
-    /// Push notification: progress update for an in-flight tool call.
-    /// Payload is a serialized `ProgressNotificationParam`.
+    /// The payload is a serialized `ProgressNotificationParam`.
     ProgressNotification {
         params: serde_json::Value,
     },
-    /// Push notification: an in-flight tool call was cancelled.
-    /// Payload is a serialized `CancelledNotificationParam`.
+    /// The payload is a serialized `CancelledNotificationParam`.
     CancelledNotification {
         params: serde_json::Value,
     },
 
-    /// OAuth authentication status for all configured servers.
     AuthStatus {
         servers: Vec<IpcAuthServerInfo>,
     },
 
-    /// Push notification: a server's authentication state changed.
     AuthStateChanged {
         server_id: String,
         state: ServerHealth,
     },
-    /// Push update for the daemon-authoritative modern downstream gate.
     ModernDownstreamGateChanged {
         enabled: bool,
     },
 }
-
-// ──────────────────────── Reverse-request IPC types ──────────────────────────
-//
-// During an active tool call the daemon may need to forward "reverse requests"
-// (elicitation, sampling) from the upstream MCP server back to the proxy client
-// that initiated the call. These types model the daemon-to-proxy direction.
 
 /// Daemon-to-proxy reverse request (sent during an active tool call).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -985,12 +946,9 @@ pub enum IpcClientResponse {
     Error { message: String },
 }
 
-/// Messages the daemon can send to a proxy client.
-///
-/// The IPC socket is normally request-response (client sends `IpcRequest`,
-/// daemon replies `IpcResponse`). However, during a long-running `tools/call`
-/// the daemon may need to interleave reverse requests. This tagged envelope
-/// lets the proxy's read loop distinguish the two cases.
+/// What the daemon sends a proxy besides a plain [`IpcResponse`]: requests of
+/// its own during a long call, and the parts of a response too large for one
+/// frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "envelope")]
 pub enum DaemonToProxyMessage {
@@ -1076,9 +1034,10 @@ impl IpcResponse {
         }
     }
 
-    pub fn error(code: IpcErrorCode, message: impl Into<String>) -> Self {
+    /// `code` is an [`IpcErrorCode`], or plain text when no client acts on it.
+    pub fn error(code: impl fmt::Display, message: impl Into<String>) -> Self {
         IpcResponse::Error {
-            code: code.as_str().to_string(),
+            code: code.to_string(),
             message: message.into(),
         }
     }
@@ -1181,12 +1140,7 @@ impl fmt::Display for IpcErrorCode {
     }
 }
 
-// ──────────────────────── Length-prefixed framing ─────────────────────────────
-
-/// Read a length-prefixed JSON frame from an async reader.
-///
-/// Wire format: 4-byte big-endian u32 length + JSON payload.
-/// Returns None on clean EOF (connection closed).
+/// `None` when the connection closed between frames.
 pub async fn read_frame<R: tokio::io::AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> anyhow::Result<Option<Vec<u8>>> {
@@ -1205,7 +1159,6 @@ pub async fn read_frame<R: tokio::io::AsyncReadExt + Unpin>(
     Ok(Some(buf))
 }
 
-/// Write a length-prefixed JSON frame to an async writer.
 pub async fn write_frame<W: tokio::io::AsyncWriteExt + Unpin>(
     writer: &mut W,
     payload: &[u8],
@@ -1224,54 +1177,13 @@ pub async fn write_frame<W: tokio::io::AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Pre-encoded payloads for unit-shaped `IpcResponse` values (no params).
-fn cached_unit_response_payload(response: &IpcResponse) -> Option<&'static [u8]> {
-    use std::sync::OnceLock;
-    macro_rules! unit_payload {
-        ($variant:expr) => {{
-            static PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
-            Some(
-                PAYLOAD
-                    .get_or_init(|| {
-                        serde_json::to_vec(&$variant).expect("unit IpcResponse serializes")
-                    })
-                    .as_slice(),
-            )
-        }};
-    }
-    match response {
-        IpcResponse::ToolListChangedNotification => {
-            unit_payload!(IpcResponse::ToolListChangedNotification)
-        }
-        IpcResponse::ResourceListChangedNotification => {
-            unit_payload!(IpcResponse::ResourceListChangedNotification)
-        }
-        IpcResponse::PromptListChangedNotification => {
-            unit_payload!(IpcResponse::PromptListChangedNotification)
-        }
-        IpcResponse::Ok => unit_payload!(IpcResponse::Ok),
-        IpcResponse::Pong => unit_payload!(IpcResponse::Pong),
-        _ => None,
-    }
-}
-
-fn encode_response_payload(response: &IpcResponse) -> anyhow::Result<Cow<'_, [u8]>> {
-    if let Some(payload) = cached_unit_response_payload(response) {
-        return Ok(Cow::Borrowed(payload));
-    }
-    Ok(Cow::Owned(serde_json::to_vec(response)?))
-}
-
-/// Send an IpcResponse as a length-prefixed JSON frame.
 pub async fn send_response<W: tokio::io::AsyncWriteExt + Unpin>(
     writer: &mut W,
     response: &IpcResponse,
 ) -> anyhow::Result<()> {
-    let payload = encode_response_payload(response)?;
-    write_frame(writer, payload.as_ref()).await
+    write_frame(writer, &serde_json::to_vec(response)?).await
 }
 
-/// Send a `DaemonToProxyMessage` as a length-prefixed JSON frame.
 pub async fn send_daemon_message<W: tokio::io::AsyncWriteExt + Unpin>(
     writer: &mut W,
     message: &DaemonToProxyMessage,
@@ -1299,12 +1211,9 @@ pub async fn send_chunked_response_with_id<W: tokio::io::AsyncWriteExt + Unpin>(
     ipc_id: Option<u64>,
     response: &IpcResponse,
 ) -> anyhow::Result<()> {
-    let payload = match ipc_id {
-        None => encode_response_payload(response)?,
-        Some(id) => Cow::Owned(encode_tagged(Some(id), response)?),
-    };
+    let payload = encode_tagged(ipc_id, response)?;
     if payload.len() <= MAX_FRAME_SIZE as usize {
-        return write_frame(writer, payload.as_ref()).await;
+        return write_frame(writer, &payload).await;
     }
 
     if payload.len() > MAX_RESPONSE_BYTES {
@@ -1517,8 +1426,6 @@ fn decode_reply(bytes: &[u8], context: &str) -> Result<DaemonFrame, FrameDecodeE
     })
 }
 
-// ──────────────────────── Request correlation (v4) ────────────────────────────
-//
 // A registered proxy connection carries many requests at once. A request may
 // carry a top-level `ipc_id`; the daemon echoes it on the response so the proxy
 // can route replies that arrive out of order. The proxy's reply to a daemon
@@ -2149,5 +2056,14 @@ mod tests {
         let resp_json = serde_json::to_value(resp).unwrap();
         assert_eq!(resp_json["type"], "Capabilities");
         assert!(resp_json["capabilities"]["tools"].is_object());
+    }
+
+    /// The length comes from the peer, so it is checked before any allocation.
+    #[tokio::test]
+    async fn a_frame_over_the_limit_is_rejected() {
+        let error = read_frame(&mut &(MAX_FRAME_SIZE + 1).to_be_bytes()[..])
+            .await
+            .expect_err("an oversized frame must not be read");
+        assert!(error.to_string().contains("frame too large"), "{error}");
     }
 }

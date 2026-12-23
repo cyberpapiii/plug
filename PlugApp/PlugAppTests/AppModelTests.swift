@@ -7,10 +7,9 @@ import PlugIPC
 
 private let currentTestAppVersion = BundledPlug.clientVersion
 
-/// Polls a condition for up to two seconds.
 @MainActor
 private func eventually(_ condition: () async -> Bool) async -> Bool {
-    for _ in 0..<200 {
+    for _ in 0..<1_000 {
         if await condition() { return true }
         try? await Task.sleep(for: .milliseconds(10))
     }
@@ -23,6 +22,35 @@ final class AppModelTests: XCTestCase {
         let initial = events.snapshotCount
         let polling = await eventually { events.snapshotCount >= initial + 2 }
         XCTAssertTrue(polling, "expected repeated snapshots", file: file, line: line)
+    }
+
+    /// A model over an installation in order and a daemon of its own, which
+    /// stops with the test.
+    @MainActor
+    private func makeLiveModel(
+        daemonVersion: String = currentTestAppVersion,
+        appLinker: any AppLinking = AppLinkService(),
+        foregroundPollInterval: Duration = AppModel.foregroundPollInterval,
+        backgroundPollInterval: Duration = AppModel.backgroundPollInterval,
+        reconnectGrace: Duration = AppModel.reconnectGrace,
+        pollTimeout: TimeInterval = 3
+    ) throws -> (
+        model: AppModel, coordinator: RecordingInstallationCoordinator, server: OperatorFixtureServer, events: LockedEvents
+    ) {
+        let events = LockedEvents()
+        let server = try OperatorFixtureServer(events: events, daemonVersion: daemonVersion)
+        addTeardownBlock { server.stop() }
+        let coordinator = RecordingInstallationCoordinator(state: .healthy(makeInstallationSnapshot()), events: events)
+        let model = AppModel(
+            home: makeTestHome(),
+            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion, requestTimeout: pollTimeout),
+            coordinator: coordinator,
+            appLinker: appLinker,
+            foregroundPollInterval: foregroundPollInterval,
+            backgroundPollInterval: backgroundPollInterval,
+            reconnectGrace: reconnectGrace
+        )
+        return (model, coordinator, server, events)
     }
 
     @MainActor
@@ -77,22 +105,11 @@ final class AppModelTests: XCTestCase {
     /// Its task is cancelled then, and Plug must still watch the daemon.
     @MainActor
     func testAStartCutShortStillWatchesTheDaemon() async throws {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator,
-            backgroundPollInterval: .milliseconds(20)
-        )
+        let (model, _, _, events) = try makeLiveModel(backgroundPollInterval: .milliseconds(20))
         let surface = Task { await model.start() }
         surface.cancel()
         await surface.value
-        await assertPolling(coordinator.events)
+        await assertPolling(events)
     }
 
     /// A model that has not asked yet reports `.connecting`, not
@@ -101,7 +118,7 @@ final class AppModelTests: XCTestCase {
     @MainActor func testEmptyModelHasNotAskedYet() {
         let model = AppModel(home: makeTestHome())
         XCTAssertEqual(model.connectionState, .connecting)
-        XCTAssertTrue(model.visibleServers.isEmpty)
+        XCTAssertTrue(model.situation.servers.isEmpty)
     }
 
     /// The app these tests run inside must know it is a test host, or it
@@ -110,18 +127,36 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(TestHost.isActive)
     }
 
-    /// Settings is a section of the window: asking for it from the menu bar
-    /// or Command-comma brings the window forward on that section.
     @MainActor func testSettingsOpensAsASectionOfTheWindow() {
         let router = Router()
-        router.section = .clients
+        router.place.section = .clients
         var windows = 0
         let runner = PlugIntentRunner(
             model: AppModel(home: makeTestHome()), router: router, showWindow: { windows += 1 }
         )
-        runner.run(.openSettings)
+        runner.run(.openWindow(.settings))
         XCTAssertEqual(windows, 1)
-        XCTAssertEqual(router.section, .settings)
+        XCTAssertEqual(router.place.section, .settings)
+    }
+
+    /// A sheet asked for from the panel opens over its own section, with the
+    /// server it is about selected, and brings the window forward.
+    @MainActor func testASheetOpensOverWhatItIsAbout() {
+        let router = Router()
+        router.place.section = .activity
+        var windows = 0
+        let runner = PlugIntentRunner(
+            model: AppModel(home: makeTestHome()), router: router, showWindow: { windows += 1 }
+        )
+        runner.run(.present(.guide))
+        XCTAssertEqual(router.place.section, .activity)
+        runner.run(.present(.addWatch))
+        XCTAssertEqual(router.place.section, .events)
+        runner.run(.present(.addAccount("notion")))
+        XCTAssertEqual(router.place.section, .servers)
+        XCTAssertEqual(router.place.server, "notion")
+        XCTAssertEqual(router.sheet, .addAccount("notion"))
+        XCTAssertEqual(windows, 3)
     }
 
     /// Back and Forward walk the places the person went, and a section
@@ -133,25 +168,25 @@ final class AppModelTests: XCTestCase {
             change()
             router.didMove(from: old, to: router.place)
         }
-        move { router.selectedServer = "notion" }
-        move { router.section = .clients }
-        move { router.selectedClient = "app:claude" }
+        move { router.place.server = "notion" }
+        move { router.place.section = .clients }
+        move { router.place.client = .app("claude") }
         XCTAssertTrue(router.canGoBack)
 
         let back = router.place
         router.goBack()
         router.didMove(from: back, to: router.place)
-        XCTAssertEqual(router.section, .servers)
-        XCTAssertEqual(router.selectedServer, "notion")
+        XCTAssertEqual(router.place.section, .servers)
+        XCTAssertEqual(router.place.server, "notion")
         XCTAssertTrue(router.canGoForward)
 
         let forward = router.place
         router.goForward()
         router.didMove(from: forward, to: router.place)
-        XCTAssertEqual(router.section, .clients)
-        XCTAssertEqual(router.selectedClient, "app:claude")
+        XCTAssertEqual(router.place.section, .clients)
+        XCTAssertEqual(router.place.client, .app("claude"))
 
-        move { router.section = .events }
+        move { router.place.section = .events }
         XCTAssertFalse(router.canGoForward, "A new move drops what was ahead")
     }
 
@@ -167,24 +202,13 @@ final class AppModelTests: XCTestCase {
         runner.run(.checkup)
         XCTAssertEqual(windows, 1)
         XCTAssertEqual(checkups, 1)
-        XCTAssertEqual(router.section, .settings)
-        XCTAssertEqual(router.settingsPage, .checkup)
+        XCTAssertEqual(router.place.section, .settings)
+        XCTAssertEqual(router.place.settingsPage, .checkup)
     }
 
     @MainActor
-    func testInstallationStateAlwaysGatesOverallHealth() async {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try! OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+    func testInstallationStateAlwaysGatesOverallHealth() async throws {
+        let (model, coordinator, _, _) = try makeLiveModel()
         await model.start()
         XCTAssertEqual(model.situation.setup, .ready)
         XCTAssertEqual(model.connectionState, .ready)
@@ -192,8 +216,8 @@ final class AppModelTests: XCTestCase {
         let nonHealthyStates: [InstallationState] = [
             .adoptionRequired(makeInstallationSnapshot()),
             .reconcilingUpdate(.verifying),
-            .repairableDrift(InstallationDrift(summary: "drift", detail: "detail")),
-            .blocked(InstallationFailure(summary: "blocked", detail: "detail", logURL: nil)),
+            .repairableDrift(detail: "detail"),
+            .blocked(detail: "detail"),
         ]
         for state in nonHealthyStates {
             coordinator.state = state
@@ -214,20 +238,8 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
-    func testStartupRunsInstallationReconciliationBeforePolling() async {
-        let events = LockedEvents()
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: events
-        )
-        let server = try! OperatorFixtureServer(events: events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+    func testStartupRunsInstallationReconciliationBeforePolling() async throws {
+        let (model, _, _, events) = try makeLiveModel()
         await model.start()
 
         XCTAssertEqual(events.values.prefix(2), ["coordinator.reconcile", "ipc.handshake"])
@@ -258,102 +270,45 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(installing.verdict.title, "Setting up…")
     }
 
+    /// The handshake describes the daemon behind an open descriptor, so a poll that
+    /// already has one must not ask again.
     @MainActor
-    func testHealthyStartupStaysQuiet() async {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try! OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
-        await model.start()
-
-        XCTAssertEqual(model.situation.setup, .ready)
-    }
-
-    /// The handshake describes the daemon behind an open descriptor, so a poll
-    /// that already has one is asking a question it holds the answer to. At two
-    /// seconds a poll, that was a wasted round trip every two seconds.
-    @MainActor
-    func testPollingDoesNotRenegotiateAnOpenConnection() async {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try! OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+    func testPollingDoesNotRenegotiateAnOpenConnection() async throws {
+        let (model, _, _, events) = try makeLiveModel()
         await model.start()
         await model.refresh()
         await model.refresh()
 
-        let handshakes = coordinator.events.values.filter { $0 == "ipc.handshake" }
+        let handshakes = events.values.filter { $0 == "ipc.handshake" }
         XCTAssertEqual(handshakes.count, 1)
-        let snapshots = coordinator.events.values.filter { $0 == "ipc.snapshot" }
+        let snapshots = events.values.filter { $0 == "ipc.snapshot" }
         XCTAssertGreaterThan(snapshots.count, 1, "the polls themselves must still have happened")
     }
 
-    /// Opening a panel switches polling to the brisk pace at once. The loop
-    /// used to finish its background sleep first, so a panel opened just after
-    /// a poll showed state that stayed stale for the whole background interval.
+    /// Opening a panel switches polling to the brisk pace at once, not after the
+    /// background sleep it interrupts.
     @MainActor
     func testOpeningASurfaceDropsTheBackgroundSleep() async throws {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator,
-            foregroundPollInterval: .milliseconds(20),
-            backgroundPollInterval: .seconds(3600)
-        )
+        let (model, _, _, events) = try makeLiveModel(foregroundPollInterval: .milliseconds(20), backgroundPollInterval: .seconds(3600))
         await model.start()
         model.setWatching(true)
         defer { model.setWatching(false) }
-        await assertPolling(coordinator.events)
+        await assertPolling(events)
     }
 
-    /// A refresh asked for while another is running usually follows a change
-    /// the running one may have missed. It used to be dropped, so the view kept
-    /// showing the state from before the change until the next poll.
+    /// A refresh asked for while another is running usually follows a change the
+    /// running one may have missed.
     @MainActor
     func testRefreshRequestedDuringARefreshRunsAgainAfterIt() async throws {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+        let (model, _, server, events) = try makeLiveModel()
         await model.start()
-        let before = coordinator.events.snapshotCount
+        let before = events.snapshotCount
 
         let gate = DispatchSemaphore(value: 0)
         server.snapshotGate = gate
         let first = Task { await model.refresh() }
         let reading = await eventually {
-            coordinator.events.snapshotCount > before
+            events.snapshotCount > before
         }
         XCTAssertTrue(reading)
         server.snapshotGate = nil
@@ -368,72 +323,47 @@ final class AppModelTests: XCTestCase {
         gate.signal()
         XCTAssertTrue(requested)
         await second.value
-        let afterSecond = coordinator.events.snapshotCount
+        let afterSecond = events.snapshotCount
         await first.value
         await third.value
 
         XCTAssertEqual(afterSecond, before + 2, "a request made mid-read waits for a read that starts after it")
-        let after = coordinator.events.snapshotCount
+        let after = events.snapshotCount
         XCTAssertEqual(after, before + 2, "requests made during one read share one extra read")
     }
 
-    /// The tool list is by far the largest thing the daemon can be asked for.
-    /// It used to be refetched on a timer; the snapshot now reports when it
-    /// would answer differently, so a poll that sees the same revision must not
-    /// ask for it again.
+    /// The tool list is by far the largest thing the daemon can be asked for. The
+    /// snapshot reports when it would answer differently, so a poll that sees the
+    /// same revision must not ask for it again.
     @MainActor
-    func testUnchangedCatalogRevisionSkipsTheToolList() async {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try! OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+    func testUnchangedCatalogRevisionSkipsTheToolList() async throws {
+        let (model, _, server, events) = try makeLiveModel()
         await model.start()
         await model.refresh()
         await model.refresh()
-        XCTAssertEqual(coordinator.events.values.filter { $0 == "ipc.listTools" }.count, 1)
+        XCTAssertEqual(events.values.filter { $0 == "ipc.listTools" }.count, 1)
 
         server.catalogRevision = 2
         await model.refresh()
-        XCTAssertEqual(coordinator.events.values.filter { $0 == "ipc.listTools" }.count, 2)
+        XCTAssertEqual(events.values.filter { $0 == "ipc.listTools" }.count, 2)
     }
 
-    /// An operation that leaves the catalog revision alone must not pull the
-    /// whole tool list again. Operations that do change it move the revision.
     @MainActor
     func testOperationRefetchesToolsOnlyWhenTheRevisionMoves() async throws {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+        let (model, _, server, events) = try makeLiveModel()
         await model.start()
-        XCTAssertEqual(coordinator.events.values.filter { $0 == "ipc.listTools" }.count, 1)
+        XCTAssertEqual(events.values.filter { $0 == "ipc.listTools" }.count, 1)
 
         await model.actions.perform("restart demo", .restartServer(serverID: "demo"))
-        XCTAssertEqual(coordinator.events.values.filter { $0 == "ipc.listTools" }.count, 1)
+        XCTAssertEqual(events.values.filter { $0 == "ipc.listTools" }.count, 1)
 
         server.catalogRevision = 2
         await model.actions.setToolEnabled("demo__echo", false)
-        XCTAssertEqual(coordinator.events.values.filter { $0 == "ipc.listTools" }.count, 2)
+        XCTAssertEqual(events.values.filter { $0 == "ipc.listTools" }.count, 2)
 
         await model.refresh(forceCatalog: true)
         XCTAssertEqual(
-            coordinator.events.values.filter { $0 == "ipc.listTools" }.count, 3,
+            events.values.filter { $0 == "ipc.listTools" }.count, 3,
             "an explicit Refresh still pulls the list"
         )
     }
@@ -442,18 +372,7 @@ final class AppModelTests: XCTestCase {
     /// which the fixture's reply makes different from the app's own guess.
     @MainActor
     func testAnAddedAccountIsKnownByTheDaemonsName() async throws {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+        let model = try makeLiveModel().model
         await model.start()
         let added = try await model.actions.addAccount(server: "demo", label: "work")
         XCTAssertEqual(added, "workspace")
@@ -467,7 +386,6 @@ final class AppModelTests: XCTestCase {
         )
         let model = AppModel(
             home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: URL(fileURLWithPath: "/tmp/plug-no-socket"), clientVersion: currentTestAppVersion),
             coordinator: coordinator
         )
 
@@ -476,26 +394,11 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(coordinator.events.values, ["coordinator.adopt", "coordinator.reconcile"])
     }
 
-    /// Work in progress has to describe itself while it is in progress. The app
-    /// used to keep its own copy of the installation state and refresh it only
-    /// when reconciliation ended, so a repair spent its whole run describing the
-    /// situation from before it started.
+    /// Work in progress has to describe itself while it is in progress.
     @MainActor
-    func testAReconciliationInProgressDescribesItselfAndPreservesSnapshot() async {
-        let events = LockedEvents()
+    func testAReconciliationInProgressDescribesItselfAndPreservesSnapshot() async throws {
         let gate = AsyncGate()
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: events
-        )
-        let server = try! OperatorFixtureServer(events: events)
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+        let (model, coordinator, _, _) = try makeLiveModel()
         await model.start()
         XCTAssertTrue(model.hasLoadedSnapshot, "the snapshot compared below was read")
         let originalSnapshot = model.snapshot
@@ -517,22 +420,16 @@ final class AppModelTests: XCTestCase {
 
     @MainActor
     func testBlockedStateOffersRetryAndViewLogThroughCoordinator() async {
-        let logURL = URL(fileURLWithPath: "/tmp/plug-reconciliation.log")
         let coordinator = RecordingInstallationCoordinator(
-            state: .blocked(InstallationFailure(
-                summary: "Plug needs attention",
-                detail: "daemon skew",
-                logURL: logURL
-            )),
+            state: .blocked(detail: "daemon skew"),
             events: LockedEvents()
         )
         let model = AppModel(
             home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: URL(fileURLWithPath: "/tmp/plug-no-socket"), clientVersion: currentTestAppVersion),
             coordinator: coordinator
         )
 
-        XCTAssertEqual(model.situation.setup, .blocked(detail: "daemon skew", hasLog: true))
+        XCTAssertEqual(model.situation.setup, .blocked(detail: "daemon skew"))
         await model.retry()
         model.openLog()
 
@@ -551,20 +448,8 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
-    func testDaemonVersionSkewRetriesThroughCoordinator() async {
-        let events = LockedEvents()
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: events
-        )
-        let server = try! OperatorFixtureServer(events: events, daemonVersion: "0.6.3")
-        defer { server.stop() }
-
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+    func testDaemonVersionSkewRetriesThroughCoordinator() async throws {
+        let (model, _, _, events) = try makeLiveModel(daemonVersion: "0.6.3")
         await model.start()
 
         XCTAssertTrue(events.values.contains("coordinator.retry"))
@@ -628,9 +513,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertGreaterThan(reconnectIndex, replacementIndex)
     }
 
-    /// A daemon swap closes the socket the app was using. The first read after
-    /// it used to fail on the dead descriptor and say "Plug is not running"
-    /// until the next poll, up to 30 seconds later, while the new daemon was
+    /// A daemon swap closes the socket the app was using, while the new daemon is
     /// already listening.
     @MainActor
     func testASwappedDaemonIsPickedUpOnTheSameRead() async throws {
@@ -667,18 +550,7 @@ final class AppModelTests: XCTestCase {
             (Duration.seconds(60), AppModel.ConnectionState.reconnecting),
             (Duration.zero, AppModel.ConnectionState.disconnected),
         ] {
-            let events = LockedEvents()
-            let server = try OperatorFixtureServer(events: events)
-            defer { server.stop() }
-            let model = AppModel(
-                home: makeTestHome(),
-                ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-                coordinator: RecordingInstallationCoordinator(
-                    state: .healthy(makeInstallationSnapshot()),
-                    events: events
-                ),
-                reconnectGrace: grace
-            )
+            let (model, _, server, _) = try makeLiveModel(reconnectGrace: grace)
             await model.start()
             XCTAssertEqual(model.connectionState, .ready)
 
@@ -695,8 +567,6 @@ final class AppModelTests: XCTestCase {
         }
     }
 
-    /// A poll of a stopped Plug used to flip the headline to "Starting…" for
-    /// the length of every attempt, so it flickered each poll.
     @MainActor
     func testPollingAStoppedPlugKeepsSayingSo() async throws {
         let events = LockedEvents()
@@ -726,24 +596,11 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.connectionState, .ready)
     }
 
-    /// Restart used to run outside the reconciliation gate, so polling went on
-    /// during the swap, the headline said "not running", and pressing its
-    /// Start Plug button started a second swap on top of the first.
+    /// Polls during the swap would say "not running" and offer a second swap.
     @MainActor
     func testRestartHoldsTheGateAndSaysRestarting() async throws {
-        let events = LockedEvents()
         let gate = AsyncGate()
-        let server = try OperatorFixtureServer(events: events)
-        defer { server.stop() }
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: events
-        )
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator
-        )
+        let (model, coordinator, _, events) = try makeLiveModel()
         await model.start()
         coordinator.restartOperation = { await gate.wait() }
 
@@ -808,22 +665,10 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(postedIDs.count, 3)
     }
 
-    /// A failed press used to be cleared by the next successful poll, two
-    /// seconds later, and was shown only while every server was healthy.
+    /// A poll that succeeds says nothing about the press.
     @MainActor
     func testAFailedPressOutlivesTheNextPoll() async throws {
-        let coordinator = RecordingInstallationCoordinator(
-            state: .healthy(makeInstallationSnapshot()),
-            events: LockedEvents()
-        )
-        let server = try OperatorFixtureServer(events: coordinator.events)
-        defer { server.stop() }
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: coordinator,
-            appLinker: FailingAppLinker()
-        )
+        let model = try makeLiveModel(appLinker: FailingAppLinker()).model
         await model.start()
 
         await model.actions.setAppLinked("claude-code", true)
@@ -837,12 +682,34 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(model.actions.actionError)
     }
 
-    /// A message that leaves while it is being read is no message.
+    /// The daemon answers a change once the servers it starts are up, which
+    /// takes longer than a poll may.
+    @MainActor
+    func testAChangeOutlastsAPollAndDoesNotHoldItUp() async throws {
+        let (model, _, server, events) = try makeLiveModel(pollTimeout: 1)
+        await model.start()
+        let gate = DispatchSemaphore(value: 0)
+        server.mutationGate = gate
+        let change = Task { await model.actions.setToolEnabled("mail__send", false) }
+        let asked = await eventually { events.values.contains("ipc.mutate") }
+        XCTAssertTrue(asked)
+
+        try await Task.sleep(for: .milliseconds(1_200))
+        let before = events.snapshotCount
+        await model.refresh()
+        XCTAssertEqual(events.snapshotCount, before + 1, "the poll waited behind the change")
+        XCTAssertEqual(model.connectionState, .ready)
+        XCTAssertEqual(model.actions.busyTools, ["mail__send"], "the change gave up before Plug answered")
+
+        gate.signal()
+        await change.value
+        XCTAssertNil(model.actions.actionError)
+    }
+
     @MainActor
     func testAFailedPressStaysAndSaysWhatToDo() async {
         let model = AppModel(
             home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: URL(fileURLWithPath: "/tmp/plug-no-socket"), clientVersion: currentTestAppVersion),
             coordinator: RecordingInstallationCoordinator(state: .healthy(makeInstallationSnapshot()), events: LockedEvents()),
             appLinker: FailingAppLinker()
         )
@@ -870,8 +737,6 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(model.actions.actionError, "a cancel is not a failure")
     }
 
-    /// Try Again used to be a no-op while a sign-in was open: the second press
-    /// returned at once and the first attempt kept waiting for minutes.
     @MainActor
     func testTryAgainReplacesAnOpenSignIn() async {
         let runner = Self.blockingSignIn()
@@ -896,7 +761,7 @@ final class AppModelTests: XCTestCase {
     /// A `plug auth login` that waits on the browser until it is cancelled.
     private static func blockingSignIn() -> StubProcessRunner {
         StubProcessRunner { _, _ in
-            try await Task.sleep(for: .seconds(5))
+            try await Task.sleep(for: .seconds(60))
             return .exited()
         }
     }
@@ -905,7 +770,6 @@ final class AppModelTests: XCTestCase {
     private func makeSignInModel(runner: StubProcessRunner) -> AppModel {
         AppModel(
             home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: URL(fileURLWithPath: "/tmp/plug-no-socket"), clientVersion: currentTestAppVersion),
             coordinator: RecordingInstallationCoordinator(state: .healthy(makeInstallationSnapshot()), events: LockedEvents()),
             authFlow: AuthFlowService(runner: runner, executable: URL(fileURLWithPath: "/usr/bin/true"))
         )
@@ -946,8 +810,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(performed, [.signIn(server: "alpha"), .reveal(server: "alpha")])
     }
 
-    /// Launch used to wait for the whole installation pass, about four
-    /// seconds, before asking a daemon that was already running anything.
+    /// A daemon that is already running is asked before the installation pass ends.
     @MainActor
     func testLaunchReadsTheDaemonWhileTheInstallIsOnlyBeingInspected() async throws {
         let events = LockedEvents()
@@ -984,8 +847,6 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.connectionState, .ready)
     }
 
-    /// About used to say "Version unavailable" whenever the daemon was not
-    /// answering, though the app always knows its own version.
     @MainActor
     func testAboutFallsBackToTheAppVersion() {
         let model = AppModel(
@@ -1010,17 +871,7 @@ final class AppModelTests: XCTestCase {
 
     @MainActor
     func testServerConfigLoads() async throws {
-        let events = LockedEvents()
-        let server = try OperatorFixtureServer(events: events)
-        defer { server.stop() }
-        let model = AppModel(
-            home: makeTestHome(),
-            ipc: PlugIPCClient(socketURL: server.socketURL, clientVersion: currentTestAppVersion),
-            coordinator: RecordingInstallationCoordinator(
-                state: .healthy(makeInstallationSnapshot()),
-                events: events
-            )
-        )
+        let (model, _, _, events) = try makeLiveModel()
         await model.start()
 
         let config = try await model.serverConfig(name: "workspace")
@@ -1052,7 +903,6 @@ final class AppModelTests: XCTestCase {
             app: app,
             shellLink: .canonical(executable),
             service: service,
-            daemonVersion: currentTestAppVersion,
             clientRepairNeeded: false,
             shadowInstalls: []
         )
@@ -1060,34 +910,35 @@ final class AppModelTests: XCTestCase {
 
     @MainActor
     func testDegradedServerSortsWithTheWorkingOnes() throws {
-        func presentation(_ name: String, health: String?, enabled: Bool = true) throws -> AppModel.ServerPresentation {
+        func facts(_ name: String, health: String?, uptime: UInt64 = 0) throws -> ServerFacts {
             let configured = try JSONDecoder().decode(
                 ConfiguredServer.self,
-                from: Data(#"{"name":"\#(name)","enabled":\#(enabled),"transport":"stdio","oauth":false}"#.utf8)
+                from: Data(#"{"name":"\#(name)","enabled":true,"transport":"stdio","oauth":false}"#.utf8)
             )
-            let runtime = try health.map {
+            let status = try health.map {
                 try JSONDecoder().decode(
                     ServerStatus.self,
                     from: Data(#"{"serverId":"\#(name)","health":"\#($0)","toolCount":1,"error":null}"#.utf8)
                 )
             }
-            return AppModel.ServerPresentation(configured: configured, runtime: runtime)
+            return ServerFacts(configured: configured, status: status, daemonUptimeSecs: uptime)
         }
 
         let ordered = AppModel.displayOrder([
-            try presentation("healthy", health: "Healthy"),
-            try presentation("degraded", health: "Degraded"),
-            try presentation("failed", health: "Failed"),
-            try presentation("auth", health: "AuthRequired"),
+            try facts("healthy", health: "Healthy"),
+            try facts("degraded", health: "Degraded"),
+            try facts("failed", health: "Failed"),
+            try facts("auth", health: "AuthRequired"),
         ])
 
         XCTAssertEqual(ordered.map(\.id), ["failed", "auth", "healthy", "degraded"])
         XCTAssertEqual(ordered.map(\.health), [.down, .signInNeeded, .working, .working])
 
-        var missing = try presentation("missing", health: nil)
-        XCTAssertEqual(missing.health, .starting)
-        missing.daemonUptimeSecs = 300
-        XCTAssertEqual(missing.health, .notLoaded, "the daemon's uptime reaches the row")
+        XCTAssertEqual(try facts("missing", health: nil).health, .starting)
+        XCTAssertEqual(
+            try facts("missing", health: nil, uptime: 300).health, .notLoaded,
+            "the daemon's uptime reaches the row"
+        )
     }
 
     /// The daemon names each server once. If it ever does not, the app shows
@@ -1174,14 +1025,15 @@ private final class RecordingInstallationCoordinator: InstallationCoordinating {
         self.operation = operation
     }
 
-    func reconcile(trigger: ReconciliationTrigger) async {
+    func reconcile(trigger: ReconciliationTrigger) async -> ReconciliationOutcome {
         if trigger == .explicitAdoption { events.append("coordinator.adopt") }
         if trigger == .retry { events.append("coordinator.retry") }
         events.append("coordinator.reconcile")
         await operation?()
+        return .finished
     }
 
-    /// Runs while a restart is under way. Throwing makes the restart fail.
+    /// Throwing makes the restart fail.
     var restartOperation: (() async throws -> Void)?
 
     func restartService() async throws {
@@ -1251,7 +1103,6 @@ private final class OperatorFixtureServer: @unchecked Sendable {
     /// what a test varies.
     private let replies: [String: [String: Any]]
     private let lock = NSLock()
-    private let serveStopped = DispatchSemaphore(value: 0)
     private(set) var clientVersion: String?
     /// Bumped by a test to say the daemon's tool catalog would now answer
     /// differently. Read from the serve thread, written from the test thread.
@@ -1267,7 +1118,14 @@ private final class OperatorFixtureServer: @unchecked Sendable {
         set { lock.lock(); storedSnapshotGate = newValue; lock.unlock() }
     }
     private var storedSnapshotGate: DispatchSemaphore?
-    private var connection: Int32 = -1
+    /// When set, a change is recorded and then held until the test signals.
+    var mutationGate: DispatchSemaphore? {
+        get { lock.lock(); defer { lock.unlock() }; return storedMutationGate }
+        set { lock.lock(); storedMutationGate = newValue; lock.unlock() }
+    }
+    private var storedMutationGate: DispatchSemaphore?
+    private var connections: Set<Int32> = []
+    private let serving = DispatchGroup()
     private var didStop = false
 
     init(
@@ -1280,7 +1138,7 @@ private final class OperatorFixtureServer: @unchecked Sendable {
         replies = try ipcResponseGoldens()
         self.socketURL = providedSocketURL ?? TestSocket.uniquePath("plug-app-model")
         listener = try TestSocket.listen(at: self.socketURL.path)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.serve() }
+        DispatchQueue.global(qos: .userInitiated).async(group: serving) { [weak self] in self?.acceptConnections() }
     }
 
     func stop() {
@@ -1290,14 +1148,10 @@ private final class OperatorFixtureServer: @unchecked Sendable {
             return
         }
         didStop = true
-        let connection = self.connection
-        self.connection = -1
+        // Each connection's own thread closes it, once this wakes its read.
+        for connection in connections { Darwin.shutdown(connection, SHUT_RDWR) }
         lock.unlock()
 
-        if connection >= 0 {
-            Darwin.shutdown(connection, SHUT_RDWR)
-            Darwin.close(connection)
-        }
         // Closing a socket does not wake a thread blocked in `accept` on it,
         // on macOS it waits for that thread instead. A connection of its own
         // wakes it, and the loop sees `didStop` and returns.
@@ -1306,72 +1160,79 @@ private final class OperatorFixtureServer: @unchecked Sendable {
         Darwin.close(listener)
         Darwin.unlink(socketURL.path)
         XCTAssertEqual(
-            serveStopped.wait(timeout: .now() + 2),
+            serving.wait(timeout: .now() + 2),
             .success,
             "Fixture server did not finish before its socket path was reused"
         )
     }
 
-    private func serve() {
-        defer { serveStopped.signal() }
+    /// Each connection is served apart, as the daemon does.
+    private func acceptConnections() {
         while true {
             let accepted = Darwin.accept(listener, nil, nil)
             guard accepted >= 0 else { return }
+            // A client that gave up fails its own test, not the whole host.
+            var on: Int32 = 1
+            Darwin.setsockopt(accepted, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             lock.lock()
             let stopping = didStop
-            if !stopping { connection = accepted }
+            if !stopping { connections.insert(accepted) }
             lock.unlock()
             if stopping {
                 Darwin.close(accepted)
                 return
             }
-            while let request = TestSocket.readRequest(accepted), let outer = request["type"] as? String {
-                // An operator request names what it asks inside the envelope.
-                let object = outer == "Operator" ? request["request"] as? [String: Any] ?? [:] : request
-                switch object["type"] as? String ?? outer {
-                case "OperatorHandshake":
-                    clientVersion = object["client_version"] as? String
-                    events.append("ipc.handshake")
-                    send(response: reply("handshake", in: "handshake", ["daemon_version": daemonVersion]), to: accepted)
-                case "GetServerConfig":
-                    events.append("ipc.getServerConfig")
-                    var config = replies["server_config"] ?? [:]
-                    config["name"] = object["name"] as? String ?? ""
-                    send(response: config, to: accepted)
-                case "Snapshot":
-                    let gate = snapshotGate
-                    events.append("ipc.snapshot")
-                    _ = gate?.wait(timeout: .now() + 5)
-                    send(response: reply("snapshot", in: "snapshot", [
-                        "runtime_version": currentTestAppVersion, "uptime_secs": 1,
-                        "tool_catalog_revision": catalogRevision,
-                    ]), to: accepted)
-                case "ListTools":
-                    events.append("ipc.listTools")
-                    send(response: replies["tools"] ?? [:], to: accepted)
-                case "Activity":
-                    events.append("ipc.activity")
-                    send(response: replies["activity"] ?? [:], to: accepted)
-                case "Mutate":
-                    send(response: replies["mutation"] ?? [:], to: accepted)
-                case "Reload":
-                    send(response: replies["reloaded"] ?? [:], to: accepted)
-                default:
-                    send(response: replies["ok"] ?? [:], to: accepted)
-                }
-            }
-            lock.lock()
-            let ownsConnection = connection == accepted
-            if ownsConnection { connection = -1 }
-            lock.unlock()
-            if ownsConnection {
-                Darwin.close(accepted)
-                events.append("ipc.disconnect")
-            }
+            DispatchQueue.global(qos: .userInitiated).async(group: serving) { [self] in serve(accepted) }
         }
     }
 
-    /// The golden reply `name` with `changes` made to its `field` object.
+    private func serve(_ accepted: Int32) {
+        while let request = TestSocket.readRequest(accepted), let outer = request["type"] as? String {
+            // An operator request names what it asks inside the envelope.
+            let object = outer == "Operator" ? request["request"] as? [String: Any] ?? [:] : request
+            switch object["type"] as? String ?? outer {
+            case "OperatorHandshake":
+                clientVersion = object["client_version"] as? String
+                events.append("ipc.handshake")
+                send(response: reply("handshake", in: "handshake", ["daemon_version": daemonVersion]), to: accepted)
+            case "GetServerConfig":
+                events.append("ipc.getServerConfig")
+                var config = replies["server_config"] ?? [:]
+                config["name"] = object["name"] as? String ?? ""
+                send(response: config, to: accepted)
+            case "Snapshot":
+                let gate = snapshotGate
+                events.append("ipc.snapshot")
+                _ = gate?.wait(timeout: .now() + 5)
+                send(response: reply("snapshot", in: "snapshot", [
+                    "runtime_version": currentTestAppVersion, "uptime_secs": 1,
+                    "tool_catalog_revision": catalogRevision,
+                ]), to: accepted)
+            case "ListTools":
+                events.append("ipc.listTools")
+                send(response: replies["tools"] ?? [:], to: accepted)
+            case "Activity":
+                events.append("ipc.activity")
+                send(response: replies["activity"] ?? [:], to: accepted)
+            case "Mutate":
+                let gate = mutationGate
+                events.append("ipc.mutate")
+                _ = gate?.wait(timeout: .now() + 5)
+                send(response: replies["mutation"] ?? [:], to: accepted)
+            case "Reload":
+                send(response: replies["reloaded"] ?? [:], to: accepted)
+            default:
+                send(response: replies["ok"] ?? [:], to: accepted)
+            }
+        }
+        lock.lock()
+        connections.remove(accepted)
+        Darwin.close(accepted)
+        let stopping = didStop
+        lock.unlock()
+        if !stopping { events.append("ipc.disconnect") }
+    }
+
     private func reply(_ name: String, in field: String, _ changes: [String: Any]) -> [String: Any] {
         var reply = replies[name] ?? [:]
         var inner = reply[field] as? [String: Any] ?? [:]

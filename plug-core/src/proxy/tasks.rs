@@ -7,14 +7,15 @@ use crate::legacy_tasks::{
 };
 use crate::tasks::{OwnerLivenessProbe, UpstreamRecordOutcome, owner_closed_during_create_error};
 
-/// Ask a task-native upstream about one of its tasks.
+/// Ask a task-native upstream about one of its tasks, waiting at most `bound`.
 async fn ask_task_upstream(
     server: &crate::server::UpstreamServer,
+    bound: Duration,
     method: &str,
     params: serde_json::Value,
 ) -> Result<rmcp::model::ServerResult, McpError> {
     answer_within(
-        upstream_call_timeout(server),
+        bound,
         server
             .client
             .peer()
@@ -31,7 +32,10 @@ fn cancel_route(
     upstream: &TaskUpstreamRef,
 ) -> Option<(Peer<RoleClient>, Duration)> {
     let server = server_manager.get_upstream(upstream.server_id())?;
-    Some((server.client.peer().clone(), upstream_call_timeout(&server)))
+    Some((
+        server.client.peer().clone(),
+        server_manager.call_timeout(upstream.server_id()),
+    ))
 }
 
 /// Stop a task's upstream half: the task its server runs itself, by id, or
@@ -74,7 +78,6 @@ async fn cancel_upstream(
     }
 }
 
-/// Wait for cancels spawned by `spawn_upstream_cancel`.
 async fn finish_cancels(cancels: Vec<tokio::task::JoinHandle<()>>) {
     for cancel in cancels {
         if let Err(error) = cancel.await {
@@ -84,14 +87,11 @@ async fn finish_cancels(cancels: Vec<tokio::task::JoinHandle<()>>) {
 }
 
 /// After a task create timed out, wait one more `window` for its answer and
-/// cancel the task if one still arrives. If none does, the upstream task may
-/// be orphaned.
+/// cancel the task if one still arrives.
 ///
-/// rmcp 3.1.0 (`service.rs`): once the request-level cancel passes through
-/// the peer loop, rmcp resolves the pending responder with
-/// `ServiceError::Cancelled` and drops any later response for that id, so a
-/// late `CreateTaskResult` reaches this only when it beat the cancel. An
-/// upstream that honors the request-level cancel creates nothing.
+/// rmcp 3.16.0 (`service.rs`) answers the pending request with
+/// `ServiceError::Cancelled` once the cancel is through and drops any later
+/// response, so a `CreateTaskResult` reaches this only when it beat the cancel.
 pub(super) fn spawn_late_task_reaper(
     rx: tokio::sync::oneshot::Receiver<Result<ServerResult, ServiceError>>,
     server_manager: Arc<ServerManager>,
@@ -141,15 +141,8 @@ pub(super) fn spawn_late_task_reaper(
     })
 }
 
-/// RAII cover for the send-to-record gap in `record_task_request`:
-/// constructed the moment the upstream request is in flight and defused
-/// once the request id is safely recorded on the task record — or once an
-/// explicit cancel has already been sent. If the executing future is
-/// aborted while the guard is still armed (teardown's phase-A
-/// `handle.abort()` landing between send and record), Drop fires a
-/// detached, bounded request-level cancellation so the upstream call is
-/// stopped instead of running to completion for a result nobody can ever
-/// collect.
+/// Cancels an upstream request if the future that sent it is aborted before the
+/// request id is on the task's record, where a teardown would find it.
 struct UpstreamRequestCancelGuard {
     peer: Peer<RoleClient>,
     request_id: RequestId,
@@ -167,8 +160,7 @@ impl UpstreamRequestCancelGuard {
         }
     }
 
-    /// Stand the guard down: responsibility for upstream cancellation has
-    /// been handed to the task record (or an explicit cancel already ran).
+    /// The task record, or a cancel already sent, now covers the request.
     fn defuse(&mut self) {
         self.armed = false;
     }
@@ -182,9 +174,8 @@ impl Drop for UpstreamRequestCancelGuard {
         let peer = self.peer.clone();
         let request_id = self.request_id.clone();
         let bound = self.bound;
-        // Drop can't await, so a detached bounded task carries the cancel.
-        // If no runtime is left (process teardown), there is no upstream
-        // worth cancelling either — skip instead of panicking.
+        // Drop can't await. With no runtime left the process is ending, and
+        // there is nothing worth cancelling.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 cancel_upstream_request(
@@ -209,82 +200,57 @@ impl super::ToolRouter {
         owner_liveness: Option<OwnerLivenessProbe>,
         downstream: Option<DownstreamCallContext>,
     ) -> Result<CreateTaskResult, McpError> {
-        // Task augmentation is a second method family layered on tools/call.
-        // Authorize and reserve both queue + durable-record capacity before
-        // touching the lifecycle ledger, task store, or any upstream.
+        // Authorize the task and reserve its queue slot and its record before
+        // anything else sees the call.
         let (_queued_task_lease, task_quota_lease) = if let Some(context) = downstream.as_ref() {
             context.authorize(crate::admission::MethodFamily::Tasks)?;
-            let principal = context.principal.as_ref().ok_or_else(|| {
-                crate::protocol::ProtocolOutcome::AuthorizationRequired
-                    .into_error(context.protocol_era)
-            })?;
-            let queued = self
-                .admission_quotas
-                .try_acquire(
-                    principal,
-                    crate::admission::QuotaResource::QueuedTaskCreations,
-                    1,
-                )
-                .map_err(|outcome| outcome.into_error(context.protocol_era))?;
-            let task = self
-                .admission_quotas
-                .try_acquire(principal, crate::admission::QuotaResource::Tasks, 1)
-                .map_err(|outcome| outcome.into_error(context.protocol_era))?;
+            let principal = context
+                .principal
+                .as_ref()
+                .ok_or(ProtocolOutcome::AuthorizationRequired)?;
+            let queued = self.admission_quotas.try_acquire(
+                principal,
+                crate::admission::QuotaResource::QueuedTaskCreations,
+                1,
+            )?;
+            let task = self.admission_quotas.try_acquire(
+                principal,
+                crate::admission::QuotaResource::Tasks,
+                1,
+            )?;
             (Some(queued), Some(task))
         } else {
-            // Internal/local legacy callers without a durable downstream
-            // context retain their established behavior.
             (None, None)
         };
 
-        // Owner-lifecycle guard, registered before anything else: a teardown
-        // (`cleanup_tasks_for_owner`) that runs while this enqueue is in
-        // flight — most importantly across the native path's upstream round
-        // trip below — tombstones the owner, so the late
-        // `create`/`create_passthrough` refuses to insert a record for the
-        // already-torn-down owner instead of leaving an untracked Working
-        // record (and, on the native path, an upstream task nobody cancels).
+        // Registered before anything else, so a teardown
+        // (`cleanup_tasks_for_owner`) that runs during this create marks the
+        // owner closed and the create below is refused.
         let create_guard = self
             .with_task_store(|store| store.begin_owner_create(&owner))
             .await;
 
-        // Owner-liveness re-check, deliberately ordered AFTER the guard
-        // registration above. This closes the other half of the
-        // create-vs-teardown race: a teardown that fully COMPLETED before the
-        // guard registered leaves no tombstone, so only this probe can refuse
-        // the create.
+        // Must come after the guard above. A teardown that finished before the
+        // guard was registered left no mark, so only this probe refuses the
+        // create.
         //
-        // Why the ordering makes this sound: the guard is registered BEFORE
-        // the probe runs; every teardown path removes the session/registry
-        // entry BEFORE calling `cleanup_tasks_for_owner`; and cleanup
-        // tombstones in-flight creates. So if the probe sees the session
-        // alive, teardown has not started its removal yet — if it starts
-        // later, cleanup's `tombstone_if_in_flight` must see our in-flight
-        // guard and the tombstone makes `create`/`create_passthrough` refuse.
-        // If the probe sees the session gone, we refuse right here. Either
-        // way no record outlives teardown unnoticed.
+        // Every teardown removes the session before it calls
+        // `cleanup_tasks_for_owner`. If the probe sees the session alive, a
+        // later cleanup sees the guard and marks the owner; if it sees the
+        // session gone, the create is refused here.
         //
-        // HTTP session ids are server-minted UUIDv4 and never reused, so
-        // there is no ABA on the probe. IPC client ids DO recur by design
-        // (reconnects re-register the same id): a probe observing a
-        // re-registered client accepts the create, which is benign — the same
-        // `ipc:<client_id>` owner is live again and owns the record — and the
-        // tombstone catch-all remains the backstop, with a bounded spurious
-        // refusal as the worst case. A caller with no session to tear down
-        // passes `None`.
+        // IPC client ids recur when a client reconnects. A probe that sees the
+        // new registration accepts the create, which is right: the same owner
+        // is live again.
         if let Some(owner_is_live) = owner_liveness
             && !owner_is_live()
         {
             return Err(owner_closed_during_create_error());
         }
 
-        // Bearer validation and durable admission are separate moments. A
-        // client revoked between them invalidates this generation lease.
-        // This check is intentionally after the TaskStore create guard: a
-        // concurrent revocation that proceeds after we observe `active`
-        // still tombstones this in-flight owner during cleanup, preventing a
-        // late record from surviving. A revocation that already completed is
-        // rejected here before route lookup or any upstream request.
+        // The client may have been revoked since its bearer was validated. Must
+        // come after the guard above: a revocation that follows this check
+        // still marks the owner closed.
         if let Some(context) = downstream.as_ref() {
             context.ensure_principal_lifecycle_active()?;
         }
@@ -298,14 +264,18 @@ impl super::ToolRouter {
         }
 
         self.ensure_client_may_use_tool(downstream.as_ref(), tool_name)?;
-        let cache = self.cache.load();
-        let (server_id, original_name) =
-            cache.resolve_route(tool_name).cloned().ok_or_else(|| {
-                McpError::from(ProtocolError::ToolNotFound {
-                    tool_name: tool_name.to_string(),
-                })
-            })?;
-        drop(cache);
+        let source = self
+            .cache
+            .load()
+            .tools
+            .resolve(tool_name)
+            .map(|tool| tool.source());
+        let Some((source, server_id)) = source.and_then(|source| {
+            let server = source.behind.as_ref()?.server.clone();
+            Some((source, server))
+        }) else {
+            return Err(super::tool_not_found(tool_name));
+        };
 
         self.ensure_lazy_tool_loaded_for_direct_call(downstream.as_ref(), tool_name)?;
         let trace_id = downstream
@@ -325,10 +295,9 @@ impl super::ToolRouter {
                 })
         {
             // The round trip runs on a task of its own that owns the create
-            // guard, so a caller dropped mid-await (axum drops the handler
-            // when the client disconnects) can neither release the guard
-            // early nor orphan the upstream task: the task the server makes
-            // is recorded for a live owner or cancelled upstream.
+            // guard. axum drops the handler when the client disconnects, and
+            // that must not release the guard early or orphan the task the
+            // server makes.
             let router = Arc::clone(self);
             let tool_name = tool_name.to_string();
             let round_trip = tokio::spawn(async move {
@@ -337,12 +306,7 @@ impl super::ToolRouter {
                 let answer = router
                     .call_tool_inner(
                         &tool_name,
-                        ToolRoundInput {
-                            arguments,
-                            input_responses: None,
-                            request_state: None,
-                            expected_route: None,
-                        },
+                        ToolRoundInput::of(arguments),
                         progress_token,
                         downstream,
                         CallKind::CreateTask,
@@ -362,24 +326,18 @@ impl super::ToolRouter {
                 };
                 let recorded = router
                     .with_task_store(|store| {
-                        let recorded = store.create_passthrough(
+                        store.create_passthrough(
                             owner,
-                            &tool_name,
+                            source,
                             &task,
                             upstream.clone(),
                             task_quota_lease,
-                        );
-                        if let Ok(record) = &recorded {
-                            store.record_source(&record.task_id, &server_id, &original_name);
-                        }
-                        recorded
+                        )
                     })
                     .await;
                 match recorded {
                     Ok(record) => Ok(CreateTaskResult::new(record)),
                     Err(error) => {
-                        // The owner was torn down during the round trip, so
-                        // nothing here tracks the task the server made.
                         tracing::info!(
                             trace_id = %trace_id,
                             server = %server_id,
@@ -404,21 +362,13 @@ impl super::ToolRouter {
             };
         }
 
-        // Create + spawn + attach in ONE task store lock scope: `tokio::spawn`
-        // is synchronous, and the spawned future's own store accesses simply
-        // queue on this same lock, so no teardown can interleave between the
-        // record insert and the abort-handle attach. A record drained before
-        // its handle was attached would detach the future, which would keep
-        // running and holding its server's call slot. No await is held
-        // across this scope other than acquiring the lock itself.
-        let behind = self.tool_behind(tool_name);
+        // Create, spawn and attach under one lock, so no teardown falls between
+        // the record and its abort handle. A record drained without its handle
+        // would leave the call running and holding a slot of its server.
         let task = self
             .with_task_store(|store| {
-                let task = store.create(owner, tool_name, task_quota_lease)?;
+                let task = store.create(owner, source, task_quota_lease)?;
                 let task_id = task.task_id.clone();
-                if let Some((server, own_tool)) = &behind {
-                    store.record_source(&task_id, server, own_tool);
-                }
                 let router = Arc::clone(self);
                 let tool_name = tool_name.to_string();
                 let handle = tokio::spawn(async move {
@@ -473,7 +423,8 @@ impl super::ToolRouter {
             let params =
                 serde_json::to_value(crate::legacy_tasks::GetTaskParams::new(upstream_task_id))
                     .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-            let response = ask_task_upstream(&server, "tasks/get", params).await?;
+            let bound = self.server_manager.call_timeout(&server_id);
+            let response = ask_task_upstream(&server, bound, "tasks/get", params).await?;
             if let Ok(result) = crate::legacy_tasks::parse_get_result(response) {
                 let synced = self
                     .with_task_store(|store| {
@@ -491,9 +442,7 @@ impl super::ToolRouter {
             .await
     }
 
-    /// SEP-2663 projection of the same retained task record used by legacy
-    /// task clients. Refresh passthrough state first, then let `TaskStore`
-    /// build the status-specific modern payload.
+    /// The same task as a modern client sees it.
     pub async fn get_modern_task_for_owner(
         &self,
         owner: &TaskOwner,
@@ -501,11 +450,8 @@ impl super::ToolRouter {
     ) -> Result<rmcp::model::GetTaskResult, McpError> {
         let info = self.get_task_info_for_owner(owner, task_id).await?;
         if info.task.status == crate::legacy_tasks::TaskStatus::Completed {
-            // A legacy-native passthrough task created earlier in this process
-            // may later be polled by a modern client under the same durable
-            // principal. Legacy `tasks/get` carries status only; fetch and
-            // cache its separate `tasks/result` payload before projecting the
-            // modern inlined completed result.
+            // A legacy server's `tasks/get` carries only the status. Fetch the
+            // result too, which the modern shape includes.
             let _ = self.get_task_result_for_owner(owner, task_id).await?;
         }
         self.with_task_store(|store| store.get_modern_for_owner(owner, task_id))
@@ -540,7 +486,8 @@ impl super::ToolRouter {
                 upstream_task_id,
             ))
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-            let response = ask_task_upstream(&server, "tasks/result", params).await?;
+            let bound = self.server_manager.call_timeout(&server_id);
+            let response = ask_task_upstream(&server, bound, "tasks/result", params).await?;
             let mut payload = crate::legacy_tasks::parse_payload_result(response)
                 .map_err(|error| McpError::internal_error(error.to_string(), None))?
                 .0;
@@ -575,64 +522,44 @@ impl super::ToolRouter {
     /// client with a block.
     async fn task_payload(
         &self,
-        source: Option<crate::tasks::TaskSource>,
+        source: Option<ToolSource>,
         task_id: &str,
         payload: serde_json::Value,
     ) -> Result<GetTaskPayloadResult, McpError> {
         let Ok(result) = serde_json::from_value::<CallToolResult>(payload.clone()) else {
             return Ok(GetTaskPayloadResult::new(payload));
         };
-        let listed = source.as_ref().map_or_else(
-            || format!("task_result:{task_id}"),
-            |source| source.listed.clone(),
-        );
-        let behind = source
-            .as_ref()
-            .and_then(|source| source.behind.as_ref())
-            .map(|(server, own_tool)| (server.as_str(), own_tool.as_str()));
+        let source = source.unwrap_or_else(|| ToolSource {
+            listed: format!("task_result:{task_id}"),
+            behind: None,
+        });
         let spilled = self
             .artifact_store
-            .maybe_spill_result_of(behind, &listed, result)
+            .maybe_spill_result_of(&source, result)
             .await?;
         serde_json::to_value(spilled)
             .map(GetTaskPayloadResult::new)
             .map_err(|error| McpError::internal_error(error.to_string(), None))
     }
 
-    /// Tears down every task record owned by `owner` — HTTP session
-    /// `DELETE`, HTTP idle-session expiry, and IPC/daemon client disconnect
-    /// all funnel through this.
+    /// Stop every task `owner` has and forget it. Every way a session ends
+    /// comes here.
     ///
-    /// This stops execution, not just bookkeeping: any still-running locally
-    /// spawned task future is aborted (dropping a `JoinHandle` only detaches
-    /// it — the future keeps running and holding its server's
-    /// `max_concurrent` semaphore permit), and any outstanding upstream
-    /// task/request is sent a best-effort cancellation so a task-capable
-    /// upstream also stops instead of completing the call for a result
-    /// nobody will ever collect.
-    ///
-    /// Each upstream is cancelled as `cancel_task_for_owner` cancels one
-    /// (`cancel_upstream`). A failure with one upstream is logged and never
-    /// skips the rest.
-    ///
-    /// Returns in bounded time regardless of upstream behavior: local aborts
-    /// happen first and synchronously, and every upstream cancellation is
-    /// forwarded concurrently under a per-upstream timeout. Callers include the daemon's
-    /// idle-session expiry loop, which is a single serialized loop — an
-    /// unbounded hang here would permanently stop idle cleanup daemon-wide.
+    /// Local calls are aborted first, then every upstream is asked to cancel,
+    /// all at once and each within its own bound. The daemon's idle-session
+    /// loop waits for this, so a hang here would stop idle cleanup for every
+    /// client.
     pub async fn cleanup_tasks_for_owner(&self, owner: &TaskOwner) {
-        // Revoked before any upstream cleanup can be delayed or cancelled.
-        // The key matches a continuation's owner only for a principal-owned
-        // task, so a session's teardown also revokes by its principal
-        // (`sessions.rs`).
+        // Before any upstream can hold this up. The key matches a
+        // continuation's owner only for a principal-owned task, so a session's
+        // teardown also revokes by its principal (`sessions.rs`).
         self.continuation_registry.revoke_owner_key(owner.as_key());
         let drained = self
             .with_task_store(|store| store.cleanup_owner(owner))
             .await;
 
-        // Phase A: abort every still-running local future synchronously,
-        // before any upstream await — one unresponsive upstream must never
-        // delay stopping the other records' local execution.
+        // Before any upstream await, so one unresponsive upstream cannot delay
+        // stopping the others' local calls.
         let mut upstreams = Vec::new();
         for (upstream, handle) in drained {
             if let Some(handle) = handle {
@@ -643,12 +570,7 @@ impl super::ToolRouter {
             }
         }
 
-        // Phase B: forward best-effort cancellations concurrently, each
-        // bounded by its own server's call timeout. The spawned tasks run
-        // independently, so joining them serially still completes in
-        // max(per-server bound), not the sum — and a cancellation outlives
-        // even a caller that gets aborted mid-await (e.g. an HTTP DELETE
-        // request task).
+        // On tasks of their own: a cancel outlives a caller that is aborted.
         let cancellations = upstreams
             .into_iter()
             .filter_map(|upstream| self.spawn_upstream_cancel(upstream, "task owner disconnected"))
@@ -676,8 +598,7 @@ impl super::ToolRouter {
             .filter_map(|upstream| self.spawn_upstream_cancel(upstream, "task expired"))
             .collect();
         finish_cancels(cancellations).await;
-        // Dropping only after every bounded cancellation attempt releases
-        // the quota leases retained by stale live records.
+        // Releases the quota, after the cancels.
         drop(cleanup);
     }
 
@@ -701,11 +622,8 @@ impl super::ToolRouter {
             .await
     }
 
-    /// Creates a task record for `owner` with `handle` attached as its abort
-    /// handle, without going through a real upstream call. Exists as a test
-    /// probe so cross-module teardown tests (e.g. the HTTP `DELETE /mcp`
-    /// tests in `http::server`) can prove a still-running task is actually
-    /// aborted by teardown, not just that its record disappears.
+    /// A task record for `owner` with `handle` attached, without an upstream
+    /// call.
     #[cfg(test)]
     pub(crate) async fn attach_test_task_with_abort_handle(
         &self,
@@ -715,7 +633,7 @@ impl super::ToolRouter {
     ) -> crate::legacy_tasks::Task {
         let mut store = self.task_store.lock().await;
         let task = store
-            .create(owner, name, None)
+            .create(owner, ToolSource::unknown(name), None)
             .expect("test task owner must not be tombstoned");
         store.attach_abort_handle(&task.task_id, handle);
         task
@@ -752,12 +670,7 @@ impl super::ToolRouter {
         let outcome = self
             .call_tool_inner(
                 &tool_name,
-                ToolRoundInput {
-                    arguments,
-                    input_responses: None,
-                    request_state: None,
-                    expected_route: None,
-                },
+                ToolRoundInput::of(arguments),
                 progress_token,
                 downstream,
                 CallKind::Task(task_id.clone()),
@@ -821,9 +734,8 @@ impl super::ToolRouter {
                     server = %server_id,
                     "task record gone before upstream request was recorded; cancelling upstream request"
                 );
-                // The guard stays armed until this cancel resolves: an abort
-                // landing mid-cancel still fires it. A rare double cancel is
-                // harmless, a missed one is not.
+                // Defused only after this cancel, so an abort during it still
+                // cancels. Cancelling twice is harmless.
                 cancel_upstream_request(peer, request_id.clone(), "task owner disconnected", bound)
                     .await;
                 abort_guard.defuse();
@@ -845,10 +757,7 @@ mod tests {
     use crate::proxy::tests::TestGate;
     use rmcp::model::PingRequest;
 
-    /// Drop guard that flips a flag when the future holding it stops
-    /// running — this is how the tests below prove an aborted task's future
-    /// actually stopped executing, rather than merely proving its store
-    /// record disappeared.
+    /// Sets a flag when the future holding it stops.
     struct AbortObserver(Arc<AtomicBool>);
 
     impl Drop for AbortObserver {
@@ -857,10 +766,19 @@ mod tests {
         }
     }
 
-    /// Polls `flag` for up to two seconds, since `JoinHandle::abort()` only
-    /// requests cancellation — the aborted future is actually dropped the
-    /// next time the runtime polls/schedules it, which is inherently async
-    /// relative to the call to `abort()`.
+    /// A task that never ends by itself, and a flag set once it is dropped.
+    fn spawn_until_aborted() -> (Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let observer = AbortObserver(Arc::clone(&dropped));
+        let handle = tokio::spawn(async move {
+            let _observer = observer;
+            std::future::pending::<()>().await;
+        });
+        (dropped, handle)
+    }
+
+    /// `JoinHandle::abort()` only asks: the future is dropped when the runtime
+    /// next polls it.
     async fn assert_flag_eventually(flag: &Arc<AtomicBool>, what: &str) {
         for _ in 0..200 {
             if flag.load(Ordering::SeqCst) {
@@ -875,20 +793,16 @@ mod tests {
         let sm = Arc::new(ServerManager::new());
         let router = ToolRouter::new(sm, RouterConfig::default());
 
-        let dropped = Arc::new(AtomicBool::new(false));
-        let observer = AbortObserver(Arc::clone(&dropped));
-        let handle = tokio::spawn(async move {
-            let _observer = observer;
-            // Never resolves on its own — only `abort()` can stop it, just
-            // like a real `execute_tool_task` future parked on
-            // `await_response()` for an upstream that never replies.
-            std::future::pending::<()>().await;
-        });
+        let (dropped, handle) = spawn_until_aborted();
 
         {
             let mut store = router.task_store.lock().await;
             let task = store
-                .create(owner.clone(), "long_running_tool", None)
+                .create(
+                    owner.clone(),
+                    ToolSource::unknown("long_running_tool"),
+                    None,
+                )
                 .expect("create task");
             store.attach_abort_handle(&task.task_id, handle);
         }
@@ -909,20 +823,15 @@ mod tests {
         assert_flag_eventually(&dropped, "aborted local task future").await;
     }
 
+    /// An IPC disconnect and an HTTP teardown differ only in the owner key.
     #[tokio::test]
-    async fn cleanup_tasks_for_owner_aborts_long_running_local_task_for_http_session() {
-        let owner = crate::downstream_identity::http_session_task_owner("session-abort-http");
-        assert_owner_teardown_aborts_long_running_local_task(owner).await;
-    }
-
-    #[tokio::test]
-    async fn cleanup_tasks_for_owner_aborts_long_running_local_task_for_ipc_client() {
-        // IPC/daemon disconnect and HTTP session teardown both funnel
-        // through the same `cleanup_tasks_for_owner` — the owner key is the
-        // only thing that differs (`ipc:<client_id>` vs `http:<session_id>`)
-        // — so this is the shared-layer proof for the daemon teardown path.
-        let owner = crate::downstream_identity::ipc_task_owner("client-abort-ipc");
-        assert_owner_teardown_aborts_long_running_local_task(owner).await;
+    async fn cleanup_tasks_for_owner_aborts_long_running_local_task() {
+        for owner in [
+            crate::downstream_identity::http_session_task_owner("session-abort-http"),
+            crate::downstream_identity::ipc_task_owner("client-abort-ipc"),
+        ] {
+            assert_owner_teardown_aborts_long_running_local_task(owner).await;
+        }
     }
 
     #[tokio::test]
@@ -932,24 +841,22 @@ mod tests {
         let owner_a = crate::downstream_identity::http_session_task_owner("session-a");
         let owner_b = crate::downstream_identity::http_session_task_owner("session-b");
 
-        let dropped = Arc::new(AtomicBool::new(false));
-        let observer = AbortObserver(Arc::clone(&dropped));
-        let handle = tokio::spawn(async move {
-            let _observer = observer;
-            std::future::pending::<()>().await;
-        });
+        let (dropped, handle) = spawn_until_aborted();
 
         {
             let mut store = router.task_store.lock().await;
             let task = store
-                .create(owner_b.clone(), "long_running_tool", None)
+                .create(
+                    owner_b.clone(),
+                    ToolSource::unknown("long_running_tool"),
+                    None,
+                )
                 .expect("create task");
             store.attach_abort_handle(&task.task_id, handle);
         }
 
         router.cleanup_tasks_for_owner(&owner_a).await;
 
-        // An aborted task is dropped within a few scheduler turns.
         assert!(
             !yield_until(&dropped).await,
             "teardown for a different owner must not touch this task"
@@ -957,32 +864,22 @@ mod tests {
         assert_eq!(router.task_count_for_owner(&owner_b).await, 1);
     }
 
-    // ─── bounded teardown / create-vs-teardown race tests ────────────────────
-    //
-    // These drive the real enqueue/cleanup/cancel paths against an in-process
-    // duplex-connected task-capable upstream whose `enqueue_task` handler can
-    // be parked on a gate and whose `cancel_task` handler can hang forever,
-    // letting a test deterministically park a native create inside a teardown
-    // window or prove teardown stays bounded against an unresponsive upstream.
-
     use rmcp::ServiceExt as _;
     use rmcp::handler::server::ServerHandler;
     use rmcp::service::{RequestContext, RoleServer};
 
     use crate::server::{UpstreamClientHandler, UpstreamServer};
 
-    /// Shared state backing a `GatedTaskUpstreamHandler`: a gate parking
-    /// `enqueue_task` (task-wrapped tools/call), an entered flag for
-    /// deterministic sequencing, a hang switch for `cancel_task`, and a log
-    /// of every upstream task id a cancel was received for.
+    /// What a `GatedTaskUpstreamHandler` was asked, and the gate that parks its
+    /// `enqueue_task`.
     struct GatedTaskUpstreamState {
         enqueue_gate: TestGate,
         enqueue_entered: AtomicBool,
-        /// Set when a request-level `notifications/cancelled` lands for a
-        /// parked `enqueue_task` (rmcp cancels the request's `context.ct`; it
-        /// never aborts handler futures, so cooperative observation is the
-        /// only way a test can see the cancel).
+        /// Set when the parked `enqueue_task` is cancelled. rmcp cancels the
+        /// request's `context.ct` and never aborts the handler, so the handler
+        /// has to look.
         enqueue_cancelled: AtomicBool,
+        enqueue_cancel_reason: std::sync::Mutex<Option<String>>,
         enqueue_cancel_notify: tokio::sync::Notify,
         hang_task_requests: bool,
         cancel_log: std::sync::Mutex<Vec<String>>,
@@ -994,6 +891,7 @@ mod tests {
                 enqueue_gate: TestGate::new(enqueue_gate_open),
                 enqueue_entered: AtomicBool::new(false),
                 enqueue_cancelled: AtomicBool::new(false),
+                enqueue_cancel_reason: std::sync::Mutex::new(None),
                 enqueue_cancel_notify: tokio::sync::Notify::new(),
                 hang_task_requests,
                 cancel_log: std::sync::Mutex::new(Vec::new()),
@@ -1064,6 +962,8 @@ mod tests {
             let method = request["method"].as_str().unwrap_or_default();
             let Some(id) = request.get("id").cloned() else {
                 if method == "notifications/cancelled" {
+                    *state.enqueue_cancel_reason.lock().unwrap() =
+                        request["params"]["reason"].as_str().map(str::to_string);
                     state.enqueue_cancelled.store(true, Ordering::SeqCst);
                     state.enqueue_cancel_notify.notify_waiters();
                 }
@@ -1167,12 +1067,9 @@ mod tests {
         }
     }
 
-    /// Build a real, duplex-connected task-capable `UpstreamServer` backed by
-    /// the given state, mirroring `proxy::tests::connect_subscribable_upstream`.
     async fn connect_gated_task_upstream(
         name: &str,
         state: Arc<GatedTaskUpstreamState>,
-        call_timeout_secs: u64,
     ) -> UpstreamServer {
         let (server_transport, client_transport) = tokio::io::duplex(4096);
         tokio::spawn(async move {
@@ -1193,57 +1090,80 @@ mod tests {
         let capabilities = gated_legacy_task_capabilities();
 
         UpstreamServer {
-            config: gated_task_server_config(call_timeout_secs),
             capabilities,
             ..UpstreamServer::for_tests(name.to_string(), client, tools)
         }
     }
 
-    /// Owns the parked runtime used by `connect_frozen_task_upstream` and
-    /// guarantees it is released even when a regression assertion panics.
+    /// The parked runtime of `connect_frozen_task_upstream`, released even when
+    /// an assertion panics.
     struct FrozenUpstreamRuntime {
-        release: Option<std::sync::mpsc::Sender<()>>,
+        thaw: Option<std::sync::mpsc::Sender<()>>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FrozenUpstreamRuntime {
+        /// Poll the service loops again, until this is dropped.
+        fn thaw(&self) {
+            let _ = self.thaw.as_ref().map(|thaw| thaw.send(()));
+        }
     }
 
     impl Drop for FrozenUpstreamRuntime {
         fn drop(&mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
+            self.thaw.take();
+            self.stop.take();
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
         }
     }
 
-    /// Connect a real rmcp client/server pair, then stop polling the runtime
-    /// that owns their service loops. The returned client's private
-    /// 1,024-message peer queue can therefore be filled deterministically to
-    /// exercise request-handle acquisition backpressure.
+    /// A router with `server` connected to a gated task upstream.
+    async fn gated_task_router(
+        server: &str,
+        state: &Arc<GatedTaskUpstreamState>,
+        call_timeout_secs: u64,
+    ) -> Arc<ToolRouter> {
+        let sm = Arc::new(ServerManager::new());
+        sm.replace_server(
+            server,
+            &gated_task_server_config(call_timeout_secs),
+            connect_gated_task_upstream(server, Arc::clone(state)).await,
+        )
+        .await;
+        Arc::new(ToolRouter::new(sm, RouterConfig::default()))
+    }
+
+    /// Connect a real rmcp client and server, then stop polling the runtime
+    /// that owns their service loops, so the client's bounded peer queue can be
+    /// filled.
     fn connect_frozen_task_upstream(
         name: &str,
         state: Arc<GatedTaskUpstreamState>,
-        call_timeout_secs: u64,
     ) -> (UpstreamServer, FrozenUpstreamRuntime) {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (thaw_tx, thaw_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let name = name.to_string();
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("build frozen upstream runtime");
-            let upstream =
-                runtime.block_on(connect_gated_task_upstream(&name, state, call_timeout_secs));
+            let upstream = runtime.block_on(connect_gated_task_upstream(&name, state));
             ready_tx.send(upstream).expect("publish frozen upstream");
-            let _ = release_rx.recv();
+            if thaw_rx.recv().is_ok() {
+                let _ = runtime.block_on(stop_rx);
+            }
         });
         let upstream = ready_rx.recv().expect("receive frozen upstream");
         (
             upstream,
             FrozenUpstreamRuntime {
-                release: Some(release_tx),
+                thaw: Some(thaw_tx),
+                stop: Some(stop_tx),
                 thread: Some(thread),
             },
         )
@@ -1258,8 +1178,8 @@ mod tests {
         )
     }
 
-    /// Yields (never sleeps, so paused time stays frozen) until `flag` is
-    /// set, up to a fixed scheduling budget. Returns whether it was seen.
+    /// Yields until `flag` is set, without sleeping, so paused time stays
+    /// frozen. Returns whether it was seen.
     async fn yield_until(flag: &AtomicBool) -> bool {
         for _ in 0..1000 {
             tokio::task::yield_now().await;
@@ -1270,40 +1190,22 @@ mod tests {
         false
     }
 
-    /// Teardown is abort-first and bounded: an upstream whose `tasks/cancel`
-    /// never responds must neither hold back the `handle.abort()` of later
-    /// records nor hang the caller (rmcp's `send_request` has no timeout of
-    /// its own). Paused
-    /// time makes the bound assertion exact: the yield-only phase never
-    /// advances the clock, and the final join can only complete via the
-    /// per-upstream `call_timeout_secs` timer.
+    /// An upstream whose `tasks/cancel` never answers must neither delay the
+    /// abort of later records nor hang the teardown.
     #[tokio::test(start_paused = true)]
     async fn cleanup_is_bounded_and_aborts_local_tasks_before_hung_upstream_cancel() {
         let state = GatedTaskUpstreamState::new(true, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "hung",
-            connect_gated_task_upstream("hung", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("hung", &state, 5).await;
 
         let owner = crate::downstream_identity::http_session_task_owner("session-hung-teardown");
 
-        // Record 1: passthrough task on the unresponsive upstream.
-        // Record 2: still-running local future whose abort we observe.
-        let dropped = Arc::new(AtomicBool::new(false));
-        let observer = AbortObserver(Arc::clone(&dropped));
-        let handle = tokio::spawn(async move {
-            let _observer = observer;
-            std::future::pending::<()>().await;
-        });
+        let (dropped, handle) = spawn_until_aborted();
         {
             let mut store = router.task_store.lock().await;
             store
                 .create_passthrough(
                     owner.clone(),
-                    "hung_tool",
+                    ToolSource::unknown("hung_tool"),
                     &upstream_working_task("upstream-task-hung"),
                     TaskUpstreamRef::Task {
                         server_id: "hung".to_string(),
@@ -1313,7 +1215,11 @@ mod tests {
                 )
                 .expect("create passthrough record");
             let local = store
-                .create(owner.clone(), "long_running_tool", None)
+                .create(
+                    owner.clone(),
+                    ToolSource::unknown("long_running_tool"),
+                    None,
+                )
                 .expect("create local record");
             store.attach_abort_handle(&local.task_id, handle);
         }
@@ -1325,10 +1231,8 @@ mod tests {
             cleanup_router.cleanup_tasks_for_owner(&cleanup_owner).await;
         });
 
-        // Abort-first: the local future must stop while cleanup is still
-        // parked on the hung upstream's cancel. The yield loop never sleeps,
-        // so paused time stays frozen and the phase-B timeout cannot be what
-        // unblocked anything observed here.
+        // Paused time has not moved, so the cancel's timeout cannot have
+        // unblocked this.
         assert!(
             yield_until(&dropped).await,
             "local record must be aborted before the hung upstream cancel resolves"
@@ -1338,9 +1242,6 @@ mod tests {
             "cleanup must still be parked on the hung upstream cancel at this point"
         );
 
-        // Boundedness: only the per-upstream call timeout can unblock phase
-        // B (the cancel handler is parked forever). The generous outer bound
-        // trips only if teardown regresses to an unbounded await.
         tokio::time::timeout(Duration::from_secs(60), cleanup)
             .await
             .expect("cleanup_tasks_for_owner must return within the per-upstream bound")
@@ -1356,13 +1257,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stale_live_task_expiry_sends_bounded_upstream_cancellation() {
         let state = GatedTaskUpstreamState::new(true, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
-        sm.replace_server(
-            "expiry-upstream",
-            connect_gated_task_upstream("expiry-upstream", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("expiry-upstream", &state, 5).await;
 
         let owner = crate::downstream_identity::http_session_task_owner("session-expired-upstream");
         {
@@ -1370,7 +1265,7 @@ mod tests {
             store
                 .create_passthrough(
                     owner.clone(),
-                    "slow",
+                    ToolSource::unknown("slow"),
                     &upstream_working_task("upstream-expired-1"),
                     TaskUpstreamRef::Task {
                         server_id: "expiry-upstream".to_string(),
@@ -1396,19 +1291,11 @@ mod tests {
         );
     }
 
-    /// `cancel_task_for_owner`'s forwarding arm gets the same per-upstream
-    /// bound, and on timeout the caller still
-    /// gets the locally cancelled task instead of hanging forever.
+    /// On timeout the caller still gets the locally cancelled task.
     #[tokio::test(start_paused = true)]
     async fn cancel_task_for_owner_is_bounded_when_upstream_cancel_hangs() {
         let state = GatedTaskUpstreamState::new(true, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "hung",
-            connect_gated_task_upstream("hung", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("hung", &state, 5).await;
 
         let owner = crate::downstream_identity::http_session_task_owner("session-hung-cancel");
         let task = router
@@ -1417,7 +1304,7 @@ mod tests {
             .await
             .create_passthrough(
                 owner.clone(),
-                "hung_tool",
+                ToolSource::unknown("hung_tool"),
                 &upstream_working_task("upstream-task-hung"),
                 TaskUpstreamRef::Task {
                     server_id: "hung".to_string(),
@@ -1442,18 +1329,10 @@ mod tests {
         );
     }
 
-    /// Asking a task-native upstream that never answers about its task
-    /// fails at the server's call timeout instead of waiting forever.
     #[tokio::test(start_paused = true)]
     async fn task_status_and_result_are_bounded_when_upstream_hangs() {
         let state = GatedTaskUpstreamState::new(true, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
-        sm.replace_server(
-            "hung",
-            connect_gated_task_upstream("hung", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("hung", &state, 5).await;
 
         let owner = crate::downstream_identity::http_session_task_owner("session-hung-get");
         let task = router
@@ -1462,7 +1341,7 @@ mod tests {
             .await
             .create_passthrough(
                 owner.clone(),
-                "hung_tool",
+                ToolSource::unknown("hung_tool"),
                 &upstream_working_task("upstream-task-hung"),
                 TaskUpstreamRef::Task {
                     server_id: "hung".to_string(),
@@ -1490,30 +1369,19 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(10));
     }
 
-    /// A teardown that runs while the native path's upstream
-    /// CallToolRequest is still in flight sees no record yet. The enqueue
-    /// must then error, leave no record for the torn-down owner, and send
-    /// the upstream a cancel for the task it created.
+    /// A teardown during the upstream round trip sees no record yet. The create
+    /// must then fail, leave no record, and cancel the task the upstream made.
     #[tokio::test]
     async fn native_enqueue_racing_teardown_cancels_upstream_and_returns_error() {
         let state = GatedTaskUpstreamState::new(false, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("mock", &state, 5).await;
 
         let mut routes = HashMap::new();
         routes.insert(
             "Mock__hang".to_string(),
             ("mock".to_string(), "hang".to_string()),
         );
-        router.replace_snapshot(RouterSnapshot {
-            routes,
-            ..Default::default()
-        });
+        router.replace_snapshot(RouterSnapshot::for_test(routes, Vec::new()));
 
         let owner = crate::downstream_identity::http_session_task_owner("session-native-race");
         let enqueue_router = Arc::clone(&router);
@@ -1524,17 +1392,13 @@ mod tests {
                 .await
         });
 
-        // Park the upstream round trip inside the mock's enqueue handler.
         assert!(
             yield_until(&state.enqueue_entered).await,
             "upstream enqueue handler must have been entered"
         );
 
-        // Teardown interleaves while the create is still in flight upstream.
         router.cleanup_tasks_for_owner(&owner).await;
 
-        // Release the gate: the CreateTaskResult now lands on a tombstoned
-        // owner.
         state.enqueue_gate.open();
         let result = tokio::time::timeout(Duration::from_secs(10), enqueue)
             .await
@@ -1554,35 +1418,19 @@ mod tests {
             "the upstream must be told to cancel the native task it created"
         );
 
-        // Tombstone hygiene: with the in-flight enqueue resolved, the
-        // tombstone is gone and a fresh create for the same owner key
-        // succeeds again.
+        // The owner can create again once the create has ended.
         router
             .task_store
             .lock()
             .await
-            .create(owner.clone(), "fresh_tool", None)
+            .create(owner.clone(), ToolSource::unknown("fresh_tool"), None)
             .expect("fresh create after the tombstone cleared");
         assert_eq!(router.task_count_for_owner(&owner).await, 1);
     }
 
-    /// Request creation itself is backpressured by rmcp's bounded peer
-    /// channel. The configured call timeout must cover that acquisition as
-    /// well as the response; otherwise the detached owner-create guard can
-    /// remain live forever before a request id even exists to cancel.
-    #[tokio::test(start_paused = true)]
-    async fn native_enqueue_bounds_request_handle_acquisition() {
-        let state = GatedTaskUpstreamState::new(false, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        let (upstream, _frozen_runtime) =
-            connect_frozen_task_upstream("mock", Arc::clone(&state), 2);
-        let peer = upstream.client.peer().clone();
-        sm.replace_server("mock", upstream).await;
-
-        // The service runtime is parked, so nothing drains rmcp's private
-        // peer channel. Fill its documented 1,024 slots with requests whose
-        // handles are intentionally dropped; the next send must backpressure.
+    /// Fill the 1,024 slots of a frozen upstream's peer channel, so the next
+    /// send waits.
+    async fn fill_peer_queue(peer: &rmcp::service::Peer<rmcp::RoleClient>) {
         for index in 0..1024 {
             tokio::time::timeout(
                 Duration::from_secs(1),
@@ -1595,16 +1443,28 @@ mod tests {
             .unwrap_or_else(|_| panic!("peer queue filled before slot {index}"))
             .expect("queue ping request");
         }
+    }
+
+    /// rmcp's bounded peer channel can hold a request back before it has an id
+    /// to cancel, so the call timeout must cover sending too.
+    #[tokio::test(start_paused = true)]
+    async fn native_enqueue_bounds_request_handle_acquisition() {
+        let state = GatedTaskUpstreamState::new(false, true);
+        let sm = Arc::new(ServerManager::new());
+        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
+        let (upstream, _frozen_runtime) = connect_frozen_task_upstream("mock", Arc::clone(&state));
+        let peer = upstream.client.peer().clone();
+        sm.replace_server("mock", &gated_task_server_config(2), upstream)
+            .await;
+
+        fill_peer_queue(&peer).await;
 
         let mut routes = HashMap::new();
         routes.insert(
             "Mock__echo".to_string(),
             ("mock".to_string(), "echo".to_string()),
         );
-        router.replace_snapshot(RouterSnapshot {
-            routes,
-            ..Default::default()
-        });
+        router.replace_snapshot(RouterSnapshot::for_test(routes, Vec::new()));
 
         let owner = crate::downstream_identity::http_session_task_owner("session-full-peer-queue");
         let result = tokio::time::timeout(
@@ -1619,19 +1479,15 @@ mod tests {
         assert_eq!(router.task_count_for_owner(&owner).await, 0);
     }
 
-    /// Installs a snapshot exposing exactly one routed tool, so enqueue
-    /// tests can route `exposed` to (`server_id`, `original`) without a
-    /// full `refresh_tools` round trip.
+    /// A snapshot with the one tool `exposed`, routed to (`server_id`,
+    /// `original`).
     fn install_single_route(router: &ToolRouter, exposed: &str, server_id: &str, original: &str) {
         let mut routes = HashMap::new();
         routes.insert(
             exposed.to_string(),
             (server_id.to_string(), original.to_string()),
         );
-        router.replace_snapshot(RouterSnapshot {
-            routes,
-            ..Default::default()
-        });
+        router.replace_snapshot(RouterSnapshot::for_test(routes, Vec::new()));
     }
 
     fn authorized_task_context(
@@ -1660,16 +1516,48 @@ mod tests {
         )
     }
 
+    /// The call is still waiting for a slot in rmcp's queue when the client
+    /// cancels it, so there is no request id to cancel yet.
+    #[tokio::test]
+    async fn a_cancel_before_the_request_has_an_id_reaches_the_server_with_its_reason() {
+        let state = GatedTaskUpstreamState::new(false, false);
+        let sm = Arc::new(ServerManager::new());
+        let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
+        let (upstream, frozen_runtime) = connect_frozen_task_upstream("mock", Arc::clone(&state));
+        fill_peer_queue(upstream.client.peer()).await;
+        sm.replace_server("mock", &gated_task_server_config(30), upstream)
+            .await;
+        install_single_route(&router, "Mock__hang", "mock", "hang");
+
+        let context =
+            DownstreamCallContext::ipc("client", RequestId::Number(1), ClientType::Unknown, None);
+        let mut call = Box::pin(router.call_tool_with_context(
+            "Mock__hang",
+            None,
+            None,
+            Some(context.clone()),
+        ));
+        assert!(futures::poll!(&mut call).is_pending());
+        router.cancel_downstream_request(&context, Some("user stopped it".to_string()));
+
+        frozen_runtime.thaw();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(call, state.wait_for_enqueue_cancel())
+        })
+        .await
+        .expect("the server hears of the cancel")
+        .0
+        .expect_err("a cancelled call has no result");
+        assert_eq!(
+            state.enqueue_cancel_reason.lock().unwrap().as_deref(),
+            Some("user stopped it")
+        );
+    }
+
     #[tokio::test]
     async fn modern_downstream_forces_local_wrapper_around_legacy_native_upstream() {
         let state = GatedTaskUpstreamState::new(false, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("mock", &state, 5).await;
         install_single_route(&router, "Mock__echo", "mock", "echo");
 
         let principal = crate::types::PrincipalId::downstream_oauth(
@@ -1712,10 +1600,7 @@ mod tests {
     #[tokio::test]
     async fn modern_get_inlines_result_for_legacy_passthrough_completed_in_same_process() {
         let state = GatedTaskUpstreamState::new(false, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server("mock", connect_gated_task_upstream("mock", state, 5).await)
-            .await;
+        let router = gated_task_router("mock", &state, 5).await;
         let owner = TaskOwner::new(Arc::<str>::from("shared-durable-principal"));
         let local = router
             .task_store
@@ -1723,7 +1608,7 @@ mod tests {
             .await
             .create_passthrough(
                 owner.clone(),
-                "Mock__echo",
+                ToolSource::unknown("Mock__echo"),
                 &upstream_working_task("upstream-task-1"),
                 TaskUpstreamRef::Task {
                     server_id: "mock".to_string(),
@@ -1851,10 +1736,8 @@ mod tests {
             .expect("cleanup must release global capacity");
     }
 
-    /// An owner-liveness probe reporting the owner closed must
-    /// refuse the create outright — before route lookup, before any
-    /// upstream traffic — leave no record, release the lifecycle-ledger
-    /// entry (guard at zero), and leave no tombstone behind.
+    /// A create for a session that is already gone is refused before any
+    /// upstream traffic and leaves nothing behind.
     #[tokio::test]
     async fn enqueue_refuses_when_owner_liveness_probe_reports_closed() {
         let sm = Arc::new(ServerManager::new());
@@ -1882,28 +1765,17 @@ mod tests {
             !store.owner_has_lifecycle_entry(&owner),
             "the create guard must be released — ledger back at zero for this owner"
         );
-        // No tombstone residue either: a later create for the same owner
-        // key (e.g. an IPC client id that reconnected) succeeds.
         store
-            .create(owner.clone(), "fresh_tool", None)
+            .create(owner.clone(), ToolSource::unknown("fresh_tool"), None)
             .expect("fresh create after a probe refusal");
     }
 
-    /// A native create whose upstream never answers must
-    /// resolve within the per-upstream `call_timeout_secs` bound (paused
-    /// time: only that timer can unblock it), surface a timeout error,
-    /// send the upstream a request-level cancel for the parked call, and
-    /// leave neither a record nor a ledger entry behind.
+    /// A create the upstream never answers ends at the server's call timeout,
+    /// is cancelled upstream, and leaves nothing behind.
     #[tokio::test(start_paused = true)]
     async fn hung_native_create_is_bounded_and_cancels_upstream_request() {
         let state = GatedTaskUpstreamState::new(false, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 2).await,
-        )
-        .await;
+        let router = gated_task_router("mock", &state, 2).await;
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
         let owner =
@@ -1916,17 +1788,11 @@ mod tests {
                 .await
         });
 
-        // Park the round trip inside the upstream's enqueue handler; the
-        // yield loop never sleeps, so paused time stays frozen until the
-        // create is provably in flight.
         assert!(
             yield_until(&state.enqueue_entered).await,
             "upstream enqueue handler must have been entered"
         );
 
-        // Only the enqueue-side call-timeout timer can resolve this join;
-        // the generous outer bound trips only if the create regresses to an
-        // unbounded await.
         let result = tokio::time::timeout(Duration::from_secs(60), enqueue)
             .await
             .expect("hung native create must resolve within the per-upstream bound")
@@ -1938,8 +1804,6 @@ mod tests {
             error.message
         );
 
-        // The bounded request-level cancel must actually reach the upstream
-        // and unblock its parked handler.
         assert!(
             yield_until(&state.enqueue_cancelled).await,
             "the upstream must receive a request-level cancel for the timed-out create"
@@ -1956,23 +1820,21 @@ mod tests {
             "the create guard must be released after the timeout"
         );
         store
-            .create(owner.clone(), "fresh_tool", None)
+            .create(owner.clone(), ToolSource::unknown("fresh_tool"), None)
             .expect("fresh create after the timed-out enqueue resolved");
     }
 
-    /// The reaper arm for a `CreateTaskResult` that
-    /// lands after the create already timed out — driven directly through
-    /// the response oneshot, because through the full stack rmcp resolves
-    /// the responder with `Cancelled` once our request-level cancel is
-    /// sent, making the late-result race unreachable deterministically.
-    /// The reaper must cancel the late-created upstream task by id.
+    /// Driven through the response channel itself: through the whole stack rmcp
+    /// answers `Cancelled` once the cancel is sent, so the late result cannot
+    /// be timed.
     #[tokio::test]
     async fn native_create_reaper_cancels_late_created_upstream_task() {
         let state = GatedTaskUpstreamState::new(false, true);
         let sm = Arc::new(ServerManager::new());
         sm.replace_server(
             "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 5).await,
+            &gated_task_server_config(5),
+            connect_gated_task_upstream("mock", Arc::clone(&state)).await,
         )
         .await;
 
@@ -2000,21 +1862,12 @@ mod tests {
         );
     }
 
-    /// Dropping the enqueue caller mid-round-trip (axum drops
-    /// its POST handler future when the HTTP client disconnects) must not
-    /// orphan the native create — the detached round trip completes on its
-    /// own and records the created task for the still-live owner, leaving
-    /// it retrievable instead of running upstream untracked.
+    /// axum drops its POST handler when the HTTP client disconnects. The task
+    /// the upstream makes must still be recorded for its live owner.
     #[tokio::test]
     async fn dropped_enqueue_caller_does_not_orphan_native_create() {
         let state = GatedTaskUpstreamState::new(false, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("mock", &state, 5).await;
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
         let owner = crate::downstream_identity::http_session_task_owner("session-caller-drop");
@@ -2031,12 +1884,9 @@ mod tests {
             "upstream enqueue handler must have been entered"
         );
 
-        // The caller dies while the create is still in flight upstream.
         enqueue.abort();
         let _ = enqueue.await;
 
-        // The detached round trip must survive the caller's death: once the
-        // upstream answers, the task is recorded for the live owner.
         state.enqueue_gate.open();
         let mut recorded = false;
         for _ in 0..200 {
@@ -2055,8 +1905,6 @@ mod tests {
             "a live owner's recorded task must not be cancelled"
         );
 
-        // Ledger hygiene: the guard travelled with the detached round trip
-        // and is released once it completes.
         let mut released = false;
         for _ in 0..200 {
             if !router
@@ -2076,15 +1924,9 @@ mod tests {
         );
     }
 
-    // ─── wrapper-path (non-task-capable upstream) send-to-record gap tests ───
-
-    /// Shared state backing a `GatedCallUpstreamHandler`: a plain
-    /// (non-task-capable) upstream whose `call_tool` parks on a gate until
-    /// the request-level cancellation token fires, recording both entry and
-    /// cancellation. rmcp cancels `context.ct` when a request-level
-    /// `notifications/cancelled` arrives — it never aborts handler futures
-    /// — so this cooperative observation is how the tests below prove the
-    /// proxy's cancel actually reached the upstream.
+    /// What a `GatedCallUpstreamHandler`, a server without tasks, was asked.
+    /// rmcp cancels the request's `context.ct` and never aborts the handler, so
+    /// the handler has to look.
     struct GatedCallUpstreamState {
         call_gate: TestGate,
         call_entered: AtomicBool,
@@ -2107,8 +1949,6 @@ mod tests {
 
     impl ServerHandler for GatedCallUpstreamHandler {
         fn get_info(&self) -> ServerInfo {
-            // No tasks capability: enqueue takes the local-wrapper path and
-            // `execute_tool_task` drives this upstream via plain tools/call.
             ServerInfo::new(ServerCapabilities::default())
         }
 
@@ -2133,23 +1973,26 @@ mod tests {
         }
     }
 
-    /// Build a real, duplex-connected NON-task-capable `UpstreamServer`
-    /// backed by the given state, mirroring `connect_gated_task_upstream`.
     async fn connect_gated_call_upstream(
         name: &str,
         state: Arc<GatedCallUpstreamState>,
-        call_timeout_secs: u64,
     ) -> UpstreamServer {
-        connect_call_upstream(name, GatedCallUpstreamHandler { state }, call_timeout_secs).await
+        connect_call_upstream(name, GatedCallUpstreamHandler { state }).await
     }
 
-    /// A duplex-connected, non-task-capable `UpstreamServer` served by
-    /// `upstream`.
-    async fn connect_call_upstream(
-        name: &str,
-        upstream: impl ServerHandler,
-        call_timeout_secs: u64,
-    ) -> UpstreamServer {
+    /// A router with `mock` connected to a gated call upstream.
+    async fn gated_call_router(state: &Arc<GatedCallUpstreamState>) -> Arc<ToolRouter> {
+        let sm = Arc::new(ServerManager::new());
+        sm.replace_server(
+            "mock",
+            &gated_task_server_config(5),
+            connect_gated_call_upstream("mock", Arc::clone(state)).await,
+        )
+        .await;
+        Arc::new(ToolRouter::new(sm, RouterConfig::default()))
+    }
+
+    async fn connect_call_upstream(name: &str, upstream: impl ServerHandler) -> UpstreamServer {
         let (server_transport, client_transport) = tokio::io::duplex(4096);
         tokio::spawn(async move {
             let server = upstream
@@ -2171,27 +2014,18 @@ mod tests {
             .expect("connect gated call upstream test client");
 
         UpstreamServer {
-            config: gated_task_server_config(call_timeout_secs),
             ..UpstreamServer::for_tests(name.to_string(), client, tools)
         }
     }
 
-    /// The record vanishes between `send_cancellable_request`
-    /// and `set_upstream_request` (owner teardown drained the store while
-    /// the executor was parked on the store lock). No teardown path can
-    /// ever cancel this request — the executor's Missing branch must send
-    /// the explicit request-level cancel itself, release its concurrency
-    /// permit, and return without inserting anything.
+    /// The owner is torn down after the request was sent and before it is on
+    /// the record. Only the executor still knows the request, so it must cancel
+    /// it and give its call slot back.
     #[tokio::test]
     async fn record_vanishing_between_send_and_record_cancels_upstream_request() {
         let state = GatedCallUpstreamState::new();
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_call_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_call_router(&state).await;
+        let sm = router.server_manager();
         sm.apply_live_settings("mock", &one_call_at_a_time());
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
@@ -2201,10 +2035,8 @@ mod tests {
             .await
             .expect("enqueue local wrapper task");
 
-        // Hold the store lock BEFORE the spawned executor can reach
-        // `set_upstream_request`: the executor sends the upstream request,
-        // then parks on this lock — a deterministic stand-in for teardown
-        // winning the race to the store.
+        // Held before the executor can reach `set_upstream_request`, so it
+        // parks there with the request sent.
         let mut store = router.task_store.lock().await;
         assert!(
             yield_until(&state.call_entered).await,
@@ -2218,22 +2050,17 @@ mod tests {
             "the upstream request must not be recorded yet — this test targets the gap"
         );
 
-        // Drain the record WITHOUT aborting the executor (dropping a
-        // JoinHandle detaches), exactly what the executor observes when
-        // teardown ran in the gap.
+        // Drained without the abort, as the executor would see it.
         let drained = store.cleanup_owner(&owner);
         assert_eq!(drained.len(), 1, "exactly the one wrapper record");
         drop(drained);
         drop(store);
 
-        // The executor resumes, sees Missing, and must cancel upstream.
         assert!(
             yield_until(&state.call_cancelled).await,
             "the executor must send an explicit request-level cancel when its record is gone"
         );
 
-        // The permit must come back: the Missing branch returns instead of
-        // holding the server's `max_concurrent` slot on a dead call.
         let semaphore = sm
             .call_slots("mock")
             .expect("mock semaphore installed above");
@@ -2256,20 +2083,13 @@ mod tests {
         );
     }
 
-    /// Teardown's phase-A `handle.abort()` lands in the
-    /// send-to-record gap. The dropped executor future can no longer cancel
-    /// anything itself — the armed `UpstreamRequestCancelGuard`'s Drop must
-    /// fire the request-level cancel for the in-flight upstream call.
+    /// The same gap, with the executor aborted in it: the dropped guard sends
+    /// the cancel.
     #[tokio::test]
     async fn abort_between_send_and_record_fires_cancel_guard() {
         let state = GatedCallUpstreamState::new();
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_call_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_call_router(&state).await;
+        let sm = router.server_manager();
         sm.apply_live_settings("mock", &one_call_at_a_time());
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
@@ -2279,9 +2099,6 @@ mod tests {
             .await
             .expect("enqueue local wrapper task");
 
-        // The executor has sent the
-        // request (call_tool entered), armed its guard, and is parked on
-        // the store lock we hold — still pre-record.
         let mut store = router.task_store.lock().await;
         assert!(
             yield_until(&state.call_entered).await,
@@ -2295,7 +2112,6 @@ mod tests {
             "the upstream request must not be recorded yet — this test targets the gap"
         );
 
-        // Drain AND abort, exactly like `cleanup_tasks_for_owner` phase A.
         let drained = store.cleanup_owner(&owner);
         assert_eq!(drained.len(), 1, "exactly the one wrapper record");
         for (upstream, handle) in drained {
@@ -2309,14 +2125,11 @@ mod tests {
         }
         drop(store);
 
-        // The aborted executor is dropped at the lock await; only the armed
-        // guard's Drop can cancel the in-flight upstream call now.
         assert!(
             yield_until(&state.call_cancelled).await,
             "the abort-cancel guard must fire a request-level cancel for the in-flight call"
         );
 
-        // The permit died with the aborted future.
         let semaphore = sm
             .call_slots("mock")
             .expect("mock semaphore installed above");
@@ -2361,13 +2174,8 @@ mod tests {
     #[tokio::test]
     async fn a_task_on_a_server_waiting_for_sign_in_fails_without_calling_it() {
         let state = GatedCallUpstreamState::new();
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_call_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_call_router(&state).await;
+        let sm = router.server_manager();
         sm.mark_auth_required("mock");
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
@@ -2391,8 +2199,12 @@ mod tests {
         let connect = |state: Arc<GatedTaskUpstreamState>| async move {
             let sm = Arc::new(ServerManager::new());
             let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-            sm.replace_server("mock", connect_gated_task_upstream("mock", state, 5).await)
-                .await;
+            sm.replace_server(
+                "mock",
+                &gated_task_server_config(5),
+                connect_gated_task_upstream("mock", state).await,
+            )
+            .await;
             install_single_route(&router, "Mock__echo", "mock", "echo");
             (sm, router)
         };
@@ -2445,7 +2257,8 @@ mod tests {
         let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
         sm.replace_server(
             "mock",
-            connect_call_upstream("mock", SkillLinkUpstream, 5).await,
+            &gated_task_server_config(5),
+            connect_call_upstream("mock", SkillLinkUpstream).await,
         )
         .await;
         install_single_route(&router, "Mock__skill", "mock", "skill");
@@ -2512,7 +2325,7 @@ mod tests {
             .task_store
             .lock()
             .await
-            .create(owner.clone(), "Mock__echo", None)
+            .create(owner.clone(), ToolSource::unknown("Mock__echo"), None)
             .expect("task");
         let page = |cursor: &str| {
             let mut request = PaginatedRequestParams::default();

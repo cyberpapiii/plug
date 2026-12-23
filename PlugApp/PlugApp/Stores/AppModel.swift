@@ -12,21 +12,6 @@ final class AppModel {
     /// stopped until the drop outlasts `reconnectGrace`.
     enum ConnectionState: Equatable { case disconnected, unresponsive, connecting, reconnecting, incompatible, ready }
 
-    struct ServerPresentation: Identifiable, Equatable {
-        let configured: ConfiguredServer
-        let runtime: ServerStatus?
-        var daemonUptimeSecs: UInt64 = 0
-        var id: String { configured.name }
-        var health: ServerHealth {
-            ServerHealth(
-                daemonValue: runtime?.health,
-                enabled: configured.enabled,
-                daemonUptimeSecs: daemonUptimeSecs
-            )
-        }
-        var toolCount: Int { runtime?.toolCount ?? 0 }
-    }
-
     let gate: ReconciliationGate
     let actions: PlugActions
     private let daemon: DaemonClient
@@ -85,9 +70,7 @@ final class AppModel {
         // Built here and not as the default argument: Swift 6.1 crashes
         // compiling that call in a default argument.
         gate = ReconciliationGate(
-            coordinator: coordinator ?? InstallationCoordinator(
-                serviceDisabled: serviceDisabled, laterRetryDelay: .seconds(300)
-            ),
+            coordinator: coordinator ?? InstallationCoordinator(serviceDisabled: serviceDisabled),
             marker: serviceDisabled
         )
         self.foregroundPollInterval = foregroundPollInterval
@@ -121,28 +104,17 @@ final class AppModel {
         let wasWatched = watcherCount > 0
         watcherCount = max(0, watcherCount + (watching ? 1 : -1))
         guard watching else { return }
-        // The poll loop may be halfway through a background sleep. Left alone,
-        // a panel opened now would show state up to that long out of date
-        // until the sleep ran out, so start the loop over at the new pace.
+        // The poll loop may be halfway through a background sleep, and a panel
+        // opened now would show state up to that long out of date. Start the loop
+        // over at the new pace.
         if !wasWatched, monitoringTask != nil { startMonitoring() }
         Task { await refresh() }
-    }
-
-    var visibleServers: [ServerPresentation] {
-        let runtimeByName = Dictionary(snapshot.servers.map { ($0.serverId, $0) }, uniquingKeysWith: { first, _ in first })
-        return Self.displayOrder(snapshot.configuredServers.map {
-            ServerPresentation(
-                configured: $0,
-                runtime: runtimeByName[$0.name],
-                daemonUptimeSecs: snapshot.uptimeSecs
-            )
-        })
     }
 
     /// Servers that are not working come first; each group keeps config order.
     /// It reads the same health the rows show, so a degraded server, which
     /// still routes calls, sorts with the working ones.
-    static func displayOrder(_ servers: [ServerPresentation]) -> [ServerPresentation] {
+    static func displayOrder(_ servers: [ServerFacts]) -> [ServerFacts] {
         servers.enumerated().sorted {
             let lhsBad = $0.element.health != .working
             let rhsBad = $1.element.health != .working
@@ -156,35 +128,36 @@ final class AppModel {
     /// inputs changes.
     var situation: PlugSituation {
         let key = SituationKey(
-            revision: snapshotRevision,
+            clients: ClientsKey(snapshot: snapshot, apps: actions.connectableApps),
             setup: setup,
             runtime: runtime,
             signingIn: actions.signingInServers
         )
-        // Read so a view that only ever sees the kept value still follows
-        // the snapshot.
-        _ = snapshot.runtimeVersion
-        if let kept = keptSituation, kept.key == key { return kept.value }
-        let value = PlugSituation(
-            setup: key.setup,
-            runtime: key.runtime,
-            servers: serverFacts,
-            connectedClients: clientNames.connectedClients(snapshot.liveSessions),
-            version: snapshot.runtimeVersion
-        )
-        keptSituation = (key, value)
-        return value
+        return keptSituation.value(for: key) { key in
+            PlugSituation(
+                setup: key.setup,
+                runtime: key.runtime,
+                servers: serverFacts,
+                connectedClients: clientRoster.connectedClients(names: clientNames)
+            )
+        }
+    }
+
+    private struct ClientsKey: Equatable {
+        let snapshot: OperatorSnapshot
+        let apps: [LinkableApp]
     }
 
     private struct SituationKey: Equatable {
-        let revision: Int
+        let clients: ClientsKey
         let setup: PlugSituation.Setup
         let runtime: PlugSituation.Runtime
         let signingIn: Set<String>
     }
 
-    @ObservationIgnored private var snapshotRevision = 0
-    @ObservationIgnored private var keptSituation: (key: SituationKey, value: PlugSituation)?
+    private let keptSituation = Kept<SituationKey, PlugSituation>()
+    private let keptClientNames = Kept<OperatorSnapshot, ClientNames>()
+    private let keptClientRoster = Kept<ClientsKey, ClientRoster>()
 
     private var setup: PlugSituation.Setup {
         if !serviceEnabled { return .ready }
@@ -197,56 +170,48 @@ final class AppModel {
         // change the installation, and those are worth a word.
         case .reconcilingUpdate(.inspecting), .reconcilingUpdate(.waitingToRetry): return .ready
         case .reconcilingUpdate: return .settingUp
-        case let .repairableDrift(drift): return .needsRepair(detail: drift.detail)
-        case let .blocked(failure): return .blocked(detail: failure.detail, hasLog: failure.logURL != nil)
+        case let .repairableDrift(detail): return .needsRepair(detail: detail)
+        case let .blocked(detail): return .blocked(detail: detail)
         }
     }
 
-    /// A call in the words every surface uses, under the name its owner gave
-    /// the client that made it.
     func call(_ event: ActivityEvent) -> CallFacts {
         clientNames.call(event, delimiter: snapshot.prefixDelimiter)
     }
 
     /// The names and places the owner gave clients. The Clients page asks
-    /// for it for every session of every row, so it is built once a snapshot.
+    /// for it for every session of every row.
     var clientNames: ClientNames {
-        // Read first, so a view that only ever sees the kept value still
-        // follows the snapshot.
-        let snapshot = snapshot
-        if let kept = keptClientNames, kept.revision == snapshotRevision { return kept.value }
-        let value = ClientNames(snapshot: snapshot)
-        keptClientNames = (snapshotRevision, value)
-        return value
+        keptClientNames.value(for: snapshot) { ClientNames(snapshot: $0) }
     }
 
-    @ObservationIgnored private var keptClientNames: (revision: Int, value: ClientNames)?
+    var clientRoster: ClientRoster {
+        let names = clientNames
+        return keptClientRoster.value(for: ClientsKey(snapshot: snapshot, apps: actions.connectableApps)) {
+            ClientRoster(snapshot: $0.snapshot, names: names, apps: $0.apps)
+        }
+    }
 
     var verdict: Verdict { PlugVerdict.verdict(for: situation) }
 
-    var serverFacts: [ServerFacts] {
-        let auth = Dictionary(
+    private var serverFacts: [ServerFacts] {
+        let accounts = Dictionary(
             snapshot.upstreamAuth.map { ($0.name, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        return visibleServers.map { server in
-            let account = auth[server.configured.name]
-            var facts = ServerFacts(
-                name: server.configured.name,
-                enabled: server.configured.enabled,
-                transport: server.configured.transport,
-                usesOAuth: server.configured.oauth,
-                health: server.health,
-                toolCount: server.toolCount,
-                error: server.runtime?.error,
-                isSigningIn: actions.signingInServers.contains(server.configured.name),
-                tokenExpiresInSecs: account?.tokenExpiresInSecs,
-                authWarnings: account?.warnings ?? []
+        let statuses = Dictionary(
+            snapshot.servers.map { ($0.serverId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return Self.displayOrder(snapshot.configuredServers.map {
+            ServerFacts(
+                configured: $0,
+                status: statuses[$0.name],
+                account: accounts[$0.name],
+                daemonUptimeSecs: snapshot.uptimeSecs,
+                isSigningIn: actions.signingInServers.contains($0.name)
             )
-            facts.selectedProtocolVersion = server.runtime?.selectedProtocolVersion
-            facts.protocolNote = server.runtime?.protocolNote
-            return facts
-        }
+        })
     }
 
     private var runtime: PlugSituation.Runtime {
@@ -284,7 +249,6 @@ final class AppModel {
 
     var canMutate: Bool { gate.serviceEnabled && !gate.isChangingService && connectionState == .ready }
 
-    /// Where this Mac is in the three first-run steps.
     var firstRunGuide: FirstRunGuide {
         FirstRunGuide(
             serverCount: snapshot.configuredServers.count,
@@ -294,7 +258,6 @@ final class AppModel {
         )
     }
 
-    /// Recent calls that touched one server, newest first.
     func recentActivity(for server: String, limit: Int = 12) -> [ActivityEvent] {
         activities
             .filter { $0.server == server }
@@ -303,9 +266,6 @@ final class AppModel {
             .map { $0 }
     }
 
-    // MARK: Reading the daemon
-
-    /// One complete server definition, for editing.
     func serverConfig(name: String) async throws -> ServerConfig {
         try await daemon.serverConfig(name: name)
     }
@@ -318,10 +278,8 @@ final class AppModel {
         guard !hasStarted else { return }
         hasStarted = true
         guard gate.serviceEnabled else { return }
-        // Every launch opens with a pass that only reads the installation,
-        // and the daemon is nearly always already running. Waiting for the
-        // pass before asking the daemon anything kept a healthy Plug on
-        // "Starting…" for seconds.
+        // Every launch opens with a pass that only reads the installation, and the
+        // daemon is nearly always already running, so it is asked right away.
         let readsDuringLaunch = gate.isOnlyInspecting
         // A task of the model's own: the surface that asked may go away before
         // launch is over, and Plug must still end up watching the daemon.
@@ -339,16 +297,13 @@ final class AppModel {
         monitoringTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let interval = self?.pollInterval else { return }
-                // A tenth of the wait is slack, so the system can wake Plug
-                // along with other work instead of for this alone.
+                // Slack, so the system can wake Plug along with other work.
                 try? await Task.sleep(for: interval, tolerance: interval / 10)
                 guard !Task.isCancelled else { return }
                 await self?.refresh()
             }
         }
     }
-
-    // MARK: Installation and the service
 
     func reconcile(trigger: ReconciliationTrigger) async {
         await gate.reconcile(trigger: trigger)
@@ -366,8 +321,8 @@ final class AppModel {
     func retryConnection() async {
         if !gate.serviceEnabled { await setServiceEnabled(true); return }
         attemptedSkewRecovery = false
-        // Someone pressed Start. Polls no longer flip a stopped Plug to
-        // "Starting…", so the press is the one place that says it is trying.
+        // Polls leave a stopped Plug's headline alone, so the press is the one
+        // place that says it is trying.
         if connectionState == .disconnected { connectionState = .connecting }
         await retry()
         await refresh()
@@ -379,7 +334,6 @@ final class AppModel {
     func restartService() async {
         let accepted = await gate.restart { [weak self] in self?.actions.report("restart Plug", $0) }
         guard accepted else { return }
-        // The daemon behind the open descriptor is gone.
         await daemon.disconnect()
         await refresh()
     }
@@ -408,8 +362,6 @@ final class AppModel {
             connectionLostAt = nil
         }
     }
-
-    // MARK: Polling
 
     /// Reads the daemon's state. A call that arrives while a read is already
     /// running waits for one more read that starts after it, because the caller
@@ -441,9 +393,8 @@ final class AppModel {
         await task.value
     }
 
-    /// No `.connecting` flip on the way in: a poll of a stopped Plug used to
-    /// say "Starting…" for the length of each failed attempt, so the headline
-    /// flickered between that and "not running" every poll.
+    /// No `.connecting` on the way in: a poll of a stopped Plug would flip the
+    /// headline to "Starting…" and back every time.
     private func readDaemonState(forceCatalog: Bool) async {
         let wasReady = connectionState == .ready
         do {
@@ -465,8 +416,8 @@ final class AppModel {
     /// A drop from a working connection reads as reconnecting, and polls
     /// briskly, until it outlasts the grace. Only then is Plug stopped.
     private func connectionLost(_ error: any Error) {
-        // A stopped Plug fails every poll the same way. Saying so again
-        // would draw every view again for nothing.
+        // A stopped Plug fails every poll the same way, and saying so again would
+        // draw every view again.
         let message = error.localizedDescription
         if connectionError != message { connectionError = message }
         let nextState: ConnectionState = (error as? PlugIPCError == .timedOut) ? .unresponsive : .disconnected
@@ -484,7 +435,6 @@ final class AppModel {
         connectionLostAt = since
         guard connectionState != .reconnecting else { return }
         connectionState = .reconnecting
-        // The loop may be halfway through a long background sleep.
         if monitoringTask != nil { startMonitoring() }
     }
 
@@ -506,14 +456,10 @@ final class AppModel {
         attemptedSkewRecovery = false
         let value = try await daemon.snapshot()
         let cursor = activity.cursor(startedId: value.startedId)
-        // A read that says nothing new is not published: every view that
-        // shows a server, a client or Plug's status would be drawn again,
+        // A read that says nothing new is not published: it would redraw every view,
         // every poll, for a clock that ticked.
         let steady = value.steadied(startup: ServerHealth.notLoadedAfterSecs)
-        if steady != snapshot {
-            snapshotRevision += 1
-            snapshot = steady
-        }
+        if steady != snapshot { snapshot = steady }
         if !hasLoadedSnapshot { hasLoadedSnapshot = true }
         snapshotDidLoad?(value)
         if let page = try await daemon.activity(after: cursor, limit: ActivityLog.limit + 1) {

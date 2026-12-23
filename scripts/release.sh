@@ -20,15 +20,13 @@ cd "$repo_root"
 
 case "${1:-}" in
   -h | --help)
-    sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^[^#]/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
     exit 0
     ;;
 esac
 
-workspace_version() {
-  cargo metadata --no-deps --format-version 1 |
-    python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(p["version"] for p in d["packages"] if p["name"] == "plug-mcp"))'
-}
+# shellcheck source=scripts/lib/version.sh
+source "$repo_root/scripts/lib/version.sh"
 
 current="$(workspace_version)"
 version="${1:-}"

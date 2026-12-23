@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
+# scripts/verified-pr.sh reads three names here to reuse a pull request's
+# results on main: "Classify changes", "Classify checkout <sha>" and
+# "CI complete". Rename them in both places.
 jobs:
   classify:
     name: Classify changes
@@ -63,11 +66,9 @@ jobs:
     if: needs.classify.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # CI never debugs these binaries. Omitting DWARF materially reduces compile,
-    # link, cache, and upload time without changing the code under test. This
-    # block is a YAML anchor that the other lanes reuse, not workflow-level
-    # env, so warm-release-cache, which must hash the same rust-cache key as
-    # release.yml, inherits none of it.
+    # CI never debugs these binaries, so debug info only costs time. An anchor
+    # and not workflow-level env, so that warm-release-cache hashes the same
+    # rust-cache key as release.yml.
     env: &lane-env
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -152,14 +153,9 @@ jobs:
           key: plug-app-macos-26
       - run: ./scripts/check-app-architecture.sh
       - run: brew install xcodegen
-      # scripts/test-app.sh generates the project and runs the unit suite with
-      # the workspace version the suite expects. It is the same script
-      # scripts/dev.sh runs locally. --unsigned skips the signed fixture class,
-      # which needs a Developer ID host bundle that an ephemeral runner cannot
-      # provide; that class runs only through scripts/dev.sh on a signed host.
+      # --unsigned skips the fixtures that need a Developer ID host bundle,
+      # which a runner cannot provide.
       - run: ./scripts/test-app.sh --unsigned
-        env:
-          PLUG_APP_BUILD_NUMBER: ${{ github.run_number }}
 
   warm-release-cache:
     # Tag builds can restore main's caches, but cannot share their own.
@@ -203,9 +199,8 @@ jobs:
           done
 
   ci-complete:
-    # One always-running check that branch protection can require. Requiring the
-    # lane jobs directly would wedge every pull request that legitimately skips
-    # one, which is most of them now that lanes are path-selected.
+    # The one check branch protection requires. Lanes are path-selected, and
+    # requiring a lane itself would block every pull request that skips it.
     name: CI complete
     if: always()
     needs:

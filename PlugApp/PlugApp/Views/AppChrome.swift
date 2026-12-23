@@ -5,7 +5,7 @@ import SwiftUI
 /// section twice, once per column, and the section's own views pick the half
 /// that belongs there.
 enum SplitPane {
-    /// Not in the window's columns: rows and detail side by side.
+    /// Not in the window's columns.
     case whole
     case list
     case detail
@@ -18,7 +18,6 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// The count under a section's title, when there is room for it.
     func pageSubtitle(_ text: String?) -> some View {
         modifier(PageSubtitle(text: text))
     }
@@ -61,8 +60,7 @@ private struct PageSubtitle: ViewModifier {
     }
 }
 
-/// The count under a section's title, handed up to the window, which draws
-/// the title in its bar itself.
+/// Handed up to the window, which draws the title in its bar itself.
 struct PageSubtitleKey: PreferenceKey {
     static let defaultValue: String? = nil
     static func reduce(value: inout String?, nextValue: () -> String?) {
@@ -70,10 +68,9 @@ struct PageSubtitleKey: PreferenceKey {
     }
 }
 
-/// A section's rows and the selected row in full. Every section is laid out
-/// by this one view. In the window the rows go in the middle column and the
-/// detail in the last, so the system draws the bars and the dividers the way
-/// it does in Mail.
+/// A section's rows and the selected row in full. In the window the rows go in
+/// the middle column and the detail in the last, so the system draws the bars and
+/// the dividers.
 struct ListDetail<Rows: View, Detail: View>: View {
     @ViewBuilder var rows: Rows
     @ViewBuilder var detail: Detail
@@ -133,8 +130,7 @@ struct PagePane<Content: View>: View {
     }
 }
 
-/// A search that matched nothing. It is the list that came up empty, so the
-/// list column says so.
+/// It is the list that came up empty, so the list column says so.
 struct NoSearchResults: View {
     let text: String
     @Environment(\.splitPane) private var pane
@@ -148,23 +144,18 @@ struct NoSearchResults: View {
     }
 }
 
-/// The right side of a section: one grouped form, the system's own look for
-/// "everything about this one thing".
 struct DetailForm<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
         Form { content }
             .formStyle(.grouped)
-            // Every button on a page is a capsule, as in Rex.
             .buttonBorderShape(.capsule)
             .frame(maxWidth: Metric.detailMaxWidth)
             .frame(maxWidth: .infinity)
     }
 }
 
-/// The first row of every detail: a picture, the name, one line of status,
-/// and the controls that act on the whole thing.
 struct DetailHeader<Glyph: View, Controls: View>: View {
     let title: String
     var subtitle: String?
@@ -188,8 +179,6 @@ struct DetailHeader<Glyph: View, Controls: View>: View {
                     Text(subtitle)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                        // A count or a state that changes rolls to its new
-                        // value instead of swapping.
                         .contentTransition(reduceMotion ? .identity : .numericText())
                         .animation(reduceMotion ? nil : .snappy, value: subtitle)
                 }
@@ -197,7 +186,6 @@ struct DetailHeader<Glyph: View, Controls: View>: View {
             .layoutPriority(1)
             Spacer(minLength: Metric.tight)
             // The buttons keep their width; a long subtitle wraps instead.
-            // Squeezed, Run Checkup came out as one letter.
             controls
                 .fixedSize()
         }
@@ -205,7 +193,6 @@ struct DetailHeader<Glyph: View, Controls: View>: View {
     }
 }
 
-/// The right side when no row is selected.
 struct NoSelection: View {
     let item: String
     let icon: PlugIcon.Kind
@@ -221,14 +208,12 @@ struct NoSelection: View {
     }
 }
 
-/// A problem, said the same way everywhere: what happened, why, and what to
-/// do. The window, the menu bar panel, and every sheet show this one view, so
-/// trouble never looks like three different things.
+/// A problem: what happened, why, and what to do. The window, the panel and every
+/// sheet show this one view, so trouble never looks like three different things.
 struct ProblemNote: View {
     let title: String
     var reason: String?
     var advice: String?
-    /// The one thing to press about it, under the words.
     var actionTitle: String?
     var action: (() -> Void)?
     var dismiss: (() -> Void)?
@@ -327,8 +312,7 @@ struct ErrorToast: View {
     }
 }
 
-/// A first, marked once: the character sparks and says what just became
-/// true. It leaves by itself, or when clicked.
+/// A first, marked once. It leaves by itself, or when clicked.
 struct FirstMomentToast: View {
     let step: FirstRunGuide.Step
     let dismiss: () -> Void
@@ -363,7 +347,6 @@ struct FirstMomentToast: View {
             AccessibilityNotification.Announcement("\(step.firstTitle). \(step.firstDetail)").post()
             try? await Task.sleep(for: .seconds(0.45))
             cheers += 1
-            // The last of the three gets a second hop.
             if step == .activity {
                 try? await Task.sleep(for: .seconds(0.75))
                 cheers += 1
@@ -374,9 +357,44 @@ struct FirstMomentToast: View {
     }
 }
 
-/// A page that is still loading: Plug's three parts as three dots, which
-/// come back together into a face that thinks when it takes a while. The
-/// words are for VoiceOver only.
+extension NSPasteboard {
+    static func copy(_ text: String) {
+        general.clearContents()
+        general.setString(text, forType: .string)
+    }
+}
+
+extension View {
+    func sectionAddButton(
+        _ title: String, help: String, disabled: Bool = false, action: @escaping () -> Void
+    ) -> some View {
+        modifier(SectionAddButton(title: title, help: help, disabled: disabled, action: action))
+    }
+}
+
+private struct SectionAddButton: ViewModifier {
+    let title: String
+    let help: String
+    let disabled: Bool
+    let action: () -> Void
+    @Environment(\.splitPane) private var pane
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            // The window draws a section once per column. The button sits beside
+            // search: above the list it does not fit once the sidebar is hidden.
+            if pane != .list {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: action) { Label(title, icon: .add) }
+                        .help(help)
+                        .disabled(disabled)
+                }
+            }
+        }
+    }
+}
+
+/// The words are for VoiceOver only.
 struct LoadingPage: View {
     let message: String
     @State private var slow = false
@@ -444,7 +462,6 @@ extension SectionPage where NoMatches == NoSearchResults {
     }
 }
 
-/// A short wait beside a line of text: Plug's three dots.
 struct WaitingDots: View {
     var body: some View {
         PlugCharacter(mood: .loading)
@@ -454,7 +471,7 @@ struct WaitingDots: View {
     }
 }
 
-/// The same wait inside a sheet, holding the height the content will take.
+/// Holds the height the content will take.
 struct SheetLoading: View {
     let label: String
     var height: CGFloat = 160
@@ -496,15 +513,12 @@ struct UnavailablePage: View {
     }
 }
 
-/// The empty state for a whole page: says what would be here and how to get
-/// it. The character waits there, since an empty page is Plug's to explain.
 struct EmptyPage: View {
     let title: String
     let message: String
     var mood = PlugMood.curious
     var actionTitle: String?
     var actionIntent: PlugIntent?
-    /// A quieter second way out of an empty page, when there is more than one.
     var secondaryTitle: String?
     var secondaryIntent: PlugIntent?
     var run: (PlugIntent) -> Void = { _ in }
@@ -529,8 +543,6 @@ struct EmptyPage: View {
     }
 }
 
-/// Whether the window this sits in is on screen. Closed, covered, minimized
-/// or on another desktop, it is not.
 struct WindowSeenReader: NSViewRepresentable {
     @Binding var seen: Bool
 

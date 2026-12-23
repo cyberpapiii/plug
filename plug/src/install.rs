@@ -34,10 +34,81 @@ pub struct ShadowInstallation {
     pub verified_plug_owned: bool,
 }
 
+/// Which Plug this process runs as. `main` settles it once, before anything
+/// asks.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DelegationDecision {
-    Stay,
-    Exec(PathBuf),
+pub enum Install {
+    /// `PLUG_DEV=1`, or any build off macOS, where there is no Plug.app: the
+    /// running binary is the one to use.
+    Development,
+    /// The executable inside a Plug.app.
+    App(PathBuf),
+    /// On macOS with no Plug.app installed.
+    Standalone,
+}
+
+static INSTALL: std::sync::OnceLock<Install> = std::sync::OnceLock::new();
+
+impl Install {
+    pub fn current() -> &'static Self {
+        // Tests run an in-process daemon from the test executable, and must
+        // not depend on an installed app or on this process's environment.
+        if cfg!(test) {
+            return &Self::Development;
+        }
+        INSTALL.get().expect("main settles the installation first")
+    }
+
+    /// Settle which Plug this is. With a Plug.app installed, a stray macOS
+    /// command re-execs its executable and never returns. This must run
+    /// before Clap parsing.
+    pub fn settle() -> Result<()> {
+        let install = Self::resolve()?;
+        INSTALL.set(install).expect("settled once");
+        Ok(())
+    }
+
+    fn resolve() -> Result<Self> {
+        if cfg!(not(target_os = "macos")) || plug_core::paths::is_development() {
+            return Ok(Self::Development);
+        }
+        let current =
+            std::env::current_exe().context("could not resolve the running executable")?;
+
+        // The bundle's own executable has no choice left to make, and verifying
+        // it costs a codesign walk and two subprocesses on every command. `plug
+        // doctor` and the app's reconciliation check the bundle.
+        if is_app_executable(&current) {
+            return Ok(Self::App(current));
+        }
+        let install =
+            resolve_verified_app()?.map_or(Self::Standalone, |app| Self::App(app.executable_path));
+        match install.delegate(&current) {
+            Some(executable) => Err(exec_app(executable)),
+            None => Ok(install),
+        }
+    }
+
+    /// What should run in place of `current`. The app's own executable
+    /// stays, so the exec cannot loop.
+    fn delegate(&self, current: &Path) -> Option<&Path> {
+        match self {
+            Self::App(executable) if !paths_match(current, executable) => Some(executable),
+            _ => None,
+        }
+    }
+}
+
+/// Run this command again as `executable`. Returns only when that fails.
+fn exec_app(executable: &Path) -> anyhow::Error {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut command = Command::new(executable);
+    command.args(std::env::args_os().skip(1));
+    anyhow::Error::new(command.exec()).context(format!(
+        "could not delegate to the verified Plug.app executable {}",
+        executable.display()
+    ))
 }
 
 /// Resolve the signed Plug.app that owns the public macOS command line.
@@ -65,104 +136,26 @@ pub fn resolve_verified_app() -> Result<Option<VerifiedAppInstallation>> {
     Ok(None)
 }
 
-/// Return the app-owned client command when Plug.app is available, otherwise
-/// preserve the current executable only for development and Linux installs.
+/// The command a client's config should run: the installed app's, which
+/// outlives any other binary, or in development without one, this binary.
 pub fn canonical_client_command() -> Result<PathBuf> {
     let app = resolve_verified_app()?;
     let current = std::env::current_exe().context("could not resolve the running executable")?;
-    #[cfg(target_os = "macos")]
-    let production_macos = true;
-    #[cfg(not(target_os = "macos"))]
-    let production_macos = false;
-    let dev = plug_core::paths::is_development();
-    canonical_client_command_from(app.as_ref(), &current, dev, production_macos)
+    canonical_client_command_from(app, current, Install::current())
 }
 
 fn canonical_client_command_from(
-    app: Option<&VerifiedAppInstallation>,
-    current: &Path,
-    dev: bool,
-    production_macos: bool,
+    app: Option<VerifiedAppInstallation>,
+    current: PathBuf,
+    install: &Install,
 ) -> Result<PathBuf> {
-    if let Some(app) = app {
-        return Ok(app.executable_path.clone());
+    match (app, install) {
+        (Some(app), _) => Ok(app.executable_path),
+        (None, Install::Development) => Ok(current),
+        (None, _) => anyhow::bail!(
+            "no verified Plug.app is available; install or open Plug.app, or set PLUG_DEV=1 for source development"
+        ),
     }
-    if !production_macos || dev {
-        return Ok(current.to_path_buf());
-    }
-    anyhow::bail!(
-        "no verified Plug.app is available; install or open Plug.app, or set PLUG_DEV=1 for source development"
-    )
-}
-
-/// The app's own executable stays, so the exec below cannot loop.
-fn delegation_decision(
-    current: &Path,
-    app: Option<&VerifiedAppInstallation>,
-    dev: bool,
-) -> DelegationDecision {
-    match app {
-        Some(app) if !dev && !paths_match(current, &app.executable_path) => {
-            DelegationDecision::Exec(app.executable_path.clone())
-        }
-        _ => DelegationDecision::Stay,
-    }
-}
-
-/// Re-exec a standalone macOS command through a freshly verified Plug.app.
-/// This must run before Clap parsing.
-pub fn maybe_delegate_to_app() -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let dev = plug_core::paths::is_development();
-        if dev {
-            return Ok(());
-        }
-
-        let current =
-            std::env::current_exe().context("could not resolve the running executable")?;
-
-        // Verification exists to choose which binary should run. When the
-        // running executable is already a bundle executable, there is nothing
-        // left to choose: verifying would re-prove the code executing this
-        // line, and it costs a codesign walk plus two subprocess spawns on
-        // every single invocation. Bundle integrity is owned by `plug doctor`
-        // and by the app's own installation reconciliation, both of which
-        // still run the full check.
-        if is_app_executable(&current) {
-            return Ok(());
-        }
-
-        let app = resolve_verified_app()?;
-
-        match delegation_decision(&current, app.as_ref(), false) {
-            DelegationDecision::Stay => Ok(()),
-            DelegationDecision::Exec(executable) => {
-                use std::{io, os::unix::process::CommandExt, process::Stdio};
-
-                let mut command = Command::new(&executable);
-                command
-                    .args(std::env::args_os().skip(1))
-                    .stdin(Stdio::inherit())
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit());
-                if let Ok(cwd) = std::env::current_dir() {
-                    command.current_dir(cwd);
-                }
-
-                let error: io::Error = command.exec();
-                Err(error).with_context(|| {
-                    format!(
-                        "could not delegate to the verified Plug.app executable {}",
-                        executable.display()
-                    )
-                })
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    Ok(())
 }
 
 /// Whether `path` is the embedded executable of some Plug.app, wherever the
@@ -439,8 +432,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DelegationDecision, VerifiedAppInstallation, canonical_client_command_from,
-        delegation_decision, verify_candidate,
+        Install, VerifiedAppInstallation, canonical_client_command_from, verify_candidate,
     };
 
     fn app(path: impl Into<PathBuf>) -> VerifiedAppInstallation {
@@ -455,8 +447,8 @@ mod tests {
     #[test]
     fn absent_app_stays() {
         assert_eq!(
-            delegation_decision(Path::new("/usr/local/bin/plug"), None, false),
-            DelegationDecision::Stay,
+            Install::Standalone.delegate(Path::new("/usr/local/bin/plug")),
+            None,
         );
     }
 
@@ -464,8 +456,8 @@ mod tests {
     fn bundle_executable_stays() {
         let app = app("/Applications/Plug.app");
         assert_eq!(
-            delegation_decision(&app.executable_path, Some(&app), false),
-            DelegationDecision::Stay,
+            Install::App(app.executable_path.clone()).delegate(&app.executable_path),
+            None,
         );
     }
 
@@ -473,47 +465,44 @@ mod tests {
     fn stray_executable_delegates_to_verified_bundle() {
         let app = app("/Applications/Plug.app");
         assert_eq!(
-            delegation_decision(Path::new("/opt/homebrew/bin/plug"), Some(&app), false),
-            DelegationDecision::Exec(app.executable_path),
+            Install::App(app.executable_path.clone()).delegate(Path::new("/opt/homebrew/bin/plug")),
+            Some(app.executable_path.as_path()),
         );
     }
 
     #[test]
     fn development_mode_stays() {
-        let app = app("/Applications/Plug.app");
         assert_eq!(
-            delegation_decision(Path::new("/opt/homebrew/bin/plug"), Some(&app), true),
-            DelegationDecision::Stay,
+            Install::Development.delegate(Path::new("/opt/homebrew/bin/plug")),
+            None,
         );
     }
 
     #[test]
-    fn mismatched_versions_and_invalid_signatures_fail_verification() {
+    fn a_candidate_with_another_version_fails_verification() {
         assert!(verify_candidate("0.6.4", "0.6.5").is_err());
         assert!(verify_candidate("0.6.4", "0.6.4").is_ok());
     }
 
     #[test]
-    fn moved_registered_app_delegates() {
-        let app = app("/Volumes/External Applications/Plug.app");
-        assert_eq!(
-            delegation_decision(Path::new("/usr/local/bin/plug"), Some(&app), false),
-            DelegationDecision::Exec(app.executable_path),
-        );
-    }
-
-    #[test]
     fn production_macos_requires_a_verified_app_for_client_exports() {
-        let current = Path::new("/opt/homebrew/bin/plug");
-        assert!(canonical_client_command_from(None, current, false, true).is_err());
-        assert_eq!(
-            canonical_client_command_from(None, current, true, true).unwrap(),
-            current
+        let current = PathBuf::from("/opt/homebrew/bin/plug");
+        assert!(
+            canonical_client_command_from(None, current.clone(), &Install::Standalone).is_err()
         );
         assert_eq!(
-            canonical_client_command_from(None, current, false, false).unwrap(),
+            canonical_client_command_from(None, current.clone(), &Install::Development).unwrap(),
             current
         );
+        // An installed app wins, in development too.
+        let app = app("/Applications/Plug.app");
+        for install in [Install::Development, Install::App(current.clone())] {
+            assert_eq!(
+                canonical_client_command_from(Some(app.clone()), current.clone(), &install)
+                    .unwrap(),
+                app.executable_path
+            );
+        }
     }
 
     #[test]

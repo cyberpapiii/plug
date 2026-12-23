@@ -1,87 +1,36 @@
 import Foundation
 
-enum ClientRepairError: LocalizedError, AdvisedError, Equatable {
-    case commandFailed(status: Int32, stderr: String)
-    case malformedOutput
-
-    var errorDescription: String? {
-        switch self {
-        case let .commandFailed(status, stderr):
-            stderr.isEmpty
-                ? "Plug could not update your clients' settings (exit status \(status))."
-                : "Plug could not update your clients' settings: \(stderr)"
-        case .malformedOutput:
-            "Plug gave an answer it could not read. Try again."
-        }
-    }
-
-    var advice: String {
-        if case let .commandFailed(_, stderr) = self { return Explain.advice(forOutside: stderr) }
-        return Explain.fallback
-    }
-}
-
 protocol ClientRepairing: Sendable {
     func inspect(canonicalExecutable: URL) async throws -> Bool
     func repairAll(canonicalExecutable: URL) async throws
 }
 
 struct ClientRepairService: ClientRepairing {
-    private static let inspectArguments = ["repair", "--all", "--dry-run", "--output", "json"]
-    private static let repairArguments = ["repair", "--all", "--output", "json"]
-
     private let runner: any ProcessRunning
-    private let timeout: Duration
 
-    init(
-        runner: any ProcessRunning = ProcessRunner(),
-        timeout: Duration = .seconds(60)
-    ) {
+    init(runner: any ProcessRunning = ProcessRunner()) {
         self.runner = runner
-        self.timeout = timeout
     }
 
     func inspect(canonicalExecutable: URL) async throws -> Bool {
-        let process = try await runner.run(
-            executable: canonicalExecutable,
-            arguments: Self.inspectArguments,
-            timeout: timeout
-        )
-        guard process.status == 0 else {
-            throw commandFailed(for: process)
-        }
-
-        do {
-            return try JSONDecoder().decode(ParsedRepairReport.self, from: process.stdout).repairNeeded
-        } catch {
-            throw ClientRepairError.malformedOutput
-        }
+        try await repair(canonicalExecutable, ["--dry-run"]).repairNeeded
     }
 
     /// A report that does not parse means the repair cannot be trusted to
     /// have run, so it fails like the command did.
     func repairAll(canonicalExecutable: URL) async throws {
-        let process = try await runner.run(
-            executable: canonicalExecutable,
-            arguments: Self.repairArguments,
-            timeout: timeout
-        )
-        guard process.status == 0 else {
-            throw commandFailed(for: process)
-        }
-
-        do {
-            _ = try JSONDecoder().decode(ParsedRepairReport.self, from: process.stdout)
-        } catch {
-            throw ClientRepairError.malformedOutput
-        }
+        _ = try await repair(canonicalExecutable, [])
     }
 
-    private func commandFailed(for process: ProcessResult) -> ClientRepairError {
-        .commandFailed(
-            status: process.status,
-            stderr: process.stderrText
+    private func repair(_ executable: URL, _ options: [String]) async throws -> ParsedRepairReport {
+        let result = try await PlugCommand(runner: runner, executable: executable).run(
+            ["repair", "--all"] + options + ["--output", "json"], timeout: .seconds(60)
         )
+        guard result.status == 0 else {
+            let detail = result.stderrText.isEmpty ? " (exit status \(result.status))." : ": \(result.stderrText)"
+            throw PlugCommandError.failed("Plug could not update your clients' settings\(detail)")
+        }
+        return try PlugCommand.read(ParsedRepairReport.self, from: result)
     }
 }
 

@@ -1,4 +1,5 @@
 use dialoguer::console::style;
+use plug_core::types::{ServerHealth, ServerStatus};
 
 use crate::ipc_client::DaemonQueryAvailability;
 use crate::ui::{
@@ -6,9 +7,58 @@ use crate::ui::{
     status_marker, summarize_server_auth, summarize_server_target, summarize_server_transport,
 };
 
+/// Servers sorted by how they are doing.
+#[derive(Default)]
+pub(crate) struct ByHealth<'a> {
+    pub(crate) healthy: Vec<&'a ServerStatus>,
+    pub(crate) degraded: Vec<&'a ServerStatus>,
+    pub(crate) failed: Vec<&'a ServerStatus>,
+    pub(crate) auth_required: Vec<&'a ServerStatus>,
+}
+
+impl<'a> ByHealth<'a> {
+    pub(crate) fn new(servers: &'a [ServerStatus]) -> Self {
+        let mut sorted = Self::default();
+        for server in servers {
+            match server.health {
+                ServerHealth::Healthy => &mut sorted.healthy,
+                ServerHealth::Degraded => &mut sorted.degraded,
+                ServerHealth::Failed => &mut sorted.failed,
+                ServerHealth::AuthRequired => &mut sorted.auth_required,
+            }
+            .push(server);
+        }
+        sorted
+    }
+
+    /// What to do about each server that is not healthy.
+    pub(crate) fn print_needs_you(&self) {
+        if self.auth_required.is_empty() && self.failed.is_empty() && self.degraded.is_empty() {
+            return;
+        }
+        println!();
+        print_heading("Needs you");
+        for ServerStatus { server_id, .. } in &self.auth_required {
+            print_info_line(format!(
+                "{server_id} needs a sign-in. Run `plug auth login --server {server_id}`."
+            ));
+        }
+        for ServerStatus { server_id, .. } in &self.failed {
+            print_info_line(format!(
+                "{server_id} is down. The reason is under its name; Plug keeps trying."
+            ));
+        }
+        for ServerStatus { server_id, .. } in &self.degraded {
+            print_info_line(format!(
+                "{server_id} is unsteady: some calls fail. Run `plug doctor`."
+            ));
+        }
+    }
+}
+
 /// `plug servers` as JSON while the daemon answers.
 pub(crate) fn live_servers_json(
-    servers: Vec<plug_core::types::ServerStatus>,
+    servers: Vec<ServerStatus>,
     config: Option<&plug_core::config::Config>,
     availability: DaemonQueryAvailability,
 ) -> serde_json::Value {
@@ -40,7 +90,7 @@ pub(crate) fn live_servers_json(
 
 /// `plug servers` as text while the daemon answers.
 pub(crate) fn print_live_servers(
-    servers: &[plug_core::types::ServerStatus],
+    servers: &[ServerStatus],
     config: Option<&plug_core::config::Config>,
 ) {
     if servers.is_empty() {
@@ -48,24 +98,16 @@ pub(crate) fn print_live_servers(
         println!();
         print_info_line("Use `Add server` below to add your first one.");
     } else {
-        let mut healthy = 0usize;
-        let mut degraded = 0usize;
-        let mut failed = 0usize;
-        let mut auth_required = 0usize;
-        for server in servers {
-            match server.health {
-                plug_core::types::ServerHealth::Healthy => healthy += 1,
-                plug_core::types::ServerHealth::Degraded => degraded += 1,
-                plug_core::types::ServerHealth::Failed => failed += 1,
-                plug_core::types::ServerHealth::AuthRequired => auth_required += 1,
-            }
-        }
+        let by_health = ByHealth::new(servers);
         print_banner("◆", "Servers", &format!("{} on", servers.len()));
         print_heading("Summary");
-        print_label_value("Running", style(healthy).green().bold());
-        print_label_value("Unsteady", style(degraded).yellow().bold());
-        print_label_value("Down", style(failed).red().bold());
-        print_label_value("Sign-in needed", style(auth_required).yellow().bold());
+        print_label_value("Running", style(by_health.healthy.len()).green().bold());
+        print_label_value("Unsteady", style(by_health.degraded.len()).yellow().bold());
+        print_label_value("Down", style(by_health.failed.len()).red().bold());
+        print_label_value(
+            "Sign-in needed",
+            style(by_health.auth_required.len()).yellow().bold(),
+        );
         println!();
         print_heading("Servers");
         for s in servers {
@@ -93,49 +135,7 @@ pub(crate) fn print_live_servers(
             }
             print_reason(s);
         }
-        let auth_required_servers = servers
-            .iter()
-            .filter(|s| matches!(s.health, plug_core::types::ServerHealth::AuthRequired))
-            .map(|s| s.server_id.clone())
-            .collect::<Vec<_>>();
-        let failed_servers = servers
-            .iter()
-            .filter(|s| matches!(s.health, plug_core::types::ServerHealth::Failed))
-            .map(|s| s.server_id.clone())
-            .collect::<Vec<_>>();
-        let degraded_servers = servers
-            .iter()
-            .filter(|s| matches!(s.health, plug_core::types::ServerHealth::Degraded))
-            .map(|s| s.server_id.clone())
-            .collect::<Vec<_>>();
-        if !auth_required_servers.is_empty()
-            || !failed_servers.is_empty()
-            || !degraded_servers.is_empty()
-        {
-            println!();
-            print_heading("Needs you");
-            if !auth_required_servers.is_empty() {
-                for name in &auth_required_servers {
-                    print_info_line(format!(
-                        "{name} needs a sign-in. Run `plug auth login --server {name}`."
-                    ));
-                }
-            }
-            if !failed_servers.is_empty() {
-                for name in &failed_servers {
-                    print_info_line(format!(
-                        "{name} is down. The reason is under its name; Plug keeps trying."
-                    ));
-                }
-            }
-            if !degraded_servers.is_empty() {
-                for name in &degraded_servers {
-                    print_info_line(format!(
-                        "{name} is unsteady: some calls fail. Run `plug doctor`."
-                    ));
-                }
-            }
-        }
+        by_health.print_needs_you();
     }
 }
 
@@ -199,18 +199,24 @@ pub(crate) fn print_configured_servers(
     }
 }
 
-/// `plug servers` as JSON from the config alone.
+/// `plug servers` as JSON from the config alone, without the secrets the file
+/// may hold.
 pub(crate) fn configured_servers_json(
     config: &plug_core::config::Config,
     availability: DaemonQueryAvailability,
 ) -> serde_json::Value {
+    let servers: std::collections::BTreeMap<_, _> = config
+        .servers
+        .iter()
+        .map(|(name, server)| (name, server.redacted()))
+        .collect();
     let server_inventory = config
         .servers
         .iter()
         .map(|(server_id, server)| {
             serde_json::json!({
                 "server_id": server_id,
-                "config": server,
+                "config": server.redacted(),
                 "source": plug_core::ipc::IpcServerSourceInfo::from_config(server),
                 "trust": plug_core::ipc::IpcTrustInfo::for_server(server_id, Some(server)),
             })
@@ -220,7 +226,7 @@ pub(crate) fn configured_servers_json(
         "runtime_available": false,
         "status_source": super::status_source(availability),
         "daemon_running": availability.daemon_reachable(),
-        "servers": config.servers,
+        "servers": servers,
         "server_inventory": server_inventory,
     })
 }

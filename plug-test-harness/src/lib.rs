@@ -1,17 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Test utilities for plug integration tests.
-
-/// Build the `mock-mcp-server` binary once and return its path.
-///
-/// `mock-mcp-server` is a `[[bin]]` of this dev-dependency crate, so Cargo does
-/// not build it automatically for a downstream crate's tests. This builds it on
-/// first use, in the profile of the running test binary, and returns its path
-/// beside that binary, so tests exec it directly instead of each running
-/// `cargo run` and contending on Cargo's `target/` lock.
-///
-/// Parallel tests within a process share one build behind a `OnceLock`;
-/// across test-binary processes Cargo's own lock serializes the builds.
+/// Build the `mock-mcp-server` binary once and return its path. Cargo does not
+/// build a dev-dependency's `[[bin]]` for another crate's tests, and a `cargo
+/// run` in each test would contend on Cargo's `target/` lock.
 pub fn mock_server_bin() -> std::path::PathBuf {
     static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {

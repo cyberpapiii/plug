@@ -19,7 +19,30 @@ public enum DaemonHealth: String, Codable, Sendable {
     case authRequired = "AuthRequired"
 }
 
-/// How a watched event is doing.
+/// What a server is reached by.
+public enum ServerTransport: String, Codable, CaseIterable, Sendable {
+    case stdio, http, sse, openapi
+}
+
+/// What a client's connection came in over: a local connector or the network.
+public enum SessionTransport: String, Codable, CaseIterable, Sendable {
+    case daemonProxy = "daemon_proxy"
+    case http
+}
+
+/// `automatic` lets Plug choose.
+public enum ToolLoading: String, Codable, CaseIterable, Sendable {
+    case automatic = "auto"
+    case standard, native, bridge
+}
+
+/// What a client on another device has to show. `automatic` lets Plug choose.
+public enum DeviceSignIn: String, Codable, CaseIterable, Sendable {
+    case automatic = "auto"
+    case nothing = "none"
+    case bearer, oauth
+}
+
 public enum WatchState: String, Codable, Sendable {
     case waiting
     case watching
@@ -29,7 +52,6 @@ public enum WatchState: String, Codable, Sendable {
     case tooLarge = "too_large"
 }
 
-/// How a call ended.
 public enum CallOutcome: String, Codable, Sendable {
     case success
     case error
@@ -65,7 +87,6 @@ public struct ServerStatus: Codable, Identifiable, Equatable, Sendable {
     public let health: DaemonHealth
     public let toolCount: Int
     public let error: String?
-    /// What the server said about itself when it connected.
     public var upstream: UpstreamInfo?
     public var selectedProtocolVersion: String?
     public var protocolNote: String?
@@ -79,7 +100,7 @@ public struct UpstreamInfo: Codable, Equatable, Sendable {
     public var icons: [ServerIcon]?
 }
 
-/// One icon a server offers for itself: a `data:` or `https:` address.
+/// `src` is a `data:` or `https:` address.
 public struct ServerIcon: Codable, Equatable, Sendable {
     public let src: String
     public var mimeType: String?
@@ -96,13 +117,13 @@ public struct ConfiguredServer: Codable, Identifiable, Equatable, Sendable {
     public var id: String { name }
     public let name: String
     public let enabled: Bool
-    public let transport: String
+    public let transport: ServerTransport
     public let oauth: Bool
 }
 
 public struct LiveSession: Codable, Identifiable, Equatable, Sendable {
     public var id: String { sessionId }
-    public let transport: String
+    public let transport: SessionTransport
     public let clientId: String?
     public let sessionId: String
     public let clientType: String
@@ -130,13 +151,11 @@ public struct ClientHost: Codable, Equatable, Sendable {
     public let app: String?
 }
 
-/// A name the owner gave a client.
 public struct ClientName: Codable, Equatable, Sendable {
     public let key: String
     public let name: String
 }
 
-/// Where the owner says a client runs.
 public struct ClientPlace: Codable, Equatable, Sendable {
     public let key: String
     public let place: String
@@ -158,7 +177,6 @@ public struct ClientBlocks: Codable, Equatable, Sendable {
     public var offTools: [OffTool]?
 }
 
-/// A listed tool a client is kept from.
 public struct OffTool: Codable, Equatable, Sendable {
     public let name: String
     /// The `*` rule among the client's blocks that covers this tool, when one does.
@@ -362,7 +380,7 @@ public struct OperatorSnapshot: Codable, Equatable, Sendable {
     public let servers: [ServerStatus]
     public var liveSessions: [LiveSession]
     public var upstreamAuth: [AuthServer]
-    public let downstreamClients: [DownstreamClient]
+    public var downstreamClients: [DownstreamClient]
     /// Names the owner gave clients. Absent when there are none.
     public var clientNames: [ClientName]?
     /// Where the owner says each client runs. Absent when none is said.
@@ -379,11 +397,8 @@ public struct OperatorSnapshot: Codable, Equatable, Sendable {
     /// The settings changed in the file that wait for Plug to start again.
     /// Absent when nothing waits.
     public var restartPending: [String]?
-    /// How each kind of client Plug can link is given its tools.
     public var toolLoading: [ClientToolLoading]?
-    /// How clients on other devices reach Plug and sign in.
     public var remote: RemoteAccess?
-    /// Whether clients and servers may use the newer MCP version.
     public var modernProtocol: ModernProtocol?
     /// Servers whose keys are written in the settings file itself.
     public var keysInFile: [String]?
@@ -398,34 +413,33 @@ public struct OperatorSnapshot: Codable, Equatable, Sendable {
     )
 }
 
-/// How one kind of client is given its tools. Each value is one of the
-/// daemon's words: `auto`, `standard`, `native` or `bridge`.
+/// How one kind of client is given its tools.
 public struct ClientToolLoading: Codable, Equatable, Sendable {
-    /// The client's slug, as `plug link` takes it.
-    public let target: String
-    /// What the file sets for it; `auto` when nothing is.
-    public let setting: String
-    /// What `auto` gives it: `standard`, `native` or `bridge`.
-    public let automatic: String
+    /// How `restartPending` names a change to this that waits for a restart.
+    public static let restartKey = "lazy_tools"
 
-    public init(target: String, setting: String, automatic: String) {
+    public let target: String
+    /// What the file sets for it; `automatic` when nothing is.
+    public let setting: ToolLoading
+    /// What `automatic` gives it.
+    public let automatic: ToolLoading
+
+    public init(target: String, setting: ToolLoading, automatic: ToolLoading) {
         self.target = target
         self.setting = setting
         self.automatic = automatic
     }
 }
 
-/// How clients on other devices reach Plug and sign in, as the file says.
 public struct RemoteAccess: Codable, Equatable, Sendable {
     /// The address a tunnel gives Plug.
     public let publicBaseUrl: String?
-    /// `auto`, `none`, `bearer` or `oauth`.
-    public let authMode: String
-    /// What a client on another device has to show once `auto` is worked
-    /// out: `none`, `bearer` or `oauth`.
-    public let signIn: String
+    public let authMode: DeviceSignIn
+    /// What a client on another device has to show, once `automatic` is
+    /// worked out.
+    public let signIn: DeviceSignIn
 
-    public init(publicBaseUrl: String?, authMode: String, signIn: String) {
+    public init(publicBaseUrl: String?, authMode: DeviceSignIn, signIn: DeviceSignIn) {
         self.publicBaseUrl = publicBaseUrl
         self.authMode = authMode
         self.signIn = signIn
@@ -443,7 +457,6 @@ public struct ModernProtocol: Codable, Equatable, Sendable {
     }
 }
 
-/// One passkey that approves sign-ins from other devices.
 public struct OwnerPasskey: Codable, Equatable, Identifiable, Sendable {
     public var id: String { credentialId }
     public let credentialId: String
@@ -604,7 +617,7 @@ public struct ServerConfig: Codable, Equatable, Sendable {
     public var args: [String] = []
     public var env: [String: String] = [:]
     public var enabled = true
-    public var transport: String
+    public var transport: ServerTransport
     public var protocolMode: String?
     public var url: String?
     public var authToken: String?
@@ -627,17 +640,17 @@ public struct ServerConfig: Codable, Equatable, Sendable {
     public var tokenIn: String?
 
     public static func command(_ command: String, args: [String]) -> Self {
-        Self(command: command, args: args, transport: "stdio")
+        Self(command: command, args: args, transport: .stdio)
     }
 
     public static func remote(_ url: String) -> Self {
-        Self(transport: "http", url: url)
+        Self(transport: .http, url: url)
     }
 
     /// An HTTP API, named by the URL or file path of its OpenAPI document.
     /// Four calls at once, as `plug servers add` gives an API server.
     public static func api(_ spec: String) -> Self {
-        Self(transport: "openapi", maxConcurrent: 4, spec: spec)
+        Self(transport: .openapi, maxConcurrent: 4, spec: spec)
     }
 }
 
@@ -657,7 +670,7 @@ extension ServerConfig {
         args = try c.decodeIfPresent([String].self, forKey: .args) ?? []
         env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-        transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? "stdio"
+        transport = try c.decodeIfPresent(ServerTransport.self, forKey: .transport) ?? .stdio
         protocolMode = try c.decodeIfPresent(String.self, forKey: .protocolMode)
         url = try c.decodeIfPresent(String.self, forKey: .url)
         authToken = try c.decodeIfPresent(String.self, forKey: .authToken)
@@ -789,7 +802,6 @@ public enum OperatorRequest: Encodable, Equatable, Sendable {
     /// `replacing` checks the server in place of the one named `name`; else
     /// it is checked as a new server, whose name must be free.
     case validateServer(name: String, server: ServerConfig, replacing: Bool)
-    /// List the operations of an OpenAPI document before its server exists.
     case describeAPI(spec: String)
     /// `secretStore` names where the keys typed into a server are kept: the
     /// Keychain when nil, or `file` for Plug's `.env` file.
@@ -797,9 +809,7 @@ public enum OperatorRequest: Encodable, Equatable, Sendable {
     case restartServer(serverID: String)
     case reload
     case revokeClient(clientID: String)
-    /// Move every key written in the settings file to the Keychain.
     case moveKeysToKeychain
-    /// The address where a new owner passkey is added.
     case enrollOwnerPasskey
     /// Removing the last passkey needs `allowLast`.
     case removeOwnerPasskey(credentialID: String, allowLast: Bool)
@@ -871,17 +881,16 @@ public enum OperatorMutation: Encodable, Equatable, Sendable {
     case setClientPlace(key: String, place: String)
     /// For the allow-list kinds `blocked` means on the list.
     case setClientBlock(key: String, kind: ClientBlockKind, target: String, blocked: Bool)
-    /// Start watching a tool. The daemon checks the tool before it saves.
+    /// The daemon checks the tool before it saves.
     case addWatch(WatchConfig)
     case removeWatch(event: String)
     case setEventExpiration(event: String, setting: String)
-    /// How a kind of client is given its tools, by its slug. `auto` removes
+    /// How a kind of client is given its tools, by its slug. `automatic` removes
     /// the client's own setting.
-    case setToolLoading(client: String, setting: String)
+    case setToolLoading(client: String, setting: ToolLoading)
     /// The address a tunnel gives Plug, nil for none, and how clients on
     /// other devices sign in.
-    case setRemoteAccess(publicBaseURL: String?, authMode: String)
-    /// Whether clients and servers may use the newer MCP version.
+    case setRemoteAccess(publicBaseURL: String?, authMode: DeviceSignIn)
     case setModernProtocol(clients: Bool, servers: Bool)
 
     private enum CodingKeys: String, CodingKey {
@@ -990,7 +999,6 @@ public enum IPCResponse: Decodable, Sendable {
     /// The servers whose keys went to the Keychain, and those whose keys
     /// stayed in the file.
     case keysMoved(moved: [String], left: [String])
-    /// Where to add an owner passkey.
     case ownerEnrollment(url: String)
     case reloaded
     case ok

@@ -92,10 +92,9 @@ pub fn consent_page(consent: &ConsentRequest, owner_enrolled: bool) -> Response 
     ));
     let lifetime_minutes = AUTH_REQUEST_LIFETIME_SECS / 60;
     let destination = consent
-        .resource
-        .rsplit_once("/mcp/")
-        .and_then(|(_, part)| crate::config::server_from_segment(part))
-        .map(|name| html_escape(&name))
+        .server
+        .as_deref()
+        .map(html_escape)
         .unwrap_or_else(|| "Plug".into());
     let head = page_head(&format!("Allow {client_name} to use {destination}?"));
     let html = format!(
@@ -250,6 +249,7 @@ mod tests {
             redirect_host: "unused".to_string(),
             scopes: vec!["tools:read".to_string()],
             resource: "https://plug.example.com/mcp".to_string(),
+            server: None,
             csrf_token: "csrf".to_string(),
             expires_at: 0,
         }

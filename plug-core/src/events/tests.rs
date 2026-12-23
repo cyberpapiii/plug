@@ -20,6 +20,9 @@ struct FakeAccess {
 }
 #[async_trait::async_trait]
 impl WatchAccess for FakeAccess {
+    fn policy(&self, _: &str) -> Option<Expiration> {
+        Some(Expiration::Automatic)
+    }
     fn watches(&self) -> Vec<WatchConfig> {
         self.watches.lock().unwrap().clone()
     }
@@ -327,6 +330,22 @@ async fn a_state_file_that_cannot_be_written_stops_events_until_restart() {
     assert!(events.subscribe("client", &params()).await.is_err());
     assert!(events.deliver_one().await.is_ok());
     assert_eq!(delivered(&sender).await.len(), 0);
+    let mut status = EventStatus::waiting(&watch());
+    events.describe(&mut status).await;
+    assert_eq!(
+        status.problem.as_deref(),
+        Some("Cannot save delivery state. Check disk access and restart Plug.")
+    );
+    assert_eq!(status.subscribers, 1);
+}
+
+#[tokio::test]
+async fn closed_state_reopens_while_a_starting_child_still_holds_its_file() {
+    let (dir, events, access, sender) = fixture();
+    let copy_in_child = events.lock.try_clone().unwrap();
+    drop(events);
+    WatchEvents::open(&dir.path().join("watch"), access, sender).unwrap();
+    drop(copy_in_child);
 }
 
 #[test]

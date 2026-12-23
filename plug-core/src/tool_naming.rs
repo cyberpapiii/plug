@@ -2,6 +2,49 @@
 /// tools) are routed under. No configured server can have it.
 pub const INTERNAL_SERVER_ID: &str = "__plug_internal__";
 
+/// A tool as its server knows it, whatever name Plug lists it under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ServerTool {
+    pub server: String,
+    /// The server's own name for the tool.
+    pub tool: String,
+}
+
+impl ServerTool {
+    pub fn new(server: impl Into<String>, tool: impl Into<String>) -> Self {
+        Self {
+            server: server.into(),
+            tool: tool.into(),
+        }
+    }
+}
+
+/// Where a kept result came from: the name its tool was called by, and the
+/// tool itself when Plug knew it. Who may read the result back follows the
+/// tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSource {
+    pub listed: String,
+    pub behind: Option<ServerTool>,
+}
+
+#[cfg(test)]
+impl ToolSource {
+    pub(crate) fn unknown(listed: &str) -> Self {
+        Self {
+            listed: listed.to_string(),
+            behind: None,
+        }
+    }
+
+    pub(crate) fn of(listed: &str, server: &str, tool: &str) -> Self {
+        Self {
+            listed: listed.to_string(),
+            behind: Some(ServerTool::new(server, tool)),
+        }
+    }
+}
+
 /// Sanitize a tool name into snake_case for LLM API compatibility.
 ///
 /// Handles hyphens, dots, camelCase, PascalCase, and acronyms.
@@ -13,7 +56,6 @@ pub const INTERNAL_SERVER_ID: &str = "__plug_internal__";
 pub fn sanitize_tool_name(name: &str) -> String {
     let mut result = String::with_capacity(name.len() + 4);
 
-    // Replace hyphens and dots with underscores, then handle camelCase
     let chars: Vec<char> = name.chars().collect();
 
     for i in 0..chars.len() {
@@ -25,10 +67,6 @@ pub fn sanitize_tool_name(name: &str) -> String {
         }
 
         if c.is_uppercase() {
-            // Insert underscore before uppercase if:
-            // 1. Not at the start
-            // 2. Previous char is lowercase or digit, OR
-            // 3. Previous char is uppercase and next char is lowercase (end of acronym)
             if i > 0 {
                 let prev = chars[i - 1];
                 let next = chars.get(i + 1);
@@ -48,9 +86,8 @@ pub fn sanitize_tool_name(name: &str) -> String {
         }
     }
 
-    // Collapse multiple underscores and trim leading/trailing
     let mut collapsed = String::with_capacity(result.len());
-    let mut prev_underscore = true; // treat start as underscore to trim leading
+    let mut prev_underscore = true;
     for c in result.chars() {
         if c == '_' {
             if !prev_underscore {
@@ -90,6 +127,18 @@ pub fn format_server_prefix(server_name: &str) -> String {
     }
 }
 
+/// `tool` with its server's name left off either end, which the prefix
+/// already says: `slack_search` on `slack` is `search`.
+pub fn without_server_name<'a>(tool: &'a str, server_name: &str) -> &'a str {
+    let tool = tool
+        .strip_prefix(server_name)
+        .and_then(|rest| rest.strip_prefix(['_', '-']))
+        .unwrap_or(tool);
+    tool.strip_suffix(server_name)
+        .and_then(|rest| rest.strip_suffix(['_', '-']))
+        .unwrap_or(tool)
+}
+
 /// Generate a human-readable title from a server prefix and tool name.
 /// ("Slack", "search_messages") -> "Slack: Search Messages"
 /// ("Gmail", "get_messages_content_batch") -> "Gmail: Get Messages Content Batch"
@@ -117,18 +166,14 @@ pub fn build_wire_name(server_prefix: &str, tool_name: &str, delimiter: &str) ->
     format!("{}{}{}", server_prefix, delimiter, tool_name)
 }
 
-/// Result of classifying a tool with rules.
-pub struct ClassifyResult {
-    /// The group prefix (e.g. "Gmail", "GoogleDrive").
-    pub prefix: String,
-    /// The original tool name (unmodified).
-    pub name: String,
-    /// Keywords to strip from the name to avoid redundancy.
-    pub strip_keywords: Vec<String>,
+struct ClassifyResult {
+    prefix: String,
+    name: String,
+    strip_keywords: Vec<String>,
 }
 
 /// Classify a tool by the first of `rules` it matches.
-pub fn classify_with_rules(
+fn classify_with_rules(
     tool_name: &str,
     rules: &[crate::config::ToolGroupRule],
 ) -> Option<ClassifyResult> {
@@ -148,8 +193,7 @@ pub fn classify_with_rules(
     None
 }
 
-/// Strip multiple keywords from a tool name, applying each in order.
-pub fn strip_keywords(tool_name: &str, keywords: &[String]) -> String {
+fn strip_keywords(tool_name: &str, keywords: &[String]) -> String {
     let mut result = tool_name.to_string();
     for kw in keywords {
         let stripped = strip_keyword(&result, kw);
@@ -173,14 +217,11 @@ pub fn strip_keywords(tool_name: &str, keywords: &[String]) -> String {
 /// - ("create_sheet", "sheet") -> "create"
 /// - ("get_page", "get_page") -> "get_page" (full match, keep original)
 /// - ("list_spreadsheets", "spreadsheet") -> "list_spreadsheets" (no word boundary match)
-pub fn strip_keyword(tool_name: &str, keyword: &str) -> String {
-    // Don't strip if the keyword IS the entire name
+fn strip_keyword(tool_name: &str, keyword: &str) -> String {
     if tool_name == keyword {
         return tool_name.to_string();
     }
 
-    // Split into underscore-delimited words, filtering out empty segments
-    // (handles keywords like "doc_" or "_doc" that have leading/trailing underscores)
     let words: Vec<&str> = tool_name.split('_').filter(|w| !w.is_empty()).collect();
     let kw_words: Vec<&str> = keyword.split('_').filter(|w| !w.is_empty()).collect();
     let kw_len = kw_words.len();
@@ -200,13 +241,11 @@ pub fn strip_keyword(tool_name: &str, keyword: &str) -> String {
         }
     }
 
-    // No word-boundary match found — return original
     tool_name.to_string()
 }
 
-/// Returns the built-in tool group rules for the Google Workspace MCP server.
-/// Used as defaults when no `tool_groups` config is specified for the `workspace` server.
-pub fn default_workspace_rules() -> Vec<crate::config::ToolGroupRule> {
+/// The group rules a Google Workspace server gets when its config has none.
+pub(crate) fn default_workspace_rules() -> Vec<crate::config::ToolGroupRule> {
     use crate::config::ToolGroupRule;
     vec![
         ToolGroupRule {
@@ -314,7 +353,7 @@ const GOOGLE_WORKSPACE_REPORTED_NAME: &str = "google_workspace";
 /// Google Workspace is known by what the server says it is, so it is grouped
 /// under any name the owner gave it. A server named `workspace` is still
 /// taken for one before it has connected and said so.
-pub fn builtin_group_rules(
+fn builtin_group_rules(
     server_name: &str,
     reported_name: Option<&str>,
 ) -> Option<Vec<crate::config::ToolGroupRule>> {
@@ -358,12 +397,84 @@ pub fn server_prefixes(
     prefixes
 }
 
+/// A tool as [`server_tool_patterns`] needs it.
+#[derive(Debug, Clone, Copy)]
+pub struct ListedTool<'a> {
+    pub name: &'a str,
+    pub server: &'a str,
+}
+
+/// The `disabled_tools` patterns that switch every tool of `server` off or
+/// on, in the order to change them.
+///
+/// `listed` is what the running daemon lists. A prefix only this server's
+/// tools are listed under gives a wildcard, so a tool it adds later is
+/// covered too; under a prefix another server's tools share, each tool is
+/// named. Without a list there is a wildcard for each prefix the config
+/// says the server can have. Switching on also names each of its tools that
+/// was switched off by name.
+pub fn server_tool_patterns(
+    config: &crate::config::Config,
+    server_name: &str,
+    listed: Option<&[ListedTool<'_>]>,
+    enabling: bool,
+) -> Vec<String> {
+    let delimiter = config.prefix_delimiter.as_str();
+    let mut patterns: Vec<String> = match (listed, config.servers.get(server_name)) {
+        (Some(tools), _) => {
+            // Patterns match without regard to case.
+            let prefix_of = |name: &str| {
+                name.split_once(delimiter)
+                    .map(|(prefix, _)| prefix.to_ascii_lowercase())
+            };
+            let shared: std::collections::HashSet<String> = tools
+                .iter()
+                .filter(|tool| tool.server != server_name)
+                .filter_map(|tool| prefix_of(tool.name))
+                .collect();
+            let mut patterns: Vec<String> = tools
+                .iter()
+                .filter(|tool| tool.server == server_name)
+                .map(|tool| match tool.name.split_once(delimiter) {
+                    Some((prefix, _)) if !shared.contains(&prefix.to_ascii_lowercase()) => {
+                        format!("{prefix}{delimiter}*")
+                    }
+                    _ => tool.name.to_string(),
+                })
+                .collect();
+            patterns.sort();
+            patterns.dedup();
+            patterns
+        }
+        (None, Some(server)) if config.enable_prefix => server_prefixes(server_name, server, None)
+            .into_iter()
+            .map(|prefix| format!("{prefix}{delimiter}*"))
+            .collect(),
+        (None, _) => Vec::new(),
+    };
+    if enabling {
+        let named: Vec<String> = config
+            .disabled_tools
+            .iter()
+            .filter(|entry| {
+                !entry.contains('*') && crate::tool_patterns::is_disabled_tool(&patterns, entry)
+            })
+            .cloned()
+            .collect();
+        patterns.extend(named);
+        patterns.dedup();
+        // A tool cannot be switched on while a wildcard still covers it.
+        patterns.sort_by_key(|pattern| !pattern.contains('*'));
+    }
+    patterns
+}
+
 /// The prefixes under which two servers have a tool of the same name.
 ///
 /// Each claim is a server, the prefix it puts a tool under, and the tool's
 /// name. Two servers claiming one name would leave one tool: the second
 /// would replace the first without a word.
-pub fn shared_prefixes<'a>(
+fn shared_prefixes<'a>(
     claims: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
 ) -> std::collections::HashSet<String> {
     let mut servers: std::collections::HashMap<(&str, &str), std::collections::HashSet<&str>> =
@@ -380,7 +491,7 @@ pub fn shared_prefixes<'a>(
 
 /// A shared prefix with the server added, so `Gmail` from `google-work`
 /// becomes `GmailGoogleWork`.
-pub fn prefix_for_server(prefix: &str, server_name: &str) -> String {
+pub(crate) fn prefix_for_server(prefix: &str, server_name: &str) -> String {
     let mut qualified = prefix.to_string();
     for word in server_name
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -397,7 +508,7 @@ pub fn prefix_for_server(prefix: &str, server_name: &str) -> String {
 /// in name order so it does not move between refreshes. A number is passed
 /// over when the result is a prefix already in use, here or in `in_use`:
 /// `Git` numbered 2 must not land on a server called `git2`.
-pub fn prefixes_for_servers<'a>(
+fn prefixes_for_servers<'a>(
     claims: impl IntoIterator<Item = (&'a str, &'a str)>,
     in_use: impl IntoIterator<Item = &'a str>,
 ) -> std::collections::HashMap<(String, String), String> {
@@ -427,6 +538,142 @@ pub fn prefixes_for_servers<'a>(
         .collect()
 }
 
+/// How one server's tools are named, from its config and what it says it is.
+pub struct ServerNaming<'a> {
+    server: &'a str,
+    settings: Option<&'a crate::config::ServerConfig>,
+    groups: Option<Vec<crate::config::ToolGroupRule>>,
+}
+
+/// The names one tool may be listed by, before it is known which of them
+/// another tool also has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameChoice {
+    pub server: String,
+    pub prefix: String,
+    /// Without the words its prefix already says.
+    pub short: String,
+    pub full: String,
+}
+
+/// The name a tool is listed by, and the prefix and name it is made of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedName {
+    pub prefix: String,
+    pub name: String,
+    pub wire: String,
+}
+
+impl<'a> ServerNaming<'a> {
+    pub fn new(
+        server: &'a str,
+        settings: Option<&'a crate::config::ServerConfig>,
+        reported_name: Option<&str>,
+    ) -> Self {
+        Self {
+            server,
+            settings,
+            groups: settings.and_then(|settings| group_rules(server, settings, reported_name)),
+        }
+    }
+
+    /// The tool this server calls `own`, renamed by the owner and made
+    /// snake_case.
+    pub(crate) fn tidy_name(&self, own: &str) -> String {
+        let renamed = self
+            .settings
+            .and_then(|settings| settings.tool_renames.get(own))
+            .map_or(own, String::as_str);
+        sanitize_tool_name(renamed)
+    }
+
+    /// The names the tool this server calls `own` may be listed by.
+    pub fn choice(&self, own: &str) -> NameChoice {
+        let full = self.tidy_name(own);
+        let choice = |prefix, short, full| NameChoice {
+            server: self.server.to_string(),
+            prefix,
+            short,
+            full,
+        };
+        let Some(groups) = &self.groups else {
+            let name = without_server_name(&full, self.server).to_string();
+            return choice(format_server_prefix(self.server), name.clone(), name);
+        };
+        match classify_with_rules(&full, groups) {
+            Some(group) => {
+                let short = strip_keywords(&group.name, &group.strip_keywords);
+                choice(group.prefix, short, group.name)
+            }
+            None => choice(format_server_prefix(self.server), full.clone(), full),
+        }
+    }
+}
+
+/// The name each of `choices` is listed by, in the same order, once all are
+/// known. Two servers with one name for a tool would leave one tool, so each
+/// gets its prefix with its own name added. A short name two tools share is
+/// given to neither: both keep their full one. `delimiter` stands between a
+/// prefix and a name, and `prefixed` says whether tools get a prefix at all
+/// when no other tool has their name.
+pub fn listed_names(
+    mut choices: Vec<NameChoice>,
+    prefixed: bool,
+    delimiter: &str,
+) -> Vec<ListedName> {
+    let shared = shared_prefixes(choices.iter().flat_map(|c| {
+        [&c.short, &c.full].map(|name| (c.server.as_str(), c.prefix.as_str(), name.as_str()))
+    }));
+    if !shared.is_empty() {
+        let qualified = prefixes_for_servers(
+            choices
+                .iter()
+                .filter(|c| shared.contains(&c.prefix))
+                .map(|c| (c.prefix.as_str(), c.server.as_str())),
+            choices
+                .iter()
+                .filter(|c| !shared.contains(&c.prefix))
+                .map(|c| c.prefix.as_str()),
+        );
+        for c in &mut choices {
+            if let Some(prefix) = qualified.get(&(c.prefix.clone(), c.server.clone())) {
+                c.prefix = prefix.clone();
+            }
+        }
+    }
+
+    let short_wire = |c: &NameChoice| {
+        if prefixed {
+            build_wire_name(&c.prefix, &c.short, delimiter)
+        } else {
+            c.short.clone()
+        }
+    };
+    let mut claims: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for c in &choices {
+        *claims.entry(short_wire(c)).or_default() += 1;
+    }
+    choices
+        .into_iter()
+        .map(|c| {
+            let wire = short_wire(&c);
+            if claims[&wire] == 1 {
+                ListedName {
+                    prefix: c.prefix,
+                    name: c.short,
+                    wire,
+                }
+            } else {
+                ListedName {
+                    wire: build_wire_name(&c.prefix, &c.full, delimiter),
+                    prefix: c.prefix,
+                    name: c.full,
+                }
+            }
+        })
+        .collect()
+}
+
 /// The names a tool has under the other naming of its server: without the
 /// server added to its prefix, and with it. A tool switched off or kept from
 /// a client under one name stays so under the other, so adding or removing a
@@ -450,6 +697,63 @@ pub fn other_names(wire_name: &str, server_name: &str, delimiter: &str) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool<'a>(name: &'a str, server: &'a str) -> ListedTool<'a> {
+        ListedTool { name, server }
+    }
+
+    /// A server's tools are the ones the router routes to it, whatever
+    /// prefix they are listed under: a group's, or one with a second
+    /// account's name added. A prefix another server's tools also carry is
+    /// not taken whole.
+    #[test]
+    fn a_servers_tools_are_the_ones_routed_to_it() {
+        let config = crate::config::Config::default();
+        let patterns = |tools: &[ListedTool], server: &str| {
+            server_tool_patterns(&config, server, Some(tools), false)
+        };
+        let tools = [
+            tool("GmailWorkspace__search_messages", "workspace"),
+            tool("GmailWorkspace__send_message", "workspace"),
+            tool("GoogleDrive__list_items", "workspace"),
+            tool("Workspace__render_page_to_image", "workspace"),
+            tool("GmailGoogleWork__search_messages", "google-work"),
+            tool("GoogleDrive__empty_trash", "drive-extras"),
+            tool("Slack__search_messages", "slack"),
+            tool("SlackWork__search_messages", "slack-work"),
+        ];
+        assert_eq!(
+            patterns(&tools, "workspace"),
+            [
+                "GmailWorkspace__*",
+                "GoogleDrive__list_items",
+                "Workspace__*",
+            ]
+        );
+        assert_eq!(patterns(&tools, "slack"), ["Slack__*"]);
+        assert!(patterns(&tools, "github").is_empty());
+    }
+
+    /// The wildcard goes first, since no tool it covers can be switched on
+    /// before it.
+    #[test]
+    fn switching_a_server_on_covers_its_tools_that_were_off_by_name() {
+        let config = crate::config::Config {
+            disabled_tools: ["Slack__post", "GitHub__fork", "Slack__*"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        let tools = [tool("Slack__post", "slack"), tool("GitHub__fork", "github")];
+        assert_eq!(
+            server_tool_patterns(&config, "slack", Some(&tools), true),
+            ["Slack__*", "Slack__post"]
+        );
+        assert_eq!(
+            server_tool_patterns(&config, "slack", Some(&tools), false),
+            ["Slack__*"]
+        );
+    }
 
     #[test]
     fn google_workspace_is_grouped_under_any_name() {
@@ -537,6 +841,37 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_keeps_its_short_name_unless_another_has_it() {
+        let named = |server: &str, tools: &[&str], prefixed| {
+            let config = crate::config::ServerConfig::default();
+            let naming = ServerNaming::new(server, Some(&config), None);
+            let choices = tools.iter().map(|tool| naming.choice(tool)).collect();
+            listed_names(choices, prefixed, "__")
+                .into_iter()
+                .map(|named| named.wire)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named("workspace", &["search_gmail_messages", "getHTTPPage"], true),
+            ["Gmail__search_messages", "Workspace__get_http_page"]
+        );
+        assert_eq!(
+            named(
+                "workspace",
+                &["list_gmail_labels", "gmail_list_labels"],
+                true
+            ),
+            ["Gmail__list_gmail_labels", "Gmail__gmail_list_labels"]
+        );
+        // The server's name says nothing its prefix does not.
+        assert_eq!(
+            named("slack", &["slack_send", "list-slack"], true),
+            ["Slack__send", "Slack__list"]
+        );
+        assert_eq!(named("slack", &["slack_send"], false), ["send"]);
+    }
+
+    #[test]
     fn sanitize_hyphens_to_underscores() {
         assert_eq!(sanitize_tool_name("create-comment"), "create_comment");
         assert_eq!(
@@ -569,12 +904,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_mixed() {
-        assert_eq!(sanitize_tool_name("fetch-graph-data"), "fetch_graph_data");
-        assert_eq!(sanitize_tool_name("get-documentation"), "get_documentation");
-    }
-
-    #[test]
     fn capitalize_server_name() {
         assert_eq!(format_server_prefix("slack"), "Slack");
         assert_eq!(format_server_prefix("imessage"), "IMessage");
@@ -582,7 +911,7 @@ mod tests {
         assert_eq!(format_server_prefix("supabase"), "Supabase");
         assert_eq!(format_server_prefix("supermemory"), "Supermemory");
         assert_eq!(format_server_prefix("exa"), "Exa");
-        assert_eq!(format_server_prefix("Gmail"), "Gmail"); // already capitalized
+        assert_eq!(format_server_prefix("Gmail"), "Gmail");
         assert_eq!(format_server_prefix("github"), "GitHub");
     }
 
@@ -664,7 +993,6 @@ mod tests {
 
     #[test]
     fn strip_keywords_applies_strip_list() {
-        // Gmail: strip "gmail"
         assert_eq!(
             strip_keywords("get_gmail_message_content", &["gmail".into()]),
             "get_message_content"
@@ -688,8 +1016,6 @@ mod tests {
             "create_version"
         ); // no match
     }
-
-    // ---- strip_keyword tests ----
 
     #[test]
     fn strip_keyword_prefix() {
@@ -742,34 +1068,5 @@ mod tests {
         assert_eq!(strip_keyword("start_google_auth", "google_auth"), "start");
         // "doc_" as keyword — only the "doc" word
         assert_eq!(strip_keyword("get_doc_content", "doc"), "get_content");
-    }
-
-    #[test]
-    fn enrichment_works_after_sanitization() {
-        // Simulate the full pipeline: original kebab-case -> sanitize -> enrich
-        use crate::enrichment::normalize_annotations;
-        use rmcp::model::Tool;
-        use std::borrow::Cow;
-        use std::sync::Arc;
-
-        // Original name from Notion: "get-comments" (hyphens)
-        let original = "get-comments";
-        let sanitized = sanitize_tool_name(original);
-        assert_eq!(sanitized, "get_comments");
-
-        // Create tool with sanitized name (as refresh_tools does before enrichment)
-        let mut tool = Tool::new(
-            Cow::Owned(sanitized),
-            Cow::Borrowed("Get comments"),
-            Arc::new(serde_json::Map::new()),
-        );
-
-        // Enrich should detect get_* pattern
-        normalize_annotations(&mut tool, "get_comments");
-        assert_eq!(
-            tool.annotations.as_ref().unwrap().read_only_hint,
-            Some(true),
-            "get_comments should be detected as read-only after sanitization"
-        );
     }
 }

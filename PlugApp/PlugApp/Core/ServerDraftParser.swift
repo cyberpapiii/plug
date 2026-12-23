@@ -1,14 +1,12 @@
 import Foundation
 import PlugIPC
 
-/// One line of the "here's what I understood" preview.
 struct DraftFact: Equatable, Sendable, Identifiable {
     var id: String { label }
     let label: String
     let value: String
 }
 
-/// A server the app has understood from pasted text but has not saved yet.
 struct ServerDraft: Equatable, Sendable {
     var name: String
     var config: ServerConfig
@@ -25,13 +23,10 @@ enum ServerDraftParse: Equatable, Sendable {
     case unreadable(String)
 }
 
-/// Turns whatever someone pasted into a server definition.
-///
-/// People acquire MCP servers by copying from a README, so the three things
-/// worth accepting are the JSON block those READMEs print, a bare URL, and the
-/// shell command they would otherwise have run. A URL or file that names an
-/// OpenAPI document becomes an API server. Anything else is refused with a
-/// sentence that says what to paste instead.
+/// Turns whatever someone pasted into a server definition. People copy MCP
+/// servers from a README, so it takes the JSON block those print, a bare URL,
+/// and the shell command. A URL or file that names an OpenAPI document becomes
+/// an API server. Anything else is refused with what to paste instead.
 enum ServerDraftParser {
     /// `addressIsAPI` overrides the guess about a bare web address: true reads
     /// it as an API's OpenAPI document, false as a server.
@@ -58,8 +53,6 @@ enum ServerDraftParser {
         return parseCommand(text)
     }
 
-    // MARK: - API document
-
     private static let documentExtensions = [".json", ".yaml", ".yml"]
 
     /// OpenAPI documents are published as a JSON or YAML file, or at a path
@@ -70,7 +63,6 @@ enum ServerDraftParser {
             || path.contains("openapi") || path.contains("swagger")
     }
 
-    /// A lone path to a JSON or YAML file on this Mac.
     private static func documentPath(in text: String) -> String? {
         guard text.hasPrefix("/") || text.hasPrefix("~/"),
               !text.contains(where: \.isNewline)
@@ -85,8 +77,6 @@ enum ServerDraftParser {
         let config = ServerConfig.api(spec)
         return ServerDraft(name: name, config: config, facts: facts(for: config))
     }
-
-    // MARK: - JSON
 
     private static func parseJSON(_ text: String) -> ServerDraftParse {
         guard let data = text.data(using: .utf8),
@@ -155,9 +145,7 @@ enum ServerDraftParser {
         var config: ServerConfig
         if let url {
             config = ServerConfig.remote(url)
-            if let declared = declaredTransport(in: body), declared == "sse" {
-                config.transport = "sse"
-            }
+            if declaredTransport(in: body) == ServerTransport.sse.rawValue { config.transport = .sse }
             if let token = bearerToken(in: body) {
                 config.authToken = token
             }
@@ -205,8 +193,6 @@ enum ServerDraftParser {
         return nil
     }
 
-    // MARK: - URL
-
     private static func remoteURL(in text: String) -> String? {
         guard text.hasPrefix("http://") || text.hasPrefix("https://") else { return nil }
         let candidate = text.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? text
@@ -229,8 +215,6 @@ enum ServerDraftParser {
         }
         return labels.first ?? ""
     }
-
-    // MARK: - Shell command
 
     private static func parseCommand(_ text: String) -> ServerDraftParse {
         var tokens = tokenize(text)
@@ -334,21 +318,19 @@ enum ServerDraftParser {
         return tokens
     }
 
-    // MARK: - Preview
-
     private static func facts(for config: ServerConfig) -> [DraftFact] {
         var facts: [DraftFact] = []
         switch config.transport {
-        case "openapi":
+        case .openapi:
             facts.append(DraftFact(label: "Reads", value: config.spec ?? "—"))
             facts.append(DraftFact(label: "Kind", value: "Web API · one tool per operation"))
-        case "http", "sse":
+        case .http, .sse:
             facts.append(DraftFact(label: "Connects to", value: config.url ?? "—"))
             facts.append(DraftFact(label: "Where", value: "Over the network"))
             if config.authToken != nil {
                 facts.append(DraftFact(label: "Key", value: "Included"))
             }
-        default:
+        case .stdio:
             let invocation = ([config.command ?? ""] + config.args).joined(separator: " ")
             facts.append(DraftFact(label: "Runs", value: invocation.trimmingCharacters(in: .whitespaces)))
             facts.append(DraftFact(label: "Where", value: "On this Mac"))
@@ -361,7 +343,6 @@ enum ServerDraftParser {
     }
 }
 
-/// Which operations of an API become tools, as the person chose them.
 struct APIOperationChoice: Equatable {
     let api: APISummary
     var chosen: Set<String>
@@ -390,7 +371,6 @@ struct APIOperationChoice: Equatable {
             .map { (tag: $0.isEmpty ? "Other" : $0, operations: byTag[$0] ?? []) }
     }
 
-    /// Why this choice cannot be added, if it cannot.
     var problem: String? {
         if chosen.isEmpty { return "Choose at least one operation." }
         if chosen.count > APISummary.operationLimit {

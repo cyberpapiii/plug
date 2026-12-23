@@ -10,11 +10,9 @@ const MIME_JPEG: &str = "image/jpeg";
 const MIME_JPG: &str = "image/jpg";
 const MIME_WEBP: &str = "image/webp";
 
-/// Normalize untrusted MCP icon metadata before forwarding it downstream.
-///
-/// Plug does not fetch or transcode icon bytes here. It keeps the spec-shaped
-/// metadata safe to forward by rejecting unsafe URI schemes, oversized inline
-/// data URIs, executable SVGs, unknown declared formats, and invalid size tokens.
+/// Keep the icons that are safe to forward: no unsafe URI scheme, oversized
+/// data URI, executable SVG, unknown format or invalid size. Plug never fetches
+/// one.
 pub fn normalize_icons(icons: Option<&[Icon]>) -> Option<Vec<Icon>> {
     let mut normalized = Vec::new();
 
@@ -30,7 +28,7 @@ pub fn normalize_icons(icons: Option<&[Icon]>) -> Option<Vec<Icon>> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-pub fn normalize_icon(icon: &Icon) -> Option<Icon> {
+fn normalize_icon(icon: &Icon) -> Option<Icon> {
     let src = icon.src.trim();
     if !is_safe_icon_src(src) {
         return None;

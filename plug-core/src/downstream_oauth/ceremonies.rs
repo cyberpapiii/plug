@@ -121,41 +121,43 @@ impl DownstreamOauthManager {
     ) -> Result<OwnerCredentialSummary, DownstreamOauthError> {
         self.ensure_durable()?;
         let now = epoch_secs();
-        let issuer_hash = self.issuer_hash();
         let mut guard = self.state.lock().await;
         let ceremony = guard
             .owner_registration_ceremonies
             .get(ceremony_id)
             .cloned()
             .ok_or(DownstreamOauthError::InvalidOwnerAssertion)?;
+        // One answer spends the ceremony, whatever the answer was worth.
         let mut next = guard.clone();
         next.owner_registration_ceremonies.remove(ceremony_id);
+        let verdict = self.verify_registration(&mut next, &ceremony, &response, now);
+        self.commit_state(&mut guard, next)?;
+        verdict
+    }
+
+    fn verify_registration(
+        &self,
+        next: &mut DownstreamOauthState,
+        ceremony: &OwnerRegistrationCeremony,
+        response: &RegistrationResponse,
+        now: u64,
+    ) -> Result<OwnerCredentialSummary, DownstreamOauthError> {
         if ceremony.expires_at <= now {
-            self.commit_state(&mut guard, next)?;
             return Err(DownstreamOauthError::OwnerChallengeExpired);
         }
-        if !crate::auth::verify_auth_token(&issuer_hash, &ceremony.issuer_hash) {
-            self.commit_state(&mut guard, next)?;
+        if !crate::auth::verify_auth_token(&self.issuer_hash(), &ceremony.issuer_hash) {
             return Err(DownstreamOauthError::InvalidOwnerAssertion);
         }
-        let passkey = match self
+        let passkey = self
             .owner_security
             .webauthn
-            .finish_registration(&ceremony.state, &response)
-        {
-            Ok(passkey) => passkey,
-            Err(_) => {
-                self.commit_state(&mut guard, next)?;
-                return Err(DownstreamOauthError::InvalidOwnerAssertion);
-            }
-        };
+            .finish_registration(&ceremony.state, response)
+            .map_err(|_| DownstreamOauthError::InvalidOwnerAssertion)?;
         let credential_id = passkey.id.to_b64url();
         if next.owner_credentials.contains_key(&credential_id) {
-            self.commit_state(&mut guard, next)?;
             return Err(DownstreamOauthError::InvalidOwnerAssertion);
         }
         if next.owner_credentials.len() >= owner::MAX_OWNER_CREDENTIALS {
-            self.commit_state(&mut guard, next)?;
             return Err(DownstreamOauthError::OwnerCredentialLimit);
         }
         let credential = OwnerCredential {
@@ -167,7 +169,6 @@ impl DownstreamOauthManager {
         };
         let summary = OwnerCredentialSummary::from(&credential);
         next.owner_credentials.insert(credential_id, credential);
-        self.commit_state(&mut guard, next)?;
         Ok(summary)
     }
 
@@ -259,81 +260,76 @@ impl DownstreamOauthManager {
                 .map(|completed| completed.redirect.clone())
                 .ok_or(DownstreamOauthError::InvalidOwnerAssertion);
         };
+        // One answer spends the ceremony, whatever the answer was worth.
         let mut next = guard.clone();
         let approval_ceremony_ids = next.owner_ceremony_ids_for_consent(&ceremony.consent_id);
         next.completed_consents
             .retain(|_, completed| completed.expires_at > now);
         next.owner_authentication_ceremonies.remove(ceremony_id);
+        let verdict = self
+            .verify_approval(&mut next, &ceremony, &response, now)
+            .map(|consent| {
+                issue_code_for_consent(
+                    &mut next,
+                    &ceremony.consent_id,
+                    consent,
+                    approval_ceremony_ids,
+                    now,
+                )
+            });
+        self.commit_state(&mut guard, next)?;
+        verdict
+    }
+
+    /// The consent `response` approves. Records the use of the passkey once
+    /// every check has passed.
+    fn verify_approval(
+        &self,
+        next: &mut DownstreamOauthState,
+        ceremony: &OwnerAuthenticationCeremony,
+        response: &AuthenticationResponse,
+        now: u64,
+    ) -> Result<PendingConsent, DownstreamOauthError> {
         if ceremony.expires_at <= now {
-            self.commit_state(&mut guard, next)?;
             return Err(DownstreamOauthError::OwnerChallengeExpired);
         }
-        let Some(consent) = next.pending_consents.get(&ceremony.consent_id).cloned() else {
-            self.commit_state(&mut guard, next)?;
-            return Err(DownstreamOauthError::InvalidOwnerAssertion);
-        };
+        let consent = next
+            .pending_consents
+            .get(&ceremony.consent_id)
+            .cloned()
+            .ok_or(DownstreamOauthError::InvalidOwnerAssertion)?;
         if consent.expires_at <= now {
-            let expired = expire_consent(&mut next, &ceremony.consent_id, &consent);
-            self.commit_state(&mut guard, next)?;
-            return Err(expired);
+            return Err(expire_consent(next, &ceremony.consent_id, &consent));
         }
-        let expected_issuer_hash = self.issuer_hash();
-        let expected_consent_binding = self.approval_binding(&ceremony.consent_id, &consent)?;
+        let consent_binding = self.approval_binding(&ceremony.consent_id, &consent)?;
         if ceremony.decision != APPROVE
-            || !crate::auth::verify_auth_token(&expected_issuer_hash, &ceremony.issuer_hash)
-            || !crate::auth::verify_auth_token(&expected_consent_binding, &ceremony.consent_binding)
+            || !crate::auth::verify_auth_token(&self.issuer_hash(), &ceremony.issuer_hash)
+            || !crate::auth::verify_auth_token(&consent_binding, &ceremony.consent_binding)
         {
-            self.commit_state(&mut guard, next)?;
             return Err(DownstreamOauthError::InvalidOwnerAssertion);
         }
-        let asserted_id = match passkey_auth::CredentialId::from_b64url(&response.id) {
-            Ok(id) => id,
-            Err(_) => {
-                self.commit_state(&mut guard, next)?;
-                return Err(DownstreamOauthError::InvalidOwnerAssertion);
-            }
-        };
-        let asserted_id_string = asserted_id.to_b64url();
-        if !ceremony
-            .credential_ids
-            .iter()
-            .any(|id| id == &asserted_id_string)
-        {
-            self.commit_state(&mut guard, next)?;
+        let asserted_id = passkey_auth::CredentialId::from_b64url(&response.id)
+            .map_err(|_| DownstreamOauthError::InvalidOwnerAssertion)?
+            .to_b64url();
+        if !ceremony.credential_ids.contains(&asserted_id) {
             return Err(DownstreamOauthError::InvalidOwnerAssertion);
         }
-        let Some(stored) = next.owner_credentials.get(&asserted_id_string).cloned() else {
-            self.commit_state(&mut guard, next)?;
-            return Err(DownstreamOauthError::OwnerCredentialNotFound);
-        };
-        let success = match self.owner_security.webauthn.finish_authentication(
-            &ceremony.state,
-            &response,
-            &stored.passkey,
-        ) {
-            Ok(success) if success.user_verified => success,
-            Ok(_) | Err(_) => {
-                self.commit_state(&mut guard, next)?;
-                return Err(DownstreamOauthError::InvalidOwnerAssertion);
-            }
-        };
-        let Some(owner_credential) = next.owner_credentials.get_mut(&asserted_id_string) else {
-            self.commit_state(&mut guard, next)?;
-            return Err(DownstreamOauthError::OwnerCredentialNotFound);
-        };
-        owner_credential.passkey.counter = success.new_counter;
-        owner_credential.passkey.backup_eligible = Some(success.backup_eligible);
-        owner_credential.passkey.backup_state = Some(success.backup_state);
-        owner_credential.last_used_at = Some(now);
-        let redirect = issue_code_for_consent(
-            &mut next,
-            &ceremony.consent_id,
-            consent,
-            approval_ceremony_ids,
-            now,
-        );
-        self.commit_state(&mut guard, next)?;
-        Ok(redirect)
+        let credential = next
+            .owner_credentials
+            .get_mut(&asserted_id)
+            .ok_or(DownstreamOauthError::OwnerCredentialNotFound)?;
+        let success = self
+            .owner_security
+            .webauthn
+            .finish_authentication(&ceremony.state, response, &credential.passkey)
+            .ok()
+            .filter(|success| success.user_verified)
+            .ok_or(DownstreamOauthError::InvalidOwnerAssertion)?;
+        credential.passkey.counter = success.new_counter;
+        credential.passkey.backup_eligible = Some(success.backup_eligible);
+        credential.passkey.backup_state = Some(success.backup_state);
+        credential.last_used_at = Some(now);
+        Ok(consent)
     }
 
     pub async fn deny_consent(
@@ -469,6 +465,8 @@ impl DownstreamOauthState {
     }
 }
 
+/// Drop a consent that outlived its window, with any approval ceremony tied
+/// to it, and return the error that sends the user back to the client.
 fn expire_consent(
     next: &mut DownstreamOauthState,
     consent_id: &str,

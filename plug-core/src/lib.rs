@@ -38,7 +38,9 @@ pub mod operator;
 pub mod paths;
 pub mod protocol;
 pub mod proxy;
+mod public_address;
 pub mod reload;
+mod request_slot;
 mod response_body;
 pub mod secrets;
 pub mod server;
@@ -52,6 +54,7 @@ pub mod tool_patterns;
 pub mod transport;
 pub mod types;
 pub mod upstream_http;
+pub mod watch_access;
 pub mod watcher;
 
 // The Keychain on macOS. CI also runs on Linux, where the kernel keyring

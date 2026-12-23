@@ -6,8 +6,6 @@
 //! `CredentialStore` and `StateStore` traits.
 
 use std::path::PathBuf;
-#[cfg(any(test, feature = "test-helpers"))]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -23,15 +21,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::platform_keyring;
-
-use crate::config;
+use crate::{config, keychain};
 
 /// Assumed when `expires_in` is missing or invalid.
-pub const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 3600;
+const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 3600;
 
 /// How long before expiry a token is refreshed.
-pub const TOKEN_REFRESH_WINDOW_SECS: u64 = 300;
+const TOKEN_REFRESH_WINDOW_SECS: u64 = 300;
 
 /// `expires_in` is clamped into `MIN_EXPIRES_IN..=MAX_EXPIRES_IN`.
 const MIN_EXPIRES_IN: u64 = 60;
@@ -40,18 +36,13 @@ const MAX_EXPIRES_IN: u64 = 86400;
 /// A token living shorter than this is refreshed at half its lifetime.
 const SHORT_LIVED_THRESHOLD: u64 = 600;
 
-/// Seconds added to every wall-clock read in the token-expiry and
-/// refresh-scheduling paths. Always zero outside a test that opts in.
 #[cfg(any(test, feature = "test-helpers"))]
 static TEST_CLOCK_SKEW_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Seconds since the Unix epoch, as every OAuth expiry and refresh-scheduling
-/// decision sees them.
-///
-/// Token lifetimes are measured against the wall clock, which
-/// `tokio::time::pause()` does not touch, so a test that only advances Tokio's
-/// timer sits forever at a token that never expires. Test builds add
-/// `advance_test_clock`'s skew, which can only make a token look older.
+/// Seconds since the Unix epoch, as every OAuth expiry and refresh decision
+/// sees them. Token lifetimes follow the wall clock, which
+/// `tokio::time::pause()` does not touch, so test builds add
+/// [`advance_test_clock`]'s skew.
 fn unix_now() -> u64 {
     let now = crate::unix_seconds();
     now.saturating_add(test_clock_skew_secs())
@@ -75,7 +66,6 @@ pub fn advance_test_clock(secs: u64) {
     TEST_CLOCK_SKEW_SECS.fetch_add(secs, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Put the OAuth clock back on the wall clock.
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn reset_test_clock() {
     TEST_CLOCK_SKEW_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -84,60 +74,18 @@ pub fn reset_test_clock() {
 static STORES: LazyLock<DashMap<String, Arc<CompositeCredentialStore>>> =
     LazyLock::new(DashMap::new);
 
-/// Process-local credential backend used by tests.
-///
-/// OAuth tests must never touch the operator's login Keychain. Any build with
-/// `cfg(test)` or the dev-only `test-helpers` feature installs it on first
-/// credential access, so no test has to remember to. Token files need no
-/// stand-in: a test build's `paths::tokens_dir()` is under the thread's own
-/// temporary root.
-#[cfg(any(test, feature = "test-helpers"))]
-struct TestCredentialEnvironment {
-    keyring: std::sync::Mutex<std::collections::HashMap<String, String>>,
-    keyring_reads: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    failing_keyring_writes: std::sync::Mutex<std::collections::HashSet<String>>,
+fn keychain_account(server_name: &str) -> String {
+    format!("oauth:{server_name}")
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
-static TEST_CREDENTIAL_ENVIRONMENT: OnceLock<TestCredentialEnvironment> = OnceLock::new();
-
-/// The isolated test backend, installed on first use. Always `Some`; the
-/// `Option` lets callers fall through to the real stores without the
-/// fall-through becoming unreachable code in test builds.
-#[cfg(any(test, feature = "test-helpers"))]
-fn test_credential_environment() -> Option<&'static TestCredentialEnvironment> {
-    Some(
-        TEST_CREDENTIAL_ENVIRONMENT.get_or_init(|| TestCredentialEnvironment {
-            keyring: std::sync::Mutex::new(std::collections::HashMap::new()),
-            keyring_reads: std::sync::Mutex::new(std::collections::HashMap::new()),
-            failing_keyring_writes: std::sync::Mutex::new(std::collections::HashSet::new()),
-        }),
-    )
-}
-
-/// Seed only the isolated test keyring, without creating a token-file mirror.
+/// Seed only the test build's Keychain, without creating a token-file mirror.
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn seed_test_keyring_credentials(server_name: &str, credentials: &StoredCredentials) {
-    let environment = test_credential_environment().expect("test credential environment");
     let json = serde_json::to_string(credentials).expect("serialize test credentials");
-    environment
-        .keyring
-        .lock()
-        .expect("test keyring mutex poisoned")
-        .insert(server_name.to_string(), json);
+    keychain::set(&keychain_account(server_name), &json).expect("seed the test Keychain");
 }
 
-/// Whether credentials go to the isolated test backend instead of the
-/// operator's Keychain.
-#[cfg(any(test, feature = "test-helpers"))]
-pub(crate) fn uses_test_credentials() -> bool {
-    test_credential_environment().is_some()
-}
-
-/// Get or create a per-server [`CompositeCredentialStore`].
-///
-/// Callers may share the returned `Arc` freely; stores are lazily
-/// created and live for the process lifetime.
+/// The one store of `server_name`'s sign-in, kept for the process lifetime.
 pub fn get_or_create_store(server_name: &str) -> Arc<CompositeCredentialStore> {
     STORES
         .entry(server_name.to_string())
@@ -173,13 +121,16 @@ pub async fn rename_stored_credentials(old_name: &str, new_name: &str) -> Result
     Ok(moved)
 }
 
-/// The file a server's sign-in is mirrored to.
-pub fn token_file_path(server_name: &str) -> Result<PathBuf, String> {
+/// One of the files kept for a server's sign-in: its name, then `suffix`.
+fn sign_in_file(server_name: &str, suffix: &str) -> Result<PathBuf, String> {
     let safe = config::sanitize_server_name_for_path(server_name)?;
-    Ok(crate::paths::tokens_dir().join(format!("{safe}.json")))
+    Ok(crate::paths::tokens_dir().join(format!("{safe}{suffix}")))
 }
 
-/// Normalize an `expires_in` value: apply defaults and clamping.
+pub fn token_file_path(server_name: &str) -> Result<PathBuf, String> {
+    sign_in_file(server_name, ".json")
+}
+
 fn effective_expires_in(expires_in: Option<u64>) -> u64 {
     match expires_in {
         Some(0) | None => DEFAULT_TOKEN_LIFETIME_SECS,
@@ -189,12 +140,6 @@ fn effective_expires_in(expires_in: Option<u64>) -> u64 {
 
 /// How long until a token received at `received_at` should be refreshed;
 /// [`Duration::ZERO`] once it should.
-///
-/// Rules:
-/// - If `expires_in` is `None`, `0`: use [`DEFAULT_TOKEN_LIFETIME_SECS`].
-/// - Clamp to `[60, 86400]`.
-/// - If `expires_in < 600`: refresh at 50% of lifetime.
-/// - Otherwise: refresh at `expires_in - TOKEN_REFRESH_WINDOW_SECS`.
 pub fn time_until_refresh_window(received_at: u64, expires_in: Option<u64>) -> Duration {
     refresh_delay(unix_now().saturating_sub(received_at), expires_in)
 }
@@ -219,24 +164,12 @@ fn stored_access_token(credentials: &StoredCredentials) -> Option<String> {
 }
 
 /// The share of a server's start budget that OAuth metadata discovery may use.
-///
-/// Discovery is a handful of small HTTPS GETs against well-known paths, and a
-/// reachable authorization server answers them in well under a second. The
-/// client rmcp builds for it carries a thirty-second overall timeout and no
-/// connect bound, which is exactly the default per-server start timeout, so an
-/// unreachable OAuth host can consume a server's whole start budget on its own
-/// while every other server's startup readiness waits behind it.
-///
-/// Discovery is one step of starting a server, and the budget still has to
-/// cover the connect and the protocol handshake that follow it, so a sixth is
-/// the most it can take and still leave a start that could have succeeded. That
-/// is five seconds at the default thirty-second timeout, and it scales with a
-/// server configured to wait longer rather than pinning every deployment to one
-/// hardcoded number.
+/// rmcp's discovery client has a thirty-second timeout, the same as the default
+/// start timeout, so an OAuth host that does not answer could use up the whole
+/// budget. A sixth leaves room for the connect and handshake that follow.
 const METADATA_DISCOVERY_BUDGET_SHARE: u32 = 6;
 
-/// The floor under [`METADATA_DISCOVERY_BUDGET_SHARE`], so a server configured
-/// with a very short start timeout still gets a usable discovery window.
+/// The floor for a server with a very short start timeout.
 const MIN_METADATA_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn metadata_discovery_timeout(start_budget: Duration) -> Duration {
@@ -245,14 +178,9 @@ fn metadata_discovery_timeout(start_budget: Duration) -> Duration {
 
 /// Run an OAuth discovery future under [`metadata_discovery_timeout`].
 ///
-/// The bound is applied here rather than by handing rmcp a configured client,
-/// because replacing that client also switches its token-endpoint redirect
-/// policy from stop to follow. Waiting less is the whole intent; nothing about
-/// how the request is made should change with it.
-///
-/// Only the start path uses this. Background token refresh discovers metadata
-/// too, but it runs on its own schedule with a transient-error retry behind it,
-/// so a slow discovery there costs no caller a wait and needs no bound.
+/// The bound is not set on a client handed to rmcp, because replacing its
+/// client also switches the token endpoint's redirect policy from stop to
+/// follow. Background refresh needs no bound: no caller waits for it.
 async fn bounded_discovery<T>(
     label: &str,
     start_budget: Duration,
@@ -270,11 +198,9 @@ async fn bounded_discovery<T>(
 
 /// Load a token only after the server's issuer/resource binding is established.
 ///
-/// A start or reconnect that already holds a verified bound pair for this
-/// resource uses that token and does not walk OAuth metadata again. MCP
-/// clients rediscover from a 401 `resource_metadata` challenge, not on every
-/// dial. Live discovery still runs when nothing is bound, the stored resource
-/// does not match, or the pair is incomplete.
+/// A verified pair already bound to this resource is used without walking OAuth
+/// metadata again: MCP clients rediscover from a 401 `resource_metadata`
+/// challenge, not on every dial.
 pub async fn verified_access_token_for_resource(
     server_name: &str,
     resource_url: &str,
@@ -308,9 +234,9 @@ pub async fn bind_discovered_authority(
 #[derive(Clone)]
 struct CachedCredentials {
     credentials: StoredCredentials,
-    /// Epoch seconds when the token was received. Used by refresh checks.
+    /// Epoch seconds.
     token_received_at: u64,
-    /// Token lifetime in seconds. Used by refresh checks.
+    /// Seconds.
     expires_in: Option<u64>,
 }
 
@@ -321,6 +247,29 @@ enum CredentialSource {
     Keyring,
 }
 
+impl CredentialSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cache => "cache",
+            Self::File => "file",
+            Self::Keyring => "keyring",
+        }
+    }
+}
+
+/// Whether a read of a server's sign-in may ask the Keychain, which can put a
+/// prompt on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeychainRead {
+    /// Never. For the running daemon.
+    Never,
+    /// Only when neither memory nor the file mirror has a sign-in.
+    IfNeeded,
+    /// Always, to compare it with the file mirror. The one read that also
+    /// repairs a missing or stale mirror.
+    Always,
+}
+
 #[derive(Clone, Debug)]
 pub struct CredentialSnapshot {
     pub credentials: Option<StoredCredentials>,
@@ -329,22 +278,37 @@ pub struct CredentialSnapshot {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
-pub struct CredentialDebugSnapshot {
-    pub source: Option<&'static str>,
-    pub token_received_at: Option<u64>,
-    pub token_expires_in_secs: Option<u64>,
-    pub client_id: Option<String>,
-    pub has_refresh_token: bool,
-    pub warnings: Vec<String>,
+impl CredentialSnapshot {
+    /// Everything about it that is not a secret.
+    fn log(&self, server: &str, event: &str) {
+        let credentials = self.credentials.as_ref();
+        debug!(
+            %server,
+            credential_source = ?self.source,
+            token_received_at = ?credentials.and_then(|creds| creds.token_received_at),
+            token_expires_in_secs = ?self.token_expires_in_secs,
+            client_id = ?credentials.map(|creds| &creds.client_id),
+            has_refresh_token = credentials.is_some_and(has_refresh_token),
+            warnings = ?self.warnings,
+            "{event}"
+        );
+    }
+}
+
+fn has_refresh_token(credentials: &StoredCredentials) -> bool {
+    use oauth2::TokenResponse;
+    credentials
+        .token_response
+        .as_ref()
+        .is_some_and(|token| token.refresh_token().is_some())
 }
 
 const CREDENTIAL_ENVELOPE_VERSION: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CredentialBinding {
-    pub issuer: String,
-    pub resource: String,
+struct CredentialBinding {
+    issuer: String,
+    resource: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -504,19 +468,15 @@ impl std::fmt::Debug for CachedCredentials {
     }
 }
 
-/// Credential store that mirrors credentials to a JSON file at
-/// `tokens/{server_name}.json` in Plug's config directory and can also use the OS keyring.
-///
-/// Reads prefer the local 0600 token file once credentials have been mirrored
-/// there, which avoids repeated macOS keychain prompts across short-lived CLI
-/// processes while preserving the keyring-backed write path.
+/// A server's sign-in, in the Keychain and in an owner-only file at
+/// `tokens/{server_name}.json` in Plug's config directory. Reads prefer the
+/// file, which avoids a Keychain prompt in every short-lived CLI process.
 #[derive(Clone)]
 pub struct CompositeCredentialStore {
     server_name: String,
     cache: Arc<ArcSwap<Option<CachedCredentials>>>,
     binding: Arc<ArcSwap<Option<CredentialBinding>>>,
     unbound_legacy_loaded: Arc<AtomicBool>,
-    refresh_issuer: Option<String>,
 }
 
 impl CompositeCredentialStore {
@@ -526,7 +486,6 @@ impl CompositeCredentialStore {
             cache: Arc::new(ArcSwap::from_pointee(None)),
             binding: Arc::new(ArcSwap::from_pointee(None)),
             unbound_legacy_loaded: Arc::new(AtomicBool::new(false)),
-            refresh_issuer: None,
         }
     }
 
@@ -550,10 +509,6 @@ impl CompositeCredentialStore {
         }
         self.binding.store(Arc::new(Some(binding)));
         Ok(())
-    }
-
-    pub fn credential_binding(&self) -> Option<CredentialBinding> {
-        self.binding.load().as_ref().clone()
     }
 
     fn decode_credentials(&self, json: &str, source: &str) -> Option<StoredCredentials> {
@@ -588,26 +543,10 @@ impl CompositeCredentialStore {
     }
 
     fn raw_keyring_json(&self) -> Option<String> {
-        #[cfg(any(test, feature = "test-helpers"))]
-        if let Some(environment) = test_credential_environment() {
-            *environment
-                .keyring_reads
-                .lock()
-                .expect("test keyring read-count mutex poisoned")
-                .entry(self.server_name.clone())
-                .or_default() += 1;
-            return environment
-                .keyring
-                .lock()
-                .expect("test keyring mutex poisoned")
-                .get(&self.server_name)
-                .cloned();
-        }
-        match self.keyring_entry()?.get_password() {
-            Ok(json) => Some(json),
-            Err(platform_keyring::Error::NoEntry) => None,
-            Err(e) => {
-                debug!(server = %self.server_name, error = %e, "keyring: load failed");
+        match keychain::get(&keychain_account(&self.server_name)) {
+            Ok(json) => json.map(|json| json.as_str().to_string()),
+            Err(error) => {
+                debug!(server = %self.server_name, %error, "keyring: load failed");
                 None
             }
         }
@@ -619,11 +558,8 @@ impl CompositeCredentialStore {
             .as_deref()
             .and_then(|json| serde_json::from_str::<PersistedCredentialEnvelope>(json).ok());
 
-        // The protected file mirror is the runtime admission gate. Legacy,
-        // missing, or malformed file state cannot form a verified pair, so do
-        // not wake macOS Keychain merely to reach the same fail-closed result.
-        // An explicit authorization flow rewrites both stores as one bound
-        // generation; only then is a Keychain comparison useful.
+        // Without a bound file there can be no verified pair, so do not wake
+        // the Keychain only to refuse anyway. Signing in again rewrites both.
         let Some(PersistedCredentialEnvelope::Bound(file)) = file else {
             return BoundPairProbe::NotBound;
         };
@@ -655,12 +591,9 @@ impl CompositeCredentialStore {
         BoundPairProbe::Valid(Box::new(file.credentials))
     }
 
-    /// Load credentials for a runtime lookup only when both persisted mirrors
-    /// carry the same issuer/resource-bound envelope.
-    ///
-    /// Bare legacy credentials intentionally remain untouched here. They can
-    /// only be migrated or replaced by an explicit authorization flow that has
-    /// the human consent boundary needed to assign an authority safely.
+    /// The credentials, only when the file and the Keychain carry the same
+    /// issuer/resource-bound envelope. Bare legacy credentials are left alone:
+    /// only a sign-in the owner consents to may assign them an authority.
     fn verified_bound_credentials(&self) -> Option<StoredCredentials> {
         match self.probe_bound_pair() {
             BoundPairProbe::Valid(credentials) => Some(*credentials),
@@ -679,17 +612,15 @@ impl CompositeCredentialStore {
         }
     }
 
-    /// Return the access token from a complete bound pair only when it is
-    /// already bound to `resource_url`. A resource mismatch must not install
-    /// the stored binding, or a later live discovery for the new URL cannot
-    /// bind the new authority.
+    /// The access token of a complete pair already bound to `resource_url`. A
+    /// mismatch must not install the stored binding, or a later live discovery
+    /// for the new URL cannot bind the new authority.
     fn bound_access_token_for_resource(&self, resource_url: &str) -> Option<String> {
         let configured = canonical_secure_url(resource_url, "OAuth resource").ok()?;
         let envelope = self.peek_bound_file_envelope()?;
         if envelope.binding.resource != configured {
-            // Drop the in-memory binding so a later live discovery can bind
-            // the configured resource. The file pair stays; probe rejects it
-            // once the new authority is bound.
+            // The file pair stays; the probe rejects it once the new authority
+            // is bound.
             self.binding.store(Arc::new(None));
             return None;
         }
@@ -709,20 +640,13 @@ impl CompositeCredentialStore {
         }
     }
 
-    fn credential_write_lock_path(&self) -> Result<PathBuf, AuthError> {
-        let safe = config::sanitize_server_name_for_path(&self.server_name).map_err(|error| {
-            AuthError::InternalError(format!("invalid server name for lock path: {error}"))
-        })?;
-        Ok(crate::paths::tokens_dir().join(format!("{safe}.credentials.lock")))
-    }
-
     fn with_credential_write_lock<T>(
         &self,
         operation: impl FnOnce() -> Result<T, AuthError>,
     ) -> Result<T, AuthError> {
         use fs4::FileExt;
 
-        let path = self.credential_write_lock_path()?;
+        let path = self.sign_in_file(".credentials.lock")?;
         let file = crate::fs_perm::open_private_lock_file(&path).map_err(|error| {
             AuthError::InternalError(format!("failed to open credential lock: {error}"))
         })?;
@@ -785,22 +709,6 @@ impl CompositeCredentialStore {
         Ok(())
     }
 
-    fn keyring_entry(&self) -> Option<platform_keyring::Entry> {
-        if let Err(error) = crate::keychain::initialize() {
-            debug!(server = %self.server_name, %error, "keyring initialization failed");
-            return None;
-        }
-
-        let user = format!("oauth:{}", self.server_name);
-        match platform_keyring::Entry::new(crate::paths::KEYCHAIN_SERVICE, &user) {
-            Ok(entry) => Some(entry),
-            Err(e) => {
-                debug!(server = %self.server_name, error = %e, "keyring entry creation failed");
-                None
-            }
-        }
-    }
-
     fn keyring_load(&self) -> Option<StoredCredentials> {
         let json = self.raw_keyring_json()?;
         self.decode_credentials(&json, "keyring")
@@ -811,78 +719,35 @@ impl CompositeCredentialStore {
         creds: &StoredCredentials,
         shape: &WriteShape,
     ) -> Result<(), AuthError> {
-        #[cfg(any(test, feature = "test-helpers"))]
-        if let Some(environment) = test_credential_environment() {
-            if environment
-                .failing_keyring_writes
-                .lock()
-                .expect("test keyring failure mutex poisoned")
-                .contains(&self.server_name)
-            {
-                return Err(AuthError::InternalError(
-                    "injected test keyring write failure".to_string(),
-                ));
-            }
-            let json = shape.encode(creds)?.to_string();
-            environment
-                .keyring
-                .lock()
-                .expect("test keyring mutex poisoned")
-                .insert(self.server_name.clone(), json);
-            return Ok(());
-        }
-
-        let entry = self
-            .keyring_entry()
-            .ok_or_else(|| AuthError::InternalError("keyring entry is unavailable".to_string()))?;
         let json = shape.encode(creds)?.to_string();
-        match entry.set_password(&json) {
-            Ok(()) => {
-                debug!(server = %self.server_name, "keyring: credentials saved");
-                Ok(())
-            }
-            Err(e) => {
-                debug!(server = %self.server_name, error = %e, "keyring: save failed");
-                Err(AuthError::InternalError(format!(
-                    "keyring credential save failed: {e}"
-                )))
-            }
-        }
+        keychain::set(&keychain_account(&self.server_name), &json).map_err(|error| {
+            debug!(server = %self.server_name, %error, "keyring: save failed");
+            AuthError::InternalError(format!("keyring credential save failed: {error}"))
+        })?;
+        debug!(server = %self.server_name, "keyring: credentials saved");
+        Ok(())
     }
 
     fn keyring_clear(&self) {
-        #[cfg(any(test, feature = "test-helpers"))]
-        if let Some(environment) = test_credential_environment() {
-            environment
-                .keyring
-                .lock()
-                .expect("test keyring mutex poisoned")
-                .remove(&self.server_name);
-            return;
-        }
-
-        if let Some(entry) = self.keyring_entry() {
-            match entry.delete_credential() {
-                Ok(()) => debug!(server = %self.server_name, "keyring: credential deleted"),
-                Err(platform_keyring::Error::NoEntry) => {}
-                Err(e) => {
-                    debug!(server = %self.server_name, error = %e, "keyring: delete failed");
-                }
+        match keychain::remove(&keychain_account(&self.server_name)) {
+            Ok(()) => debug!(server = %self.server_name, "keyring: credential cleared"),
+            Err(error) => {
+                debug!(server = %self.server_name, %error, "keyring: delete failed");
             }
         }
     }
 
+    fn sign_in_file(&self, suffix: &str) -> Result<PathBuf, AuthError> {
+        sign_in_file(&self.server_name, suffix)
+            .map_err(|e| AuthError::InternalError(format!("invalid server name for a file: {e}")))
+    }
+
     fn token_file_path(&self) -> Result<PathBuf, AuthError> {
-        token_file_path(&self.server_name).map_err(|e| {
-            AuthError::InternalError(format!("invalid server name for file path: {e}"))
-        })
+        self.sign_in_file(".json")
     }
 
     fn registration_file_path(&self) -> Result<PathBuf, AuthError> {
-        let safe = config::sanitize_server_name_for_path(&self.server_name).map_err(|e| {
-            AuthError::InternalError(format!("invalid server name for registration path: {e}"))
-        })?;
-        Ok(crate::paths::tokens_dir().join(format!("{safe}.registration.json")))
+        self.sign_in_file(".registration.json")
     }
 
     fn load_json_file<T: DeserializeOwned>(
@@ -1044,9 +909,7 @@ impl CompositeCredentialStore {
         }
     }
 
-    /// Return the cached token timing info for refresh-check decisions.
-    ///
-    /// Returns `(token_received_at, expires_in)` or `None` if no token is cached.
+    /// The cached token's `(token_received_at, expires_in)`.
     pub fn cached_expiry(&self) -> Option<(u64, Option<u64>)> {
         let guard = self.cache.load();
         let cached = guard.as_ref().as_ref()?;
@@ -1064,15 +927,13 @@ impl CompositeCredentialStore {
         Some(effective.saturating_sub(now.saturating_sub(received_at)))
     }
 
-    /// Return the full cached credential bundle, if one has been hydrated in-process.
-    pub fn cached_credentials(&self) -> Option<StoredCredentials> {
+    fn cached_credentials(&self) -> Option<StoredCredentials> {
         let guard = self.cache.load();
         let cached = guard.as_ref().as_ref()?;
         Some(cached.credentials.clone())
     }
 
-    /// Prime the in-memory cache with credentials obtained from another trusted path.
-    pub fn hydrate_credentials(&self, creds: &StoredCredentials) {
+    fn hydrate_credentials(&self, creds: &StoredCredentials) {
         self.update_cache(creds);
     }
 
@@ -1099,8 +960,7 @@ impl CompositeCredentialStore {
         Ok(())
     }
 
-    /// Return human-readable warnings about backing-store drift between the
-    /// mirrored token file and the keyring entry for this server.
+    /// Warnings about drift between the token file and the Keychain entry.
     fn compute_backing_store_warnings(
         file: Option<&StoredCredentials>,
         keyring: Option<&StoredCredentials>,
@@ -1138,162 +998,50 @@ impl CompositeCredentialStore {
             && Self::token_identity(lhs) == Self::token_identity(rhs)
     }
 
-    pub fn runtime_auth_snapshot(&self) -> CredentialSnapshot {
+    /// The freshest sign-in found in memory, in the file mirror and, as far as
+    /// `keychain` allows, in the Keychain.
+    pub fn snapshot(&self, keychain: KeychainRead) -> CredentialSnapshot {
         let cached = self.cached_credentials();
-        let persisted_file = self.file_load();
+        let file = self.file_load();
+        let read_keychain = match keychain {
+            KeychainRead::Never => false,
+            KeychainRead::IfNeeded => cached.is_none() && file.is_none(),
+            KeychainRead::Always => true,
+        };
+        let keyring = read_keychain.then(|| self.keyring_load()).flatten();
+        let warnings = if read_keychain {
+            Self::compute_backing_store_warnings(file.as_ref(), keyring.as_ref())
+        } else {
+            Vec::new()
+        };
 
+        let from = |credentials, source| Option::zip(credentials, Some(source));
         let freshest = Self::choose_fresher_credentials(
-            cached
-                .as_ref()
-                .map(|creds| (creds, CredentialSource::Cache)),
-            persisted_file
-                .as_ref()
-                .map(|creds| (creds, CredentialSource::File)),
-        );
-
-        match freshest {
-            Some((creds, CredentialSource::Cache)) => CredentialSnapshot {
-                credentials: Some(creds.clone()),
-                source: Some("cache"),
-                token_expires_in_secs: Self::remaining_token_lifetime_secs(creds),
-                warnings: Vec::new(),
-            },
-            Some((creds, CredentialSource::File)) => {
-                self.update_cache(creds);
-                CredentialSnapshot {
-                    credentials: Some(creds.clone()),
-                    source: Some("file"),
-                    token_expires_in_secs: Self::remaining_token_lifetime_secs(creds),
-                    warnings: Vec::new(),
-                }
-            }
-            Some((_, CredentialSource::Keyring)) => unreachable!("keyring is not considered here"),
-            None => CredentialSnapshot {
-                credentials: None,
-                source: None,
-                token_expires_in_secs: None,
-                warnings: Vec::new(),
-            },
-        }
-    }
-
-    pub fn fallback_auth_snapshot(&self) -> CredentialSnapshot {
-        let runtime = self.runtime_auth_snapshot();
-        if runtime.credentials.is_some() {
-            return runtime;
-        }
-
-        let persisted_keyring = self.keyring_load();
-        let warnings = Self::compute_backing_store_warnings(None, persisted_keyring.as_ref());
-
-        match persisted_keyring.as_ref() {
-            Some(creds) => {
-                self.update_cache(creds);
-                CredentialSnapshot {
-                    credentials: Some(creds.clone()),
-                    source: Some("keyring"),
-                    token_expires_in_secs: Self::remaining_token_lifetime_secs(creds),
-                    warnings,
-                }
-            }
-            None => CredentialSnapshot {
-                credentials: None,
-                source: None,
-                token_expires_in_secs: None,
-                warnings,
-            },
-        }
-    }
-
-    pub fn credential_snapshot(&self) -> CredentialSnapshot {
-        let cached = self.cached_credentials();
-        let persisted_file = self.file_load();
-        let persisted_keyring = self.keyring_load();
-
-        let freshest = Self::choose_fresher_credentials(
-            cached
-                .as_ref()
-                .map(|creds| (creds, CredentialSource::Cache)),
+            from(cached.as_ref(), CredentialSource::Cache),
             Self::choose_fresher_credentials(
-                persisted_file
-                    .as_ref()
-                    .map(|creds| (creds, CredentialSource::File)),
-                persisted_keyring
-                    .as_ref()
-                    .map(|creds| (creds, CredentialSource::Keyring)),
+                from(file.as_ref(), CredentialSource::File),
+                from(keyring.as_ref(), CredentialSource::Keyring),
             ),
         );
-
-        let warnings = Self::compute_backing_store_warnings(
-            persisted_file.as_ref(),
-            persisted_keyring.as_ref(),
-        );
-
-        match freshest {
-            Some((creds, CredentialSource::Cache)) => CredentialSnapshot {
-                credentials: Some(creds.clone()),
-                source: Some("cache"),
-                token_expires_in_secs: Self::remaining_token_lifetime_secs(creds),
-                warnings,
-            },
-            Some((creds, source)) => {
-                if matches!(source, CredentialSource::Keyring)
-                    && persisted_file
-                        .as_ref()
-                        .is_none_or(|file| !Self::persisted_credentials_match(file, creds))
-                {
-                    self.repair_legacy_file_mirror(creds);
-                }
-                self.update_cache(creds);
-                CredentialSnapshot {
-                    credentials: Some(creds.clone()),
-                    source: Some(match source {
-                        CredentialSource::Cache => "cache",
-                        CredentialSource::File => "file",
-                        CredentialSource::Keyring => "keyring",
-                    }),
-                    token_expires_in_secs: Self::remaining_token_lifetime_secs(creds),
-                    warnings,
-                }
+        if let Some((credentials, source)) = freshest {
+            if keychain == KeychainRead::Always
+                && source == CredentialSource::Keyring
+                && file
+                    .as_ref()
+                    .is_none_or(|file| !Self::persisted_credentials_match(file, credentials))
+            {
+                self.repair_legacy_file_mirror(credentials);
             }
-            None => CredentialSnapshot {
-                credentials: None,
-                source: None,
-                token_expires_in_secs: None,
-                warnings,
-            },
+            if source != CredentialSource::Cache {
+                self.update_cache(credentials);
+            }
         }
-    }
-
-    fn fallback_auth_debug_snapshot(&self) -> CredentialDebugSnapshot {
-        Self::debug_snapshot(self.fallback_auth_snapshot())
-    }
-
-    fn debug_snapshot(snapshot: CredentialSnapshot) -> CredentialDebugSnapshot {
-        let (token_received_at, client_id, has_refresh_token) = snapshot
-            .credentials
-            .as_ref()
-            .map(|creds| {
-                use oauth2::TokenResponse;
-
-                (
-                    creds.token_received_at,
-                    Some(creds.client_id.clone()),
-                    creds
-                        .token_response
-                        .as_ref()
-                        .is_some_and(|tr| tr.refresh_token().is_some()),
-                )
-            })
-            .unwrap_or((None, None, false));
-
-        CredentialDebugSnapshot {
-            source: snapshot.source,
-            token_received_at,
-            token_expires_in_secs: snapshot.token_expires_in_secs,
-            client_id,
-            has_refresh_token,
-            warnings: snapshot.warnings,
+        CredentialSnapshot {
+            credentials: freshest.map(|(credentials, _)| credentials.clone()),
+            source: freshest.map(|(_, source)| source.label()),
+            token_expires_in_secs: freshest
+                .and_then(|(credentials, _)| Self::remaining_token_lifetime_secs(credentials)),
+            warnings,
         }
     }
 }
@@ -1301,23 +1049,14 @@ impl CompositeCredentialStore {
 #[async_trait]
 impl CredentialStore for CompositeCredentialStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
-        if let Some(issuer) = &self.refresh_issuer {
-            // Older SDKs stored the issuer only in Plug's verified outer
-            // envelope. Never infer it for an unbound or conflicting pair.
-            return Ok(self.verified_bound_credentials().map(|mut credentials| {
-                credentials.issuer.get_or_insert_with(|| issuer.clone());
-                credentials
-            }));
-        }
         match self.probe_bound_pair() {
             BoundPairProbe::Valid(credentials) => return Ok(Some(*credentials)),
             BoundPairProbe::Invalid => return Ok(None),
             BoundPairProbe::NotBound => {}
         }
-        // The normal runtime hot path must not wake the OS credential UI when
-        // a protected token mirror is already available. Explicit diagnostics
-        // still use `credential_snapshot` to compare both backends.
-        let snapshot = self.fallback_auth_snapshot();
+        // The running daemon must not wake the Keychain's prompt when the file
+        // has the sign-in.
+        let snapshot = self.snapshot(KeychainRead::IfNeeded);
         if snapshot.source == Some("keyring")
             && let Some(credentials) = snapshot.credentials.as_ref()
         {
@@ -1346,7 +1085,7 @@ impl CredentialStore for CompositeCredentialStore {
     }
 }
 
-/// File-based PKCE state store. Each state entry is stored at
+/// Keeps the PKCE state of each sign-in in progress in a file at
 /// `tokens/{server_name}_state_{csrf}.json` in Plug's config directory.
 pub struct CompositeStateStore {
     server_name: String,
@@ -1366,7 +1105,6 @@ impl CompositeStateStore {
 
 /// The file a sign-in in progress keeps its state in, named by its CSRF token.
 pub fn state_file_path(server_name: &str, csrf_token: &str) -> Result<PathBuf, String> {
-    let safe_server = config::sanitize_server_name_for_path(server_name)?;
     let safe_csrf: String = csrf_token
         .chars()
         .map(|c| {
@@ -1377,7 +1115,7 @@ pub fn state_file_path(server_name: &str, csrf_token: &str) -> Result<PathBuf, S
             }
         })
         .collect();
-    Ok(crate::paths::tokens_dir().join(format!("{safe_server}_state_{safe_csrf}.json")))
+    sign_in_file(server_name, &format!("_state_{safe_csrf}.json"))
 }
 
 #[async_trait]
@@ -1434,20 +1172,49 @@ impl StateStore for CompositeStateStore {
     }
 }
 
-/// Outcome of an OAuth token refresh attempt.
+/// The store a token refresh reads and writes through: only a verified pair
+/// bound to its authority may be refreshed.
+#[derive(Clone)]
+struct RefreshStore {
+    store: CompositeCredentialStore,
+    issuer: String,
+}
+
+#[async_trait]
+impl CredentialStore for RefreshStore {
+    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        // Older SDKs stored the issuer only in Plug's verified outer
+        // envelope. Never infer it for an unbound or conflicting pair.
+        Ok(self
+            .store
+            .verified_bound_credentials()
+            .map(|mut credentials| {
+                credentials
+                    .issuer
+                    .get_or_insert_with(|| self.issuer.clone());
+                credentials
+            }))
+    }
+
+    async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        self.store.save(credentials).await
+    }
+
+    async fn clear(&self) -> Result<(), AuthError> {
+        self.store.clear().await
+    }
+}
+
 #[derive(Debug)]
 pub enum RefreshResult {
-    /// Token was successfully refreshed and the global cache updated.
     Refreshed,
-    /// Cannot refresh: credentials were injected (no real OAuth client).
+    /// The credentials were injected, so there is no OAuth client.
     InjectedToken,
-    /// Cannot refresh: stored credentials have no refresh_token.
     NoRefreshToken,
-    /// Cannot refresh: no stored credentials at all.
     NoCredentials,
-    /// Refresh rejected by the authorization server (token revoked, etc.).
+    /// The authorization server refused: the token was revoked, say.
     AuthError(String),
-    /// Refresh failed due to a transient error (network, metadata, etc.).
+    /// The network or the metadata failed; worth trying again.
     TransientError(String),
 }
 
@@ -1482,13 +1249,24 @@ pub(crate) struct AuthRejected(pub(crate) String);
 
 /// Whether `error` means the server needs its owner to sign in again.
 ///
-/// Plug's own refusals are [`AuthRejected`]. rmcp 3.1.0 reports its OAuth
-/// failures (`AuthError`, a refused token refresh) and some transport
-/// failures only as text, so for those the words in each cause are read.
+/// Plug's own refusals are [`AuthRejected`], and rmcp types a refresh token
+/// that was rejected or never there. Its other OAuth failures give the
+/// server's answer only as text, so the words in each cause are read.
 pub(crate) fn is_auth_rejection(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause.downcast_ref::<AuthRejected>().is_some() || is_auth_error(&cause.to_string())
+        cause.downcast_ref::<AuthRejected>().is_some()
+            || cause
+                .downcast_ref::<AuthError>()
+                .is_some_and(is_definite_rejection)
+            || is_auth_error(&cause.to_string())
     })
+}
+
+fn is_definite_rejection(error: &AuthError) -> bool {
+    matches!(
+        error,
+        AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)
+    )
 }
 
 fn is_auth_error(message: &str) -> bool {
@@ -1524,23 +1302,15 @@ pub fn injected_client_identity(
     ("injected".to_string(), false)
 }
 
-/// Attempt to refresh the OAuth access token for `server_name`.
-///
-/// Builds an [`rmcp::transport::auth::AuthorizationManager`], discovers
-/// server metadata, configures the OAuth client, and calls `refresh_token()`
-/// to exchange the stored refresh token for a fresh access token.
-///
-/// On success the backing stores (keyring/file) and the global in-memory
-/// cache are updated before returning.
-///
-/// Returns [`RefreshResult::InjectedToken`] when `client_id == "injected"`.
+/// Exchange `server_name`'s stored refresh token for a new access token. On
+/// success the stores and the in-memory cache are updated before returning.
 pub async fn refresh_access_token(
     server_name: &str,
     server_url: &str,
     oauth_client_id: Option<&str>,
 ) -> RefreshResult {
-    // 1. Perform token-silent discovery and bind authority before any stored
-    // credential is loaded, refreshed, or eligible for attachment.
+    // Bind the authority before any stored credential is loaded, so none is
+    // sent to a server it was not issued by.
     let store = get_or_create_store(server_name);
     let mut auth_manager = match crate::upstream_http::authorization_manager(server_url).await {
         Ok(manager) => manager,
@@ -1548,7 +1318,6 @@ pub async fn refresh_access_token(
             return RefreshResult::TransientError(format!("failed to init auth manager: {error}"));
         }
     };
-    let mut refresh_store = CompositeCredentialStore::new(server_name.to_string());
     let metadata = match auth_manager.resolve_metadata().await {
         Ok(resolution) => resolution.metadata,
         Err(error) => {
@@ -1562,45 +1331,33 @@ pub async fn refresh_access_token(
     if let Err(error) = store.bind_verified_authority(&authority) {
         return RefreshResult::AuthError(error.to_string());
     }
-    if let Err(error) = refresh_store.bind_verified_authority(&authority) {
-        return RefreshResult::AuthError(error.to_string());
-    }
-    refresh_store.refresh_issuer = Some(
-        metadata
+    let refresh_store = RefreshStore {
+        store: CompositeCredentialStore::new(server_name.to_string()),
+        issuer: metadata
             .issuer
             .clone()
             .unwrap_or_else(|| metadata.token_endpoint.clone()),
-    );
+    };
+    if let Err(error) = refresh_store.store.bind_verified_authority(&authority) {
+        return RefreshResult::AuthError(error.to_string());
+    }
     auth_manager.set_credential_store(refresh_store.clone());
     auth_manager.set_metadata(metadata);
 
-    // 2. Runtime refresh is allowed only for an exact issuer/resource-bound
-    // pair. Bare legacy credentials remain available to the explicit login
-    // flow, but discovery alone is not authority to refresh or migrate them.
+    // Discovery alone is not authority to refresh or migrate bare legacy
+    // credentials; signing in is.
     let Some(creds) = store.verified_bound_credentials() else {
         return RefreshResult::NoCredentials;
     };
-    let load_snapshot = store.fallback_auth_debug_snapshot();
-    debug!(
-        server = %server_name,
-        credential_source = ?load_snapshot.source,
-        token_received_at = ?load_snapshot.token_received_at,
-        token_expires_in_secs = ?load_snapshot.token_expires_in_secs,
-        client_id = ?load_snapshot.client_id,
-        has_refresh_token = load_snapshot.has_refresh_token,
-        warnings = ?load_snapshot.warnings,
-        "loaded OAuth credentials for refresh"
-    );
+    store
+        .snapshot(KeychainRead::Never)
+        .log(server_name, "loaded OAuth credentials for refresh");
 
     if creds.client_id == "injected" {
         return RefreshResult::InjectedToken;
     }
 
-    let has_refresh = creds.token_response.as_ref().is_some_and(|tr| {
-        use oauth2::TokenResponse;
-        tr.refresh_token().is_some()
-    });
-    if !has_refresh {
+    if !has_refresh_token(&creds) {
         return RefreshResult::NoRefreshToken;
     }
 
@@ -1627,9 +1384,8 @@ pub async fn refresh_access_token(
 
     match auth_manager.refresh_token().await {
         Ok(_) => {
-            // rmcp's refresh_token() saves the new bundle through the refresh
-            // store. Read it back from there and copy it into the shared
-            // store's cache.
+            // rmcp saved the new bundle through the refresh store. Copy it into
+            // the shared store's cache.
             let refreshed = match CredentialStore::load(&refresh_store).await {
                 Ok(Some(creds)) => creds,
                 Ok(None) => {
@@ -1644,24 +1400,19 @@ pub async fn refresh_access_token(
                 }
             };
             store.hydrate_credentials(&refreshed);
-            let refreshed_snapshot = refresh_store.fallback_auth_debug_snapshot();
-            debug!(
-                server = %server_name,
-                credential_source = ?refreshed_snapshot.source,
-                token_received_at = ?refreshed_snapshot.token_received_at,
-                token_expires_in_secs = ?refreshed_snapshot.token_expires_in_secs,
-                client_id = ?refreshed_snapshot.client_id,
-                has_refresh_token = refreshed_snapshot.has_refresh_token,
-                warnings = ?refreshed_snapshot.warnings,
-                "OAuth token refreshed successfully"
-            );
+            store
+                .snapshot(KeychainRead::Never)
+                .log(server_name, "OAuth token refreshed successfully");
             RefreshResult::Refreshed
         }
         Err(e) => {
-            if is_auth_rejection(&anyhow::anyhow!("{e:#}")) {
-                RefreshResult::AuthError(format!("{e}"))
+            let message = e.to_string();
+            // `TokenRefreshFailed` covers both an unreachable server and one
+            // that answered 401, so its words still decide.
+            if is_definite_rejection(&e) || is_auth_error(&message) {
+                RefreshResult::AuthError(message)
             } else {
-                RefreshResult::TransientError(format!("{e}"))
+                RefreshResult::TransientError(message)
             }
         }
     }
@@ -1670,31 +1421,6 @@ pub async fn refresh_access_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Two servers starting together used to race the keyring crate's lazy
-    /// store setup: the loser got `NoDefaultStore`, read as an empty Keychain.
-    /// Run alone, so this process has not touched the keyring yet.
-    #[test]
-    fn concurrent_first_keyring_entries_all_see_the_store() {
-        const THREADS: usize = 16;
-        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
-        let stores: Vec<_> = (0..THREADS)
-            .map(|index| get_or_create_store(&format!("keyring-race-{index}")))
-            .collect();
-        let handles: Vec<_> = stores
-            .into_iter()
-            .map(|store| {
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    store.keyring_entry().is_some()
-                })
-            })
-            .collect();
-        for handle in handles {
-            assert!(handle.join().expect("keyring thread panicked"));
-        }
-    }
 
     #[test]
     fn refresh_window_boundaries() {
@@ -1727,18 +1453,21 @@ mod tests {
 
     #[test]
     fn reported_lifetime_follows_the_refresh_rule() {
-        let lifetime = |expires_in| {
-            CompositeCredentialStore::remaining_token_lifetime_secs(&make_test_token(
-                "a", None, expires_in,
-            ))
-            .unwrap()
-        };
-        // A second may pass between saving the token and reading it.
-        let about = |expected: u64| expected - 1..=expected;
-        assert!(about(MAX_EXPIRES_IN).contains(&lifetime(Some(10 * 365 * 86_400))));
-        assert!(about(MIN_EXPIRES_IN).contains(&lifetime(Some(5))));
-        assert!(about(DEFAULT_TOKEN_LIFETIME_SECS).contains(&lifetime(Some(0))));
-        assert!(about(DEFAULT_TOKEN_LIFETIME_SECS).contains(&lifetime(None)));
+        for (expires_in, expected) in [
+            (Some(10 * 365 * 86_400), MAX_EXPIRES_IN),
+            (Some(5), MIN_EXPIRES_IN),
+            (Some(0), DEFAULT_TOKEN_LIFETIME_SECS),
+            (None, DEFAULT_TOKEN_LIFETIME_SECS),
+        ] {
+            let before = crate::unix_seconds();
+            let token = make_test_token("a", None, expires_in);
+            let lifetime = CompositeCredentialStore::remaining_token_lifetime_secs(&token).unwrap();
+            let elapsed = crate::unix_seconds() - before;
+            assert!(
+                (expected - elapsed..=expected).contains(&lifetime),
+                "{expires_in:?}: {lifetime} is not {expected}, {elapsed}s later"
+            );
+        }
     }
 
     #[test]
@@ -1752,6 +1481,21 @@ mod tests {
         assert!(is_auth_error(
             "AuthRequired(AuthRequiredError { www_authenticate_header: \"Bearer\" })"
         ));
+    }
+
+    #[test]
+    fn a_rejected_refresh_token_needs_sign_in_whatever_the_server_wrote() {
+        for error in [
+            AuthError::TokenRefreshRejected("the grant has ended".into()),
+            AuthError::AuthorizationRequired,
+            // Not typed as a rejection, but its text says the server refused.
+            AuthError::TokenRefreshFailed("Server returned 401 Unauthorized".into()),
+        ] {
+            assert!(is_auth_rejection(&anyhow::Error::new(error)));
+        }
+        assert!(!is_auth_rejection(&anyhow::Error::new(
+            AuthError::TokenRefreshFailed("Request failed".into())
+        )));
     }
 
     #[test]
@@ -1814,7 +1558,6 @@ mod tests {
         assert!(!refreshable);
     }
 
-    /// Write credentials to file, read back, and verify.
     #[tokio::test]
     async fn test_file_store_round_trip() {
         use rmcp::transport::auth::StoredCredentials;
@@ -1938,21 +1681,17 @@ mod tests {
         assert!(store.dynamic_client_registration().is_none());
     }
 
-    /// Verify that token file paths use sanitized server names.
     #[test]
     fn test_sanitize_integration() {
-        // Valid name produces a path.
         let store = CompositeCredentialStore::new("my-server".to_string());
         let path = store.token_file_path().unwrap();
         assert!(path.ends_with("my-server.json"));
         assert!(path.starts_with(crate::paths::tokens_dir()));
 
-        // Invalid name (path separator) returns an error.
         let store = CompositeCredentialStore::new("../evil".to_string());
         assert!(store.token_file_path().is_err());
     }
 
-    /// Helper: build a synthetic token response for test fixtures.
     fn make_test_token(
         access: &str,
         refresh: Option<&str>,
@@ -2116,14 +1855,7 @@ mod tests {
             "unbound legacy token must require reauthorization"
         );
         assert_eq!(
-            test_credential_environment()
-                .expect("test credential environment")
-                .keyring_reads
-                .lock()
-                .unwrap()
-                .get(&name)
-                .copied()
-                .unwrap_or_default(),
+            keychain::memory::reads(&keychain_account(&name)),
             0,
             "legacy file state must fail closed before touching Keychain"
         );
@@ -2193,8 +1925,7 @@ mod tests {
         .await
         .unwrap();
 
-        // No listener. Live discovery would hang or fail; the bound pair must
-        // still produce the token.
+        // No listener: only the bound pair can produce the token.
         let token = verified_access_token_for_resource(
             &name,
             "https://mcp.example/mcp",
@@ -2230,7 +1961,12 @@ mod tests {
             "a pair bound to a different resource must not be reused"
         );
         assert_eq!(
-            store.credential_binding().map(|binding| binding.resource),
+            store
+                .binding
+                .load()
+                .as_ref()
+                .as_ref()
+                .map(|binding| binding.resource.clone()),
             Some(canonical_secure_url(&resource_url, "OAuth resource").unwrap()),
             "live discovery must bind the configured resource, not keep the stored one"
         );
@@ -2244,22 +1980,13 @@ mod tests {
         let authority = test_authority();
         let store = CompositeCredentialStore::new(name.clone());
         store.bind_verified_authority(&authority).unwrap();
-        let environment = test_credential_environment().expect("test credential environment");
-        environment
-            .failing_keyring_writes
-            .lock()
-            .unwrap()
-            .insert(name.clone());
+        keychain::memory::lock(&keychain_account(&name), true);
         let result = CredentialStore::save(
             &store,
             make_test_token("must-not-load", Some("refresh"), Some(3600)),
         )
         .await;
-        environment
-            .failing_keyring_writes
-            .lock()
-            .unwrap()
-            .remove(&name);
+        keychain::memory::lock(&keychain_account(&name), false);
         assert!(result.is_err());
 
         let reloaded = CompositeCredentialStore::new(name);
@@ -2424,7 +2151,6 @@ mod tests {
         let creds = make_test_token("cached-access", Some("cached-refresh"), Some(3600));
         store.save(creds.clone()).await.unwrap();
 
-        // Remove persisted backends; load should still succeed from cache.
         store.keyring_clear();
         store.file_clear();
 
@@ -2460,8 +2186,8 @@ mod tests {
         write_file_only(&store, &mirrored_file).unwrap();
         store.clear_cache();
 
-        let debug_snapshot = store.fallback_auth_debug_snapshot();
-        assert_eq!(debug_snapshot.source, Some("file"));
+        let snapshot = store.snapshot(KeychainRead::IfNeeded);
+        assert_eq!(snapshot.source, Some("file"));
         store.clear_cache();
 
         let loaded = store.load().await.unwrap();
@@ -2548,7 +2274,7 @@ mod tests {
         write_file_only(&store, &creds).unwrap();
         store.keyring_clear();
 
-        let warnings = store.credential_snapshot().warnings;
+        let warnings = store.snapshot(KeychainRead::Always).warnings;
         assert_eq!(
             warnings,
             vec!["token file mirror exists but keyring entry is missing".to_string()]
@@ -2570,8 +2296,7 @@ mod tests {
         );
         store.save(creds.clone()).await.unwrap();
 
-        // Simulate the operator state we hit locally: keyring entry exists, but
-        // the non-interactive token-file mirror is gone before a cold read.
+        // The Keychain entry exists, but its file mirror is gone.
         store.file_clear();
         store.clear_cache();
 
@@ -2664,7 +2389,7 @@ mod tests {
         let keyring_before = writer.raw_keyring_json();
 
         let reader = CompositeCredentialStore::new(name);
-        let snapshot = reader.credential_snapshot();
+        let snapshot = reader.snapshot(KeychainRead::Always);
 
         assert_eq!(snapshot.source, Some("keyring"));
         assert_eq!(
@@ -2696,7 +2421,7 @@ mod tests {
         .unwrap();
         store.bind_verified_authority(&test_authority()).unwrap();
 
-        let snapshot = store.credential_snapshot();
+        let snapshot = store.snapshot(KeychainRead::Always);
 
         assert_eq!(snapshot.source, Some("keyring"));
         assert_eq!(
@@ -2726,7 +2451,7 @@ mod tests {
         store.file_clear();
         store.clear_cache();
 
-        let snapshot = store.fallback_auth_snapshot();
+        let snapshot = store.snapshot(KeychainRead::IfNeeded);
         let loaded = snapshot
             .credentials
             .as_ref()
@@ -2765,11 +2490,11 @@ mod tests {
         store.file_clear();
         store.clear_cache();
 
-        let runtime = store.runtime_auth_snapshot();
+        let runtime = store.snapshot(KeychainRead::Never);
         assert!(runtime.credentials.is_none());
         assert!(runtime.warnings.is_empty());
 
-        let fallback = store.fallback_auth_snapshot();
+        let fallback = store.snapshot(KeychainRead::IfNeeded);
         assert!(fallback.credentials.is_some());
         assert_eq!(fallback.source, Some("keyring"));
 
@@ -2777,9 +2502,7 @@ mod tests {
     }
 
     /// An OAuth host that accepts a connection and then says nothing must not
-    /// hold a server's whole start budget. rmcp bounds its discovery client at
-    /// thirty seconds, the same as the default per-server start timeout, and
-    /// every other server's startup readiness waits behind that.
+    /// hold a server's whole start budget.
     #[tokio::test(start_paused = true)]
     async fn metadata_discovery_gives_up_well_before_a_server_start_times_out() {
         let start_budget = Duration::from_secs(30);
@@ -2794,8 +2517,6 @@ mod tests {
         assert!(started.elapsed() < start_budget);
     }
 
-    /// The bound is a share of the server's own start budget, so a server told
-    /// to wait far longer is not silently held to the default window.
     #[test]
     fn metadata_discovery_window_scales_with_the_configured_start_timeout() {
         assert_eq!(

@@ -1,21 +1,17 @@
 import PlugIPC
 import SwiftUI
 
-/// What Plug can tell a client without being asked. Each row is one event a
-/// remote client can subscribe to, with how it is doing in a sentence.
 struct EventsView: View {
     let model: AppModel
     @Bindable var router: Router
     @Binding var search: String
     let run: (PlugIntent) -> Void
-    @Environment(\.splitPane) private var pane
     @State private var stopping: EventFacts?
     /// Kept apart from `stopping` so the title still names the event while
     /// the dialog closes.
     @State private var stoppingName = ""
 
     private var all: [EventFacts] { (model.snapshot.events ?? []).map(EventFacts.init(_:)) }
-    /// The events the search leaves.
     private func matching(in all: [EventFacts]) -> [EventFacts] {
         let query = search.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return all }
@@ -33,15 +29,14 @@ struct EventsView: View {
     private var serverNames: Set<String> { Set(model.situation.servers.map(\.name)) }
 
     var body: some View {
-        // Read once for each time the page is drawn; the list, the detail
-        // and the count line all use the same result.
+        // Read once for each time the page is drawn.
         let all = self.all
         let events = matching(in: all)
-        let selected = events.first { $0.name == router.selectedEvent }
+        let selected = events.first { $0.name == router.place.event }
         return SectionPage(
             model: model,
             loading: "Loading events",
-            isEmpty: all.isEmpty,
+            isEmpty: AppSection.events.isEmpty(in: model),
             hasNoMatches: events.isEmpty,
             search: search,
             run: run
@@ -50,7 +45,7 @@ struct EventsView: View {
                 title: "No Events",
                 message: "Watch a tool and tell clients when its result changes.",
                 actionTitle: model.canMutate ? "Watch a Tool…" : nil,
-                actionIntent: model.canMutate ? .addWatch : nil,
+                actionIntent: model.canMutate ? .present(.addWatch) : nil,
                 run: run
             )
         } content: {
@@ -59,14 +54,14 @@ struct EventsView: View {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 let now = UInt64(max(0, context.date.timeIntervalSince1970))
                 ListDetail {
-                    List(selection: $router.selectedEvent) {
+                    List(selection: $router.place.event) {
                         ForEach(events) { event in
                             EventRow(event: event)
                                 .equatable()
                                 .tag(event.name)
                                 .listRowSeparator(.hidden)
                                 .contextMenu {
-                                    Button("Copy Event Name") { copy(event.name) }
+                                    Button("Copy Event Name") { NSPasteboard.copy(event.name) }
                                     if event.canRemove, model.canMutate {
                                         Button("Stop Watching…", role: .destructive) { askToStop(event) }
                                     }
@@ -97,21 +92,12 @@ struct EventsView: View {
             }
         }
         .pageSubtitle(Self.summary(of: all))
-        .toolbar {
-            // The window draws a section once per column; the button sits
-            // beside search. Above the list it did not fit once the sidebar
-            // was hidden, and the bar moved it about.
-            if pane != .list {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { run(.addWatch) } label: {
-                        Label("Watch a Tool", icon: .add)
-                    }
-                    .help("Send an event when a tool's result changes")
-                    .disabled(!model.canMutate)
-                }
-            }
+        .sectionAddButton(
+            "Watch a Tool", help: "Send an event when a tool's result changes", disabled: !model.canMutate
+        ) {
+            run(.present(.addWatch))
         }
-        .keepSelectionVisible(in: events.map(\.name), selection: $router.selectedEvent)
+        .keepSelectionVisible(in: events.map(\.name), selection: $router.place.event)
         .confirmationDialog(
             "Stop watching \(stoppingName)?",
             isPresented: Binding(get: { stopping != nil }, set: { if !$0 { stopping = nil } }),
@@ -129,14 +115,8 @@ struct EventsView: View {
         stoppingName = event.name
         stopping = event
     }
-
-    private func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-    }
 }
 
-/// An event's state as one glyph, in the same symbols a server's state uses.
 /// The words beside it say the same thing, so it is hidden from VoiceOver.
 private struct EventGlyph: View {
     let event: EventFacts
@@ -185,13 +165,11 @@ private struct EventRow: View, Equatable {
     }
 }
 
-/// One event in full: where it comes from, how it is doing, and who hears it.
 private struct EventDetail: View {
     let event: EventFacts
     let now: UInt64
     let canMutate: Bool
     let save: (String) -> Void
-    /// Nil when the server is not one Plug can show.
     let showServer: (() -> Void)?
     let stop: () -> Void
 
@@ -292,9 +270,7 @@ private struct EventDetail: View {
             } header: {
                 SectionLabel(text: "Details")
             } footer: {
-                if event.tool == nil {
-                    Text("Public Slack mentions of your Dot and human replies in tracked threads. Excludes your own messages, bots and DMs.")
-                }
+                if let note = event.note { Text(note) }
             }
         }
     }
@@ -320,17 +296,15 @@ private struct ExpirationEditor: View {
     }
 
     private var setting: String? {
-        guard mode == "custom" else { return mode }
-        guard let value = UInt64(amount), value > 0, value <= 315_360_000 / unit else { return nil }
-        return String(value * unit)
+        mode == "custom" ? EventExpiration.maximum(amount, unit: unit) : mode
     }
 
     var body: some View {
         Section {
             Picker("Expiration", selection: $mode) {
-                Text("Automatic").tag("automatic")
-                Text("Never expire when requested").tag("never")
-                Text("Never expire by default").tag("permanent")
+                Text("Automatic").tag(EventExpiration.automatic.rawValue)
+                Text("Never expire when requested").tag(EventExpiration.never.rawValue)
+                Text("Never expire by default").tag(EventExpiration.permanent.rawValue)
                 Text("Custom maximum").tag("custom")
             }
             if mode == "custom" {
@@ -341,7 +315,7 @@ private struct ExpirationEditor: View {
                     Text("Minutes").tag(UInt64(60))
                     Text("Seconds").tag(UInt64(1))
                 }
-                if setting == nil { Text("Enter a whole number from 1 to \(315_360_000 / unit).").foregroundStyle(.secondary) }
+                if setting == nil { Text("Enter a whole number from 1 to \(EventExpiration.longestSecs / unit).").foregroundStyle(.secondary) }
             }
             Button("Save expiration") {
                 if let setting { save(setting) }
@@ -351,10 +325,11 @@ private struct ExpirationEditor: View {
             SectionLabel(text: "Subscription policy")
         } footer: {
             Text("Applies at registration or renewal. A shorter client request always wins.")
-            if mode == "permanent" {
+            switch EventExpiration(rawValue: mode) {
+            case .permanent:
                 Text("A blank duration keeps delivery active until unsubscribe or loss of access. Some clients require a deadline.")
-            } else if mode == "never" || mode == "automatic" {
-                Text("A blank duration grants one day.")
+            case .never, .automatic: Text("A blank duration grants one day.")
+            case nil: EmptyView()
             }
         }
     }

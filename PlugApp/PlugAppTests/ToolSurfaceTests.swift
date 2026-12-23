@@ -2,9 +2,6 @@ import XCTest
 import PlugIPC
 @testable import Plug
 
-/// The tool list is the surface where someone switches a single capability off,
-/// so these pin what a search finds, how a name reads, and which tools are
-/// honestly out of reach because a wildcard covers them.
 final class ToolCatalogTests: XCTestCase {
     private let catalog = ToolCatalog([
         ToolFacts(delimiter: "__", name: "figma__get_file", server: "figma", summary: "Read a design file"),
@@ -121,9 +118,8 @@ final class ToolCatalogTests: XCTestCase {
     }
 }
 
-/// The app list comes from `plug clients --output json`; `CLIReportTests`
-/// reads what that command prints. These cover the fields a listing may
-/// leave out.
+/// `CLIReportTests` reads what `plug clients` prints. These cover the fields a
+/// listing may leave out.
 final class LinkableAppTests: XCTestCase {
     private func decode(_ json: String) throws -> [LinkableApp] {
         struct Listing: Decodable { let clients: [LinkableApp] }
@@ -180,7 +176,6 @@ final class LinkableAppTests: XCTestCase {
         XCTAssertEqual(local["command"] as? String, "/Applications/Plug.app/Contents/Resources/plug")
         XCTAssertEqual(local["args"] as? [String], ["connect"])
 
-        // Each made-up client keeps its own icon, apart from any other's.
         XCTAssertNotEqual(
             IconStore.key(client: "custom:my-tool-v2"),
             IconStore.key(client: "custom:my-tool")
@@ -230,8 +225,6 @@ final class LinkableAppTests: XCTestCase {
     }
 }
 
-/// Environment variables are typed by hand into one field, so the parser has to
-/// accept the shapes people type.
 final class EditServerEnvironmentTests: XCTestCase {
     func testParsesOnePairPerLine() {
         XCTAssertEqual(
@@ -276,17 +269,87 @@ final class EditServerEnvironmentTests: XCTestCase {
     }
 }
 
-/// The Clients screen places every client against the open sessions. These pin
-/// which group an app lands in and that no session is counted twice or lost.
+/// No session may be counted twice or lost.
 final class AppRosterTests: XCTestCase {
     private func apps(_ json: String) throws -> [LinkableApp] {
         try JSONDecoder().decode([LinkableApp].self, from: Data(json.utf8))
     }
 
     private func sessions(_ json: String) throws -> [LiveSession] {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode([LiveSession].self, from: Data(json.utf8))
+        return try JSONDecoder.daemon().decode([LiveSession].self, from: Data(json.utf8))
+    }
+
+    private func roster(
+        _ sessions: [LiveSession], names: ClientNames, grants: [DownstreamClient] = [], apps: [LinkableApp] = []
+    ) -> ClientRoster {
+        var snapshot = OperatorSnapshot.empty
+        snapshot.liveSessions = sessions
+        snapshot.downstreamClients = grants
+        return ClientRoster(snapshot: snapshot, names: names, apps: apps)
+    }
+
+    private func connected(
+        _ sessions: [LiveSession], names: ClientNames, grants: [DownstreamClient] = [], apps: [LinkableApp] = []
+    ) -> [ConnectedClient] {
+        roster(sessions, names: names, grants: grants, apps: apps).connectedClients(names: names)
+    }
+
+    private func grant(_ id: String, _ name: String, signedIn: Bool = true) throws -> DownstreamClient {
+        return try JSONDecoder.daemon().decode(DownstreamClient.self, from: Data(
+            #"{"client_id":"\#(id)","client_name":"\#(name)","redirect_uris":[],"source":"dynamic","created_at":1,"expires_at":3000000,"signed_in":\#(signedIn),"client_key":"oauth:\#(id)"}"#.utf8
+        ))
+    }
+
+    /// Cursor linked over the network, with one connection from this Mac and
+    /// one under its sign-in. That is one row, so it counts as one client.
+    func testTheCountIsTheNumberOfConnectedRows() throws {
+        let live = try sessions(
+            """
+            [{"transport":"daemon_proxy","session_id":"l1","client_type":"Cursor","target":"cursor",
+              "client_key":"cursor","access_key":"cursor"},
+             {"transport":"http","session_id":"r1","client_type":"Cursor","target":"cursor",
+              "client_key":"oauth:abc","access_key":"oauth:abc"}]
+            """
+        )
+        let cursor = try apps(#"[{"target":"cursor","linked":true,"detected":true,"linked_transport":"http"}]"#)
+        let names = ClientNames(names: [])
+
+        let one = roster(live, names: names, grants: [try grant("abc", "Cursor")], apps: cursor)
+        XCTAssertEqual(one.clients(calls: []).map(\.id), [.grant("abc")])
+        XCTAssertEqual(one.connected.map { $0.sessions.count }, [2])
+        XCTAssertEqual(one.connectedClients(names: names).count, 1)
+
+        // With two sign-ins nothing says whose the local connection is, so
+        // the app keeps a row for it.
+        let two = roster(
+            live, names: names, grants: [try grant("abc", "Cursor"), try grant("def", "Cursor")], apps: cursor
+        )
+        XCTAssertEqual(two.clients(calls: []).map(\.id), [.app("cursor"), .grant("abc"), .grant("def")])
+        XCTAssertEqual(two.connected.map(\.id), [.app("cursor"), .grant("abc")])
+
+        // A sign-in nobody finished takes no connection.
+        let half = roster(
+            [live[0]], names: names, grants: [try grant("abc", "Cursor", signedIn: false)], apps: cursor
+        )
+        XCTAssertEqual(half.connected.map(\.id), [.app("cursor")])
+    }
+
+    func testAClientWithARowIsNotListedAgainByItsCalls() throws {
+        func call(_ key: String, remote: Bool = false) -> ActivityEvent {
+            ActivityEvent(
+                sequence: 1, occurredAtMs: 1, client: "s", method: "tools/call", server: nil,
+                clientKey: key, remote: remote, latencyMs: 1, outcome: .success
+            )
+        }
+        let list = roster(
+            [], names: ClientNames(names: []), grants: [try grant("abc", "Claude")],
+            apps: try apps(#"[{"target":"cursor","detected":true},{"target":"zed"}]"#)
+        )
+        XCTAssertEqual(
+            list.clients(calls: [call("cursor"), call("oauth:abc", remote: true), call("radar"), call("remote:shared", remote: true)]).map(\.id),
+            [.recent("radar"), .app("cursor"), .grant("abc"), .recent("remote:shared")]
+        )
+        XCTAssertTrue(list.connected.isEmpty)
     }
 
     func testAnAppWithAnOpenSessionIsConnectedAndOwnsIt() throws {
@@ -353,7 +416,7 @@ final class AppRosterTests: XCTestCase {
         // with no sign-in is the daemon's shared key, which its calls carry.
         let names = ClientNames(names: [])
         XCTAssertEqual(live.map(names.client(of:)), ["cursor", "oauth:abc", "remote:shared"])
-        XCTAssertEqual(names.connectedClients(live + live).count, 3)
+        XCTAssertEqual(connected(live + live, names: names, apps: local).count, 3)
         XCTAssertEqual(live.map(\.key), ["cursor", "oauth:abc", "remote:shared"])
 
         // A name given to the local app is not the network client's, and one
@@ -431,8 +494,7 @@ final class AppRosterTests: XCTestCase {
         )
         XCTAssertEqual(ClientPlaces.ordered(["Cloud"]), ["Cloud"])
 
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let places = try decoder.decode(
             [ClientPlace].self,
             from: Data(#"[{"key":"oauth:abc","place":"Work laptop"},{"key":"oauth:def","place":"Cloud"}]"#.utf8)
@@ -484,8 +546,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     func testAClientNamedAsOnePlugKnowsTakesThatClientsIcon() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let stored = try decoder.decode(
             [ClientName].self,
             from: Data(#"[{"key":"oauth:abc","name":"GrokBot"},{"key":"oauth:def","name":"Work laptop"}]"#.utf8)
@@ -506,14 +567,13 @@ final class AppRosterTests: XCTestCase {
         XCTAssertEqual(names.target(of: live[0]), "grok-bot")
         // A name Plug does not know leaves the icon to what the client reports.
         XCTAssertEqual(names.target(of: live[1]), "cursor")
-        XCTAssertEqual(names.knownTarget(named: "GrokBot"), "grok-bot")
-        XCTAssertEqual(names.knownTarget(named: "ChatGPT Desktop"), "chatgpt")
-        XCTAssertNil(names.knownTarget(named: "Work laptop"))
+        XCTAssertEqual(ClientIdentity.knownTarget(named: "GrokBot"), "grok-bot")
+        XCTAssertEqual(ClientIdentity.knownTarget(named: "ChatGPT Desktop"), "chatgpt")
+        XCTAssertNil(ClientIdentity.knownTarget(named: "Work laptop"))
     }
 
     func testANameTheOwnerGaveWinsAndFollowsTheClientNotTheSession() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let key = "host:/opt/hermes_agent/bin/python3"
         let stored = try decoder.decode(
             [ClientName].self,
@@ -538,8 +598,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     func testAClientIsKeptFromWhatItsOwnKeyNamesAndNothingElse() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let servers = try decoder.decode(
             [ConfiguredServer].self,
             from: Data(
@@ -569,7 +628,6 @@ final class AppRosterTests: XCTestCase {
         XCTAssertEqual(access("cursor").summary, "1 server and 1 tool off")
         XCTAssertFalse(access("cursor").isOn(server: "git"))
         XCTAssertEqual(access("oauth:abc").summary, "1 server off")
-        // Every tool a rule covers counts.
         XCTAssertEqual(access("pi").summary, "3 tools off")
         XCTAssertNil(access("claude-code").summary)
         XCTAssertFalse(access("claude-code").isLimited)
@@ -587,8 +645,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     func testAClientWithAnAllowListSwitchesToolsOnTheList() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let servers = try decoder.decode(
             [ConfiguredServer].self,
             from: Data(
@@ -626,8 +683,7 @@ final class AppRosterTests: XCTestCase {
     }
 
     func testARemoteSessionIsNamedAfterItsGrantUnlessPlugKnowsTheProduct() throws {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = JSONDecoder.daemon()
         let grants = try decoder.decode(
             [DownstreamClient].self,
             from: Data(
@@ -655,13 +711,13 @@ final class AppRosterTests: XCTestCase {
         )
         // The menu bar panel shows the same clients under the same names.
         XCTAssertEqual(
-            names.connectedClients(live + live).map(\.name),
+            connected(live + live, names: names, grants: grants).map(\.name),
             ["Perplexity", "Cursor", "Unknown client r3"]
         )
-        XCTAssertEqual(names.connectedClients(live)[1].target, "cursor")
+        XCTAssertEqual(connected(live, names: names, grants: grants)[1].target, "cursor")
         // One that reports nothing useful is pictured by its sign-in's name,
         // as the Clients list and a call picture it.
-        XCTAssertEqual(names.connectedClients(live)[0].target, "perplexity")
+        XCTAssertEqual(connected(live, names: names, grants: grants)[0].target, "perplexity")
 
         let renamed = ClientNames(
             names: try decoder.decode([ClientName].self, from: Data(#"[{"key":"oauth:def","name":"Work laptop"}]"#.utf8)),
@@ -820,7 +876,6 @@ final class PopoverRecentTests: XCTestCase {
                 target: target, latencyMs: 1, outcome: .success
             ), grantName: grant)
         }
-        // A client that says nothing useful about itself takes its sign-in's name.
         let hermes = call("Unknown", grant: "Hermes Agent")
         XCTAssertEqual(hermes.caller, "Hermes Agent")
         XCTAssertEqual(hermes.callerTarget, "hermes")
@@ -962,8 +1017,8 @@ final class PopoverRecentTests: XCTestCase {
         XCTAssertEqual(Explain.advice(for: DaemonServiceError.commandFailed("")), Explain.fallback)
 
         XCTAssertTrue(Explain.advice(for: PlugIPCError.daemon("E", "token expired")).contains("Sign in"))
-        XCTAssertTrue(Explain.advice(for: AppLinkError.commandFailed("Permission denied")).contains("access"))
-        XCTAssertTrue(Explain.advice(for: ClientRepairError.commandFailed(status: 1, stderr: "os error 2")).contains("command"))
+        XCTAssertTrue(Explain.advice(for: PlugCommandError.failed("Permission denied")).contains("access"))
+        XCTAssertTrue(Explain.advice(for: PlugCommandError.failed("os error 2")).contains("command"))
 
         let outside = NSError(domain: "x", code: 1, userInfo: [NSLocalizedDescriptionKey: "connection refused"])
         XCTAssertTrue(Explain.advice(for: outside).contains("address"))
@@ -988,8 +1043,7 @@ final class PopoverRecentTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 2_000_000)
         func grant(_ id: String, _ name: String, at created: UInt64, used: UInt64? = 1) -> DownstreamClient {
             let json = #"{"client_id":"\#(id)","client_name":"\#(name)","redirect_uris":[],"source":"dynamic","created_at":\#(created),"expires_at":3000000,"signed_in":true,"client_key":"oauth:\#(id)"}"#
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let decoder = JSONDecoder.daemon()
             var client = try! decoder.decode(DownstreamClient.self, from: Data(json.utf8))
             client.lastUsedAt = used
             return client

@@ -52,6 +52,33 @@ final class LaunchdJobProbeTests: XCTestCase {
         XCTAssertEqual(outcome, .replaced(nil))
     }
 
+    /// launchd names no program for a job SMAppService registered; the
+    /// inspector filled it in on the record.
+    func testAnAppServiceJobIsMatchedByWhatLaunchdSaysOfIt() async throws {
+        let sample = try String(contentsOf: testDataURL("launchd/app_service_job.txt"), encoding: .utf8)
+        let printed = LaunchdJobInspector.parseRecord(label: "com.plug.daemon", output: sample)
+        XCTAssertNil(printed.programURL)
+        let proved = LaunchdJobRecord(
+            label: printed.label,
+            programURL: URL(fileURLWithPath: "/Applications/Plug.app/Contents/Resources/plug"),
+            parentBundleIdentifier: printed.parentBundleIdentifier,
+            parentBundleVersion: printed.parentBundleVersion,
+            programIdentifier: printed.programIdentifier,
+            arguments: printed.arguments,
+            managedBy: printed.managedBy
+        )
+        func outcome(_ output: String) async throws -> LaunchdJobProbe.Outcome {
+            let runner = StubProcessRunner(result: ProcessResult(status: 0, stdout: Data(output.utf8), stderr: Data()))
+            return try await LaunchdJobProbe(runner: runner, userID: 501).verify(proved)
+        }
+
+        let same = try await outcome(sample)
+        XCTAssertEqual(same, .unchanged)
+        let version = try XCTUnwrap(printed.parentBundleVersion)
+        let newer = try await outcome(sample.replacingOccurrences(of: version, with: version + "1"))
+        XCTAssertEqual(newer, .replaced(nil))
+    }
+
     func testReportsVanishedWhenTheJobIsAlreadyGone() async throws {
         let runner = StubProcessRunner(
             result: ProcessResult(

@@ -30,6 +30,7 @@ use plug_core::ipc::{
 use plug_core::operator::{
     ClientBlockKind, OperatorMutation, OperatorMutationResult, OperatorServerSummary,
 };
+use plug_core::test_helpers::check_golden;
 use plug_core::types::{ClientType, ServerHealth, ServerStatus};
 
 const TOKEN: &str = "golden-auth-token";
@@ -936,46 +937,20 @@ fn registered_clients() -> BTreeMap<&'static str, serde_json::Value> {
     ])
 }
 
-fn pretty(value: &impl serde::Serialize) -> String {
-    format!(
-        "{}\n",
-        serde_json::to_string_pretty(value).expect("golden serializes")
-    )
-}
-
-/// Compare `contents` with the golden file `name`, or write it there when
-/// regenerating.
-fn check(name: &str, contents: String) {
-    let path = dir().join(name);
-    if std::env::var_os("PLUG_REGENERATE_GOLDENS").is_some() {
-        std::fs::write(&path, contents).unwrap_or_else(|e| panic!("write {name}: {e}"));
-        return;
-    }
-    let golden =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read golden {name}: {e}"));
-    assert!(
-        golden == contents,
-        "testdata/ipc/{name} is not what the daemon's types write. If the wire is meant to \
-         change, rerun with PLUG_REGENERATE_GOLDENS=1 and change the app to match."
-    );
+fn check(name: &str, value: &impl serde::Serialize) {
+    check_golden(&format!("ipc/{name}"), value);
 }
 
 #[test]
 fn the_goldens_are_what_the_daemon_writes() {
-    check("requests.json", pretty(&requests()));
-    check("responses.json", pretty(&responses()));
-    check("chunked_response.json", pretty(&chunked_response()));
-    check("registered_clients.json", pretty(&registered_clients()));
+    check("requests.json", &requests());
+    check("responses.json", &responses());
+    check("chunked_response.json", &chunked_response());
+    check("registered_clients.json", &registered_clients());
     // What the daemon fills in for a field a server leaves out, which is how
     // the app sends a setting the person did not set.
-    check(
-        "server_config_default.json",
-        pretty(&ServerConfig::default()),
-    );
-    check(
-        "server_config_every_field.json",
-        pretty(&every_field_server()),
-    );
+    check("server_config_default.json", &ServerConfig::default());
+    check("server_config_every_field.json", &every_field_server());
 
     let mut files: Vec<String> = std::fs::read_dir(dir())
         .expect("testdata/ipc")

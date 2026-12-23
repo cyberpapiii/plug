@@ -24,7 +24,6 @@ pub enum DownstreamTransport {
 }
 
 impl DownstreamTransport {
-    /// Where notifications for `client_id` on this transport go.
     pub fn notification_target(self, client_id: &Arc<str>) -> NotificationTarget {
         let client_id = Arc::clone(client_id);
         match self {
@@ -35,7 +34,6 @@ impl DownstreamTransport {
         }
     }
 
-    /// The key of `client_id`'s lazy tool session on this transport.
     pub fn lazy_session_key(self, client_id: &str) -> String {
         match self {
             Self::Http => format!("http:{client_id}"),
@@ -43,8 +41,6 @@ impl DownstreamTransport {
         }
     }
 }
-
-// ── Client keys: what a client's settings are stored under ──────────────
 
 /// The settings key every remote client without a grant of its own shares:
 /// the configured bearer token and an open loopback listener cannot tell one
@@ -55,16 +51,13 @@ pub const SHARED_REMOTE_CLIENT_KEY: &str = "remote:shared";
 /// starts with. The app writes it into the command it hands that client.
 pub const CUSTOM_CLIENT_PREFIX: &str = "custom:";
 
-/// What the settings key of a remote client that holds a grant starts with.
 const GRANT_CLIENT_KEY_PREFIX: &str = "oauth:";
 
-/// The settings key of a remote client that holds a grant.
 pub fn grant_client_key(client_id: &str) -> String {
     format!("{GRANT_CLIENT_KEY_PREFIX}{client_id}")
 }
 
-/// The grant a settings key names, when it is a grant's key: the inverse of
-/// [`grant_client_key`].
+/// The inverse of [`grant_client_key`].
 pub fn grant_of_client_key(key: &str) -> Option<&str> {
     key.strip_prefix(GRANT_CLIENT_KEY_PREFIX)
 }
@@ -117,10 +110,9 @@ pub fn link_target_key(target: &str) -> Option<String> {
 ///
 /// The target `plug link` wrote into the client's config comes first: the
 /// client cannot change it by reporting a different name. The name it reports
-/// in `initialize` is the fallback for a connector linked before targets were
-/// written, and the host program is what is left for a client Plug does not
-/// know. Any program running as the owner can start a connector and claim a
-/// local key.
+/// in `initialize` is for a connector linked without a target, and the host
+/// program is what is left for a client Plug does not know. Any program running
+/// as the owner can start a connector and claim a local key.
 pub fn local_client_key(
     link_target: Option<&str>,
     client_type: ClientType,
@@ -145,9 +137,8 @@ pub fn local_client_key(
 /// name and the fallback settings key for unknown clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHost {
-    /// What to call it: the app bundle's name, or the executable's file name.
+    /// The app bundle's name, or the executable's file name.
     pub name: String,
-    /// Path of the executable that started the connector.
     pub executable: String,
     /// Path of the outermost `.app` bundle the executable runs from, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,8 +160,6 @@ impl ClientHost {
     }
 }
 
-// ── Principals: who a caller is authorized as ───────────────────────────
-
 /// The principal of a `plug connect` session: the connector's registry
 /// client id, which outlives one session, or the session itself for a
 /// connector that registered without one.
@@ -181,7 +170,6 @@ pub fn ipc_principal(session_id: &str, registry_client_id: Option<&str>) -> Prin
     }
 }
 
-/// The principal of a connector's registry client id, across its sessions.
 pub fn ipc_registry_principal(registry_client_id: &str) -> PrincipalId {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("plug:ipc-registry:{registry_client_id}"));
@@ -246,8 +234,6 @@ impl HttpCredential<'_> {
     }
 }
 
-// ── Task owners ─────────────────────────────────────────────────────────
-
 pub fn principal_task_owner(principal: &PrincipalId) -> TaskOwner {
     TaskOwner::new(principal.owner_key())
 }
@@ -287,7 +273,6 @@ mod tests {
             client_target(Some("custom:radar"), ClientType::Cursor).as_deref(),
             Some("custom:radar")
         );
-        // A key that is no link target falls back to the reported name.
         for key in [Some("oauth:abc"), Some(SHARED_REMOTE_CLIENT_KEY), None] {
             assert_eq!(
                 client_target(key, ClientType::Cursor).as_deref(),
@@ -306,7 +291,6 @@ mod tests {
             local_client_key(Some("custom:my-tool"), ClientType::Cursor, None).as_deref(),
             Some("custom:my-tool")
         );
-        // Free text is not a key.
         for target in [
             "my tool",
             "custom:",
@@ -358,7 +342,6 @@ mod tests {
             local_client_key(Some("codex"), ClientType::Cursor, Some(&hermes)).as_deref(),
             Some("codex-cli")
         );
-        // A target Plug never wrote is ignored.
         assert_eq!(
             local_client_key(Some("root"), ClientType::Cursor, Some(&hermes)).as_deref(),
             Some("cursor")

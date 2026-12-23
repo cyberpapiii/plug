@@ -36,11 +36,41 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - `plug connect` starts faster by looking up only the processes that launched it.
 
+- Owner and client commands talk to the running daemon over its local socket. The `/_plug/*` HTTP routes and the `http_operator_token_<port>` file are gone. With `--config`, these commands now reach the running daemon too, and a refusal gives its reason instead of an HTTP status.
+
+- `plug stop` lets running calls finish, for up to eight seconds, and returns once Plug has stopped. A second daemon can't start while the first is still stopping its servers.
+
+- Restart in Plug.app waits for Plug's own setup retry instead of running alongside it.
+
 ### Fixed
 
 - Coalesced concurrent catalog refreshes, rejected stale tool pages, and isolated progress by request. Updated MCP, HTTP, passkey and OAuth handling and kept event callback verification time-limited across renewals.
 
-- Plug now checks that its HTTP port is available for restart even when a child process was launching during shutdown.
+- Plug now checks that its HTTP port is available for restart even when a child process was launching during shutdown, and no server it starts can end up holding that port.
+
+- **Servers.** A call to an HTTP server that refused the connection reconnects and tries again. An address or answer containing "404" no longer makes a call run twice. A server's tools leave the list when reconnecting fails, and the log says why it failed. A server removed while it was starting or refreshing its sign-in no longer comes back.
+
+- **Renaming and adding servers.** Renaming a server keeps its switched-off tools off and its client blocks in place, and moves its stored keys. Adding a server under a removed one's name no longer replaces a key a second account still uses. No server can be added as `plug`; an imported one becomes `plug-<client>`. `plug server edit --transport` leaves none of the old transport's settings behind.
+
+- **Client blocks.** A wildcard block on a client's tools also holds when the client calls a tool by the server's own name for it.
+
+- **Remote clients.** A client connected to one server's address keeps its session after Plug restarts or the session times out, and one that returns after a quiet spell keeps the tool list made for it. A client whose event stream was cut off while catching up gets the rest of its waiting events when it reconnects. Revoking a client also ends its running tasks. Signing in to a server Plug does not have shows the error page instead of raw JSON.
+
+- **Subscriptions.** Resource subscriptions follow a resource when it moves to another server or its server reconnects. More than 256 of them survive a reconnect, and notifications sent while a client connects are no longer lost.
+
+- **Secrets with `--config`.** `file:` keys and the `.env` variables given to local servers now come from the `.env` beside that config, as `$NAME` already did. Keys saved earlier with `plug secret set --store file --config …` are in the default folder's `.env` and need setting again.
+
+- **Settings.** A reload can't put an older settings file back over a change made at the same moment. A watch says when it can't save its delivery state. `plug clients` shows a tool-loading choice saved under a client's other name.
+
+- **Security.** `plug servers` and `plug server edit` no longer print tokens or environment values in JSON. Plug refuses more reserved address ranges when it fetches a client's metadata document, and never fetches one through a system proxy.
+
+- **Slow changes.** Plug.app and the CLI wait up to 60 seconds for a change that starts servers. Plug.app no longer reports a failure after 3 seconds for a change that then went through, and `plug stop` no longer says Plug is still stopping when it is within its limit.
+
+- **Moving a server.** A sandboxed local server can be moved to a network address in Plug.app. Its sandbox and variables are dropped, as in the CLI, and Variables shows only for local servers.
+
+- **Commands.** Commands that need the daemon say when it isn't running, `plug clients` says why a running one didn't answer, and signing in says why the daemon couldn't be refreshed. `plug repair` and `plug doctor` check every per-server link, and doctor no longer calls links to different servers duplicates. Repair no longer damages YAML files whose `args:` list isn't indented.
+
+- **Plug.app.** The connected client count always matches the rows in Clients, and an app with several sign-ins keeps its own row for connections from this Mac. A server whose name has brackets or a bar shows an address Plug accepts. A watch name made from a very long tool name is cut to 64 characters. With every server off, Plug says so, and with one in trouble it says what the others are doing. Only the Slack event is described as Slack's.
 
 ## [0.13.0] - 2026-12-10
 
@@ -267,6 +297,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - `plug doctor --config <path>` reads that config for every check. One check read the default config.
 - Linking or unlinking from the `plug clients` menu uses the config given with `--config`.
 - `plug tools -v` no longer crashes on a tool description with accented or other non-ASCII letters near the cut-off.
+- Plug.app can replace, restart and turn off its service after macOS has lost its login-item record, as when a second copy of Plug.app was opened. It used to fail with "Operation not permitted" every time.
+- `plug clients rename`, `place`, `block`, `unblock` and `only` give the daemon's own error when it does not answer. They used to say no connected client has that name.
+- Reading the summary of an oversized tool result labels it `text/markdown`, as the link to it does. It used to be labelled `application/json`.
 - The sidebar slides all the way back in. It used to slide about halfway and then jump to its place.
 - The title in the window's bar no longer jumps when the sidebar slides back in. The count under it fades in and the title glides up to make room.
 - A server's page no longer jumps a moment after it opens. The Settings row showed late and pushed every row below it down; a page opened before now shows it at once.

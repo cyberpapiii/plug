@@ -20,7 +20,7 @@ cd "$repo_root"
 
 case "${1:-}" in
   -h | --help)
-    sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^[^#]/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
     exit 0
     ;;
   --build-only|"") ;;
@@ -31,6 +31,21 @@ esac
 source "$repo_root/scripts/lib/install-app.sh"
 # shellcheck source=scripts/lib/app-build.sh
 source "$repo_root/scripts/lib/app-build.sh"
+# shellcheck source=scripts/lib/sign-app.sh
+source "$repo_root/scripts/lib/sign-app.sh"
+
+# Cargo never deletes what it built for older sources, so the target directory
+# only grows. Clearing it makes the build that follows a few minutes longer.
+trim_build_cache() {
+  local limit_gb=40 used_kb dir="${CARGO_TARGET_DIR:-target}"
+  [[ -d "$dir" ]] || return 0
+  used_kb="$(du -sk "$dir" 2>/dev/null | cut -f1)"
+  if ((${used_kb:-0} > limit_gb * 1024 * 1024)); then
+    echo "build cache: $dir is over ${limit_gb} GB, clearing it"
+    cargo clean --quiet
+  fi
+}
+
 lock_app_build
 if [[ "${1:-}" != --build-only ]]; then trim_build_cache; fi
 
@@ -77,23 +92,7 @@ fi
 rm -f "$log"
 
 echo "dev-install: signing"
-# Inside-out, the same order as the release signer. --deep is not used for
-# signing on purpose: it misses the daemon in Resources and misapplies
-# entitlements to Sparkle's helpers.
-sign() { codesign --force --sign "$identity" --options runtime "$@"; }
-sparkle="$app/Contents/Frameworks/Sparkle.framework/Versions/Current"
-sign "$sparkle/XPCServices/Installer.xpc"
-sign --preserve-metadata=entitlements "$sparkle/XPCServices/Downloader.xpc"
-sign "$sparkle/Autoupdate"
-sign "$sparkle/Updater.app"
-sign "$app/Contents/Frameworks/Sparkle.framework"
-sign --identifier com.cyberpapiii.plug.daemon "$app/Contents/Resources/plug"
-sign "$app"
-codesign --verify --deep --strict "$app"
-# The exact requirement the app and the CLI check at launch.
-codesign --verify \
-  '-R=anchor apple generic and identifier "com.cyberpapiii.plug" and certificate leaf[subject.OU] = "HJF7LN64XX"' \
-  "$app"
+sign_app_bundle "$app" "$identity"
 
 if [[ "${1:-}" == --build-only ]]; then
   echo "Verified $app without installation"

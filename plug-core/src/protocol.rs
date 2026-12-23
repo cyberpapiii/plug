@@ -10,11 +10,9 @@ pub const SUPPORTED_PROTOCOL_VERSION: &str = "2025-11-25";
 /// The stateless 2026-07-28 revision, served downstream only while
 /// `http.modern_downstream_enabled` is on.
 pub const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
-/// SEP-2322 discriminator for a fully materialized result. A proxied upstream
-/// result carries no pagination or task state, so this is the value a modern
-/// client would infer from an absent field on an earlier-revision server.
+/// SEP-2322's mark of a finished result.
 pub const RESULT_TYPE_COMPLETE: &str = "complete";
-/// SEP-2322 discriminator for a result that asks the client for input first.
+/// SEP-2322's mark of a result that asks the client for input first.
 pub const RESULT_TYPE_INPUT_REQUIRED: &str = "input_required";
 
 /// The `_meta` key a modern message declares its protocol version under.
@@ -47,17 +45,61 @@ impl<'a> DeclaredVersions<'a> {
     }
 }
 
+/// Why the versions an HTTP request declares do not settle its era.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EraRefusal {
+    /// A JSON-RPC error, for a request while the modern era is served.
+    Rpc(McpError),
+    /// Plain text, for anything else.
+    Text(String),
+}
+
 /// Classify an HTTP JSON-RPC envelope before any era-specific rewriting or
-/// typed deserialization occurs.
+/// typed deserialization occurs. `modern_enabled` is whether this listener
+/// serves the modern era.
 pub fn classify_http_request_era(
     value: &serde_json::Value,
     header_version: Option<&str>,
-) -> Result<ProtocolEra, String> {
+    modern_enabled: bool,
+) -> Result<ProtocolEra, EraRefusal> {
+    const DISAGREE: &str = "MCP protocol version header and body metadata disagree";
     let method = value.get("method").and_then(serde_json::Value::as_str);
     let DeclaredVersions {
         meta: meta_version,
         initialize: initialize_version,
     } = DeclaredVersions::of(value);
+
+    if modern_enabled
+        && value.get("id").is_some()
+        && let Some(header) = header_version
+    {
+        if meta_version.is_some_and(|meta| meta != header) {
+            return Err(EraRefusal::Rpc(McpError::new(
+                rmcp::model::ErrorCode::HEADER_MISMATCH,
+                DISAGREE,
+                None,
+            )));
+        }
+        if meta_version.is_some()
+            && header != SUPPORTED_PROTOCOL_VERSION
+            && header != MODERN_PROTOCOL_VERSION
+        {
+            let requested = serde_json::from_value(serde_json::json!(header))
+                .map_err(|_| EraRefusal::Text("invalid protocol version".to_string()))?;
+            return Err(EraRefusal::Rpc(McpError::unsupported_protocol_version(
+                requested,
+                &supported_downstream_protocol_versions(true),
+            )));
+        }
+        if header == MODERN_PROTOCOL_VERSION
+            && (meta_version.is_none() || !has_modern_metadata(value))
+        {
+            return Err(EraRefusal::Rpc(McpError::invalid_params(
+                "missing or invalid modern request metadata",
+                None,
+            )));
+        }
+    }
 
     let declared = [header_version, meta_version, initialize_version]
         .into_iter()
@@ -66,7 +108,7 @@ pub fn classify_http_request_era(
     if let Some(first) = declared.first()
         && declared.iter().any(|version| version != first)
     {
-        return Err("MCP protocol version header and body metadata disagree".to_string());
+        return Err(EraRefusal::Text(DISAGREE.to_string()));
     }
 
     let modern = method == Some("server/discover")
@@ -75,16 +117,31 @@ pub fn classify_http_request_era(
             .is_some_and(|version| *version == MODERN_PROTOCOL_VERSION);
     if modern {
         if header_version != Some(MODERN_PROTOCOL_VERSION) {
-            return Err("modern requests require MCP-Protocol-Version: 2026-07-28".to_string());
+            return Err(EraRefusal::Text(
+                "modern requests require MCP-Protocol-Version: 2026-07-28".to_string(),
+            ));
         }
         if value.get("id").is_some() && meta_version != Some(MODERN_PROTOCOL_VERSION) {
-            return Err(
+            return Err(EraRefusal::Text(
                 "modern requests require matching protocolVersion in params._meta".to_string(),
-            );
+            ));
         }
         return Ok(ProtocolEra::Modern);
     }
     Ok(ProtocolEra::Legacy)
+}
+
+/// Whether `params._meta` has every key a modern request must carry.
+fn has_modern_metadata(value: &serde_json::Value) -> bool {
+    value
+        .pointer("/params/_meta")
+        .and_then(|meta| {
+            serde_json::from_value::<rmcp::model::RequestMetaObject>(meta.clone()).ok()
+        })
+        .is_some_and(|meta| {
+            meta.missing_required_keys(&ProtocolEra::Modern.version())
+                .is_empty()
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -129,7 +186,6 @@ pub struct ClientMetadata {
 }
 
 impl ClientMetadata {
-    /// Name and version joined for operator display. Never used for routing.
     pub fn display_label(&self) -> String {
         if self.version.is_empty() {
             self.name.to_string()
@@ -149,7 +205,6 @@ pub enum ProtocolOutcome {
     Cancelled,
     ExpiredContinuation,
     PermissionDenied,
-    InputRequired,
     QuotaExceeded,
 }
 
@@ -157,51 +212,38 @@ pub enum ProtocolOutcome {
 /// missing or rejected credential, or an events client without a grant.
 pub const AUTHORIZATION_REQUIRED_CODE: i32 = -32001;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct OutcomeEncoding {
-    pub code: i32,
-    pub kind: ProtocolOutcome,
-    pub message: &'static str,
-    pub retryable: bool,
-}
-
 impl ProtocolOutcome {
-    pub fn encode(self, era: ProtocolEra) -> OutcomeEncoding {
-        let (legacy_code, modern_code, message, retryable) = match self {
-            Self::AuthorizationRequired => (
-                AUTHORIZATION_REQUIRED_CODE,
-                AUTHORIZATION_REQUIRED_CODE,
-                "authorization required",
-                false,
-            ),
-            Self::UpstreamUnavailable => (-32002, -32002, "upstream unavailable", true),
-            Self::UnsupportedBridge => (-32601, -32601, "unsupported protocol bridge", false),
-            Self::RetryableTransition => (-32003, -32003, "retryable transition", true),
-            Self::Cancelled => (-32800, -32800, "request cancelled", false),
-            Self::ExpiredContinuation => (-32004, -32004, "continuation expired", false),
-            Self::PermissionDenied => (-32005, -32005, "permission denied", false),
-            Self::InputRequired => (-32006, -32010, "input required", false),
-            Self::QuotaExceeded => (-32007, -32007, "quota exceeded", true),
-        };
-        OutcomeEncoding {
-            code: match era {
-                ProtocolEra::Legacy => legacy_code,
-                ProtocolEra::Modern => modern_code,
-            },
-            kind: self,
-            message,
-            retryable,
+    /// The JSON-RPC code, the message, and whether the same request may work
+    /// later.
+    fn encoding(self) -> (i32, &'static str, bool) {
+        match self {
+            Self::AuthorizationRequired => {
+                (AUTHORIZATION_REQUIRED_CODE, "authorization required", false)
+            }
+            Self::UpstreamUnavailable => (-32002, "upstream unavailable", true),
+            Self::UnsupportedBridge => (-32601, "unsupported protocol bridge", false),
+            Self::RetryableTransition => (-32003, "retryable transition", true),
+            Self::Cancelled => (-32800, "request cancelled", false),
+            Self::ExpiredContinuation => (-32004, "continuation expired", false),
+            Self::PermissionDenied => (-32005, "permission denied", false),
+            Self::QuotaExceeded => (-32007, "quota exceeded", true),
         }
     }
 
-    pub fn into_error(self, era: ProtocolEra) -> McpError {
-        let encoded = self.encode(era);
+    pub fn code(self) -> i32 {
+        self.encoding().0
+    }
+}
+
+impl From<ProtocolOutcome> for McpError {
+    fn from(outcome: ProtocolOutcome) -> Self {
+        let (code, message, retryable) = outcome.encoding();
         McpError::new(
-            rmcp::model::ErrorCode(encoded.code),
-            encoded.message,
+            rmcp::model::ErrorCode(code),
+            message,
             Some(serde_json::json!({
-                "kind": encoded.kind,
-                "retryable": encoded.retryable,
+                "kind": outcome,
+                "retryable": retryable,
             })),
         )
     }
@@ -211,11 +253,8 @@ pub fn supported_protocol_version() -> ProtocolVersion {
     ProtocolEra::Legacy.version()
 }
 
-/// Every downstream protocol revision Plug will speak, oldest first.
-///
-/// `plug connect` answers version negotiation and the dispatcher answers
-/// `server/discover` from this one list. Legacy belongs in it: the same
-/// listener still serves `2025-11-25` through `initialize`.
+/// Every downstream protocol revision Plug speaks, oldest first. Legacy belongs
+/// in it: the same listener serves `2025-11-25` through `initialize`.
 pub fn supported_downstream_protocol_versions(modern_enabled: bool) -> Vec<ProtocolVersion> {
     let mut versions = vec![supported_protocol_version()];
     if modern_enabled {
@@ -234,8 +273,12 @@ pub fn legacy_tasks_capability(capabilities: &rmcp::model::ServerCapabilities) -
         .is_some_and(|value| value.contains_key(LEGACY_TASKS_CAPABILITY_KEY))
 }
 
-/// Rewrite removed SEP-1686 task syntax into private extension syntax before
-/// RMCP 3.x performs typed deserialization. Adapter output performs the inverse.
+/// What [`rewrite_legacy_request`] puts before the method of a SEP-1686 task
+/// request so RMCP 3.x can parse it. The dispatcher takes it off again.
+pub const LEGACY_METHOD_PREFIX: &str = "plug/legacy/";
+
+/// Rewrite SEP-1686 task syntax, which rmcp 3.x no longer parses, into Plug's
+/// private extension syntax.
 pub fn rewrite_legacy_request(value: &mut serde_json::Value) {
     let Some(object) = value.as_object_mut() else {
         return;
@@ -251,7 +294,7 @@ pub fn rewrite_legacy_request(value: &mut serde_json::Value) {
         ) {
             object.insert(
                 "method".into(),
-                serde_json::Value::String(format!("plug/legacy/{method}")),
+                serde_json::Value::String(format!("{LEGACY_METHOD_PREFIX}{method}")),
             );
         }
         if method == "tools/call"
@@ -277,9 +320,7 @@ pub fn rewrite_legacy_request(value: &mut serde_json::Value) {
     }
 }
 
-/// Rewrite the removed SEP-1686 `task` parameter on a bare tools/call params
-/// object. HTTP calls [`rewrite_legacy_request`] on a complete JSON-RPC
-/// envelope; the dispatcher sees params without one.
+/// [`rewrite_legacy_request`] for tools/call params without their envelope.
 pub fn rewrite_legacy_call_params(value: &mut serde_json::Value) {
     let Some(params) = value.as_object_mut() else {
         return;
@@ -291,7 +332,7 @@ pub fn rewrite_legacy_call_params(value: &mut serde_json::Value) {
     }
 }
 
-/// Restore the pre-3.x wire vocabulary after RMCP has produced a response.
+/// Put a response in the legacy wire vocabulary.
 pub fn rewrite_legacy_response(value: &mut serde_json::Value, task_response: bool) {
     let Some(result) = value.get_mut("result") else {
         return;
@@ -299,22 +340,16 @@ pub fn rewrite_legacy_response(value: &mut serde_json::Value, task_response: boo
     rewrite_legacy_result(result, task_response);
 }
 
-/// Restore the pre-3.x vocabulary on a bare MCP result payload.
-///
-/// HTTP responses wrap this payload in JSON-RPC and use
-/// [`rewrite_legacy_response`]. The daemon's internal IPC MCP bridge carries the
-/// result object directly, so it needs the same conversion without an envelope.
+/// [`rewrite_legacy_response`] for a result without its envelope.
 pub fn rewrite_legacy_result(value: &mut serde_json::Value, task_response: bool) {
     let Some(result) = value.as_object_mut() else {
         return;
     };
 
-    // `resultType` was introduced by the 2026 lifecycle. RMCP 3.x populates it
-    // on paginated results even while Plug deliberately negotiates 2025-11-25.
-    // Never expose that modern-only discriminator on a legacy connection.
+    // rmcp 3.x sets this 2026-07-28 field on paginated results whatever was
+    // negotiated.
     result.remove("resultType");
-    // Synthesized catalog pages carry modern cache directives for 2026 clients.
-    // Legacy peers must not see ttlMs / cacheScope on ordinary list results.
+    // Cache directives for modern clients only.
     result.remove("ttlMs");
     result.remove("cacheScope");
 
@@ -361,16 +396,11 @@ pub fn rewrite_legacy_result(value: &mut serde_json::Value, task_response: bool)
     }
 }
 
-/// Complete the 2026 wire vocabulary on a response bound for a modern peer.
+/// Put a response in the modern wire vocabulary.
 ///
-/// Protocol revision `2026-07-28` makes `resultType` mandatory on every result,
-/// and the absent-means-complete bridge that clients apply is scoped to servers
-/// on earlier revisions. Plug advertises `2026-07-28` downstream while
-/// deliberately negotiating `2025-11-25` with its upstreams, so a proxied result
-/// reaches this seam without the discriminator and a strict modern client
-/// rejects the whole response. A result that carries no pagination or task state
-/// is complete by definition, which is the meaning the bridge would have given
-/// it anyway.
+/// `2026-07-28` makes `resultType` mandatory, and a strict client rejects a
+/// response without it. A result from a legacy upstream has none; one with no
+/// pagination or task state is complete.
 pub fn rewrite_modern_response(value: &mut serde_json::Value) {
     let Some(result) = value.get_mut("result") else {
         return;
@@ -378,8 +408,7 @@ pub fn rewrite_modern_response(value: &mut serde_json::Value) {
     rewrite_modern_result(result);
 }
 
-/// Same conversion as [`rewrite_modern_response`] on a bare MCP result payload,
-/// for callers that hold the result without its JSON-RPC envelope.
+/// [`rewrite_modern_response`] for a result without its envelope.
 pub fn rewrite_modern_result(value: &mut serde_json::Value) {
     let Some(result) = value.as_object_mut() else {
         return;
@@ -406,7 +435,7 @@ mod tests {
 
     #[test]
     fn outcome_error_preserves_custom_protocol_code() {
-        let error = ProtocolOutcome::QuotaExceeded.into_error(ProtocolEra::Legacy);
+        let error = McpError::from(ProtocolOutcome::QuotaExceeded);
         assert_eq!(error.code, rmcp::model::ErrorCode(-32007));
         assert_eq!(error.data.unwrap()["kind"], "quota_exceeded");
     }
@@ -424,14 +453,13 @@ mod tests {
             }
         });
         assert_eq!(
-            classify_http_request_era(&modern, Some("2026-07-28")),
+            classify_http_request_era(&modern, Some("2026-07-28"), false),
             Ok(ProtocolEra::Modern)
         );
-        assert!(
-            classify_http_request_era(&modern, Some("2025-11-25"))
-                .unwrap_err()
-                .contains("disagree")
-        );
+        assert!(matches!(
+            classify_http_request_era(&modern, Some("2025-11-25"), false),
+            Err(EraRefusal::Text(reason)) if reason.contains("disagree")
+        ));
     }
 
     #[test]
@@ -443,7 +471,7 @@ mod tests {
             "params": {}
         });
         assert_eq!(
-            classify_http_request_era(&legacy, Some(SUPPORTED_PROTOCOL_VERSION)),
+            classify_http_request_era(&legacy, Some(SUPPORTED_PROTOCOL_VERSION), false),
             Ok(ProtocolEra::Legacy)
         );
     }
@@ -456,7 +484,7 @@ mod tests {
             "params": { "requestId": 7 }
         });
         assert_eq!(
-            classify_http_request_era(&notification, Some(MODERN_PROTOCOL_VERSION)),
+            classify_http_request_era(&notification, Some(MODERN_PROTOCOL_VERSION), false),
             Ok(ProtocolEra::Modern)
         );
     }

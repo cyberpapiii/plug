@@ -1,17 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// The first run. It says what Plug is in one picture and walks the three
-/// things a newcomer does, each with the button that does it. It reads live
-/// state, so a step ticks itself off when it is done.
+/// The first run. It reads live state, so a step ticks itself off when done.
 struct GuideView: View {
     let model: AppModel
-    /// Close the guide, then do something in the window behind it.
     let leave: (PlugIntent?) -> Void
     @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// The step number or the sparkle at the start of a row.
     private static let markWidth: CGFloat = 24
     /// Every row's buttons share one column, so the text beside them lines up.
     private static let actionWidth: CGFloat = 140
@@ -42,13 +38,11 @@ struct GuideView: View {
 
     private var doneSteps: Int { FirstRunGuide.Step.allCases.filter(guide.isDone).count }
 
-    /// Plug's two sides, as the one picture a newcomer needs.
     private var sides: some View {
         HStack(spacing: Metric.snug) {
             side("Servers", "provide tools") { sideIcon(.servers) }
             PlugIcon(.show).foregroundStyle(.tertiary)
             side("Plug", "holds them all") {
-                // It hops and sparks each time a step below is done.
                 PlugCharacter(mood: .awake, cheers: doneSteps).foregroundStyle(.tint).frame(width: 30)
             }
             PlugIcon(.show).foregroundStyle(.tertiary)
@@ -93,7 +87,6 @@ struct GuideView: View {
                 }
             }
             .frame(width: Self.markWidth)
-            // The number turns into the tick; it does not swap.
             .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: done)
                 .accessibilityLabel(done ? "Done" : "Step \(number)")
             VStack(alignment: .leading, spacing: Metric.hairline) {
@@ -113,7 +106,6 @@ struct GuideView: View {
         }
     }
 
-    /// Adding a server needs Plug to be on, so the first step says so.
     private func detail(for step: FirstRunGuide.Step, done: Bool) -> String {
         if step == .server, !done, !model.canMutate { return "Turn Plug on to add servers." }
         return step.detail
@@ -123,8 +115,8 @@ struct GuideView: View {
         switch step {
         case .server:
             VStack(spacing: Metric.rowGap) {
-                action("Import Servers…", .importServers)
-                action("Add Server…", .addServer)
+                action("Import Servers…", .present(.importServers))
+                action("Add Server…", .present(.addServer))
             }
             .disabled(!model.canMutate)
         case .client:
@@ -142,7 +134,6 @@ struct GuideView: View {
         }
     }
 
-    /// The other way to do all three steps: hand the prompt to a client.
     private var setupOffer: some View {
         HStack(alignment: .top, spacing: Metric.snug) {
             PlugIcon(.clients, size: 22)
@@ -168,8 +159,7 @@ struct GuideView: View {
 
     private func copyPrompt() {
         guard let prompt = FirstRunGuide.agentPrompt else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(prompt, forType: .string)
+        NSPasteboard.copy(prompt)
         copied = true
     }
 }

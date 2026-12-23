@@ -46,7 +46,7 @@ final class CLIReportTests: XCTestCase {
         XCTAssertEqual(scan.servers[0].config.command, "npx")
         XCTAssertEqual(scan.servers[0].config.env, ["GITHUB_TOKEN": "$GITHUB_TOKEN"])
         XCTAssertEqual(scan.servers[0].config.timeoutSecs, 90)
-        XCTAssertEqual(scan.servers[1].config.transport, "sse")
+        XCTAssertEqual(scan.servers[1].config.transport, .sse)
         XCTAssertEqual(scan.servers[1].detail, "https://notes.example.com/sse")
         XCTAssertEqual(scan.unreadable, ["Zed"])
     }

@@ -1,6 +1,6 @@
 use super::{EventAccess, SlackEventsConfig};
 use crate::config::SLACK_SERVER;
-use crate::events::Access;
+use crate::events::{Access, EVENT_SCOPE, Expiration};
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
@@ -9,15 +9,14 @@ use std::sync::{Arc, Weak};
 // They are that server's choices, not Plug's: a rename or a new output shape
 // there is fixed here.
 
-/// Reports the signed-in account as `is_oauth`, `is_bot_token`, and
+/// Reports the account as `is_oauth`, `is_bot_token`, and
 /// `provider_identity.{team_id,user_id}`, under `data` when structured.
 const AUTH_STATUS_TOOL: &str = "slack_auth_status";
-/// Reads a channel. Failing with `error.code` says why.
+/// Its `error.code` says why a channel cannot be read.
 const HISTORY_TOOL: &str = "conversations_history";
 
-/// Only stable, structured permission failures discard a channel's queued
-/// data. Generic tool errors and network/rate-limit failures remain bounded
-/// retries.
+/// Only a structured permission failure discards a channel's queued data. Any
+/// other error is retried within bounds.
 fn channel_error_access(code: Option<&str>) -> Access {
     match code {
         Some(
@@ -62,11 +61,12 @@ impl RuntimeAccess {
 }
 #[async_trait::async_trait]
 impl EventAccess for RuntimeAccess {
-    fn policy(&self) -> String {
+    fn policy(&self) -> Option<Expiration> {
         self.engine
-            .upgrade()
-            .map(|engine| engine.config().events.policy(super::EVENT_NAME).to_owned())
-            .unwrap_or_default()
+            .upgrade()?
+            .config()
+            .events
+            .policy(super::EVENT_NAME)
     }
     fn enabled(&self) -> bool {
         self.engine.upgrade().is_some_and(|engine| {
@@ -77,8 +77,12 @@ impl EventAccess for RuntimeAccess {
         })
     }
     async fn check(&self, channel: Option<&str>) -> Access {
+        // A durable subscription outlives the access token it was made with, so
+        // each delivery asks again for a live grant with the events scope.
         if !self.enabled()
-            || !crate::events::delivery_permitted(&self.oauth, &self.config.subscriber_client_id)
+            || !self
+                .oauth
+                .holds_grant_for(&self.config.subscriber_client_id, EVENT_SCOPE, None)
                 .await
         {
             return Access::Denied;

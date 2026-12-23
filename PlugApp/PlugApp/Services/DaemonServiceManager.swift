@@ -53,7 +53,6 @@ protocol DaemonServiceBackend: AnyObject {
     func registerAgent() throws
     func kickstartAgent() async throws
     func handshake() async throws -> OperatorHandshake
-    /// The time a wait is measured against, so tests can move it.
     var now: ContinuousClock.Instant { get }
     func waitBeforeRetry() async
     func openLoginItemSettings()
@@ -84,13 +83,11 @@ final class DaemonServiceManager {
         self.startupBudget = startupBudget
     }
 
-    /// The wait between two checks of a starting daemon.
     nonisolated static let retryInterval: Duration = .milliseconds(500)
 
     /// The name the daemon's LaunchAgent is registered under, which is also
     /// its launchd label with `.plist` added.
     nonisolated static let agentPlistName = "\(PlugPaths.daemonLabel).plist"
-    nonisolated static let daemonLabel = PlugPaths.daemonLabel
 
     var appServiceEnabled: Bool { backend.enabled }
 
@@ -138,25 +135,22 @@ final class DaemonServiceManager {
             canonical: canonical,
             recognizedLegacyPaths: inspectionPaths
         )
-        let bootOutLoadedJobs: Bool
+        let loaded: [LaunchdJobRecord]
         switch current {
         case .unmanaged:
             // Formula uninstall or a prior bootout may have already dropped
             // the leftover job. Register from the inspect-time snapshot.
-            bootOutLoadedJobs = false
+            loaded = []
         case .recognizedLegacy:
             guard !records.isEmpty else { throw DaemonServiceError.evidenceChanged }
-            bootOutLoadedJobs = true
+            loaded = records
         case .unknown, .appManagedCurrent, .appManagedStale:
             throw DaemonServiceError.unknownOwnership
         }
         return try await replace(
-            verifiedRecords: records,
+            .leftover(records, loaded: loaded),
             canonical: canonical,
-            expectedVersion: expectedVersion,
-            replacingAppRegistration: false,
-            inspectionPaths: inspectionPaths,
-            bootOutLoadedJobs: bootOutLoadedJobs
+            inspectionPaths: inspectionPaths
         )
     }
 
@@ -168,26 +162,18 @@ final class DaemonServiceManager {
             throw DaemonServiceError.evidenceChanged
         }
         let canonical = try await verifiedApp(expectedVersion: expectedVersion)
-        return try await replaceAppOwned(
-            snapshot: snapshot,
-            record: record,
-            canonical: canonical,
-            expectedVersion: expectedVersion
-        )
+        return try await replaceAppOwned(snapshot: snapshot, record: record, canonical: canonical)
     }
 
-    /// Proves this app's own daemon is running, starting or replacing it
-    /// when it is not. `inspected` is the caller's launchd read from moments
-    /// ago in the same pass: verifying the app signs and runs the bundled
-    /// binary, and a launchd read runs `launchctl` once per job, so repeating
-    /// both was most of what a healthy launch spent. When the inspected job is
-    /// ours, one fresh handshake proves the daemon; anything short of exact
-    /// proof reads launchd again before it changes anything.
+    /// Proves this app's own daemon is running, starting or replacing it when it
+    /// is not. `inspected` is the caller's launchd read from moments ago in the
+    /// same pass: a launchd read runs `launchctl` once per job, so it is not
+    /// repeated while one fresh handshake proves the daemon. Anything short of
+    /// exact proof reads launchd again before it changes anything.
     func ensureRunning(
         canonical: VerifiedAppInstallation,
         inspected: DaemonServiceSnapshot
     ) async throws -> OperatorHandshake {
-        let expectedVersion = canonical.appVersion
         if case let .appManagedCurrent(record) = inspected.ownership,
            let handshake = try? await backend.handshake(),
            canonical.isOwnCurrentDaemon(record, version: handshake.daemonVersion, executable: handshake.daemonExecutable)
@@ -201,11 +187,7 @@ final class DaemonServiceManager {
         )
         switch inspection.snapshot.ownership {
         case let .appManagedCurrent(record):
-            if let handshake = inspection.handshake,
-               canonical.isOwnCurrentDaemon(record, version: handshake.daemonVersion, executable: handshake.daemonExecutable)
-            {
-                return handshake
-            }
+            if let proven = inspection.proof(of: canonical) { return proven }
             // The registration is right and nothing answered: a daemon still
             // starting its servers has no socket yet, and one that stopped
             // only needs starting. Replacing it here would kill the first and
@@ -214,24 +196,13 @@ final class DaemonServiceManager {
                 try? await backend.kickstartAgent()
                 let (proven, _) = try await awaitProof(
                     canonical: canonical,
-                    expectedVersion: expectedVersion,
                     inspectionPaths: legacyPaths
                 )
                 if let proven { return proven }
             }
-            return try await replaceAppOwned(
-                snapshot: inspection.snapshot,
-                record: record,
-                canonical: canonical,
-                expectedVersion: expectedVersion
-            )
+            return try await replaceAppOwned(snapshot: inspection.snapshot, record: record, canonical: canonical)
         case let .appManagedStale(record):
-            return try await replaceAppOwned(
-                snapshot: inspection.snapshot,
-                record: record,
-                canonical: canonical,
-                expectedVersion: expectedVersion
-            )
+            return try await replaceAppOwned(snapshot: inspection.snapshot, record: record, canonical: canonical)
         case .recognizedLegacy, .unmanaged:
             throw DaemonServiceError.adoptionRequired
         case .unknown:
@@ -246,12 +217,7 @@ final class DaemonServiceManager {
         let snapshot = try await inspect(canonical: canonical, legacyPaths: legacyPaths)
         switch snapshot.ownership {
         case let .appManagedCurrent(record), let .appManagedStale(record):
-            _ = try await replaceAppOwned(
-                snapshot: snapshot,
-                record: record,
-                canonical: canonical,
-                expectedVersion: canonical.appVersion
-            )
+            _ = try await replaceAppOwned(snapshot: snapshot, record: record, canonical: canonical)
         case .recognizedLegacy, .unmanaged:
             throw DaemonServiceError.adoptionRequired
         case .unknown:
@@ -267,12 +233,8 @@ final class DaemonServiceManager {
             canonical: canonical, recognizedLegacyPaths: legacyPaths
         )
         switch ownership {
-        case .appManagedCurrent, .appManagedStale:
-            let current = try await launchdInspector.daemonJobs(
-                canonical: canonical, recognizedLegacyPaths: legacyPaths
-            )
-            guard current == ownership else { throw DaemonServiceError.evidenceChanged }
-            try await backend.unregisterAgent()
+        case let .appManagedCurrent(record), let .appManagedStale(record):
+            try await removeAppService(record)
             guard !backend.enabled else { throw DaemonServiceError.commandFailed("Plug could not turn off. Try again.") }
         case .unmanaged where !backend.enabled:
             return
@@ -307,6 +269,24 @@ final class DaemonServiceManager {
     private struct Inspection {
         let snapshot: DaemonServiceSnapshot
         let handshake: OperatorHandshake?
+
+        /// The handshake, when it and launchd agree the daemon is `app`'s own.
+        func proof(of app: VerifiedAppInstallation) -> OperatorHandshake? {
+            app.isOwnCurrentDaemon(snapshot) ? handshake : nil
+        }
+    }
+
+    private enum Replaced {
+        case appOwned(LaunchdJobRecord)
+        /// Another install's jobs, and the ones launchd still has loaded.
+        case leftover([LaunchdJobRecord], loaded: [LaunchdJobRecord])
+
+        var records: [LaunchdJobRecord] {
+            switch self {
+            case let .appOwned(record): [record]
+            case let .leftover(records, _): records
+            }
+        }
     }
 
     private func inspectWithHandshake(
@@ -335,64 +315,69 @@ final class DaemonServiceManager {
     }
 
     private func replace(
-        verifiedRecords: [LaunchdJobRecord],
+        _ replaced: Replaced,
         canonical: VerifiedAppInstallation,
-        expectedVersion: String,
-        replacingAppRegistration: Bool,
-        inspectionPaths: Set<URL>,
-        bootOutLoadedJobs: Bool
+        inspectionPaths: Set<URL>
     ) async throws -> OperatorHandshake {
-        guard verifiedRecords.allSatisfy({ $0.programURL != nil }) else {
+        guard replaced.records.allSatisfy({ $0.programURL != nil }) else {
             throw DaemonServiceError.invalidJobEvidence
         }
 
         let paused = await backend.pauseConnectors()
         defer { backend.resumeConnectors(paused) }
 
-        // SMAppService owns app-managed jobs. Unregister it while the service
-        // still knows the old registration; booting the launchd job out first
-        // can make `status` flip while leaving Background Task Management tied
-        // to the previous bundle build, which then fails every new spawn.
-        if replacingAppRegistration {
-            try await backend.unregisterAgent()
-        } else {
-            if bootOutLoadedJobs {
-                for record in verifiedRecords {
-                    try await backend.bootOut(record)
-                }
-            }
+        switch replaced {
+        case let .appOwned(record):
+            try await removeAppService(record)
+        case let .leftover(_, loaded):
+            for record in loaded { try await backend.bootOut(record) }
             if backend.enabled { try await backend.unregisterAgent() }
         }
         if !backend.enabled {
             do {
                 try backend.registerAgent()
             } catch {
-                // The old registration is already gone, so a failure here
-                // leaves no daemon at all. The system is sometimes still
-                // settling from the unregister; a second try a moment later
-                // gets past that.
+                // The old registration is gone, so a failure here leaves no daemon at all.
+                // The system is sometimes still settling from the unregister, and a second
+                // try a moment later gets past that.
                 await backend.waitBeforeRetry()
                 try backend.registerAgent()
             }
         }
         guard backend.enabled else { throw DaemonServiceError.registrationDisabled }
 
-        // Starting every configured upstream can take tens of seconds. A
-        // force-kickstart inside this verification loop kills that healthy
-        // cold start before it can bind the IPC socket, creating a permanent
-        // restart cycle. Start exactly once, then give the same process a
-        // bounded window to prove its version and executable.
+        // Starting every server can take tens of seconds, and a force-kickstart in
+        // the loop below would kill that healthy cold start before it binds its
+        // socket. So start exactly once, then give the process a bounded window.
         try await backend.kickstartAgent()
         let (proven, actualVersion) = try await awaitProof(
             canonical: canonical,
-            expectedVersion: expectedVersion,
             inspectionPaths: inspectionPaths
         )
         if let proven { return proven }
         throw DaemonServiceError.verificationFailed(
-            expectedVersion: expectedVersion,
+            expectedVersion: canonical.appVersion,
             actualVersion: actualVersion
         )
+    }
+
+    /// Takes this app's own job out of launchd.
+    ///
+    /// Unregistering comes first, while the service still knows the old
+    /// registration. Booting the launchd job out first can flip `status` while
+    /// Background Task Management stays tied to the previous bundle build, which
+    /// then fails every new spawn.
+    ///
+    /// macOS can lose its record of the job while launchd still runs it, as
+    /// when another copy of Plug.app was opened. It then refuses to
+    /// unregister, every time, and only booting the job out removes it.
+    private func removeAppService(_ record: LaunchdJobRecord) async throws {
+        do {
+            try await backend.unregisterAgent()
+        } catch {
+            guard !backend.enabled else { throw error }
+            try await backend.bootOut(record)
+        }
     }
 
     /// Gives the running daemon the startup budget the CLI gives it to prove
@@ -400,7 +385,6 @@ final class DaemonServiceManager {
     /// it never does.
     private func awaitProof(
         canonical: VerifiedAppInstallation,
-        expectedVersion: String,
         inspectionPaths: Set<URL>
     ) async throws -> (OperatorHandshake?, String?) {
         var actualVersion: String?
@@ -412,12 +396,7 @@ final class DaemonServiceManager {
                 legacyPaths: inspectionPaths
             )
             actualVersion = inspection.snapshot.daemonVersion
-            if case let .appManagedCurrent(record) = inspection.snapshot.ownership,
-               let handshake = inspection.handshake,
-               canonical.isOwnCurrentDaemon(record, version: handshake.daemonVersion, executable: handshake.daemonExecutable)
-            {
-                return (handshake, actualVersion)
-            }
+            if let proven = inspection.proof(of: canonical) { return (proven, actualVersion) }
         } while backend.now < deadline
         return (nil, actualVersion)
     }
@@ -425,8 +404,7 @@ final class DaemonServiceManager {
     private func replaceAppOwned(
         snapshot: DaemonServiceSnapshot,
         record: LaunchdJobRecord,
-        canonical: VerifiedAppInstallation,
-        expectedVersion: String
+        canonical: VerifiedAppInstallation
     ) async throws -> OperatorHandshake {
         let current = try await launchdInspector.daemonJobs(
             canonical: canonical,
@@ -434,12 +412,9 @@ final class DaemonServiceManager {
         )
         guard current == snapshot.ownership else { throw DaemonServiceError.evidenceChanged }
         return try await replace(
-            verifiedRecords: [record],
+            .appOwned(record),
             canonical: canonical,
-            expectedVersion: expectedVersion,
-            replacingAppRegistration: true,
-            inspectionPaths: inspectionPaths(including: snapshot),
-            bootOutLoadedJobs: true
+            inspectionPaths: inspectionPaths(including: snapshot)
         )
     }
 
@@ -496,7 +471,18 @@ private final class SystemDaemonServiceBackend: DaemonServiceBackend {
         guard record.programURL != nil else { throw DaemonServiceError.invalidJobEvidence }
         switch try await probe.verify(record) {
         case .unchanged:
-            try await launchctl(["bootout", "gui/\(getuid())/\(record.label)"])
+            do {
+                try await launchctl(["bootout", "gui/\(getuid())/\(record.label)"])
+            } catch {
+                // launchctl can give up while a daemon is still finishing its
+                // calls. launchd ends it within `ExitTimeOut`, 20 seconds.
+                let deadline = ContinuousClock.now + .seconds(25)
+                while ContinuousClock.now < deadline {
+                    if try await probe.verify(record) == .vanished { return }
+                    try await Task.sleep(for: .milliseconds(250))
+                }
+                throw error
+            }
         case .vanished:
             // Already torn down, by a formula uninstall or an earlier bootout.
             // The end state this call wanted is the state on the machine.
@@ -509,14 +495,9 @@ private final class SystemDaemonServiceBackend: DaemonServiceBackend {
     func unregisterAgent() async throws {
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
-            // ServiceManagement delivers this reply on an XPC background queue,
-            // never on the main queue. The closure is written inside a
-            // @MainActor type and `unregister(completionHandler:)` imports its
-            // handler as non-Sendable, so without the explicit `@Sendable` the
-            // compiler treats the body as MainActor-isolated and emits an
-            // executor check that traps the moment the reply arrives. Marking
-            // it `@Sendable` makes the body nonisolated, which is what the
-            // callback contract actually is.
+            // ServiceManagement delivers this reply on an XPC background queue. Without
+            // the explicit `@Sendable`, the closure is MainActor-isolated here, and the
+            // compiler's executor check traps the moment the reply arrives.
             agent.unregister { @Sendable error in
                 if let error {
                     continuation.resume(throwing: error)
@@ -535,16 +516,15 @@ private final class SystemDaemonServiceBackend: DaemonServiceBackend {
     }
 
     func kickstartAgent() async throws {
-        // No `-k`: registration already started the job through RunAtLoad,
-        // and killing that fresh instance runs into launchd's ten-second
-        // respawn throttle, leaving no daemon for about eleven seconds. A plain
-        // kickstart starts the job only when it is not already running.
-        try await launchctl(["kickstart", "gui/\(getuid())/\(DaemonServiceManager.daemonLabel)"])
+        // No `-k`: registration already started the job through RunAtLoad, and
+        // killing that fresh instance runs into launchd's ten-second respawn
+        // throttle. A plain kickstart starts the job only when it is not running.
+        try await launchctl(["kickstart", "gui/\(getuid())/\(PlugPaths.daemonLabel)"])
     }
 
     func handshake() async throws -> OperatorHandshake {
-        // Called several times a reconcile and every retry while a
-        // replacement proves itself, so each probe closes its own socket.
+        // Called on every retry while a replacement proves itself, so each probe
+        // closes its own socket.
         try await PlugIPCClient(clientVersion: BundledPlug.clientVersion).handshakeAndDisconnect()
     }
 
@@ -582,8 +562,4 @@ private final class SystemDaemonServiceBackend: DaemonServiceBackend {
         guard let result, result.status == 0 else { return "" }
         return String(decoding: result.stdout, as: UTF8.self)
     }
-}
-
-extension DaemonServiceBackend {
-    func resumeStrandedConnectors() async {}
 }

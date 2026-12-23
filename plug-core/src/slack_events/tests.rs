@@ -20,13 +20,12 @@ impl FakeAccess {
 }
 #[async_trait::async_trait]
 impl EventAccess for FakeAccess {
-    fn policy(&self) -> String {
-        if self.1.load(Ordering::SeqCst) {
-            "permanent"
+    fn policy(&self) -> Option<Expiration> {
+        Some(if self.1.load(Ordering::SeqCst) {
+            Expiration::Permanent
         } else {
-            "never"
-        }
-        .into()
+            Expiration::Never
+        })
     }
     fn enabled(&self) -> bool {
         true
@@ -79,6 +78,16 @@ fn config() -> SlackEventsConfig {
 fn params() -> Value {
     json!({"name":EVENT_NAME,"arguments":{"scope":"accessible_public_channels"},"delivery":{"mode":"webhook","url":"https://events.example.com/callback","secret":format!("whsec_{}",STANDARD.encode([7u8;32]))},"cursor":null})
 }
+/// The events state kept in `dir`, opened as a restart opens it.
+fn open(
+    config: SlackEventsConfig,
+    dir: &tempfile::TempDir,
+    access: Arc<dyn EventAccess>,
+    sender: Arc<FakeDelivery>,
+) -> anyhow::Result<Arc<SlackEvents>> {
+    let secret = "fake-signing-secret".to_owned().into();
+    SlackEvents::open(config, secret, &dir.path().join("events"), access, sender)
+}
 fn fixture() -> (
     tempfile::TempDir,
     Arc<SlackEvents>,
@@ -89,14 +98,7 @@ fn fixture() -> (
     let access = Arc::new(FakeAccess::allowed());
     let sender = Arc::new(FakeDelivery::default());
     sender.status.store(200, Ordering::SeqCst);
-    let events = SlackEvents::open(
-        config(),
-        "fake-signing-secret".to_owned().into(),
-        &dir.path().join("events"),
-        access.clone(),
-        sender.clone(),
-    )
-    .unwrap();
+    let events = open(config(), &dir, access.clone(), sender.clone()).unwrap();
     (dir, events, access, sender)
 }
 fn envelope(id: &str, text: &str, thread: Option<&str>) -> Value {
@@ -137,18 +139,11 @@ async fn explicit_permanent_slack_subscription_survives_restart_and_respects_rev
     let result = events.subscribe("existing-client", &request).await.unwrap();
     assert_eq!(result.get("refreshBefore"), Some(&Value::Null));
     drop(events);
-    let events = SlackEvents::open(
-        config(),
-        "fake-signing-secret".to_owned().into(),
-        &dir.path().join("events"),
-        access.clone(),
-        sender.clone(),
-    )
-    .unwrap();
+    let events = open(config(), &dir, access.clone(), sender.clone()).unwrap();
     let mut cfg = crate::config::Config::default();
     cfg.http.slack_events = Some(config());
     let mut status = crate::events::EventStatus::configured(&cfg).pop().unwrap();
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert_eq!(status.expiration, "never");
     assert_eq!(status.listeners[0].expires, None);
     assert!(status.listeners[0].renewed.is_some());
@@ -157,7 +152,7 @@ async fn explicit_permanent_slack_subscription_survives_restart_and_respects_rev
         .unwrap();
     sender.status.store(503, Ordering::SeqCst);
     events.deliver_one().await.unwrap();
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert!(
         status.listeners[0]
             .failure
@@ -169,7 +164,7 @@ async fn explicit_permanent_slack_subscription_survives_restart_and_respects_rev
     events.state().await.queue[0].next_at = 0;
     sender.status.store(200, Ordering::SeqCst);
     events.deliver_one().await.unwrap();
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert!(status.listeners[0].delivered.is_some());
     assert!(status.listeners[0].failure.is_none());
     let json = serde_json::to_string(&status).unwrap();
@@ -191,7 +186,7 @@ async fn slack_reports_the_requested_lifetime_separately_from_the_grant() {
     let mut status = crate::events::EventStatus::configured(&cfg).pop().unwrap();
     let mut request = params();
     let first = events.subscribe("existing-client", &request).await.unwrap();
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     let listener = &status.listeners[0];
     assert_eq!(listener.client_request.as_deref(), Some("Server default"));
     assert_eq!(listener.renewals, 0);
@@ -203,7 +198,7 @@ async fn slack_reports_the_requested_lifetime_separately_from_the_grant() {
     request["ttlMs"] = json!(86400000);
     let second = events.subscribe("existing-client", &request).await.unwrap();
     assert_eq!(first["id"], second["id"]);
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert_eq!(status.listeners.len(), 1);
     let listener = &status.listeners[0];
     assert_eq!(listener.client_request.as_deref(), Some("86400000 ms"));
@@ -215,7 +210,7 @@ async fn slack_reports_the_requested_lifetime_separately_from_the_grant() {
     request["ttlMs"] = Value::Null;
     let third = events.subscribe("existing-client", &request).await.unwrap();
     assert_eq!(third.get("refreshBefore"), Some(&Value::Null));
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     assert_eq!(status.listeners.len(), 1);
     let listener = &status.listeners[0];
     assert_eq!(listener.client_request.as_deref(), Some("No expiration"));
@@ -226,7 +221,7 @@ async fn slack_reports_the_requested_lifetime_separately_from_the_grant() {
         .await
         .unwrap();
     assert_eq!(fourth.get("refreshBefore"), Some(&Value::Null));
-    events.describe_slack(&mut status).await;
+    events.describe(&mut status).await;
     let listener = &status.listeners[0];
     assert_eq!(listener.client_request.as_deref(), Some("Server default"));
     assert_eq!(listener.renewals, 3);
@@ -255,14 +250,7 @@ async fn mention_reply_dedupe_restart_and_unsubscribe() {
     .unwrap();
     assert_eq!(events.state().await.queue.len(), 2);
     drop(events);
-    let events = SlackEvents::open(
-        config(),
-        "fake-signing-secret".to_owned().into(),
-        &dir.path().join("events"),
-        access,
-        sender.clone(),
-    )
-    .unwrap();
+    let events = open(config(), &dir, access, sender.clone()).unwrap();
     events.deliver_one().await.unwrap();
     events.deliver_one().await.unwrap();
     assert!(events.state().await.queue.is_empty());
@@ -411,16 +399,7 @@ async fn expiry_permanent_failure_rotation_and_single_writer() {
         .subscribe("existing-client", &params())
         .await
         .unwrap();
-    assert!(
-        SlackEvents::open(
-            config(),
-            "fake-signing-secret".to_owned().into(),
-            &dir.path().join("events"),
-            access,
-            sender.clone()
-        )
-        .is_err()
-    );
+    assert!(open(config(), &dir, access, sender.clone()).is_err());
     let mut rotated = params();
     rotated["delivery"]["secret"] = json!(format!("whsec_{}", STANDARD.encode([8u8; 32])));
     let next = events.subscribe("existing-client", &rotated).await.unwrap();
@@ -564,14 +543,7 @@ async fn public_channels_are_dynamic_and_threads_are_channel_specific() {
     ingest(&events, unrelated).await.unwrap();
     assert_eq!(events.state().await.queue.len(), 1);
     drop(events);
-    let events = SlackEvents::open(
-        config(),
-        "fake-signing-secret".to_owned().into(),
-        &dir.path().join("events"),
-        access,
-        sender,
-    )
-    .unwrap();
+    let events = open(config(), &dir, access, sender).unwrap();
     let mut new_channel = envelope("EvC", "<@U456>", None);
     new_channel["event"]["channel"] = json!("CNEW");
     ingest(&events, new_channel.clone()).await.unwrap();
@@ -593,6 +565,9 @@ async fn public_channels_are_dynamic_and_threads_are_channel_specific() {
 struct ChannelAccess(Access);
 #[async_trait::async_trait]
 impl EventAccess for ChannelAccess {
+    fn policy(&self) -> Option<Expiration> {
+        Some(Expiration::Never)
+    }
     fn enabled(&self) -> bool {
         true
     }
@@ -610,10 +585,9 @@ async fn inaccessible_channel_does_not_block_other_channels_or_revoke_subscripti
         let dir = tempfile::tempdir().unwrap();
         let sender = Arc::new(FakeDelivery::default());
         sender.status.store(200, Ordering::SeqCst);
-        let events = SlackEvents::open(
+        let events = open(
             config(),
-            "fake-signing-secret".to_owned().into(),
-            &dir.path().join("events"),
+            &dir,
             Arc::new(ChannelAccess(decision)),
             sender.clone(),
         )
@@ -735,14 +709,7 @@ async fn an_owner_proof_window_refreshes_and_unsubscribes_the_existing_subscript
     drop(original);
     let mut proof = config();
     proof.owner_proof_until = Some(now() + 3600);
-    let events = SlackEvents::open(
-        proof,
-        "fake-signing-secret".to_owned().into(),
-        &dir.path().join("events"),
-        access,
-        sender,
-    )
-    .unwrap();
+    let events = open(proof, &dir, access, sender).unwrap();
     let refreshed = events
         .subscribe("existing-client", &params())
         .await
@@ -762,7 +729,7 @@ async fn only_the_chosen_client_may_subscribe() {
         .subscribe("another-client", &params())
         .await
         .unwrap_err();
-    assert_eq!(error.code, denied().code);
+    assert_eq!(error.code, -32001);
     assert!(events.state().await.subscriptions.is_empty());
 }
 

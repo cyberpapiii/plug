@@ -1,6 +1,13 @@
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+/// Where a caller without a usable token learns to get one.
+#[derive(Debug)]
+pub struct Challenge {
+    pub metadata_url: String,
+    pub scope: Option<String>,
+}
+
 /// What the HTTP transport refuses a request with. Each one is answered
 /// with its own HTTP status, some with a JSON-RPC error body as well.
 #[derive(Debug, thiserror::Error)]
@@ -24,26 +31,17 @@ pub enum HttpError {
     UnsupportedProtocolVersion(String),
 
     #[error("unauthorized: authentication required")]
-    Unauthorized,
-
-    #[error("unauthorized: authentication required")]
-    UnauthorizedWithMetadata {
-        metadata_url: String,
-        scope: Option<String>,
-    },
+    Unauthorized { challenge: Option<Challenge> },
 
     #[error("forbidden: insufficient scope")]
-    InsufficientScopeWithMetadata { metadata_url: String, scope: String },
+    InsufficientScope { metadata_url: String, scope: String },
 
     #[error("bad request: {0}")]
     BadRequest(String),
 
-    /// A request body that is not parseable as JSON-RPC. Distinct from
-    /// [`HttpError::BadRequest`] because it answers with a JSON-RPC error
-    /// envelope rather than a plain-text body: the client sent something that
-    /// was *meant* to be JSON-RPC, so it can parse a JSON-RPC reply. Carries the
-    /// standard code — `-32700` for malformed JSON, `-32600` for well-formed
-    /// JSON of the wrong shape.
+    /// A body that is not parseable as JSON-RPC: `-32700` for malformed JSON,
+    /// `-32600` for well-formed JSON of the wrong shape. Unlike
+    /// [`HttpError::BadRequest`] it is answered with a JSON-RPC error.
     #[error("malformed JSON-RPC request")]
     MalformedJsonRpc { code: i32, message: &'static str },
 
@@ -63,85 +61,73 @@ impl From<crate::session::SessionError> for HttpError {
     }
 }
 
+/// A JSON-RPC error for a request whose id is not known, with the
+/// `WWW-Authenticate` challenge a refused credential gets.
+fn json_rpc_refusal(
+    status: StatusCode,
+    code: i32,
+    message: &str,
+    authenticate: Option<String>,
+) -> Response {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": { "code": code, "message": message },
+        "id": null
+    });
+    let mut response = (status, axum::Json(body)).into_response();
+    if let Some(authenticate) = authenticate {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_str(&authenticate)
+                .unwrap_or_else(|_| HeaderValue::from_static("Bearer")),
+        );
+    }
+    response
+}
+
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         // A refusal is the only trace a client's broken request leaves here.
         // Sign-in challenges are routine and stay out of the log.
-        if !matches!(
-            self,
-            HttpError::Unauthorized | HttpError::UnauthorizedWithMetadata { .. }
-        ) {
+        if !matches!(self, HttpError::Unauthorized { .. }) {
             tracing::warn!(reason = %self, "refused an HTTP request");
         }
-        // SECURITY: Do NOT include session IDs or internal details in error bodies.
+        // Never put session ids or internal details in an error body.
         let (status, message) = match &self {
-            HttpError::Unauthorized => {
-                let body = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": crate::protocol::AUTHORIZATION_REQUIRED_CODE,
-                        "message": "authentication required",
-                    },
-                    "id": null
-                });
-                let mut response = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                return response;
-            }
-            HttpError::UnauthorizedWithMetadata {
-                metadata_url,
-                scope,
-            } => {
-                let body = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": crate::protocol::AUTHORIZATION_REQUIRED_CODE,
-                        "message": "authentication required",
-                    },
-                    "id": null
-                });
-                let mut response = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
-                let header_value = match scope {
-                    Some(scope) => {
+            HttpError::Unauthorized { challenge } => {
+                let authenticate = match challenge {
+                    None => "Bearer".to_string(),
+                    Some(Challenge {
+                        metadata_url,
+                        scope: None,
+                    }) => format!("Bearer resource_metadata=\"{metadata_url}\""),
+                    Some(Challenge {
+                        metadata_url,
+                        scope: Some(scope),
+                    }) => {
                         format!("Bearer resource_metadata=\"{metadata_url}\", scope=\"{scope}\"")
                     }
-                    None => format!("Bearer resource_metadata=\"{metadata_url}\""),
                 };
-                if let Ok(value) = HeaderValue::from_str(&header_value) {
-                    response
-                        .headers_mut()
-                        .insert(header::WWW_AUTHENTICATE, value);
-                } else {
-                    response
-                        .headers_mut()
-                        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                }
-                return response;
+                return json_rpc_refusal(
+                    StatusCode::UNAUTHORIZED,
+                    crate::protocol::AUTHORIZATION_REQUIRED_CODE,
+                    "authentication required",
+                    Some(authenticate),
+                );
             }
-            HttpError::InsufficientScopeWithMetadata {
+            HttpError::InsufficientScope {
                 metadata_url,
                 scope,
             } => {
-                let code = crate::protocol::ProtocolOutcome::PermissionDenied
-                    .encode(crate::protocol::ProtocolEra::Modern)
-                    .code;
-                let body = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": code, "message": "insufficient scope" },
-                    "id": null
-                });
-                let mut response = (StatusCode::FORBIDDEN, axum::Json(body)).into_response();
-                let header_value = format!(
-                    "Bearer error=\"insufficient_scope\", scope=\"{scope}\", resource_metadata=\"{metadata_url}\""
+                let code = crate::protocol::ProtocolOutcome::PermissionDenied.code();
+                return json_rpc_refusal(
+                    StatusCode::FORBIDDEN,
+                    code,
+                    "insufficient scope",
+                    Some(format!(
+                        "Bearer error=\"insufficient_scope\", scope=\"{scope}\", resource_metadata=\"{metadata_url}\""
+                    )),
                 );
-                if let Ok(value) = HeaderValue::from_str(&header_value) {
-                    response
-                        .headers_mut()
-                        .insert(header::WWW_AUTHENTICATE, value);
-                }
-                return response;
             }
             HttpError::InvalidOrigin => (StatusCode::FORBIDDEN, "forbidden"),
             HttpError::SessionRequired => (StatusCode::BAD_REQUEST, "session ID required"),
@@ -162,12 +148,7 @@ impl IntoResponse for HttpError {
                     .into_response();
             }
             HttpError::MalformedJsonRpc { code, message } => {
-                let body = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": code, "message": message },
-                    "id": null
-                });
-                return (StatusCode::BAD_REQUEST, axum::Json(body)).into_response();
+                return json_rpc_refusal(StatusCode::BAD_REQUEST, *code, message, None);
             }
             HttpError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.as_str()),
             HttpError::TooManySessions => (StatusCode::TOO_MANY_REQUESTS, "too many sessions"),
@@ -185,17 +166,22 @@ mod tests {
     #[test]
     fn error_status_codes() {
         let cases: Vec<(HttpError, StatusCode)> = vec![
-            (HttpError::Unauthorized, StatusCode::UNAUTHORIZED),
             (
-                HttpError::UnauthorizedWithMetadata {
-                    metadata_url: "https://plug.example.com/.well-known/oauth-authorization-server"
-                        .into(),
-                    scope: Some("tools:read".into()),
+                HttpError::Unauthorized { challenge: None },
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                HttpError::Unauthorized {
+                    challenge: Some(Challenge {
+                        metadata_url:
+                            "https://plug.example.com/.well-known/oauth-authorization-server".into(),
+                        scope: Some("tools:read".into()),
+                    }),
                 },
                 StatusCode::UNAUTHORIZED,
             ),
             (
-                HttpError::InsufficientScopeWithMetadata {
+                HttpError::InsufficientScope {
                     metadata_url: "https://plug.example.com/.well-known/oauth-protected-resource"
                         .into(),
                     scope: "tools:read".into(),
@@ -233,9 +219,12 @@ mod tests {
 
     #[test]
     fn unauthorized_with_metadata_sets_richer_bearer_challenge() {
-        let response = HttpError::UnauthorizedWithMetadata {
-            metadata_url: "https://plug.example.com/.well-known/oauth-authorization-server".into(),
-            scope: Some("tools:read".into()),
+        let response = HttpError::Unauthorized {
+            challenge: Some(Challenge {
+                metadata_url: "https://plug.example.com/.well-known/oauth-authorization-server"
+                    .into(),
+                scope: Some("tools:read".into()),
+            }),
         }
         .into_response();
 
@@ -252,7 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn insufficient_scope_sets_rfc6750_challenge() {
-        let response = HttpError::InsufficientScopeWithMetadata {
+        let response = HttpError::InsufficientScope {
             metadata_url: "https://plug.example.com/.well-known/oauth-protected-resource".into(),
             scope: "tools:read".into(),
         }
@@ -275,9 +264,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             body["error"]["code"],
-            crate::protocol::ProtocolOutcome::PermissionDenied
-                .encode(crate::protocol::ProtocolEra::Modern)
-                .code
+            crate::protocol::ProtocolOutcome::PermissionDenied.code()
         );
     }
 }

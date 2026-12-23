@@ -1,9 +1,12 @@
 use dialoguer::console::style;
-use plug_core::clients::{ClientTarget, LinkTransport, Scope, ServerEntry};
+use plug_core::clients::{ClientTarget, LinkTransport, Scope};
 use plug_core::config::HttpConfig;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::OutputFormat;
+use crate::commands::links::{
+    LinkChange, edit_file, link_transport, linked, linked_clients, remove_link, write_link,
+};
 use crate::ui::{
     can_prompt_interactively, cli_prompt_theme, print_banner, print_info_line, print_success_line,
     print_warning_line,
@@ -79,24 +82,52 @@ pub(crate) enum ClientCommands {
     },
 }
 
+pub(crate) async fn cmd_clients(
+    config_path: Option<&PathBuf>,
+    command: Option<ClientCommands>,
+    output: &OutputFormat,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    match command {
+        None => cmd_client_list(config_path, output, verbose).await,
+        Some(ClientCommands::Rename { client, name }) => {
+            cmd_client_rename(config_path, client, name).await
+        }
+        Some(ClientCommands::Place { client, place }) => {
+            cmd_client_place(config_path, client, place).await
+        }
+        Some(ClientCommands::Block {
+            client,
+            servers,
+            tools,
+        }) => cmd_client_block(config_path, client, servers, tools, true).await,
+        Some(ClientCommands::Unblock {
+            client,
+            servers,
+            tools,
+        }) => cmd_client_block(config_path, client, servers, tools, false).await,
+        Some(ClientCommands::Only {
+            client,
+            servers,
+            tools,
+            remove,
+            off,
+        }) => cmd_client_only(config_path, client, servers, tools, remove, off).await,
+    }
+}
+
 /// Work out which client `plug clients rename` means.
 ///
 /// A connected client can be picked by the name it shows under or by the
 /// start of a session id. Anything else has to be a key, since a name only
 /// means something while its client is connected.
-pub(crate) fn resolve_client_key(
-    wanted: &str,
-    sessions: &[LiveSessionView],
-) -> anyhow::Result<String> {
+fn resolve_client_key(wanted: &str, sessions: &[LiveSessionView]) -> anyhow::Result<String> {
     resolve_client_key_by(wanted, sessions, |session| session.key.clone())
 }
 
 /// Work out which client `plug clients block` means: the same search, but
 /// the answer is the key the client's requests carry.
-pub(crate) fn resolve_client_access_key(
-    wanted: &str,
-    sessions: &[LiveSessionView],
-) -> anyhow::Result<String> {
+fn resolve_client_access_key(wanted: &str, sessions: &[LiveSessionView]) -> anyhow::Result<String> {
     resolve_client_key_by(wanted, sessions, |session| session.access_key.clone())
 }
 
@@ -136,10 +167,31 @@ fn resolve_client_key_by(
 
 /// The connected clients, with the names and places already given, so a
 /// client can be picked by one.
-async fn connected_clients(config_path: Option<&PathBuf>) -> Vec<LiveSessionView> {
-    let live = crate::ipc_client::live_sessions().await;
+async fn connected_clients(config_path: Option<&PathBuf>) -> anyhow::Result<Vec<LiveSessionView>> {
     let config = plug_core::config::load_config(config_path).ok();
-    live_session_views(&live, config.as_ref(), &downstream_grants().await)
+    match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await? {
+        plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot } => Ok(live_session_views(
+            &snapshot.live_sessions,
+            config.as_ref(),
+            &snapshot.downstream_clients,
+        )),
+        other => Err(crate::ipc_client::unexpected(other)),
+    }
+}
+
+/// `resolve` among the connected clients. A key works without them; a name
+/// does not, and then the reason they could not be listed is the answer.
+fn resolve_among(
+    wanted: &str,
+    clients: anyhow::Result<Vec<LiveSessionView>>,
+    resolve: fn(&str, &[LiveSessionView]) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    match clients {
+        Ok(clients) => resolve(wanted, &clients),
+        Err(trouble) => resolve(wanted, &[]).map_err(|_| {
+            anyhow::anyhow!("could not look up a connected client called `{wanted}`: {trouble}")
+        }),
+    }
 }
 
 fn client_settings(config_path: Option<&PathBuf>, key: &str) -> plug_core::config::ClientSettings {
@@ -149,12 +201,16 @@ fn client_settings(config_path: Option<&PathBuf>, key: &str) -> plug_core::confi
         .unwrap_or_default()
 }
 
-pub(crate) async fn cmd_client_rename(
+async fn cmd_client_rename(
     config_path: Option<&PathBuf>,
     client: String,
     name: String,
 ) -> anyhow::Result<()> {
-    let key = resolve_client_key(&client, &connected_clients(config_path).await)?;
+    let key = resolve_among(
+        &client,
+        connected_clients(config_path).await,
+        resolve_client_key,
+    )?;
     let name = name.trim().to_string();
     crate::commands::apply_operator_mutation(
         config_path,
@@ -172,12 +228,16 @@ pub(crate) async fn cmd_client_rename(
     Ok(())
 }
 
-pub(crate) async fn cmd_client_place(
+async fn cmd_client_place(
     config_path: Option<&PathBuf>,
     client: String,
     place: String,
 ) -> anyhow::Result<()> {
-    let key = resolve_client_key(&client, &connected_clients(config_path).await)?;
+    let key = resolve_among(
+        &client,
+        connected_clients(config_path).await,
+        resolve_client_key,
+    )?;
     let place = place.trim().to_string();
     crate::commands::apply_operator_mutation(
         config_path,
@@ -195,9 +255,18 @@ pub(crate) async fn cmd_client_place(
     Ok(())
 }
 
+/// Say so when `key` is a name the client gives itself.
+fn print_security_note(key: &str) {
+    if plug_core::downstream_identity::grant_of_client_key(key).is_none() {
+        print_info_line(
+            style("This keeps the tool list tidy. It is not a security boundary: only a remote client's grant is verified.").dim(),
+        );
+    }
+}
+
 /// `plug clients block` and `unblock`: one mutation per server or tool named,
 /// then what the client is kept from now.
-pub(crate) async fn cmd_client_block(
+async fn cmd_client_block(
     config_path: Option<&PathBuf>,
     client: String,
     servers: Vec<String>,
@@ -209,7 +278,11 @@ pub(crate) async fn cmd_client_block(
     if servers.is_empty() && tools.is_empty() {
         anyhow::bail!("say what with --server <name> or --tool <name>");
     }
-    let key = resolve_client_access_key(&client, &connected_clients(config_path).await)?;
+    let key = resolve_among(
+        &client,
+        connected_clients(config_path).await,
+        resolve_client_access_key,
+    )?;
     let targets = servers
         .into_iter()
         .map(|server| (ClientBlockKind::Server, server))
@@ -229,17 +302,13 @@ pub(crate) async fn cmd_client_block(
 
     let settings = client_settings(config_path, &key);
     print_info_line(client_blocks_line(&key, &settings));
-    if plug_core::downstream_identity::grant_of_client_key(&key).is_none() {
-        print_info_line(
-            style("This keeps the tool list tidy. It is not a security boundary: only a remote client's grant is verified.").dim(),
-        );
-    }
+    print_security_note(&key);
     Ok(())
 }
 
 /// `plug clients only`: put servers and tools on a client's allow list, take
 /// them off, or drop the list.
-pub(crate) async fn cmd_client_only(
+async fn cmd_client_only(
     config_path: Option<&PathBuf>,
     client: String,
     servers: Vec<String>,
@@ -252,7 +321,11 @@ pub(crate) async fn cmd_client_only(
     if !off && servers.is_empty() && tools.is_empty() {
         anyhow::bail!("say what with --server <name> or --tool <name>, or end the list with --off");
     }
-    let key = resolve_client_access_key(&client, &connected_clients(config_path).await)?;
+    let key = resolve_among(
+        &client,
+        connected_clients(config_path).await,
+        resolve_client_access_key,
+    )?;
     let targets: Vec<(ClientBlockKind, String)> = if off {
         vec![(ClientBlockKind::AllowList, "*".to_string())]
     } else {
@@ -284,34 +357,8 @@ pub(crate) async fn cmd_client_only(
     if !settings.blocked_servers.is_empty() || !settings.blocked_tools.is_empty() {
         print_info_line(client_blocks_line(&key, &settings));
     }
-    if plug_core::downstream_identity::grant_of_client_key(&key).is_none() {
-        print_info_line(
-            style("This keeps the tool list tidy. It is not a security boundary: only a remote client's grant is verified.").dim(),
-        );
-    }
+    print_security_note(&key);
     Ok(())
-}
-
-/// Plug's entry in `target`'s user settings file, if it has one.
-pub(crate) fn linked(target: ClientTarget, plug: &HttpConfig) -> Option<ServerEntry> {
-    let path = target.config_path(Scope::User)?;
-    let content = std::fs::read_to_string(path).ok()?;
-    target.layout().read_plug(&content, plug)
-}
-
-pub(crate) fn link_transport(entry: &ServerEntry) -> LinkTransport {
-    if entry.url.is_some() {
-        LinkTransport::Http
-    } else {
-        LinkTransport::Stdio
-    }
-}
-
-/// The listed clients that have a link to Plug, each with its link.
-pub(crate) fn linked_clients(plug: &HttpConfig) -> Vec<(ClientTarget, ServerEntry)> {
-    ClientTarget::listed()
-        .filter_map(|target| Some((target, linked(target, plug)?)))
-        .collect()
 }
 
 fn lazy_tool_policy_summary(config: &plug_core::config::Config, target: ClientTarget) -> String {
@@ -376,18 +423,6 @@ pub(crate) fn client_views(
         .collect::<Vec<_>>();
     views.sort_by(|a, b| a.name.cmp(&b.name));
     views
-}
-
-/// The remote clients that signed in, as the daemon lists them. Empty when
-/// the daemon cannot be asked: the names are a nicety, not a need.
-pub(crate) async fn downstream_grants() -> Vec<plug_core::downstream_oauth::RegisteredClientSummary>
-{
-    match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await {
-        Ok(plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot }) => {
-            snapshot.downstream_clients
-        }
-        _ => Vec::new(),
-    }
 }
 
 pub(crate) fn live_session_views(
@@ -457,16 +492,6 @@ fn prompt_link_transport(http_url: &str, prompt_label: &str) -> anyhow::Result<L
     } else {
         LinkTransport::Stdio
     })
-}
-
-/// What `plug link` and `plug unlink` did to one client's settings file.
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct LinkChange {
-    pub(crate) target: &'static str,
-    pub(crate) name: &'static str,
-    pub(crate) path: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) transport: Option<LinkTransport>,
 }
 
 fn print_link_changes(
@@ -706,81 +731,6 @@ fn link_custom_client(transport: LinkTransport, plug: &HttpConfig) -> anyhow::Re
     edit_file(&path, |existing| layout.link(existing, &entry, plug))
 }
 
-/// Write `edit` of the file's contents back, whole or not at all. A missing
-/// file is empty.
-fn edit_file(path: &Path, edit: impl FnOnce(&str) -> anyhow::Result<String>) -> anyhow::Result<()> {
-    let existing = match std::fs::read_to_string(path) {
-        Ok(existing) => existing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
-    plug_core::fs_perm::write_atomic_keeping_mode(path, edit(&existing)?.as_bytes())?;
-    Ok(())
-}
-
-fn write_link(
-    target: ClientTarget,
-    transport: LinkTransport,
-    plug: &HttpConfig,
-    servers: &[String],
-) -> anyhow::Result<LinkChange> {
-    let command = match transport {
-        LinkTransport::Stdio => crate::install::canonical_client_command()?
-            .to_string_lossy()
-            .into_owned(),
-        LinkTransport::Http => String::new(),
-    };
-    let entry = target.plug_entry(transport, &command, &plug.mcp_url());
-    let path = target
-        .config_path(Scope::User)
-        .ok_or_else(|| anyhow::anyhow!("cannot find your home folder"))?;
-    edit_file(&path, |existing| {
-        if servers.is_empty() {
-            return target.layout().link(existing, &entry, plug);
-        }
-        use plug_core::clients::PlugLink;
-        let mut entries = Vec::new();
-        for server in servers {
-            let segment = plug_core::config::server_segment(server)
-                .ok_or_else(|| anyhow::anyhow!("invalid server name"))?;
-            let url = format!("{}/{segment}", plug.mcp_url().trim_end_matches('/'));
-            let args = ["connect", "--client", target.slug(), "--server", server];
-            let link = match transport {
-                LinkTransport::Stdio => PlugLink::Stdio {
-                    command: &command,
-                    args: &args,
-                },
-                LinkTransport::Http => PlugLink::Http { url: &url },
-            };
-            entries.push((server.clone(), target.layout().entry(&link)));
-        }
-        target.layout().link_servers(existing, &entries, plug)
-    })?;
-    Ok(LinkChange {
-        target: target.slug(),
-        name: target.display_name(),
-        path,
-        transport: Some(transport),
-    })
-}
-
-/// Take Plug out of `target`'s settings file. `None` when there is no file.
-fn remove_link(target: ClientTarget, plug: &HttpConfig) -> anyhow::Result<Option<LinkChange>> {
-    let Some(path) = target.config_path(Scope::User) else {
-        return Ok(None);
-    };
-    if !path.exists() {
-        return Ok(None);
-    }
-    edit_file(&path, |existing| target.layout().unlink(existing, plug))?;
-    Ok(Some(LinkChange {
-        target: target.slug(),
-        name: target.display_name(),
-        path,
-        transport: None,
-    }))
-}
-
 pub(crate) fn cmd_unlink(
     config_path: Option<&PathBuf>,
     targets: Vec<String>,
@@ -885,12 +835,7 @@ async fn prompt_lazy_tool_mode(config_path: Option<&PathBuf>) -> anyhow::Result<
         LazyToolSetting::Native,
         LazyToolSetting::Bridge,
     ];
-    let current = config
-        .lazy_tools
-        .clients
-        .get(slug)
-        .copied()
-        .unwrap_or_default();
+    let current = config.lazy_tools.for_client(target);
     let mode_selection = Select::with_theme(&cli_prompt_theme())
         .with_prompt("Lazy tool mode")
         .items(settings.map(|setting| setting.label()))
@@ -961,7 +906,20 @@ async fn prompt_client_actions(config_path: Option<&PathBuf>) -> anyhow::Result<
     }
 }
 
-pub(crate) async fn cmd_client_list(
+/// Why the daemon gave no client list.
+async fn daemon_trouble(error: crate::ipc_client::IpcClientError) -> String {
+    use crate::ipc_client::{DaemonState, IpcClientError, daemon_state};
+    match error {
+        IpcClientError::NotRunning => match daemon_state().await {
+            DaemonState::Running => "daemon did not answer".to_string(),
+            DaemonState::Starting => "daemon is starting".to_string(),
+            DaemonState::Stopped => "daemon not running".to_string(),
+        },
+        error => error.without_code().to_string(),
+    }
+}
+
+async fn cmd_client_list(
     config_path: Option<&PathBuf>,
     output: &OutputFormat,
     verbose: bool,
@@ -969,20 +927,18 @@ pub(crate) async fn cmd_client_list(
     let interactive = matches!(output, OutputFormat::Text) && can_prompt_interactively();
 
     loop {
-        let (daemon_error, live, grants) =
-            match crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await {
-                Ok(plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot }) => {
-                    (None, snapshot.live_sessions, snapshot.downstream_clients)
-                }
-                _ => {
-                    let err = if crate::ipc_client::daemon_starting() {
-                        "daemon is starting".to_string()
-                    } else {
-                        "daemon not running".to_string()
-                    };
-                    (Some(err), Vec::new(), Vec::new())
-                }
-            };
+        let answer = crate::ipc_client::operator(plug_core::ipc::OperatorRequest::Snapshot).await;
+        let (daemon_error, live, grants) = match answer {
+            Ok(plug_core::ipc::IpcResponse::OperatorSnapshot { snapshot }) => {
+                (None, snapshot.live_sessions, snapshot.downstream_clients)
+            }
+            Ok(other) => (
+                Some(crate::ipc_client::unexpected(other).to_string()),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Err(error) => (Some(daemon_trouble(error).await), Vec::new(), Vec::new()),
+        };
         let inventory = crate::views::live::inventory(&live);
         let config_result = plug_core::config::load_config(config_path);
         let config_error = config_result.as_ref().err().map(|error| error.to_string());
@@ -1041,6 +997,29 @@ mod tests {
         LiveSessionView::sample(client_type, transport, connected_secs)
     }
 
+    /// A running daemon holds the lock a starting one takes first, so the
+    /// lock alone does not mean it is starting.
+    #[tokio::test]
+    async fn a_running_daemon_that_fails_to_answer_is_not_called_starting() {
+        use crate::ipc_client::IpcClientError;
+
+        let lock = plug_core::paths::pid_path();
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let lock = std::fs::File::create(lock).unwrap();
+        assert_eq!(
+            daemon_trouble(IpcClientError::NotRunning).await,
+            "daemon not running"
+        );
+        fs4::FileExt::lock(&lock).unwrap();
+        assert_eq!(
+            daemon_trouble(IpcClientError::NotRunning).await,
+            "daemon is starting"
+        );
+        let trouble =
+            daemon_trouble(IpcClientError::Timeout(std::time::Duration::from_secs(5))).await;
+        assert!(trouble.contains("did not answer within 5s"), "{trouble}");
+    }
+
     #[test]
     fn a_block_goes_under_the_key_the_requests_carry() {
         // A remote session on the shared token shows under what it reports,
@@ -1073,6 +1052,24 @@ mod tests {
             "warp"
         );
         assert!(resolve_client_access_key("nobody", &sessions).is_err());
+    }
+
+    #[test]
+    fn a_daemon_that_cannot_answer_is_not_reported_as_no_such_client() {
+        let failed = || {
+            Err(
+                crate::ipc_client::IpcClientError::Timeout(std::time::Duration::from_secs(60))
+                    .into(),
+            )
+        };
+        let error = resolve_among("Hermes", failed(), resolve_client_key)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not answer within 60s"), "{error}");
+        assert_eq!(
+            resolve_among("oauth:abc", failed(), resolve_client_key).unwrap(),
+            "oauth:abc"
+        );
     }
 
     #[test]

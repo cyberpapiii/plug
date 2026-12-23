@@ -7,6 +7,33 @@ use crate::types::{
     ClientType, LazyToolMode, LazyToolModeOrigin, LazyToolSetting, ResolvedLazyToolPolicy,
 };
 
+impl LazyToolsConfig {
+    /// What is set for `client`, under its slug or else one of its aliases.
+    /// `auto` when nothing is.
+    pub fn for_client(&self, client: ClientTarget) -> LazyToolSetting {
+        self.clients
+            .get(client.slug())
+            .or_else(|| {
+                self.clients
+                    .iter()
+                    .find(|(key, _)| ClientTarget::from_slug(key) == Some(client))
+                    .map(|(_, setting)| setting)
+            })
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Set `client`'s own setting under its slug, in place of any under its
+    /// other names, which would otherwise still apply. `auto` removes it.
+    pub fn set_for_client(&mut self, client: ClientTarget, setting: LazyToolSetting) {
+        self.clients
+            .retain(|name, _| ClientTarget::from_slug(name) != Some(client));
+        if setting != LazyToolSetting::Auto {
+            self.clients.insert(client.slug().to_string(), setting);
+        }
+    }
+}
+
 /// The policy for the client at `target`, a client slug. A key under
 /// `[lazy_tools.clients]` may be the slug or one of its aliases.
 pub fn lazy_tool_policy(
@@ -15,14 +42,11 @@ pub fn lazy_tool_policy(
     target: &str,
 ) -> ResolvedLazyToolPolicy {
     let client = ClientTarget::from_slug(target);
-    let set_for_client = lazy_tools.clients.get(target).or_else(|| {
-        lazy_tools
-            .clients
-            .iter()
-            .find(|(key, _)| client.is_some() && ClientTarget::from_slug(key) == client)
-            .map(|(_, setting)| setting)
-    });
-    if let Some(mode) = set_for_client.and_then(|setting| mode_of(*setting)) {
+    let set_for_client = match client {
+        Some(client) => lazy_tools.for_client(client),
+        None => lazy_tools.clients.get(target).copied().unwrap_or_default(),
+    };
+    if let Some(mode) = mode_of(set_for_client) {
         return resolved(mode, LazyToolModeOrigin::ClientOverride);
     }
     if let Some(mode) = mode_of(lazy_tools.mode) {
@@ -138,6 +162,10 @@ mod tests {
                 ("codex", LazyToolSetting::Standard),
                 ("not-a-client", LazyToolSetting::Bridge),
             ],
+        );
+        assert_eq!(
+            lazy.for_client(ClientTarget::from_slug("codex-cli").unwrap()),
+            LazyToolSetting::Standard
         );
         let codex = lazy_tool_policy(false, &lazy, "codex-cli");
         assert_eq!(codex.mode, LazyToolMode::Standard);

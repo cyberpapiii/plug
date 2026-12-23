@@ -138,7 +138,7 @@ pub(super) fn notification_to_sse_message(
 
 /// Whether a session opened under `grant` may be sent `notification`. See
 /// [`crate::proxy::ToolRouter::client_may_be_told`].
-pub(super) fn may_be_told(
+fn may_be_told(
     router: &crate::proxy::ToolRouter,
     grant: Option<&str>,
     notification: &ProtocolNotification,
@@ -229,7 +229,7 @@ mod tests {
             crate::notifications::ProtocolNotification::ToolListChanged,
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events
                 .iter()
@@ -244,8 +244,7 @@ mod tests {
     async fn a_lagged_fan_out_tells_sessions_every_list_may_have_changed() {
         let state = test_state();
         let app = build_router(state.clone());
-        let session_id = state.sessions.create_session().unwrap();
-        bind_for_tests(&state.sessions, &session_id, None);
+        let session_id = open_for_tests(&state.sessions, None);
         let sse_req = HttpRequest::builder()
             .method("GET")
             .uri("/mcp")
@@ -290,11 +289,7 @@ mod tests {
         let state = test_state();
         let app = build_router(state.clone());
 
-        let session_id = state.sessions.create_session().unwrap();
-        // This test drives the SSE stream without going through initialize, so
-        // it has to record the audience initialize would have resolved for an
-        // unauthenticated loopback listener.
-        bind_for_tests(&state.sessions, &session_id, None);
+        let session_id = open_for_tests(&state.sessions, None);
         let sse_req = HttpRequest::builder()
             .method("GET")
             .uri("/mcp")
@@ -358,7 +353,7 @@ mod tests {
             },
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events.iter().any(|event| {
                 event.contains("notifications/progress")
@@ -381,7 +376,7 @@ mod tests {
             },
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events.iter().any(|event| {
                 event.contains("notifications/message")
@@ -404,7 +399,7 @@ mod tests {
             },
         );
 
-        let events = collect_sse_events(body, 3).await;
+        let events = collect_sse_events(body, 2).await;
         assert!(
             events.iter().any(|event| {
                 event.contains("notifications/message")

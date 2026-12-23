@@ -3,8 +3,6 @@ import Foundation
 import Observation
 import PlugIPC
 
-/// A refusal in Plug's own words, for when the daemon's answer is fine but
-/// not what was hoped for.
 private struct Refusal: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
@@ -22,10 +20,8 @@ final class PlugActions {
     private let canMutate: @MainActor () -> Bool
     private let refresh: @MainActor () async -> Void
 
-    /// A button press that failed. Kept apart from the connection's error
-    /// because a poll that succeeds says nothing about the press, and
-    /// clearing one with the other used to wipe the message before anyone
-    /// could read it.
+    /// A button press that failed. Kept apart from the connection's error because a
+    /// poll that succeeds says nothing about the press.
     private(set) var actionError: ActionError?
     private(set) var signingInServers: Set<String> = []
     /// The running `plug auth login` per server, so Cancel and Try Again can
@@ -52,8 +48,6 @@ final class PlugActions {
         self.refresh = refresh
     }
 
-    // MARK: Daemon changes
-
     /// Runs one change. `doing` finishes the sentence "Could not …", so a
     /// failure names what was being attempted.
     func perform(_ doing: String, _ request: OperatorRequest) async {
@@ -79,7 +73,6 @@ final class PlugActions {
         }
     }
 
-    /// Opens the page where a new owner passkey is made, in the browser.
     func addOwnerPasskey() async {
         do {
             try await change { daemon in
@@ -140,7 +133,6 @@ final class PlugActions {
         return name
     }
 
-    /// Renames a server in the daemon and returns its settled name.
     func renameServer(from oldName: String, to newName: String) async throws -> String {
         var name = ""
         try await change { daemon in
@@ -179,10 +171,9 @@ final class PlugActions {
         await perform("turn \(tool) \(enabled ? "on" : "off")", .mutate(.setToolEnabled(tool: tool, enabled: enabled)))
     }
 
-    /// The operations of the OpenAPI document at `spec`.
     func describeAPI(_ spec: String) async throws -> APISummary {
         guard canMutate() else { throw RuntimeUnavailableError() }
-        return try await daemon.describeAPI(spec)
+        return try await daemon.forChanges().describeAPI(spec)
     }
 
     /// No forced tool list afterwards. Every change a request can make to it
@@ -190,11 +181,9 @@ final class PlugActions {
     /// on that alone.
     private func change(_ requests: (DaemonClient) async throws -> Void) async throws {
         guard canMutate() else { throw RuntimeUnavailableError() }
-        try await requests(daemon)
+        try await requests(daemon.forChanges())
         await refresh()
     }
-
-    // MARK: Sign-in
 
     /// Starts a sign-in. Pressed again while one is open, it is Try Again:
     /// the open attempt holds the browser callback, so it is stopped and
@@ -252,8 +241,6 @@ final class PlugActions {
         }
     }
 
-    // MARK: Clients on this Mac
-
     /// Which AI apps are wired into Plug. Read from the client configuration
     /// files on disk rather than the daemon, which does not own them.
     func loadConnectableApps() async {
@@ -291,8 +278,6 @@ final class PlugActions {
             report(linked ? "add Plug to \(name)" : "remove Plug from \(name)", error)
         }
     }
-
-    // MARK: Failures
 
     /// Shows a failed press until it is dismissed. A newer failure replaces
     /// it. It does not leave by itself: a message that vanishes while it is

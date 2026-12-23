@@ -64,7 +64,7 @@ enum ClientIdentity {
         return names[key] ?? remoteNames[key]
     }
 
-    /// A known client a name stands for, nil when it stands for none.
+    /// The client a name belongs to, when the name is one Plug knows.
     static func knownTarget(named name: String?) -> String? {
         guard let name, !name.isEmpty else { return nil }
         let target = guess(from: name)
@@ -103,7 +103,6 @@ enum ClientIdentity {
             compact.contains("windsurf") || compact.contains("codeium") {
             return "devin"
         }
-        // Copilot runs in VS Code and in a terminal.
         if compact.contains("copilot") {
             return compact.contains("cli") ? "copilot-cli" : "vscode"
         }

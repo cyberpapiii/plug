@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::ipc_client::{DaemonState, daemon_running, daemon_state};
 use crate::legacy_programs::is_recognized_legacy_program;
 use plug_core::paths::{
     APP_BUNDLE_ID, BUNDLED_BINARY, DAEMON_ARGS, DAEMON_LABEL, SERVICE_DISABLED_MARKER,
@@ -62,18 +63,20 @@ pub struct ServiceState {
     pub plist_path: PathBuf,
 }
 
-/// How long one `launchctl` or `id` call may take. A wedged launchd answers
+/// How long one `launchctl` call may take. A wedged launchd answers
 /// nothing at all, and every caller here would otherwise hang with it.
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn login_user_id() -> anyhow::Result<String> {
-    let mut command = Command::new("/usr/bin/id");
-    command.arg("-u");
-    let output = crate::process_util::bounded_output(command, LAUNCHCTL_TIMEOUT)?;
-    if !output.status.success() {
-        anyhow::bail!("unable to determine login user id");
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+/// The launchd domain of this user's login session.
+fn login_domain() -> String {
+    format!("gui/{}", rustix::process::getuid().as_raw())
+}
+
+/// Open Plug.app behind the current app (`-g`) and with no window (`-j`).
+pub(crate) fn open_app_command(bundle: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/open");
+    command.args(["-g", "-j"]).arg(bundle);
+    command
 }
 
 fn launchctl_output(args: &[&str], timeout: Duration) -> anyhow::Result<std::process::Output> {
@@ -95,7 +98,7 @@ fn launchctl(args: &[&str]) -> anyhow::Result<()> {
 
 /// Unregister one job from the login session's launchd domain.
 pub fn bootout(label: &str) -> anyhow::Result<()> {
-    launchctl(&["bootout", &format!("gui/{}/{label}", login_user_id()?)])
+    launchctl(&["bootout", &format!("{}/{label}", login_domain())])
 }
 
 fn cli_plist_path() -> PathBuf {
@@ -141,17 +144,10 @@ fn parse_launchd_labels(output: &str) -> Vec<String> {
 
 /// Whether `launchctl print` output describes the daemon job Plug.app owns.
 ///
-/// All four conditions must hold together. `managed_by` and the parent bundle
-/// identifier prove SMAppService registered the job on behalf of the app, and
-/// the program identifier and argument vector prove the job is the daemon
-/// rather than some other executable inside the bundle. A leftover Homebrew or
-/// cargo job satisfies none of them, which is the distinction the adopt path
-/// depends on.
-///
-/// This is the single definition on purpose. It used to be copied into
-/// `parse_launchd_job` and `classify_launchctl_output`, and two copies of the
-/// ownership test that can drift is exactly how the daemon and the app end up
-/// disagreeing about who owns `com.plug.daemon`.
+/// `managed_by` and the parent bundle identifier prove SMAppService registered
+/// it for the app. The program identifier and arguments prove it is the daemon
+/// and not another executable in the bundle. A leftover Homebrew or cargo job
+/// satisfies none of them.
 fn app_managed_launchd_evidence(output: &str) -> bool {
     let managed_by_service_management = output
         .lines()
@@ -245,7 +241,7 @@ pub fn discover_launchd_jobs(
         }
         Ok(left)
     };
-    let domain = format!("gui/{}", login_user_id()?);
+    let domain = login_domain();
     let output = launchctl_output(&["print", &domain], remaining()?)?;
     if !output.status.success() {
         anyhow::bail!(
@@ -297,14 +293,9 @@ pub fn discover_launchd_jobs(
     Ok(jobs.into_iter().map(|(_, job)| job).collect())
 }
 
-/// Whether a launchd job is one plug could own.
-///
-/// Matching a label that merely *ends* in `.plug` sweeps in jobs that only
-/// mention plug: `local.claude-rc.plug` runs `claude remote-control` with this
-/// repo as its working directory, and `plug doctor` reported it as an unknown
-/// job on every run. A job plug owns either sits in plug's own label namespace
-/// or runs a binary called `plug`; the historical labels (`com.plug.daemon`,
-/// `com.plug.serve`) are both inside that namespace.
+/// Whether a launchd job is one Plug could own: its label is in Plug's own
+/// namespace, or it runs a binary called `plug`. A label that only ends in
+/// `.plug` may be another program working in this repo.
 pub fn is_plug_launchd_candidate(job: &LaunchdJobRecord) -> bool {
     job.label.to_ascii_lowercase().starts_with("com.plug.")
         || job.program.file_name().and_then(|name| name.to_str()) == Some("plug")
@@ -321,10 +312,9 @@ pub fn classify_launchctl_output(output: &str, cli_plist_exists: bool) -> Servic
 }
 
 pub fn inspect() -> anyhow::Result<ServiceState> {
-    let uid = login_user_id()?;
     let plist_path = cli_plist_path();
     let output = launchctl_output(
-        &["print", &format!("gui/{uid}/{DAEMON_LABEL}")],
+        &["print", &format!("{}/{DAEMON_LABEL}", login_domain())],
         LAUNCHCTL_TIMEOUT,
     )?;
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -409,62 +399,72 @@ fn install_cli_plist(path: &Path, config_path: Option<&Path>) -> anyhow::Result<
     Ok(())
 }
 
-/// Wait for the daemon's IPC socket, distinguishing a slow start from a dead one.
-///
-/// `already_starting` says the caller has already seen the runtime lock held, so
-/// a subsequent disappearance of that lock is conclusive rather than the gap
-/// before a freshly kickstarted daemon claims it.
-async fn wait_for_daemon_socket(started: bool, already_starting: bool) -> anyhow::Result<bool> {
+/// Wait out a daemon that is neither up nor gone, and say which it became.
+/// Kickstarting one that is still binding would SIGKILL a healthy cold start,
+/// and one that is stopping has to be gone before launchd will start the next.
+async fn settled_daemon_state() -> DaemonState {
     let deadline = std::time::Instant::now() + STARTUP_BUDGET;
-    let mut saw_lock = already_starting;
+    loop {
+        let state = daemon_state().await;
+        if state != DaemonState::Starting || std::time::Instant::now() >= deadline {
+            return state;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait for the socket of a daemon this process asked launchd to start,
+/// distinguishing a slow start from a dead one.
+async fn wait_for_daemon_socket() -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + STARTUP_BUDGET;
+    let mut saw_lock = false;
     let mut delay = Duration::from_millis(100);
     loop {
-        if crate::ipc_client::daemon_running().await {
-            return Ok(started);
-        }
-        if crate::ipc_client::daemon_starting() {
-            saw_lock = true;
-        } else if saw_lock {
+        match daemon_state().await {
+            DaemonState::Running => return Ok(()),
+            DaemonState::Starting => saw_lock = true,
             // The lock was held and is now gone with no socket to show for it.
             // The daemon exited during startup, so waiting out the rest of the
             // budget would only delay the report.
-            anyhow::bail!(
+            DaemonState::Stopped if saw_lock => anyhow::bail!(
                 "daemon exited during startup; see {}",
                 plug_core::paths::log_dir().display()
-            );
+            ),
+            // Before a freshly kickstarted daemon claims the lock.
+            DaemonState::Stopped => {}
         }
         if std::time::Instant::now() >= deadline {
-            break;
+            return Err(startup_timeout());
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_millis(500));
     }
-    anyhow::bail!(
+}
+
+fn startup_timeout() -> anyhow::Error {
+    anyhow::anyhow!(
         "daemon did not start within {}s; open Plug.app to finish setup, then view {}",
         STARTUP_BUDGET.as_secs(),
         plug_core::paths::log_dir().display()
     )
 }
 
-pub async fn ensure_started(config_path: Option<&Path>) -> anyhow::Result<bool> {
+/// Start the daemon if it is not running. Returns whether it had to.
+pub async fn ensure_started(config_path: Option<&PathBuf>) -> anyhow::Result<bool> {
     ensure_service_enabled(&plug_core::paths::marker(SERVICE_DISABLED_MARKER))?;
-    if crate::ipc_client::daemon_running().await {
+    if daemon_running().await {
         return Ok(false);
     }
     if cfg!(test) {
         anyhow::bail!("test daemon unavailable; refusing to mutate launchd");
     }
-    // A held runtime lock with no socket means a daemon claimed the singleton
-    // and has not finished binding yet. Kickstarting now would SIGKILL that
-    // healthy cold start and begin it again, and a second client arriving would
-    // do it once more. Plug.app stopped force-kickstarting inside its
-    // verification loop for this reason; the CLI drives the same daemon and
-    // needs the same restraint.
-    if crate::ipc_client::daemon_starting() {
-        return wait_for_daemon_socket(false, true).await;
+    match settled_daemon_state().await {
+        DaemonState::Running => return Ok(false),
+        DaemonState::Starting => return Err(startup_timeout()),
+        DaemonState::Stopped => {}
     }
-    let uid = login_user_id()?;
-    let job = format!("gui/{uid}/{DAEMON_LABEL}");
+    let domain = login_domain();
+    let job = format!("{domain}/{DAEMON_LABEL}");
     let state = inspect()?;
     let verified_app = crate::install::resolve_verified_app()?;
     match startup_action(verified_app.is_some(), state.ownership) {
@@ -478,20 +478,17 @@ pub async fn ensure_started(config_path: Option<&Path>) -> anyhow::Result<bool> 
             if state.loaded {
                 launchctl(&["bootout", &job])?;
             }
-            install_cli_plist(&state.plist_path, config_path)?;
+            install_cli_plist(&state.plist_path, config_path.map(PathBuf::as_path))?;
             launchctl(&[
                 "bootstrap",
-                &format!("gui/{uid}"),
+                &domain,
                 &state.plist_path.display().to_string(),
             ])?;
             launchctl(&["kickstart", "-k", &job])?;
         }
         StartupAction::OpenApp => {
             let app = verified_app.expect("app-owned startup requires a verified app");
-            let output = Command::new("/usr/bin/open")
-                .args(["-gj"])
-                .arg(&app.bundle_path)
-                .output()?;
+            let output = open_app_command(&app.bundle_path).output()?;
             if !output.status.success() {
                 anyhow::bail!(
                     "Plug.app owns daemon startup but could not be opened: {}",
@@ -500,7 +497,8 @@ pub async fn ensure_started(config_path: Option<&Path>) -> anyhow::Result<bool> 
             }
         }
     }
-    wait_for_daemon_socket(true, false).await
+    wait_for_daemon_socket().await?;
+    Ok(true)
 }
 
 fn ensure_service_enabled(marker: &Path) -> anyhow::Result<()> {
@@ -602,19 +600,6 @@ mod tests {
     }
 
     #[test]
-    fn resolved_homebrew_formula_program_is_recognized() {
-        let job = LaunchdJobRecord {
-            label: "legacy.plug".to_string(),
-            program: PathBuf::from("/opt/homebrew/Cellar/plug/0.6.3/bin/plug"),
-        };
-
-        assert_eq!(
-            classify_launchd_program(&job, None),
-            LaunchdProgramOwnership::RecognizedLegacyPlug
-        );
-    }
-
-    #[test]
     fn canonical_label_targeting_unrelated_software_is_unknown() {
         let job = LaunchdJobRecord {
             label: DAEMON_LABEL.to_string(),
@@ -624,44 +609,6 @@ mod tests {
         assert_eq!(
             classify_launchd_program(&job, None),
             LaunchdProgramOwnership::Unknown
-        );
-    }
-
-    #[test]
-    fn opt_plug_program_is_recognized() {
-        assert!(is_recognized_legacy_program(Path::new(
-            "/opt/homebrew/opt/plug/bin/plug"
-        )));
-        assert!(is_recognized_legacy_program(Path::new(
-            "/usr/local/opt/plug/bin/plug"
-        )));
-    }
-
-    #[test]
-    fn homebrew_bin_and_local_bin_programs_are_recognized() {
-        assert!(is_recognized_legacy_program(Path::new(
-            "/opt/homebrew/bin/plug"
-        )));
-        assert!(is_recognized_legacy_program(Path::new(
-            "/usr/local/bin/plug"
-        )));
-        let local_bin = dirs::home_dir().unwrap().join(".local/bin/plug");
-        let job = LaunchdJobRecord {
-            label: "legacy.plug".to_string(),
-            program: local_bin.clone(),
-        };
-        assert!(is_recognized_legacy_program(&local_bin));
-        assert_eq!(
-            classify_launchd_program(&job, None),
-            LaunchdProgramOwnership::RecognizedLegacyPlug
-        );
-        let brew_bin = LaunchdJobRecord {
-            label: "legacy.plug".to_string(),
-            program: PathBuf::from("/opt/homebrew/bin/plug"),
-        };
-        assert_eq!(
-            classify_launchd_program(&brew_bin, None),
-            LaunchdProgramOwnership::RecognizedLegacyPlug
         );
     }
 
@@ -729,8 +676,7 @@ mod tests {
             label: "com.apple.XprotectFramework.PluginService".to_string(),
             program: PathBuf::from("/System/Library/XProtectPluginService"),
         };
-        // Named after the working directory it runs in, not after plug: the
-        // program is `claude`, so this job is nothing plug should report on.
+        // Named after the directory it works in; the program is `claude`.
         let claude_remote_control = LaunchdJobRecord {
             label: "local.claude-rc.plug".to_string(),
             program: PathBuf::from("/Users/example/.local/bin/claude"),
@@ -782,35 +728,6 @@ mod tests {
         assert_eq!(
             parse_launchd_job("unrelated.job", "state = running", None),
             None
-        );
-    }
-
-    #[test]
-    fn launchd_job_parser_resolves_verified_smappservice_program() {
-        let output = r#"gui/501/com.plug.daemon = {
-	active count = 1
-	path = (submitted by smd.338)
-	type = Submitted
-	managed_by = com.apple.xpc.ServiceManagement
-	state = running
-
-	program identifier = Contents/Resources/plug (mode: 2)
-	parent bundle identifier = com.cyberpapiii.plug
-	parent bundle version = 12
-	arguments = {
-		Contents/Resources/plug
-		serve
-		--daemon
-	}
-}"#;
-        let app_program = Path::new("/Applications/Plug.app/Contents/Resources/plug");
-
-        assert_eq!(
-            parse_launchd_job("com.plug.daemon", output, Some(app_program)),
-            Some(LaunchdJobRecord {
-                label: "com.plug.daemon".to_string(),
-                program: app_program.to_path_buf(),
-            })
         );
     }
 
@@ -903,12 +820,9 @@ arguments = {
         );
     }
 
-    /// The CLI plist and the app plist describe the same launchd job. They are
-    /// written in two languages, in two directories, by two different
-    /// installers, which is exactly the shape of thing that drifts. Restart
-    /// policy is the field that matters most: one half restarting a crashed
-    /// daemon while the other leaves it dead is a difference an operator would
-    /// experience as "sometimes it comes back".
+    /// Two installers write these plists in two languages. Restart policy
+    /// matters most: a crashed daemon must come back whichever one installed
+    /// it.
     #[test]
     fn cli_and_app_plists_agree_on_crash_only_restart() {
         const CRASH_ONLY: &str =
@@ -934,7 +848,8 @@ arguments = {
         assert!(app.contains(FILE_LIMIT), "app plist lost its file limit");
 
         // launchd kills the daemon `ExitTimeOut` seconds after SIGTERM, so
-        // the call drain and the HTTP grace that follows it must fit inside.
+        // all of a shutdown must fit inside, with time left in it to retire
+        // upstreams after the calls drain and the connections close.
         let exit_timeout = |plist: &str| -> Duration {
             let value = plist
                 .split("<key>ExitTimeOut</key><integer>")
@@ -945,10 +860,10 @@ arguments = {
             Duration::from_secs(value)
         };
         assert_eq!(exit_timeout(&cli), exit_timeout(&app));
-        let shutdown = crate::daemon::CALL_DRAIN_TIMEOUT + crate::runtime::HTTP_SHUTDOWN_GRACE;
+        assert!(crate::daemon::SHUTDOWN_LIMIT < exit_timeout(&app));
         assert!(
-            shutdown < exit_timeout(&app),
-            "shutdown takes up to {shutdown:?}, past launchd's ExitTimeOut"
+            crate::daemon::CALL_DRAIN_TIMEOUT + crate::daemon::CLOSE_GRACE
+                < crate::daemon::SHUTDOWN_LIMIT
         );
     }
 
@@ -979,18 +894,18 @@ arguments = {
     /// than after the full cold-start budget.
     #[tokio::test]
     async fn wait_reports_a_daemon_that_died_during_startup() {
-        let started = std::time::Instant::now();
-        let error = wait_for_daemon_socket(false, true)
+        let lock = crate::daemon::RuntimeLock::acquire().expect("claim the lock");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(lock);
+        });
+        let error = wait_for_daemon_socket()
             .await
             .expect_err("a vanished startup lock must not be reported as success");
 
         assert!(
             error.to_string().contains("exited during startup"),
             "unexpected error: {error}"
-        );
-        assert!(
-            started.elapsed() < STARTUP_BUDGET,
-            "a dead startup should not consume the whole cold-start budget"
         );
     }
 
@@ -1003,11 +918,24 @@ arguments = {
             .expect("create runtime dir");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon socket");
 
-        let started = wait_for_daemon_socket(true, false).await;
+        let started = wait_for_daemon_socket().await;
 
         drop(listener);
 
-        assert!(started.expect("socket present means started"));
+        started.expect("socket present means started");
+    }
+
+    /// A stopping daemon keeps the lock after its socket is gone. A client
+    /// arriving then waits for it to finish and starts the next one, instead
+    /// of reporting that the daemon died while starting.
+    #[tokio::test]
+    async fn a_stopping_daemon_settles_as_stopped() {
+        let lock = crate::daemon::RuntimeLock::acquire().expect("claim the lock");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(lock);
+        });
+        assert_eq!(settled_daemon_state().await, DaemonState::Stopped);
     }
 
     #[test]

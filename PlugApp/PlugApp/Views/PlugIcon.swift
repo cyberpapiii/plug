@@ -5,30 +5,20 @@ import SwiftUI
 struct PlugIcon: View {
     enum Kind: Equatable, Sendable {
         // Pages
-        /// A socket.
         case servers
-        /// A window.
         case clients
-        /// A bell, leaning the way Plug leans.
         case events
-        /// A pulse.
         case activity
-        /// Two sliders.
         case settings
-        /// A flask: things for those who want more.
         case advanced
 
         // Status
         case working
-        /// Plug's three dots.
         case starting
         case needsYou
-        /// A key.
         case signIn
         case stopped
-        /// A moon: asleep.
         case off
-        /// A padlock, for a tool a rule turned off.
         case locked
         /// A call that worked.
         case worked
@@ -36,11 +26,8 @@ struct PlugIcon: View {
         case skipped
 
         // Inside a status disc, where the disc is the ring
-        /// A tick on its own.
         case check
-        /// An exclamation mark on its own.
         case exclaim
-        /// A bar on its own.
         case dash
 
         // Actions
@@ -51,15 +38,11 @@ struct PlugIcon: View {
         case show
         case copy
         case quit
-        /// A magnifying glass.
         case search
 
         // Beside a line that offers a button
-        /// A stethoscope, for a checkup.
         case checkup
-        /// A sunrise, for starting Plug. It pairs with the moon for off.
         case start
-        /// A server's tile with a plus, for adding one.
         case addServer
     }
 
@@ -263,7 +246,6 @@ private extension Path {
 }
 
 extension Label where Title == Text, Icon == PlugIcon {
-    /// A label with one of Plug's own icons.
     init(_ title: String, icon: PlugIcon.Kind) {
         self.init { Text(title) } icon: { PlugIcon(icon) }
     }

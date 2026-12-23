@@ -2,12 +2,10 @@ import AppKit
 import PlugIPC
 
 
-/// Finding the icon a server offers, or the one its web site carries.
 enum SiteIcon {
     private static let maxPage = 2_000_000
     private static let maxImage = 1_000_000
 
-    /// The icon to use out of the ones a server offers: the largest.
     static func best(of icons: [ServerIcon]) -> ServerIcon? {
         func side(_ icon: ServerIcon) -> Int {
             (icon.sizes ?? []).map { size -> Int in
@@ -20,7 +18,6 @@ enum SiteIcon {
         return best
     }
 
-    /// The bytes inside a base64 `data:` address.
     static func data(fromDataURI source: String) -> Data? {
         guard source.lowercased().hasPrefix("data:"), let comma = source.firstIndex(of: ","),
               source[..<comma].lowercased().hasSuffix(";base64") else { return nil }
@@ -84,7 +81,6 @@ enum SiteIcon {
         return words.lazy.compactMap { brands[String($0)] }.first
     }
 
-    /// A package a registry can describe.
     struct Package: Equatable, Sendable {
         enum Registry: Sendable { case npm, pypi }
         let registry: Registry
@@ -224,7 +220,6 @@ enum SiteIcon {
         return nil
     }
 
-    /// The picture at `url`, as PNG data.
     static func image(at url: URL) async -> Data? {
         let session = makeSession()
         defer { session.invalidateAndCancel() }
@@ -257,7 +252,6 @@ enum SiteIcon {
 enum IconTile {
     private static let side = 192
 
-    /// Nil when the data is not a picture or is too small to show.
     static func png(from data: Data) -> Data? {
         guard let image = NSImage(data: data) else { return nil }
         var proposed = CGRect(x: 0, y: 0, width: side, height: side)
@@ -296,7 +290,6 @@ enum IconTile {
         return NSBitmapImageRep(cgImage: result).representation(using: .png, properties: [:])
     }
 
-    /// The largest rectangle of the picture's proportions inside `rect`.
     private static func fit(_ image: CGImage, in rect: CGRect) -> CGRect {
         let scale = min(rect.width / CGFloat(image.width), rect.height / CGFloat(image.height))
         let width = CGFloat(image.width) * scale, height = CGFloat(image.height) * scale
@@ -304,9 +297,7 @@ enum IconTile {
     }
 
     private struct Shape {
-        /// The part of the picture that is not empty, in its own pixels.
         let box: CGRect
-        /// How much of the picture is empty.
         let clearShare: Double
         let isLight: Bool
         let cornersClear: Bool

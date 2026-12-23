@@ -1,11 +1,71 @@
 use super::server::HttpState;
 use crate::downstream_identity::HttpCredential;
-use crate::downstream_oauth::AccessTokenClaims;
+use crate::downstream_oauth::{AccessTokenClaims, DownstreamOauthManager};
 use crate::proxy::{DownstreamCallContext, ToolRouter};
 use crate::session::SessionStore;
 use rmcp::ErrorData as McpError;
 use rmcp::model::*;
 use std::sync::Arc;
+
+/// Who sent a request, as the auth middleware proved it. Nothing else makes
+/// one, and every name Plug gives an HTTP caller comes from here.
+#[derive(Debug, Clone)]
+pub(super) enum Caller {
+    /// The listener asks for no credential, which only a loopback one may.
+    Loopback,
+    /// It presented the configured bearer token.
+    SharedBearer,
+    /// It presented an access token `issuer` gave it.
+    Grant {
+        issuer: Arc<str>,
+        claims: AccessTokenClaims,
+    },
+}
+
+impl Caller {
+    pub(super) fn grant(manager: &DownstreamOauthManager, claims: AccessTokenClaims) -> Self {
+        Self::Grant {
+            issuer: Arc::from(manager.base_url()),
+            claims,
+        }
+    }
+
+    pub(super) fn claims(&self) -> Option<&AccessTokenClaims> {
+        match self {
+            Self::Grant { claims, .. } => Some(claims),
+            Self::Loopback | Self::SharedBearer => None,
+        }
+    }
+
+    pub(super) fn credential(&self) -> HttpCredential<'_> {
+        match self {
+            Self::Loopback => HttpCredential::Loopback,
+            Self::SharedBearer => HttpCredential::SharedBearer,
+            Self::Grant { issuer, claims } => HttpCredential::Grant {
+                issuer,
+                client_id: &claims.client_id,
+                resource: &claims.resource,
+            },
+        }
+    }
+
+    /// Attach the caller to a call context.
+    ///
+    /// An OAuth token carries its granted scopes and principal lifecycle. The
+    /// other two are local principals: the trust comes from the credential or
+    /// the listener, not from client-provided metadata, and holds in both
+    /// protocol eras.
+    pub(super) fn attach_to(&self, context: DownstreamCallContext) -> DownstreamCallContext {
+        let credential = self.credential();
+        let context = context.with_client_key(Some(credential.client_key()));
+        match self.claims() {
+            Some(claims) => context
+                .with_authorization(credential.principal(), claims.scopes.clone())
+                .with_principal_lifecycle(claims.principal_lifecycle.clone()),
+            None => context.with_local_principal(credential.principal()),
+        }
+    }
+}
 
 /// One HTTP request as the dispatcher sees it: a legacy request inside its
 /// session, or a stateless modern request identified by its credential.
@@ -15,8 +75,7 @@ pub(super) struct HttpDownstreamContext {
     pub(super) client_type: crate::types::ClientType,
     pub(super) trace_id: Arc<str>,
     pub(super) sessions: Arc<SessionStore>,
-    pub(super) auth_status: AuthStatus,
-    pub(super) oauth_issuer: Option<Arc<str>>,
+    pub(super) caller: Caller,
     pub(super) protocol_era: crate::protocol::ProtocolEra,
     pub(super) client_metadata: Option<crate::protocol::ClientMetadata>,
     /// What a modern request declared in `_meta`. HTTP serves the modern
@@ -36,15 +95,12 @@ impl HttpDownstreamContext {
     /// request has none and goes by its credential's owner key instead.
     pub(super) fn new(
         state: &HttpState,
-        auth_status: AuthStatus,
+        caller: Caller,
         session: Option<&str>,
         request_id: RequestId,
         trace_id: Arc<str>,
         request_meta: Option<&RequestMetaObject>,
     ) -> Self {
-        let oauth_issuer = state
-            .downstream_oauth()
-            .map(|manager| Arc::<str>::from(manager.base_url()));
         let (session_id, client_type, client_metadata, modern_task_client, protocol_era) =
             match session {
                 Some(session_id) => (
@@ -60,11 +116,7 @@ impl HttpDownstreamContext {
                 None => {
                     let client_info = request_meta.and_then(RequestMetaObject::client_info);
                     (
-                        Arc::<str>::from(
-                            http_credential(&auth_status, oauth_issuer.as_deref())
-                                .principal()
-                                .owner_key(),
-                        ),
+                        Arc::<str>::from(caller.credential().principal().owner_key()),
                         client_info
                             .as_ref()
                             .map(|info| crate::client_detect::detect_client(&info.name))
@@ -83,15 +135,14 @@ impl HttpDownstreamContext {
                 }
             };
         let events_discoverable = protocol_era == crate::protocol::ProtocolEra::Modern
-            && super::events::events_discoverable(state, &auth_status);
+            && super::events::events_discoverable(state, &caller);
         Self {
             session_id,
             request_id,
             client_type,
             trace_id,
             sessions: Arc::clone(&state.sessions),
-            auth_status,
-            oauth_issuer,
+            caller,
             protocol_era,
             client_metadata,
             modern_task_client,
@@ -100,73 +151,27 @@ impl HttpDownstreamContext {
         }
     }
 
-    /// Mark a stateless request as the only one its exchange carries.
-    pub(super) fn with_progress_stream(mut self) -> Self {
+    /// Tell this request apart from the client's others. A stateless request
+    /// has no session to do so; a legacy call needs it when its progress goes
+    /// down its own answer.
+    pub(super) fn in_own_exchange(mut self) -> Self {
         self.exchange = Some(NEXT_EXCHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self
     }
-
-    pub(super) fn in_own_exchange(mut self) -> Self {
-        if self.protocol_era == crate::protocol::ProtocolEra::Modern {
-            self.exchange = Some(NEXT_EXCHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        }
-        self
-    }
 }
 
-/// What a request proved about its caller. `NoAuthRequired` comes only from
-/// a listener under [`HttpAuth::Open`].
-pub(super) fn http_credential<'a>(
-    auth_status: &'a AuthStatus,
-    oauth_issuer: Option<&'a str>,
-) -> HttpCredential<'a> {
-    match auth_status {
-        AuthStatus::Authenticated(Some(claims)) => HttpCredential::Grant {
-            issuer: oauth_issuer.unwrap_or("unknown-issuer"),
-            client_id: &claims.client_id,
-            resource: &claims.resource,
-        },
-        AuthStatus::Authenticated(None) => HttpCredential::SharedBearer,
-        AuthStatus::NoAuthRequired => HttpCredential::Loopback,
-    }
-}
-
-/// Who owns the tasks `client_id`'s grant creates.
+/// Who owns the tasks `client_id`'s grant for `resource` creates.
 pub(super) fn grant_task_owner(
-    manager: &crate::downstream_oauth::DownstreamOauthManager,
+    manager: &DownstreamOauthManager,
     client_id: &str,
+    resource: &str,
 ) -> crate::tasks::TaskOwner {
-    let resource = manager.resource();
     HttpCredential::Grant {
         issuer: manager.base_url(),
         client_id,
-        resource: &resource,
+        resource,
     }
     .task_owner(None)
-}
-
-/// Attach what the request proved about its caller to a call context.
-///
-/// An OAuth token carries its granted scopes and principal lifecycle. The
-/// configured bearer and an unauthenticated request, which only a
-/// loopback-only listener accepts, are local principals: the trust comes from
-/// the credential or the listener, not from client-provided metadata, and
-/// holds in both protocol eras.
-pub(super) fn apply_http_auth(
-    context: DownstreamCallContext,
-    auth_status: &AuthStatus,
-    oauth_issuer: Option<&str>,
-) -> DownstreamCallContext {
-    let credential = http_credential(auth_status, oauth_issuer);
-    let context = context.with_client_key(Some(credential.client_key()));
-    match auth_status {
-        AuthStatus::Authenticated(Some(claims)) => context
-            .with_authorization(credential.principal(), claims.scopes.clone())
-            .with_principal_lifecycle(claims.principal_lifecycle.clone()),
-        AuthStatus::Authenticated(None) | AuthStatus::NoAuthRequired => {
-            context.with_local_principal(credential.principal())
-        }
-    }
 }
 
 impl crate::dispatch::DownstreamContext for HttpDownstreamContext {
@@ -189,7 +194,7 @@ impl crate::dispatch::DownstreamContext for HttpDownstreamContext {
                 context.progress_exchange = Some(exchange);
             }
         }
-        apply_http_auth(context, &self.auth_status, self.oauth_issuer.as_deref())
+        self.caller.attach_to(context)
     }
 
     fn session_bound(&self) -> bool {
@@ -198,7 +203,7 @@ impl crate::dispatch::DownstreamContext for HttpDownstreamContext {
 
     fn task_owner(&self) -> Result<crate::tasks::TaskOwner, McpError> {
         let session_id = self.session_bound().then_some(self.session_id.as_ref());
-        Ok(http_credential(&self.auth_status, self.oauth_issuer.as_deref()).task_owner(session_id))
+        Ok(self.caller.credential().task_owner(session_id))
     }
 
     /// A session leaves the store before what it holds is released, so one
@@ -244,15 +249,6 @@ impl Drop for HttpRequestCancellationGuard {
     }
 }
 
-/// What the auth middleware settled about the caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum AuthStatus {
-    /// It presented the shared bearer (`None`) or an OAuth access token.
-    Authenticated(Option<AccessTokenClaims>),
-    /// The listener asks for no credential.
-    NoAuthRequired,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,7 +261,7 @@ mod tests {
         let context = |session: Option<&str>| {
             HttpDownstreamContext::new(
                 &state,
-                AuthStatus::NoAuthRequired,
+                Caller::Loopback,
                 session,
                 RequestId::Number(1),
                 Arc::from("trace"),

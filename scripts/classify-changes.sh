@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # Decide which validation lanes a change set needs.
 #
-# One implementation, two callers: the CI `classify` job and the local
-# `scripts/dev.sh` gate. Keeping it in one file is deliberate. A second copy
-# of these rules would drift, and the local gate would start disagreeing with
-# the gate that actually blocks a merge.
+# The CI `classify` job and `scripts/dev.sh` both call it, so the local gate
+# agrees with the one that blocks a merge.
 #
 # Usage:
 #   scripts/classify-changes.sh <base-ref> [head-ref]
@@ -40,7 +38,7 @@ case "$mode" in
     fi
     ;;
   -h | --help)
-    sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^[^#]/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"
     exit 0
     ;;
   *)
@@ -72,8 +70,13 @@ while IFS= read -r path; do
     docs/guides/agent-setup.md) app=true ;;
     docs/assets/plug-icon.svg) rust=true; e2e=true ;;
     docs/assets/plug-icon-*.png) rust=true ;;
-    scripts/lib/app-build.sh) rust=true; app=true ;;
+    scripts/lib/app-build.sh | scripts/lib/version.sh) rust=true; app=true ;;
     docs/* | *.md) ;;
+    # The CLI's service tests read the app's launchd plist.
+    PlugApp/PlugApp/Resources/com.plug.daemon.plist)
+      rust=true
+      app=true
+      ;;
     PlugApp/*) app=true ;;
     testdata/*)
       rust=true
@@ -82,7 +85,10 @@ while IFS= read -r path; do
     package.json | package-lock.json | playwright.config.* | tests/e2e/*)
       e2e=true
       ;;
-    plug-core/src/downstream_oauth/* | plug-core/src/http/* | plug-core/src/oauth.rs)
+    # What the browser tests run: the sign-in pages, the `plug auth` commands
+    # that drive them, and the mock server.
+    plug-core/src/downstream_oauth/* | plug-core/src/http/* | plug-core/src/oauth.rs | \
+      plug/src/commands/auth* | plug-test-harness/*)
       rust=true
       e2e=true
       ;;

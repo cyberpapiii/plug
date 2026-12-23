@@ -188,6 +188,34 @@ final class DaemonServiceManagerTests: XCTestCase {
         XCTAssertEqual(launchd.events, [.pause, .unregister, .register, .kickstart, .resume([101, 102])])
     }
 
+    /// macOS forgot the registration and launchd still runs the job.
+    func testAJobMacOSHasNoRecordOfIsStillReplacedAndStopped() async throws {
+        let replaced = world(.appManagedStale(stale), enabled: false, answering: makeTestHandshake(version: "0.6.4"))
+        replaced.unregisterError = TestFailure.unregister
+        let snapshot = try await manager(replaced).inspect(canonical: canonical, legacyPaths: [])
+
+        let result = try await manager(replaced).ensureRunning(canonical: canonical, inspected: snapshot)
+
+        XCTAssertEqual(result.daemonVersion, "0.7.0")
+        XCTAssertTrue(replaced.bootedOut)
+
+        let stopped = world(.appManagedCurrent(current), enabled: false, answering: ours)
+        stopped.unregisterError = TestFailure.unregister
+        try await manager(stopped).stop()
+        XCTAssertEqual(stopped.ownership, .unmanaged)
+    }
+
+    func testARefusedUnregisterLeavesARegisteredJobAlone() async throws {
+        let launchd = world(.appManagedCurrent(current), enabled: true, answering: ours)
+        launchd.unregisterError = TestFailure.unregister
+
+        do {
+            try await manager(launchd).stop()
+            XCTFail("Expected the refusal")
+        } catch TestFailure.unregister {}
+        XCTAssertFalse(launchd.bootedOut)
+    }
+
     func testARegistrationThatFailsOnceIsTriedAgain() async throws {
         let launchd = world(.appManagedStale(stale), enabled: true, answering: makeTestHandshake(version: "0.6.4"))
         launchd.registerFailuresLeft = 1
@@ -372,8 +400,6 @@ final class DaemonServiceManagerTests: XCTestCase {
         XCTAssertFalse(launchd.events.contains(.unregister), "a daemon that is only slow is left alone")
     }
 
-    // MARK: - Helpers
-
     /// `registered` is what launchd lists once the app registers its agent,
     /// and `started` what answers once that agent starts.
     private func world(
@@ -441,6 +467,7 @@ final class DaemonServiceManagerTests: XCTestCase {
 
 private enum TestFailure: Error {
     case register
+    case unregister
 }
 
 private struct StaticAppInspector: AppInstallationInspecting {
@@ -477,7 +504,6 @@ private final class FakeLaunchd: DaemonServiceBackend {
         case resume([Int32])
     }
 
-    /// What `launchctl` lists now.
     private(set) var ownership: DaemonOwnershipState
     private let registered: DaemonOwnershipState
     /// What a later read finds instead: someone else changed the job after
@@ -489,7 +515,6 @@ private final class FakeLaunchd: DaemonServiceBackend {
     /// What answers once the agent starts, `startsAfter` after a kickstart.
     private let started: OperatorHandshake
     var startsAfter: Duration = .zero
-    /// The agent starts and nothing ever answers.
     var neverStarts = false
     private var startsAt: Duration?
     /// The time waited so far. Each wait takes one retry interval and no
@@ -500,6 +525,7 @@ private final class FakeLaunchd: DaemonServiceBackend {
     var silence: Error = PlugIPCError.systemCall("connect", ECONNREFUSED)
     var registerError: Error?
     var registerFailuresLeft = 0
+    var unregisterError: Error?
 
     private(set) var events: [Event] = []
     private(set) var recognizedPathSets: [Set<URL>] = []
@@ -552,6 +578,7 @@ private final class FakeLaunchd: DaemonServiceBackend {
 
     func unregisterAgent() async throws {
         events.append(.unregister)
+        if let unregisterError { throw unregisterError }
         enabled = false
         if case .appManagedCurrent = ownership { ownership = .unmanaged }
         if case .appManagedStale = ownership { ownership = .unmanaged }

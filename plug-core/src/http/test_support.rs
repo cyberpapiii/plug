@@ -3,7 +3,7 @@
 #![allow(unused_imports)]
 
 pub(super) use crate::downstream_identity::HttpCredential;
-pub(super) use crate::downstream_oauth::{AccessTokenClaims, resource_scopes};
+pub(super) use crate::downstream_oauth::AccessTokenClaims;
 pub(super) use crate::events::{EVENT_SCOPE, EventSource};
 pub(super) use crate::http::discovery::*;
 pub(super) use crate::http::error::HttpError;
@@ -191,18 +191,17 @@ pub(crate) fn test_state() -> Arc<HttpState> {
 }
 
 pub(crate) fn enable_test_task_surface(router: &ToolRouter) {
-    router.replace_snapshot(RouterSnapshot {
-        routes: HashMap::from([(
+    router.replace_snapshot(RouterSnapshot::for_test(
+        HashMap::from([(
             "Mock__echo".to_string(),
             ("mock".to_string(), "echo".to_string()),
         )]),
-        tools_all: Arc::new(vec![Tool::new(
+        vec![Tool::new(
             std::borrow::Cow::Borrowed("Mock__echo"),
             std::borrow::Cow::Borrowed("Echo"),
             Arc::new(serde_json::Map::new()),
-        )]),
-        ..Default::default()
-    });
+        )],
+    ));
 }
 
 pub(crate) fn modern_request(method: &str, mut params: serde_json::Value) -> HttpRequest<Body> {
@@ -310,6 +309,36 @@ pub(crate) async fn issue_grant_for(
     (registration.client_id, tokens)
 }
 
+/// A legacy POST to `/mcp`, in `session` when one is given.
+pub(crate) fn legacy_post(session: Option<&str>, message: &serde_json::Value) -> HttpRequest<Body> {
+    let mut request = HttpRequest::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(id) = session {
+        request = request
+            .header(SESSION_ID_HEADER, id)
+            .header(PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION);
+    }
+    request.body(Body::from(message.to_string())).unwrap()
+}
+
+pub(crate) fn delete_session(id: &str) -> HttpRequest<Body> {
+    HttpRequest::builder()
+        .method("DELETE")
+        .uri("/mcp")
+        .header(SESSION_ID_HEADER, id)
+        .body(Body::empty())
+        .unwrap()
+}
+
+pub(crate) async fn json_body(response: Response) -> serde_json::Value {
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    serde_json::from_slice(&body).expect("response is JSON")
+}
+
 pub(crate) fn legacy_oauth_session_request(
     access_token: &str,
     session_id: &str,
@@ -385,19 +414,20 @@ pub(crate) fn bare_router() -> Arc<ToolRouter> {
     Arc::new(ToolRouter::new(sm, crate::proxy::RouterConfig::default()))
 }
 
-/// Bind `session_id` the way `initialize` would, under `grant`'s client when
-/// one is given, with every broadcast admitted.
-pub(crate) fn bind_for_tests(sessions: &SessionStore, session_id: &str, grant: Option<&str>) {
+/// Open a session the way `initialize` would, under `grant`'s client when one
+/// is given, with every broadcast admitted.
+pub(crate) fn open_for_tests(sessions: &SessionStore, grant: Option<&str>) -> String {
+    let grant = grant.map(|client_id| crate::session::GrantBinding {
+        client_id: client_id.to_string(),
+        still_allowed: Arc::new(|| true),
+    });
     sessions
-        .bind(
-            session_id,
-            crate::session::SessionBinding {
-                grant: grant.map(|client_id| crate::session::GrantBinding {
-                    client_id: client_id.to_string(),
-                    still_allowed: Arc::new(|| true),
-                }),
+        .open(crate::session::OpenSession {
+            caller: crate::session::SessionCaller {
+                grant,
                 broadcast_audience: crate::session::BroadcastAudience::unrestricted(),
             },
-        )
-        .expect("bind test session");
+            ..Default::default()
+        })
+        .expect("open test session")
 }

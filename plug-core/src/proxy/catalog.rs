@@ -1,12 +1,11 @@
 use super::*;
 
-/// Retained extension metadata from one upstream across one catalog refresh.
-/// Descriptor schemas and ordinary fields are not counted or limited here.
+/// How much extension metadata one upstream may add to one catalog. Descriptors
+/// themselves are not counted.
 pub(crate) const MAX_CATALOG_METADATA_BYTES_PER_UPSTREAM: usize = 256 * 1024;
 
-/// One refresh-local budget shared by tools, resources, templates, and prompts.
-/// Once an upstream exhausts its budget, all later descriptor metadata from
-/// that upstream is dropped while the descriptors themselves remain intact.
+/// One refresh's budget, over tools, resources, templates and prompts. Past it
+/// an upstream's metadata is dropped and its descriptors stay.
 #[derive(Default)]
 pub(crate) struct CatalogMetadataBudget {
     retained_bytes: HashMap<String, usize>,
@@ -25,23 +24,8 @@ impl CatalogMetadataBudget {
             return;
         }
 
-        let envelope = match crate::types::ExtensionEnvelope::from_peer_catalog_meta(meta.as_ref())
-        {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                *meta = None;
-                tracing::warn!(
-                    surface,
-                    reason = %error,
-                    "discarded unsafe peer extension metadata"
-                );
-                return;
-            }
-        };
-        let encoded_bytes = envelope.encoded_bytes();
-        let admitted = envelope.into_meta();
-        if admitted.is_none() {
-            *meta = None;
+        let encoded_bytes = admit_catalog_meta(meta, surface);
+        if meta.is_none() {
             return;
         }
 
@@ -62,19 +46,23 @@ impl CatalogMetadataBudget {
         }
 
         *retained += encoded_bytes;
-        *meta = admitted;
     }
 }
 
-/// Apply the shared peer-extension policy before a catalog descriptor is
-/// cloned into Plug's cache. Invalid peer metadata is dropped as one unit;
-/// neither keys nor values are included in diagnostics.
-pub(crate) fn admit_catalog_meta(meta: &mut Option<MetaObject>, surface: &'static str) {
+/// Keep the extension metadata a peer may send, or none when any of it is
+/// invalid; the log names neither keys nor values. Returns the encoded size of
+/// what is kept.
+pub(crate) fn admit_catalog_meta(meta: &mut Option<MetaObject>, surface: &'static str) -> usize {
     match crate::types::ExtensionEnvelope::from_peer_catalog_meta(meta.as_ref()) {
-        Ok(envelope) => *meta = envelope.into_meta(),
+        Ok(envelope) => {
+            let encoded_bytes = envelope.encoded_bytes();
+            *meta = envelope.into_meta();
+            encoded_bytes
+        }
         Err(error) => {
             *meta = None;
             tracing::warn!(surface, reason = %error, "discarded unsafe peer extension metadata");
+            0
         }
     }
 }
@@ -85,17 +73,23 @@ pub(crate) fn admit_resource_contents_meta(contents: &mut ResourceContents) {
         | ResourceContents::BlobResourceContents { meta, .. } => {
             admit_catalog_meta(meta, "resource-content");
         }
-        // RMCP marks this enum non-exhaustive; a future variant must add an
-        // explicit metadata arm before that RMCP version is adopted.
+        // rmcp marks this enum non-exhaustive: a new variant needs an arm of
+        // its own.
         _ => {}
     }
 }
 
 pub(crate) fn admit_content_block_meta(content: &mut ContentBlock) {
     match content {
-        ContentBlock::Text(content) => admit_catalog_meta(&mut content.meta, "text-content"),
-        ContentBlock::Image(content) => admit_catalog_meta(&mut content.meta, "image-content"),
-        ContentBlock::Audio(content) => admit_catalog_meta(&mut content.meta, "audio-content"),
+        ContentBlock::Text(content) => {
+            admit_catalog_meta(&mut content.meta, "text-content");
+        }
+        ContentBlock::Image(content) => {
+            admit_catalog_meta(&mut content.meta, "image-content");
+        }
+        ContentBlock::Audio(content) => {
+            admit_catalog_meta(&mut content.meta, "audio-content");
+        }
         ContentBlock::Resource(content) => {
             admit_catalog_meta(&mut content.meta, "embedded-resource");
             admit_resource_contents_meta(&mut content.resource);
@@ -103,8 +97,7 @@ pub(crate) fn admit_content_block_meta(content: &mut ContentBlock) {
         ContentBlock::ResourceLink(resource) => {
             admit_catalog_meta(&mut resource.meta, "resource-link");
         }
-        // See the ResourceContents note above. Current RMCP variants are all
-        // covered explicitly.
+        // As above.
         _ => {}
     }
 }
@@ -113,6 +106,13 @@ pub(crate) fn admit_tool_result_meta(result: &mut CallToolResult) {
     admit_catalog_meta(&mut result.meta, "tool-result");
     for content in &mut result.content {
         admit_content_block_meta(content);
+    }
+}
+
+pub(crate) fn admit_prompt_result_meta(result: &mut GetPromptResult) {
+    admit_catalog_meta(&mut result.meta, "prompt-result");
+    for message in &mut result.messages {
+        admit_content_block_meta(&mut message.content);
     }
 }
 
@@ -209,45 +209,13 @@ pub(crate) fn paginated_result<T: Clone, R>(
     Ok(build(items[start..end].to_vec(), next_cursor))
 }
 
-/// Cache directives for Plug's synthesized multi-upstream catalog pages.
-///
-/// Modern MCP requires `ttlMs` and `cacheScope` on cacheable complete list
-/// results. Plug's merged view is not a pass-through of any single upstream
-/// page, so it must not advertise a longer TTL or a public scope. `ttl_ms = 0`
-/// means clients must revalidate; `private` keeps principal-filtered catalogs
-/// out of shared caches. Legacy responses strip these fields in
-/// [`crate::protocol::rewrite_legacy_result`].
+/// Cache directives for Plug's list pages, which modern MCP requires. The
+/// merged view depends on the client, so it is `private` and must be
+/// revalidated.
 pub(crate) const SYNTHESIZED_CATALOG_TTL_MS: u64 = 0;
 
 pub(crate) fn synthesized_catalog_cache_scope() -> rmcp::model::CacheScope {
     rmcp::model::CacheScope::Private
-}
-
-pub(crate) fn detect_tool_definition_drift(
-    previous: &HashMap<String, u64>,
-    current: &HashMap<String, u64>,
-) -> Vec<String> {
-    let mut drifted = current
-        .iter()
-        .filter_map(|(tool_name, fingerprint)| {
-            previous
-                .get(tool_name)
-                .filter(|previous_fingerprint| *previous_fingerprint != fingerprint)
-                .map(|_| tool_name.clone())
-        })
-        .collect::<Vec<_>>();
-    drifted.sort();
-    drifted
-}
-
-pub(crate) fn fingerprint_tool_definition(tool: &Tool) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    tool.name.hash(&mut hasher);
-    tool.description.as_deref().unwrap_or("").hash(&mut hasher);
-    tool.title.as_deref().unwrap_or("").hash(&mut hasher);
-    hasher.write(&serde_json::to_vec(&tool.input_schema).expect("tool input schema serializes"));
-    hasher.write(&serde_json::to_vec(&tool.annotations).expect("tool annotations serialize"));
-    hasher.finish()
 }
 
 /// A tool Plug serves itself rather than routing to a server.
@@ -339,13 +307,12 @@ impl NormalizedToolText {
 }
 
 pub(crate) struct ToolSearchEntry {
-    pub(crate) server_id: String,
-    pub(crate) tool_name: String,
+    pub(crate) tool: Arc<RoutedTool>,
     pub(crate) text: NormalizedToolText,
 }
 
 /// Normalized search text for every searchable tool in one
-/// [`RouterSnapshot`], in `tools_all` order. Built once per snapshot so a
+/// [`RouterSnapshot`], in listing order. Built once per snapshot so a
 /// search does not re-normalize the whole catalog.
 pub(crate) struct ToolSearchIndex {
     /// Identifies the snapshot this index was built from. The `Weak` keeps
@@ -358,18 +325,12 @@ pub(crate) struct ToolSearchIndex {
 impl ToolSearchIndex {
     pub(crate) fn build(snapshot: &Arc<RouterSnapshot>) -> Self {
         let entries = snapshot
-            .tools_all
+            .tools
             .iter()
-            .filter_map(|tool| {
-                let (server_id, _) = snapshot.routes.get(tool.name.as_ref())?;
-                if server_id == crate::tool_naming::INTERNAL_SERVER_ID {
-                    return None;
-                }
-                Some(ToolSearchEntry {
-                    server_id: server_id.clone(),
-                    tool_name: tool.name.to_string(),
-                    text: NormalizedToolText::new(tool, server_id),
-                })
+            .filter(|routed| routed.behind.is_some())
+            .map(|routed| ToolSearchEntry {
+                text: NormalizedToolText::new(&routed.tool, routed.server_id()),
+                tool: Arc::clone(routed),
             })
             .collect();
         Self {
@@ -381,20 +342,6 @@ impl ToolSearchIndex {
     pub(crate) fn is_for(&self, snapshot: &Arc<RouterSnapshot>) -> bool {
         std::ptr::eq(self.snapshot.as_ptr(), Arc::as_ptr(snapshot))
     }
-}
-
-#[cfg(test)]
-pub(crate) fn score_tool_match(
-    tool: &Tool,
-    server_id: &str,
-    query_phrase: &str,
-    tokens: &[String],
-) -> Option<i64> {
-    score_normalized_match(
-        &NormalizedToolText::new(tool, server_id),
-        query_phrase,
-        tokens,
-    )
 }
 
 pub(crate) fn score_normalized_match(
@@ -580,25 +527,16 @@ impl super::ToolRouter {
         key: Option<&str>,
         request: Option<PaginatedRequestParams>,
     ) -> Result<ListToolsResult, McpError> {
-        let snapshot = self.cache.load_full();
-        let access = self.client_access.load_full();
-        let policy = key.and_then(|key| access.get(key));
+        let snapshot = self.cache.load();
+        let access = self.access_of(key);
         let tools: Vec<_> = snapshot
-            .tools_by_server
-            .get(server)
-            .into_iter()
-            .flatten()
-            .filter_map(|&index| {
-                let tool = &snapshot.tools_all[index];
-                let (_, original) = snapshot.routes.get(tool.name.as_ref())?;
-                if policy.is_some_and(|p| {
-                    !p.permits_tool(&snapshot, &tool.name, &self.config.prefix_delimiter)
-                }) {
-                    return None;
-                }
-                let mut tool = tool.clone();
-                tool.name = original.to_string().into();
-                Some(tool)
+            .tools
+            .of_server(server)
+            .filter(|routed| access.as_ref().is_none_or(|access| access.permits(routed)))
+            .map(|routed| {
+                let mut tool = routed.tool.clone();
+                tool.name = routed.own_name().to_string().into();
+                tool
             })
             .collect();
         Self::tool_page(&tools, request)
@@ -641,50 +579,23 @@ impl super::ToolRouter {
     }
 
     /// The server a call to `name` goes to.
-    pub fn server_for_tool(&self, name: &str) -> Option<String> {
+    pub(crate) fn server_for_tool(&self, name: &str) -> Option<String> {
         self.cache
             .load()
-            .resolve_route(name)
-            .map(|(server, _)| server.clone())
+            .tools
+            .resolve(name)
+            .map(|tool| tool.server_id().to_string())
     }
 
-    /// List all tools with their source server IDs and operator risk metadata.
-    pub fn list_all_tools_with_risk(&self) -> Vec<(String, Tool, ToolRisk)> {
-        let snapshot = self.cache.load();
-        let mut result = Vec::new();
-        for tool in snapshot.tools_all.iter() {
-            let server_id = snapshot
-                .routes
-                .get(tool.name.as_ref())
-                .map(|(s, _)| s.clone())
-                .unwrap_or_else(|| "unknown".to_string());
-            let risk = snapshot
-                .tool_risk_inventory
-                .get(tool.name.as_ref())
-                .cloned()
-                .unwrap_or_else(|| ToolRisk {
-                    upstream_declared: None,
-                    plug_inferred: tool.annotations.clone(),
-                    effective: tool.annotations.clone(),
-                });
-
-            result.push((server_id, tool.clone(), risk));
-        }
-        result
+    pub fn list_all_tools_with_risk(&self) -> Vec<Arc<RoutedTool>> {
+        self.cache.load().tools.iter().cloned().collect()
     }
 
     pub fn supports_tasks_for_client(&self, client_type: ClientType) -> bool {
         matches!(
             self.config.lazy_surface_for_client(client_type),
             LazyToolSurface::Standard | LazyToolSurface::Native
-        ) && !self.cache.load().tools_all.is_empty()
-    }
-
-    pub fn synthesized_capabilities_for_client(
-        &self,
-        client_type: ClientType,
-    ) -> ServerCapabilities {
-        self.capabilities_for_view(client_type, None)
+        ) && !self.cache.load().tools.listing().is_empty()
     }
 
     pub(crate) fn capabilities_for_view(
@@ -714,12 +625,9 @@ impl super::ToolRouter {
             capabilities.tools = Some(tools);
         }
         if upstream_caps.iter().any(|caps| caps.resources.is_some()) {
-            let any_subscribe = upstream_caps.iter().any(|caps| {
-                caps.resources
-                    .as_ref()
-                    .and_then(|r| r.subscribe)
-                    .unwrap_or(false)
-            });
+            let any_subscribe = upstream_caps
+                .iter()
+                .any(|caps| subscriptions::offers_subscriptions(caps));
             let mut resources = ResourcesCapability::default();
             resources.subscribe = if any_subscribe { Some(true) } else { None };
             resources.list_changed = Some(true);
@@ -749,12 +657,6 @@ impl super::ToolRouter {
         capabilities
     }
 
-    /// The tools a client of `client_type` sees, with no per-client blocks
-    /// applied.
-    pub fn list_tools_for_client(&self, client_type: ClientType) -> Arc<Vec<Tool>> {
-        self.list_tools_for_client_session(client_type, None, None)
-    }
-
     /// The tools one client sees. `client_key` says whose per-client blocks
     /// apply; every caller has to say, so no listing path can forget them.
     pub fn list_tools_for_client_session(
@@ -768,17 +670,16 @@ impl super::ToolRouter {
             LazyToolSurface::Bridge => (self.bridge_visible_tools(&snapshot, session_key), None),
             LazyToolSurface::LegacyMeta => (Arc::clone(&snapshot.legacy_meta_tools), None),
             _ => (
-                Arc::clone(&snapshot.tools_all),
+                Arc::clone(snapshot.tools.listing()),
                 self.config
                     .tool_filter_enabled
                     .then(|| client_type.tool_limit())
                     .flatten(),
             ),
         };
-        let access = self.client_access.load();
-        let policy = client_key.and_then(|key| access.get(key));
+        let access = self.access_of(client_key);
         let limit = limit.unwrap_or(usize::MAX);
-        if policy.is_none() && tools.len() <= limit {
+        if access.is_none() && tools.len() <= limit {
             return tools;
         }
         // Select from one snapshot, before applying the host's tool cap.
@@ -786,9 +687,9 @@ impl super::ToolRouter {
             tools
                 .iter()
                 .filter(|tool| {
-                    policy.is_none_or(|rules| {
-                        rules.permits_tool(&snapshot, &tool.name, &self.config.prefix_delimiter)
-                    })
+                    access
+                        .as_ref()
+                        .is_none_or(|access| access.permits_name(&snapshot.tools, &tool.name))
                 })
                 .take(limit)
                 .cloned()
@@ -814,19 +715,14 @@ impl super::ToolRouter {
         loaded_names.sort_unstable();
 
         for loaded_name in loaded_names {
-            if let Some(tool) = snapshot.tool_by_name(&loaded_name) {
-                tools.push(tool.clone());
+            if let Some(routed) = snapshot.tools.listed(&loaded_name) {
+                tools.push(routed.tool.clone());
             }
         }
         Arc::new(tools)
     }
 
-    /// Number of resource URIs with at least one active downstream subscriber.
-    /// Read-side observability; also lets tests assert that a degraded upstream's
-    /// subscriptions survive a catalog refresh rather than being pruned.
-    ///
-    /// Counts tracked URIs regardless of transition state (Pending/Active/
-    /// Draining).
+    /// How many resource URIs are subscribed to upstream or about to be.
     pub fn active_subscription_count(&self) -> usize {
         self.resource_subscriptions.len()
     }
@@ -835,24 +731,9 @@ impl super::ToolRouter {
     /// what belongs to a server it is kept from.
     pub fn list_resources_for_client(&self, client_key: Option<&str>) -> Arc<Vec<Resource>> {
         let snapshot = self.cache.load();
-        if !self.client_is_kept_from_a_server(client_key) {
-            return Arc::clone(&snapshot.resources_all);
-        }
-        Arc::new(
-            snapshot
-                .resources_all
-                .iter()
-                .filter(|resource| {
-                    snapshot
-                        .resource_routes
-                        .get(&resource.uri)
-                        .is_none_or(|server_id| {
-                            self.client_may_use_all_of_server(client_key, server_id)
-                        })
-                })
-                .cloned()
-                .collect(),
-        )
+        self.visible(client_key, &snapshot.resources_all, |resource| {
+            snapshot.resource_routes.get(&resource.uri)
+        })
     }
 
     pub fn list_resources_page(
@@ -876,29 +757,14 @@ impl super::ToolRouter {
         )
     }
 
-    pub fn list_resource_templates_for_client(
+    pub(crate) fn list_resource_templates_for_client(
         &self,
         client_key: Option<&str>,
     ) -> Arc<Vec<ResourceTemplate>> {
         let snapshot = self.cache.load();
-        if !self.client_is_kept_from_a_server(client_key) {
-            return Arc::clone(&snapshot.resource_templates_all);
-        }
-        Arc::new(
-            snapshot
-                .resource_templates_all
-                .iter()
-                .filter(|template| {
-                    snapshot
-                        .resource_routes
-                        .get(&template.uri_template)
-                        .is_none_or(|server_id| {
-                            self.client_may_use_all_of_server(client_key, server_id)
-                        })
-                })
-                .cloned()
-                .collect(),
-        )
+        self.visible(client_key, &snapshot.resource_templates_all, |template| {
+            snapshot.resource_routes.get(&template.uri_template)
+        })
     }
 
     pub fn list_resource_templates_page(
@@ -922,26 +788,12 @@ impl super::ToolRouter {
         )
     }
 
-    pub fn list_prompts_for_client(&self, client_key: Option<&str>) -> Arc<Vec<Prompt>> {
+    pub(crate) fn list_prompts_for_client(&self, client_key: Option<&str>) -> Arc<Vec<Prompt>> {
         let snapshot = self.cache.load();
-        if !self.client_is_kept_from_a_server(client_key) {
-            return Arc::clone(&snapshot.prompts_all);
-        }
-        Arc::new(
-            snapshot
-                .prompts_all
-                .iter()
-                .filter(|prompt| {
-                    snapshot
-                        .prompt_routes
-                        .get(prompt.name.as_str())
-                        .is_none_or(|(server_id, _)| {
-                            self.client_may_use_all_of_server(client_key, server_id)
-                        })
-                })
-                .cloned()
-                .collect(),
-        )
+        self.visible(client_key, &snapshot.prompts_all, |prompt| {
+            let (server, _) = snapshot.prompt_routes.get(prompt.name.as_str())?;
+            Some(server)
+        })
     }
 
     pub fn list_prompts_page(

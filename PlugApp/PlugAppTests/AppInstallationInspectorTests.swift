@@ -70,8 +70,6 @@ final class AppInstallationInspectorTests: XCTestCase {
         }
     }
 
-    // MARK: The real readers
-
     private func temporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "plug-inspector-\(UUID().uuidString)", directoryHint: .isDirectory)

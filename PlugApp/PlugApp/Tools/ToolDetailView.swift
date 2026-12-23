@@ -1,9 +1,7 @@
 import SwiftUI
 
-/// One tool, in full. The list answers "what exists and is it on"; this answers
-/// the questions the list cannot fit — which server it came from, what a client
-/// actually calls it, and, when it is held off by a rule, what else that
-/// rule takes with it.
+/// One tool in full: its server, the name a client calls it by, and, when a rule
+/// holds it off, what else that rule takes with it.
 struct ToolDetailView: View {
     let tool: ToolFacts
     let catalog: ToolCatalog
@@ -24,8 +22,6 @@ struct ToolDetailView: View {
         .scrollBounceBehavior(.basedOnSize)
     }
 
-    // MARK: - Header
-
     private var header: some View {
         VStack(alignment: .leading, spacing: Metric.hairline) {
             Text(tool.shortName)
@@ -37,8 +33,6 @@ struct ToolDetailView: View {
             }
         }
     }
-
-    // MARK: - State
 
     @ViewBuilder private var state: some View {
         VStack(alignment: .leading, spacing: Metric.snug) {
@@ -53,7 +47,6 @@ struct ToolDetailView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                // The switch stays in place while a change is under way.
                 HStack(spacing: Metric.tight) {
                     Toggle(
                         "Available to clients",
@@ -79,8 +72,6 @@ struct ToolDetailView: View {
         .nativeInsetSurface(.insetFill)
     }
 
-    // MARK: - Details
-
     private var details: some View {
         VStack(alignment: .leading, spacing: Metric.snug) {
             SectionLabel(text: "Details")
@@ -91,8 +82,7 @@ struct ToolDetailView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            // The merged name is what a client actually sends, so it is the
-            // value worth copying out of this panel.
+            // The name a client sends, so it is the value worth copying.
             VStack(alignment: .leading, spacing: Metric.hairline) {
                 Text("Full name")
                     .font(PanelType.small)
@@ -105,8 +95,6 @@ struct ToolDetailView: View {
         }
     }
 
-    // MARK: - Covered tools
-
     private var siblings: [ToolFacts] {
         guard let pattern = tool.lockedByPattern else { return [] }
         return catalog.tools(coveredBy: pattern).filter { $0.name != tool.name }
@@ -117,7 +105,7 @@ struct ToolDetailView: View {
             VStack(alignment: .leading, spacing: Metric.tight) {
                 SectionLabel(
                     text: "Also Off by This Rule",
-                    trailing: siblings.count == 1 ? "1 tool" : "\(siblings.count) tools"
+                    trailing: siblings.count.counted("tool")
                 )
                 ForEach(siblings.prefix(8)) { sibling in
                     Text(sibling.shortName)

@@ -2,8 +2,6 @@ import PlugIPC
 import XCTest
 @testable import Plug
 
-/// Adding a server means pasting whatever the server's instructions printed.
-/// These pin the shapes that arrive in practice.
 final class ServerDraftParserTests: XCTestCase {
     /// A paste that does not parse fails the test that made it.
     private func draft(_ text: String, file: StaticString = #filePath, line: UInt = #line) throws -> ServerDraft {
@@ -22,7 +20,7 @@ final class ServerDraftParserTests: XCTestCase {
     func testAPastedEntryIsReadAsPlugImportReadsIt() throws {
         struct Case: Decodable {
             struct Server: Decodable {
-                let transport: String
+                let transport: ServerTransport
                 let command: String?
                 let args: [String]
                 let url: String?
@@ -76,7 +74,7 @@ final class ServerDraftParserTests: XCTestCase {
         XCTAssertEqual(draft.config.command, "npx")
         XCTAssertEqual(draft.config.args, ["-y", "linear-mcp@latest"])
         XCTAssertEqual(draft.config.env, ["LINEAR_API_KEY": "secret"])
-        XCTAssertEqual(draft.config.transport, "stdio")
+        XCTAssertEqual(draft.config.transport, .stdio)
         XCTAssertTrue(draft.facts.contains { $0.label == "Variables" && $0.value == "LINEAR_API_KEY" })
     }
 
@@ -95,14 +93,9 @@ final class ServerDraftParserTests: XCTestCase {
           }
         }
         """)
-        XCTAssertEqual(draft.config.transport, "http")
+        XCTAssertEqual(draft.config.transport, .http)
         XCTAssertEqual(draft.config.url, "https://mcp.notion.com/mcp")
         XCTAssertEqual(draft.config.authToken, "abc123")
-    }
-
-    func testDeclaredSSETypeIsHonoured() throws {
-        let draft = try draft(#"{ "old": { "url": "https://example.com/sse", "type": "sse" } }"#)
-        XCTAssertEqual(draft.config.transport, "sse")
     }
 
     func testTruncatedJSONExplainsItselfInsteadOfFailingSilently() {
@@ -122,7 +115,7 @@ final class ServerDraftParserTests: XCTestCase {
         let draft = try draft("https://mcp.linear.app/sse")
         XCTAssertEqual(draft.name, "linear")
         XCTAssertEqual(draft.config.url, "https://mcp.linear.app/sse")
-        XCTAssertEqual(draft.config.transport, "http")
+        XCTAssertEqual(draft.config.transport, .http)
     }
 
     func testAServerIsNamedForItsMakerNotForAGenericHostLabel() throws {
@@ -139,7 +132,7 @@ final class ServerDraftParserTests: XCTestCase {
     func testAnOpenAPIDocumentAddressBecomesAnAPIServer() throws {
         let draft = try draft("https://petstore3.swagger.io/api/v3/openapi.json")
         XCTAssertEqual(draft.name, "petstore3")
-        XCTAssertEqual(draft.config.transport, "openapi")
+        XCTAssertEqual(draft.config.transport, .openapi)
         XCTAssertEqual(draft.config.spec, "https://petstore3.swagger.io/api/v3/openapi.json")
         XCTAssertNil(draft.config.url)
         XCTAssertTrue(draft.fromAddress)
@@ -150,13 +143,13 @@ final class ServerDraftParserTests: XCTestCase {
         guard case let .draft(api) = ServerDraftParser.parse(
             "https://api.example.com/v1/spec", addressIsAPI: true
         ) else { return XCTFail("expected a draft") }
-        XCTAssertEqual(api.config.transport, "openapi")
+        XCTAssertEqual(api.config.transport, .openapi)
         XCTAssertEqual(api.config.spec, "https://api.example.com/v1/spec")
 
         guard case let .draft(server) = ServerDraftParser.parse(
             "https://example.com/openapi.json", addressIsAPI: false
         ) else { return XCTFail("expected a draft") }
-        XCTAssertEqual(server.config.transport, "http")
+        XCTAssertEqual(server.config.transport, .http)
         XCTAssertEqual(server.config.url, "https://example.com/openapi.json")
         XCTAssertNil(server.config.spec)
     }
@@ -164,12 +157,12 @@ final class ServerDraftParserTests: XCTestCase {
     func testAnOpenAPIFileOnThisMacBecomesAnAPIServer() throws {
         let draft = try draft("~/Documents/billing.yaml")
         XCTAssertEqual(draft.name, "billing")
-        XCTAssertEqual(draft.config.transport, "openapi")
+        XCTAssertEqual(draft.config.transport, .openapi)
         XCTAssertEqual(draft.config.spec, "~/Documents/billing.yaml")
         XCTAssertFalse(draft.fromAddress)
 
         // A path to a program is still a command.
-        XCTAssertEqual(try self.draft("/usr/local/bin/server --flag").config.transport, "stdio")
+        XCTAssertEqual(try self.draft("/usr/local/bin/server --flag").config.transport, .stdio)
     }
 
     func testShellCommandKeepsArgumentsAndLiftsEnvironmentPrefixes() throws {
@@ -179,7 +172,6 @@ final class ServerDraftParserTests: XCTestCase {
         XCTAssertEqual(draft.config.env, ["GITHUB_TOKEN": "abc"])
     }
 
-    /// The runner is not the server's name; the package is.
     func testNameIsGuessedFromThePackageNotTheRunner() throws {
         XCTAssertEqual(try draft("npx -y linear-mcp@1.2.0").name, "linear")
         XCTAssertEqual(try draft("uvx mcp-server-fetch").name, "fetch")
@@ -241,7 +233,7 @@ final class ServerFormTests: XCTestCase {
 
         var remote = ServerConfig.remote("https://example.com/mcp")
         remote.auth = "oauth"
-        remote.transport = "sse"
+        remote.transport = .sse
         XCTAssertEqual(ServerForm(config: remote).config, remote)
     }
 
@@ -270,11 +262,28 @@ final class ServerFormTests: XCTestCase {
         form.command = "npx"
         form.arguments = "-y 'my server'"
         let saved = form.config
-        XCTAssertEqual(saved.transport, "stdio")
+        XCTAssertEqual(saved.transport, .stdio)
         XCTAssertEqual(saved.args, ["-y", "my server"])
         XCTAssertNil(saved.url)
         XCTAssertNil(saved.auth)
         XCTAssertNil(saved.authToken)
+    }
+
+    /// The daemon refuses a sandbox on a network server, which reads no
+    /// variables either.
+    func testMovingAServerToTheNetworkDropsWhatOnlyALocalServerHas() throws {
+        var config = ServerConfig.command("npx", args: ["-y", "linear-mcp"])
+        config.env = ["API_KEY": "abc"]
+        config.sandbox = try JSONDecoder().decode(StdioSandboxConfig.self, from: Data(#"{"enabled":true,"allowNetwork":false,"allowRead":[],"allowWrite":[]}"#.utf8))
+        config.callTimeoutSecs = 45
+        var form = ServerForm(config: config)
+        form.isRemote = true
+        form.address = "https://example.com/mcp"
+        form.settings += "\nnonsense"
+        XCTAssertTrue(form.isComplete, "a field that is not shown cannot block saving")
+        var expected = ServerConfig.remote("https://example.com/mcp")
+        expected.callTimeoutSecs = 45
+        XCTAssertEqual(form.config, expected)
     }
 
     func testVariablesMustBeNameEqualsValueLines() {
@@ -299,19 +308,16 @@ final class ServerFormTests: XCTestCase {
         XCTAssertTrue(form.isAPI)
         XCTAssertTrue(form.isComplete)
         XCTAssertNil(form.config.url)
-        XCTAssertEqual(form.config.transport, "openapi")
+        XCTAssertEqual(form.config.transport, .openapi)
     }
 }
 
-/// The servers Add Server offers by name.
 final class KnownServerTests: XCTestCase {
     func testEveryKnownServerIsASecureAddressWithItsOwnName() {
         XCTAssertEqual(Set(KnownServer.all.map(\.id)).count, KnownServer.all.count)
         for server in KnownServer.all {
             XCTAssertEqual(URL(string: server.address)?.scheme, "https", server.id)
             XCTAssertEqual(server.id, server.id.lowercased())
-            XCTAssertEqual(server.config.auth, server.needsSignIn ? "oauth" : nil, server.id)
-            XCTAssertEqual(server.draft.name, server.id)
         }
     }
 

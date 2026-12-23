@@ -22,10 +22,8 @@ extension SettingsPage {
     }
 }
 
-/// Everything a person owns about Plug, opened from Plug at the top of the
-/// sidebar. The pages are one line each with a coloured tile, as in Rex; a
-/// page that needs the person says so with a mark at the end of its line.
-/// Plug's own status is on General, so it is not said again in this list.
+/// The pages of Settings. Plug's own status is on General, so it is not said
+/// again in this list.
 struct SettingsView: View {
     let model: AppModel
     @Bindable var router: Router
@@ -38,8 +36,8 @@ struct SettingsView: View {
     var body: some View {
         ListDetail {
             List(selection: Binding(
-                get: { router.settingsPage },
-                set: { if let page = $0 { router.settingsPage = page } }
+                get: { router.place.settingsPage },
+                set: { if let page = $0 { router.place.settingsPage = page } }
             )) {
                 ForEach(SettingsPage.allCases) { page in
                     SettingsPageRow(page: page, mark: mark(for: page))
@@ -49,7 +47,7 @@ struct SettingsView: View {
             }
         } detail: {
             Group {
-                switch router.settingsPage {
+                switch router.place.settingsPage {
                 case .general:
                     GeneralPage(model: model, settings: settings, run: run)
                 case .permissions:
@@ -60,7 +58,7 @@ struct SettingsView: View {
                     AdvancedPage(model: model, run: run)
                 }
             }
-            .id(router.settingsPage)
+            .id(router.place.settingsPage)
         }
         .pageSubtitle(nil)
         // Read when the section is opened or comes back on screen, when Plug
@@ -82,13 +80,11 @@ struct SettingsView: View {
         let serviceEnabled: Bool
     }
 
-    /// What a page's line ends with, if anything: a page that needs the
-    /// person, or a checkup that came back clean.
     private func mark(for page: SettingsPage) -> SettingsPageRow.Mark? {
         switch page {
         case .permissions:
             let off = settings.permissionsTurnedOff(serviceEnabled: model.serviceEnabled, notify: notify)
-            return off > 0 ? .needsYou(off == 1 ? "1 permission turned off" : "\(off) permissions turned off") : nil
+            return off > 0 ? .needsYou("\(off.counted("permission")) turned off") : nil
         case .checkup:
             if settings.checking { return .working }
             if let error = settings.checkupError { return .needsYou(error) }
@@ -102,8 +98,6 @@ struct SettingsView: View {
     }
 }
 
-/// One page of Settings in the list: its tile and its name on one line, and
-/// at the end a mark when the page has news.
 private struct SettingsPageRow: View {
     enum Mark: Equatable {
         case needsYou(String)
@@ -146,7 +140,6 @@ private struct SettingsPageRow: View {
     }
 }
 
-/// How Plug is doing, in the words the Settings list and the Plug page share.
 enum PlugStatusLine {
     static func text(runtime: PlugSituation.Runtime, uptime: UInt64) -> String {
         switch runtime {
@@ -162,7 +155,6 @@ enum PlugStatusLine {
     }
 }
 
-/// The top of the Checkup page: its tile, its name, and one line about it.
 private struct PageHeader<Controls: View>: View {
     let page: SettingsPage
     let subtitle: String
@@ -177,11 +169,6 @@ private struct PageHeader<Controls: View>: View {
     }
 }
 
-// MARK: - General
-
-/// Plug itself first, as Rex opens its settings on its server: whether it
-/// runs and for how long, Restart and Turn Off, and the address other
-/// clients use. Then how Plug starts and speaks up, its updates, and its files.
 private struct GeneralPage: View {
     let model: AppModel
     let settings: SettingsState
@@ -254,10 +241,8 @@ private struct GeneralPage: View {
     }
 }
 
-/// Plug at the top of its page, as Rex puts its server: the app's icon, its
-/// name, whether it is running and for how long with the details a click
-/// away, and its two actions, Restart and a red Turn Off. It reads the model
-/// itself, so Plug's state redraws this card and not the page.
+/// It reads the model itself, so Plug's state redraws this card and not the
+/// page.
 private struct ServiceHero: View {
     let model: AppModel
     let run: (PlugIntent) -> Void
@@ -304,7 +289,6 @@ private struct ServiceHero: View {
                 WaitingDots()
             }
             if runtime == .off {
-                // The menu bar panel has the same switch; this is the window's.
                 Button("Turn On") { run(.setServiceEnabled(true)) }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.gate.isChangingService)
@@ -317,7 +301,6 @@ private struct ServiceHero: View {
                     .disabled(model.gate.isChangingService || model.gate.isRestartingService)
             }
             }
-            // The buttons keep their width; a long status wraps instead.
             .fixedSize()
         }
         .padding(.vertical, Metric.hairline)
@@ -342,8 +325,6 @@ private struct ServiceHero: View {
         }
     }
 }
-
-// MARK: - Checkup
 
 private struct CheckupPage: View {
     let settings: SettingsState
@@ -390,17 +371,14 @@ private struct CheckupPage: View {
     }
 
     private func passedTitle(_ report: CheckupReport) -> String {
-        report.passed.count == 1 ? "1 check passed" : "\(report.passed.count) checks passed"
+        "\(report.passed.count.counted("check")) passed"
     }
 }
 
-/// One checked thing: a glyph for the outcome, a plain title, the detail,
-/// and what to do when it did not pass.
 private struct CheckRow: View {
     let check: Check
 
     var body: some View {
-        // A state disc leading the row, as Rex lists its states.
         HStack(alignment: .firstTextBaseline, spacing: Metric.snug) {
             StatusDisc(icon, color: color, size: Metric.rowGlyph)
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
@@ -424,7 +402,6 @@ private struct CheckRow: View {
         .accessibilityLabel("\(check.title), \(spokenResult). \(check.message)\(fix.map { " \($0)" } ?? "")")
     }
 
-    /// What to do about it, for a check that did not pass.
     private var fix: String? {
         check.result == .pass ? nil : check.fix
     }
@@ -454,10 +431,6 @@ private struct CheckRow: View {
     }
 }
 
-// MARK: - Permissions
-
-/// What Plug itself needs from macOS, and whether it has it. A row with
-/// nothing to fix says so and offers nothing.
 private struct PermissionsPage: View {
     let model: AppModel
     let settings: SettingsState
@@ -505,8 +478,6 @@ private struct PermissionsPage: View {
     }
 }
 
-/// One thing Plug needs from macOS: what it is for, where it stands, and the
-/// way to System Settings when the person has turned it off there.
 private struct PermissionRow: View {
     let title: String
     let detail: String
@@ -557,10 +528,6 @@ private struct PermissionRow: View {
     }
 }
 
-// MARK: - Files
-
-/// What sits behind the ⓘ beside Plug's status: the few facts someone
-/// checking on Plug asks for, as Rex shows its server's.
 private struct ServiceDetails: View {
     let model: AppModel
 
@@ -589,8 +556,6 @@ private struct ServiceDetails: View {
     }
 }
 
-/// The address a client without a switch here is given, with a button that
-/// copies it, as Rex shows its remote address.
 private struct ClientAddressSection: View {
     let model: AppModel
     @State private var copied = false
@@ -600,8 +565,7 @@ private struct ClientAddressSection: View {
             Section {
                 LabeledContent {
                     Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(address, forType: .string)
+                        NSPasteboard.copy(address)
                         copied = true
                         AccessibilityNotification.Announcement("Address copied").post()
                     } label: {
@@ -624,8 +588,8 @@ private struct ClientAddressSection: View {
     }
 }
 
-/// Plug's version. A view of its own, so a new answer from Plug redraws this
-/// line and not the page around it.
+/// A view of its own, so a new answer from Plug redraws this line and not the
+/// page around it.
 private struct VersionText: View {
     let model: AppModel
 
@@ -635,7 +599,6 @@ private struct VersionText: View {
     }
 }
 
-/// Where Plug keeps its settings and its logs.
 private struct FilesSection: View {
     let model: AppModel
     let settings: SettingsState
@@ -677,8 +640,7 @@ private struct FilesSection: View {
     }
 }
 
-/// How long Plug has run, as Rex says how long its server has: "24m",
-/// "3h 5m", "2d 4h". Nothing before the first minute, while Plug settles.
+/// "24m", "3h 5m", "2d 4h". Nothing before the first minute, while Plug settles.
 enum Uptime {
     static func short(_ seconds: UInt64) -> String? {
         let minutes = seconds / 60
@@ -690,18 +652,13 @@ enum Uptime {
     }
 }
 
-// MARK: - Advanced
-
-/// What most people never need, each in one plain line: reaching Plug from
-/// other devices, where keys are kept, and what is still being tried. A
-/// change that waits for Plug to start again says so at the top.
 private struct AdvancedPage: View {
     let model: AppModel
     let run: (PlugIntent) -> Void
 
     var body: some View {
         let snapshot = model.snapshot
-        let remote = snapshot.remote ?? RemoteAccess(publicBaseUrl: nil, authMode: "auto", signIn: "none")
+        let remote = snapshot.remote ?? RemoteAccess(publicBaseUrl: nil, authMode: .automatic, signIn: .nothing)
         DetailForm {
             if !(snapshot.restartPending ?? []).isEmpty {
                 Section {
@@ -710,7 +667,7 @@ private struct AdvancedPage: View {
                 }
             }
             OtherDevicesSection(remote: remote, canMutate: model.canMutate, run: run)
-            if remote.signIn == "oauth" {
+            if remote.signIn == .oauth {
                 PasskeysSection(passkeys: snapshot.ownerPasskeys ?? [], canMutate: model.canMutate, run: run)
             }
             KeysSection(servers: snapshot.keysInFile ?? [], canMutate: model.canMutate, run: run)
@@ -723,12 +680,10 @@ private struct AdvancedPage: View {
     }
 }
 
-/// The address a tunnel gives Plug, and what a device has to show to use it.
 private struct OtherDevicesSection: View {
     let remote: RemoteAccess
     let canMutate: Bool
     let run: (PlugIntent) -> Void
-    /// The address as it is being typed.
     @State private var draft = ""
     @FocusState private var typing: Bool
 
@@ -746,12 +701,12 @@ private struct OtherDevicesSection: View {
                 get: { remote.authMode },
                 set: { run(.setRemoteAccess(publicURL: remote.publicBaseUrl, authMode: $0)) }
             )) {
-                Text("Automatic").tag("auto")
-                Text("Passkey").tag("oauth")
-                Text("Key").tag("bearer")
+                Text("Automatic").tag(DeviceSignIn.automatic)
+                Text("Passkey").tag(DeviceSignIn.oauth)
+                Text("Key").tag(DeviceSignIn.bearer)
                 // Never offered, only shown when the file already says so.
-                if remote.authMode == "none" {
-                    Text("Nothing").tag("none")
+                if remote.authMode == .nothing {
+                    Text("Nothing").tag(DeviceSignIn.nothing)
                 }
             } label: {
                 Text("Devices sign in with")
@@ -773,21 +728,18 @@ private struct OtherDevicesSection: View {
         run(.setRemoteAccess(publicURL: typed.isEmpty ? nil : typed, authMode: remote.authMode))
     }
 
-    /// What a device is asked for, once Automatic is worked out.
     static func note(_ remote: RemoteAccess) -> String {
         switch remote.signIn {
-        case "oauth": "You approve each new device with your passkey."
-        case "bearer": "Each device uses Plug's key."
-        default:
-            remote.authMode == "none"
+        case .oauth: "You approve each new device with your passkey."
+        case .bearer: "Each device uses Plug's key."
+        case .nothing, .automatic:
+            remote.authMode == .nothing
                 ? "Anyone who can reach Plug can use it."
                 : "Only this Mac can reach Plug, so nothing is asked."
         }
     }
 }
 
-/// The passkeys that approve new devices. Adding one happens in the
-/// browser, where the Mac or a phone makes it.
 private struct PasskeysSection: View {
     let passkeys: [OwnerPasskey]
     let canMutate: Bool
@@ -843,8 +795,6 @@ private struct PasskeysSection: View {
     }
 }
 
-/// Whether any key is still written in the settings file, and the button
-/// that moves them all to the Keychain.
 private struct KeysSection: View {
     let servers: [String]
     let canMutate: Bool

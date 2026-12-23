@@ -1,6 +1,5 @@
 @preconcurrency import Foundation
 
-/// One thing that was checked, in words a person can act on.
 struct Check: Identifiable, Equatable, Sendable, Decodable {
     enum Result: String, Equatable, Sendable {
         case pass, warn, fail
@@ -13,7 +12,6 @@ struct Check: Identifiable, Equatable, Sendable, Decodable {
     let title: String
     let result: Result
     let message: String
-    /// What the runtime suggests doing about it, when it has a suggestion.
     let fix: String?
 
     private enum CodingKeys: String, CodingKey {
@@ -49,7 +47,6 @@ struct Check: Identifiable, Equatable, Sendable, Decodable {
     }
 }
 
-/// Everything that was checked, and whether any of it needs a person.
 struct Checkup: Equatable, Sendable, Decodable {
     let checks: [Check]
 
@@ -57,90 +54,46 @@ struct Checkup: Equatable, Sendable, Decodable {
     var warnings: [Check] { checks.filter { $0.result == .warn } }
     var isClean: Bool { problems.isEmpty && warnings.isEmpty }
 
-    /// One line for the top of the panel, in the same plain register the rest
-    /// of the app uses.
     var headline: String {
         if checks.isEmpty { return "Nothing was checked" }
         if isClean { return "All \(checks.count) checks passed" }
         var parts: [String] = []
         if !problems.isEmpty {
-            parts.append(problems.count == 1 ? "1 problem" : "\(problems.count) problems")
+            parts.append(problems.count.counted("problem"))
         }
         if !warnings.isEmpty {
-            parts.append(warnings.count == 1 ? "1 warning" : "\(warnings.count) warnings")
+            parts.append(warnings.count.counted("warning"))
         }
         return parts.joined(separator: ", ")
     }
 
-    /// Trouble first, because that is what the checkup was run for.
     var ordered: [Check] {
         problems + warnings + checks.filter { $0.result == .pass }
     }
 }
 
-enum CheckupError: LocalizedError, AdvisedError, Equatable {
-    case serviceMissing
-    case unreadable
-
-    var errorDescription: String? {
-        switch self {
-        case .serviceMissing: "Plug is damaged. Download it again and replace this copy."
-        case .unreadable: "Plug gave an answer it could not read. Try again."
-        }
-    }
-}
-
 protocol CheckupRunning: Sendable {
     func run() async throws -> Checkup
-    /// Where the settings file lives, for the button that reveals it.
     func configPath() async -> URL?
 }
 
-/// Runs `plug doctor` and reads the result.
-///
-/// The checks themselves live in the runtime, where they can see the config,
-/// the port, the launchd jobs and the servers. The app asks the same question
-/// the terminal asks and shows the answer in rows instead of lines.
+/// The checks live in the CLI, where they can see the config, the port, the
+/// launchd jobs and the servers.
 struct CheckupService: CheckupRunning {
-    private let runner: any ProcessRunning
-    private let executable: URL?
-    private let timeout: Duration
+    private let plug: PlugCommand
 
-    init(
-        runner: any ProcessRunning = ProcessRunner(),
-        timeout: Duration = .seconds(60),
-        executable: URL? = BundledPlug.executable
-    ) {
-        self.runner = runner
-        self.timeout = timeout
-        self.executable = executable
+    init(runner: any ProcessRunning = ProcessRunner(), executable: URL? = BundledPlug.executable) {
+        plug = PlugCommand(runner: runner, executable: executable)
     }
 
     func run() async throws -> Checkup {
-        guard let executable else { throw CheckupError.serviceMissing }
-        // A checkup that finds problems exits non-zero. That is the answer, not
-        // a failure, so the exit status is deliberately not consulted.
-        let result = try await runner.run(
-            executable: executable,
-            arguments: ["doctor", "--output", "json"],
-            timeout: timeout
+        try PlugCommand.read(
+            Checkup.self, from: await plug.run(["doctor", "--output", "json"], timeout: .seconds(60))
         )
-        do {
-            return try JSONDecoder().decode(Checkup.self, from: result.stdout)
-        } catch {
-            throw CheckupError.unreadable
-        }
     }
 
     func configPath() async -> URL? {
-        guard let executable else { return nil }
-        guard let result = try? await runner.run(
-            executable: executable,
-            arguments: ["config", "path"],
-            timeout: .seconds(15)
-        ) else { return nil }
-        let text = String(data: result.stdout, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return text.isEmpty ? nil : URL(filePath: text)
+        guard let result = try? await plug.run(["config", "path"], timeout: .seconds(15)) else { return nil }
+        return result.stdoutText.isEmpty ? nil : URL(filePath: result.stdoutText)
     }
 }

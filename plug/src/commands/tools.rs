@@ -1,8 +1,8 @@
 use dialoguer::console::style;
 use dialoguer::{MultiSelect, Select};
 
+use crate::OutputFormat;
 use crate::commands::config::load_editable_config;
-use crate::runtime::ensure_daemon_with_feedback;
 use crate::ui::{
     can_prompt_interactively, cli_prompt_theme, print_banner, print_info_line, print_label_value,
     print_success_line,
@@ -11,8 +11,32 @@ use crate::views::tools::{
     ToolInventoryGroup, ToolInventoryItem, print_empty_tool_inventory, print_tool_inventory,
     tools_json,
 };
-use crate::{OutputFormat, ToolCommands};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(clap::Subcommand)]
+pub(crate) enum ToolCommands {
+    /// Switch tools off for every client
+    #[command(name = "off", alias = "disable")]
+    Disable {
+        /// Switch off every tool from this server
+        #[arg(long)]
+        server: Option<String>,
+        /// Tool names or glob patterns, such as `github__delete_*`
+        patterns: Vec<String>,
+    },
+    /// Switch tools back on
+    #[command(name = "on", alias = "enable")]
+    Enable {
+        /// Switch on every tool from this server
+        #[arg(long)]
+        server: Option<String>,
+        /// Tool names or glob patterns, such as `github__delete_*`
+        patterns: Vec<String>,
+    },
+    /// List the tools that are off
+    #[command(name = "off-list", alias = "disabled")]
+    Disabled,
+}
 
 pub(crate) async fn cmd_tool_command(
     config_path: Option<&std::path::PathBuf>,
@@ -32,13 +56,8 @@ pub(crate) async fn cmd_tool_command(
     }
 }
 
-/// The patterns to change: those given, or every tool of `server`.
-///
-/// The daemon knows which server each tool it lists came from, so the live
-/// config gets patterns from that. An offline `--config` file has no tool
-/// list; it gets a wildcard for each prefix the server's tools are named
-/// under. Turning a server back on also takes off each of its tools that
-/// was turned off by name.
+/// The patterns to change: those given, or every tool of `server`. An
+/// offline `--config` file has no tool list to go by.
 async fn tool_patterns_for_server(
     config_path: Option<&std::path::PathBuf>,
     server: Option<String>,
@@ -52,87 +71,41 @@ async fn tool_patterns_for_server(
         anyhow::bail!("pass either patterns or `--server`, not both");
     }
     let (_, config) = load_editable_config(config_path)?;
-    let Some(server_config) = config.servers.get(&server) else {
+    if !config.servers.contains_key(&server) {
         anyhow::bail!("unknown server `{server}`");
-    };
-    let mut patterns = if config_path.is_some() {
-        offline_server_patterns(&config, &server, server_config)?
+    }
+    let listed = if config_path.is_some() {
+        if !config.enable_prefix {
+            anyhow::bail!(
+                "tool names carry no server prefix in this config; name the tools instead"
+            );
+        }
+        None
     } else {
-        ensure_daemon_with_feedback(None, false).await?;
-        let tools = match crate::ipc_client::request(plug_core::ipc::IpcRequest::ListTools).await? {
-            plug_core::ipc::IpcResponse::Tools { tools } => tools,
-            plug_core::ipc::IpcResponse::Error { message, .. } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected daemon response: {other:?}"),
-        };
-        live_server_patterns(&tools, &server, &config.prefix_delimiter)
+        crate::service::ensure_started(None).await?;
+        match crate::ipc_client::request(plug_core::ipc::IpcRequest::ListTools)
+            .await
+            .map_err(crate::ipc_client::IpcClientError::without_code)?
+        {
+            plug_core::ipc::IpcResponse::Tools { tools } => Some(tools),
+            other => return Err(crate::ipc_client::unexpected(other)),
+        }
     };
+    let listed: Option<Vec<_>> = listed.as_ref().map(|tools| {
+        tools
+            .iter()
+            .map(|tool| plug_core::tool_naming::ListedTool {
+                name: &tool.name,
+                server: &tool.server_id,
+            })
+            .collect()
+    });
+    let patterns =
+        plug_core::tool_naming::server_tool_patterns(&config, &server, listed.as_deref(), enabling);
     if patterns.is_empty() {
         anyhow::bail!("`{server}` lists no tools right now; name the tools instead");
     }
-    if enabling {
-        let named: Vec<String> = config
-            .disabled_tools
-            .iter()
-            .filter(|entry| {
-                !entry.contains('*') && plug_core::tool_patterns::is_disabled_tool(&patterns, entry)
-            })
-            .cloned()
-            .collect();
-        patterns.extend(named);
-        patterns.dedup();
-        // A tool cannot be turned on while a wildcard still covers it.
-        patterns.sort_by_key(|pattern| !pattern.contains('*'));
-    }
     Ok(patterns)
-}
-
-/// `server`'s listed tools as patterns: a wildcard for a prefix only its
-/// tools are listed under, so a tool it adds later is covered too, and the
-/// tool's own name under a prefix another server's tools share.
-fn live_server_patterns(
-    tools: &[plug_core::ipc::IpcToolInfo],
-    server: &str,
-    delimiter: &str,
-) -> Vec<String> {
-    // Patterns match without regard to case.
-    let prefix_of = |name: &str| {
-        name.split_once(delimiter)
-            .map(|(prefix, _)| prefix.to_ascii_lowercase())
-    };
-    let shared: std::collections::HashSet<String> = tools
-        .iter()
-        .filter(|tool| tool.server_id != server)
-        .filter_map(|tool| prefix_of(&tool.name))
-        .collect();
-    let mut patterns: Vec<String> = tools
-        .iter()
-        .filter(|tool| tool.server_id == server)
-        .map(|tool| match tool.name.split_once(delimiter) {
-            Some((prefix, _)) if !shared.contains(&prefix.to_ascii_lowercase()) => {
-                format!("{prefix}{delimiter}*")
-            }
-            _ => tool.name.clone(),
-        })
-        .collect();
-    patterns.sort();
-    patterns.dedup();
-    patterns
-}
-
-fn offline_server_patterns(
-    config: &plug_core::config::Config,
-    server: &str,
-    server_config: &plug_core::config::ServerConfig,
-) -> anyhow::Result<Vec<String>> {
-    if !config.enable_prefix {
-        anyhow::bail!("tool names carry no server prefix in this config; name the tools instead");
-    }
-    Ok(
-        plug_core::tool_naming::server_prefixes(server, server_config, None)
-            .into_iter()
-            .map(|prefix| format!("{prefix}{}*", config.prefix_delimiter))
-            .collect(),
-    )
 }
 
 /// Turn each pattern on or off through the mutation every config edit
@@ -226,7 +199,9 @@ pub(crate) async fn cmd_tool_disable(
     let (_, config) = load_editable_config(config_path)?;
 
     if patterns.is_empty() {
-        ensure_daemon_with_feedback(config_path, true).await?;
+        if crate::service::ensure_started(config_path).await? {
+            print_info_line("Started background service.");
+        }
         let mut all_tools: Vec<String> = if let Ok(plug_core::ipc::IpcResponse::Tools { tools }) =
             crate::ipc_client::request(plug_core::ipc::IpcRequest::ListTools).await
         {
@@ -471,44 +446,6 @@ mod tests {
         let path = plug_core::paths::test::scratch(&format!("tools-{label}")).join("config.toml");
         plug_core::operator::persist_config_atomic(&path, config).expect("write config");
         path
-    }
-
-    fn tool(name: &str, server_id: &str) -> plug_core::ipc::IpcToolInfo {
-        serde_json::from_value(serde_json::json!({
-            "name": name,
-            "server_id": server_id,
-            "description": null,
-            "title": null,
-        }))
-        .expect("tool info")
-    }
-
-    /// A server's tools are the ones the router routes to it, whatever
-    /// prefix they are listed under: a group's, or one with a second
-    /// account's name added. A prefix another server's tools also carry is
-    /// not taken whole.
-    #[test]
-    fn a_servers_tools_are_the_ones_routed_to_it() {
-        let tools = [
-            tool("GmailWorkspace__search_messages", "workspace"),
-            tool("GmailWorkspace__send_message", "workspace"),
-            tool("GoogleDrive__list_items", "workspace"),
-            tool("Workspace__render_page_to_image", "workspace"),
-            tool("GmailGoogleWork__search_messages", "google-work"),
-            tool("GoogleDrive__empty_trash", "drive-extras"),
-            tool("Slack__search_messages", "slack"),
-            tool("SlackWork__search_messages", "slack-work"),
-        ];
-        assert_eq!(
-            live_server_patterns(&tools, "workspace", "__"),
-            [
-                "GmailWorkspace__*",
-                "GoogleDrive__list_items",
-                "Workspace__*",
-            ]
-        );
-        assert_eq!(live_server_patterns(&tools, "slack", "__"), ["Slack__*"]);
-        assert!(live_server_patterns(&tools, "github", "__").is_empty());
     }
 
     /// Offline there is no tool list, so a server's patterns are the

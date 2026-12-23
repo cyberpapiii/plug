@@ -1,0 +1,266 @@
+no bearer
+    401 | content-type: application/json | www-authenticate: Bearer | {"error":{"code":-32001,"message":"authentication required"},"id":null,"jsonrpc":"2.0"}
+no token
+    401 | content-type: application/json | www-authenticate: Bearer resource_metadata="https://plug.example.com/.well-known/oauth-protected-resource", scope="tools:read" | {"error":{"code":-32001,"message":"authentication required"},"id":null,"jsonrpc":"2.0"}
+no token, one server
+    401 | content-type: application/json | www-authenticate: Bearer resource_metadata="https://plug.example.com/.well-known/oauth-protected-resource/mcp/mail", scope="tools:read" | {"error":{"code":-32001,"message":"authentication required"},"id":null,"jsonrpc":"2.0"}
+foreign page
+    403 | content-type: text/plain; charset=utf-8 | forbidden
+not JSON
+    415 | content-type: text/plain; charset=utf-8 | content type must be application/json
+foreign session
+    404 | content-type: text/plain; charset=utf-8 | session not found
+foreign session, GET
+    404 | content-type: text/plain; charset=utf-8 | session not found
+foreign session, DELETE
+    404 | content-type: text/plain; charset=utf-8 | session not found
+foreign session, not JSON
+    404 | content-type: text/plain; charset=utf-8 | session not found
+repeated session header
+    400 | content-type: text/plain; charset=utf-8 | duplicate Mcp-Session-Id header
+malformed JSON
+    400 | content-type: application/json | {"error":{"code":-32700,"message":"Parse error"},"id":null,"jsonrpc":"2.0"}
+not JSON-RPC
+    400 | content-type: application/json | {"error":{"code":-32600,"message":"Invalid Request"},"id":null,"jsonrpc":"2.0"}
+no session
+    400 | content-type: text/plain; charset=utf-8 | session ID required
+unknown session
+    404 | content-type: text/plain; charset=utf-8 | session not found
+session at another address
+    404 | content-type: text/plain; charset=utf-8 | session not found
+an error from the client
+    400 | content-type: text/plain; charset=utf-8 | unexpected error message from client
+a notification
+    202 | 
+method header disagrees
+    400 | content-type: application/json | {"error":{"code":-32020,"message":"Header mismatch: Mcp-Method header value 'tools/list' does not match body value 'ping'"},"id":1,"jsonrpc":"2.0"}
+modern, method header missing
+    400 | content-type: application/json | mcp-protocol-version: 2026-07-28 | {"error":{"code":-32020,"message":"Header mismatch: modern requests require Mcp-Method"},"id":1,"jsonrpc":"2.0"}
+modern, with a session
+    400 | content-type: text/plain; charset=utf-8 | modern requests must not use Mcp-Session-Id
+modern, unsupported notification
+    400 | content-type: text/plain; charset=utf-8 | modern HTTP notification is not supported
+modern, a response
+    400 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2026-07-28 | {"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"missing or invalid modern request metadata"}}
+GET without event-stream
+    406 | content-type: text/plain; charset=utf-8 | accept header must include text/event-stream
+GET stream
+    200 | content-type: text/event-stream | cache-control: no-store | x-content-type-options: nosniff | x-accel-buffering: no
+GET without a session
+    400 | content-type: text/plain; charset=utf-8 | session ID required
+ping
+    200 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | {"jsonrpc":"2.0","id":1,"result":
+initialize
+    200 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2025-11-25 | mcp-session-id: <session> | {"jsonrpc":"2.0","id":1,"result":
+a call that fails
+    200 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | {"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"tool not found: missing"}}
+a call that may stream
+    200 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | {"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"tool not found: missing"}}
+modern call that fails
+    404 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2026-07-28 | {"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"tool not found: missing"}}
+modern listener
+    200 | content-type: text/event-stream | cache-control: no-store | x-content-type-options: nosniff | x-accel-buffering: no | mcp-protocol-version: 2026-07-28
+DELETE
+    200 | 
+DELETE again
+    404 | content-type: text/plain; charset=utf-8 | session not found
+too many sessions
+    429 | content-type: text/plain; charset=utf-8 | too many sessions
+an internal error
+    500 | content-type: text/plain; charset=utf-8 | internal server error
+an event scope is missing
+    403 | content-type: application/json | www-authenticate: Bearer error="insufficient_scope", scope="events:read", resource_metadata="https://plug.example.com/m" | {"error":{"code":-32005,"message":"insufficient scope"},"id":null,"jsonrpc":"2.0"}
+a long call
+    200 | content-type: text/event-stream | cache-control: no-store | x-content-type-options: nosniff | x-accel-buffering: no
+a long call with progress
+    200 | content-type: text/event-stream | cache-control: no-store | x-content-type-options: nosniff | x-accel-buffering: no | mcp-protocol-version: 2025-11-25
+a long modern call
+    200 | content-type: text/event-stream | cache-control: no-store | x-content-type-options: nosniff | x-accel-buffering: no | mcp-protocol-version: 2026-07-28
+
+200 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2025-11-25 | mcp-session-id: <session> | {"jsonrpc":"2.0","id":1,"result":
+    modern off, header none, metadata none, initialize 2025-11-25
+    modern off, header none, metadata legacy, initialize 2025-11-25
+    modern off, header legacy, metadata none, initialize 2025-11-25
+    modern off, header legacy, metadata legacy, initialize 2025-11-25
+    modern on, header none, metadata none, initialize 2025-11-25
+    modern on, header none, metadata legacy, initialize 2025-11-25
+    modern on, header legacy, metadata none, initialize 2025-11-25
+    modern on, header legacy, metadata legacy, initialize 2025-11-25
+
+200 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2026-07-28 | {"jsonrpc":"2.0","id":1,"result":
+    modern on, header modern, metadata modern, server/discover
+
+200 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | {"jsonrpc":"2.0","id":1,"result":
+    modern off, header none, metadata none, ping
+    modern off, header none, metadata legacy, ping
+    modern off, header none, metadata other, ping
+    modern off, header legacy, metadata none, ping
+    modern off, header legacy, metadata legacy, ping
+    modern on, header none, metadata none, ping
+    modern on, header none, metadata legacy, ping
+    modern on, header none, metadata other, ping
+    modern on, header legacy, metadata none, ping
+    modern on, header legacy, metadata legacy, ping
+
+202 | 
+    modern off, header none, metadata none, notifications/cancelled
+    modern off, header none, metadata legacy, notifications/cancelled
+    modern off, header none, metadata other, notifications/cancelled
+    modern off, header legacy, metadata none, notifications/cancelled
+    modern off, header legacy, metadata legacy, notifications/cancelled
+    modern on, header none, metadata none, notifications/cancelled
+    modern on, header none, metadata legacy, notifications/cancelled
+    modern on, header none, metadata other, notifications/cancelled
+    modern on, header legacy, metadata none, notifications/cancelled
+    modern on, header legacy, metadata legacy, notifications/cancelled
+    modern on, header modern, metadata none, notifications/cancelled
+    modern on, header modern, metadata modern, notifications/cancelled
+
+400 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2026-07-28 | {"jsonrpc":"2.0","id":1,"error":{"code":-32020,"message":"MCP protocol version header and body metadata disagree"}}
+    modern on, header legacy, metadata modern, ping
+    modern on, header legacy, metadata modern, server/discover
+    modern on, header legacy, metadata modern, initialize 2025-11-25
+    modern on, header legacy, metadata modern, initialize 2026-07-28
+    modern on, header legacy, metadata other, ping
+    modern on, header legacy, metadata other, server/discover
+    modern on, header legacy, metadata other, initialize 2025-11-25
+    modern on, header legacy, metadata other, initialize 2026-07-28
+    modern on, header modern, metadata legacy, ping
+    modern on, header modern, metadata legacy, server/discover
+    modern on, header modern, metadata legacy, initialize 2025-11-25
+    modern on, header modern, metadata legacy, initialize 2026-07-28
+    modern on, header modern, metadata other, ping
+    modern on, header modern, metadata other, server/discover
+    modern on, header modern, metadata other, initialize 2025-11-25
+    modern on, header modern, metadata other, initialize 2026-07-28
+    modern on, header other, metadata legacy, ping
+    modern on, header other, metadata legacy, server/discover
+    modern on, header other, metadata legacy, initialize 2025-11-25
+    modern on, header other, metadata legacy, initialize 2026-07-28
+    modern on, header other, metadata modern, ping
+    modern on, header other, metadata modern, server/discover
+    modern on, header other, metadata modern, initialize 2025-11-25
+    modern on, header other, metadata modern, initialize 2026-07-28
+
+400 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2026-07-28 | {"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"requested":"2099-01-01","supported":["2025-11-25","2026-07-28"]}}}
+    modern on, header other, metadata other, ping
+    modern on, header other, metadata other, server/discover
+    modern on, header other, metadata other, initialize 2025-11-25
+    modern on, header other, metadata other, initialize 2026-07-28
+
+400 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2026-07-28 | {"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"missing or invalid modern request metadata"}}
+    modern on, header modern, metadata none, ping
+    modern on, header modern, metadata none, server/discover
+    modern on, header modern, metadata none, initialize 2025-11-25
+    modern on, header modern, metadata none, initialize 2026-07-28
+
+400 | content-type: text/plain; charset=utf-8 | MCP protocol version header and body metadata disagree
+    modern off, header none, metadata legacy, initialize 2026-07-28
+    modern off, header none, metadata modern, initialize 2025-11-25
+    modern off, header none, metadata other, initialize 2025-11-25
+    modern off, header none, metadata other, initialize 2026-07-28
+    modern off, header legacy, metadata none, initialize 2026-07-28
+    modern off, header legacy, metadata legacy, initialize 2026-07-28
+    modern off, header legacy, metadata modern, ping
+    modern off, header legacy, metadata modern, server/discover
+    modern off, header legacy, metadata modern, notifications/cancelled
+    modern off, header legacy, metadata modern, initialize 2025-11-25
+    modern off, header legacy, metadata modern, initialize 2026-07-28
+    modern off, header legacy, metadata other, ping
+    modern off, header legacy, metadata other, server/discover
+    modern off, header legacy, metadata other, notifications/cancelled
+    modern off, header legacy, metadata other, initialize 2025-11-25
+    modern off, header legacy, metadata other, initialize 2026-07-28
+    modern off, header modern, metadata none, initialize 2025-11-25
+    modern off, header modern, metadata legacy, ping
+    modern off, header modern, metadata legacy, server/discover
+    modern off, header modern, metadata legacy, notifications/cancelled
+    modern off, header modern, metadata legacy, initialize 2025-11-25
+    modern off, header modern, metadata legacy, initialize 2026-07-28
+    modern off, header modern, metadata modern, initialize 2025-11-25
+    modern off, header modern, metadata other, ping
+    modern off, header modern, metadata other, server/discover
+    modern off, header modern, metadata other, notifications/cancelled
+    modern off, header modern, metadata other, initialize 2025-11-25
+    modern off, header modern, metadata other, initialize 2026-07-28
+    modern off, header other, metadata none, initialize 2025-11-25
+    modern off, header other, metadata none, initialize 2026-07-28
+    modern off, header other, metadata legacy, ping
+    modern off, header other, metadata legacy, server/discover
+    modern off, header other, metadata legacy, notifications/cancelled
+    modern off, header other, metadata legacy, initialize 2025-11-25
+    modern off, header other, metadata legacy, initialize 2026-07-28
+    modern off, header other, metadata modern, ping
+    modern off, header other, metadata modern, server/discover
+    modern off, header other, metadata modern, notifications/cancelled
+    modern off, header other, metadata modern, initialize 2025-11-25
+    modern off, header other, metadata modern, initialize 2026-07-28
+    modern off, header other, metadata other, initialize 2025-11-25
+    modern off, header other, metadata other, initialize 2026-07-28
+    modern on, header none, metadata legacy, initialize 2026-07-28
+    modern on, header none, metadata modern, initialize 2025-11-25
+    modern on, header none, metadata other, initialize 2025-11-25
+    modern on, header none, metadata other, initialize 2026-07-28
+    modern on, header legacy, metadata none, initialize 2026-07-28
+    modern on, header legacy, metadata legacy, initialize 2026-07-28
+    modern on, header legacy, metadata modern, notifications/cancelled
+    modern on, header legacy, metadata other, notifications/cancelled
+    modern on, header modern, metadata legacy, notifications/cancelled
+    modern on, header modern, metadata modern, initialize 2025-11-25
+    modern on, header modern, metadata other, notifications/cancelled
+    modern on, header other, metadata none, initialize 2025-11-25
+    modern on, header other, metadata none, initialize 2026-07-28
+    modern on, header other, metadata legacy, notifications/cancelled
+    modern on, header other, metadata modern, notifications/cancelled
+
+400 | content-type: text/plain; charset=utf-8 | modern requests require MCP-Protocol-Version: 2026-07-28
+    modern off, header none, metadata none, server/discover
+    modern off, header none, metadata none, initialize 2026-07-28
+    modern off, header none, metadata legacy, server/discover
+    modern off, header none, metadata modern, ping
+    modern off, header none, metadata modern, server/discover
+    modern off, header none, metadata modern, notifications/cancelled
+    modern off, header none, metadata modern, initialize 2026-07-28
+    modern off, header none, metadata other, server/discover
+    modern off, header legacy, metadata none, server/discover
+    modern off, header legacy, metadata legacy, server/discover
+    modern off, header other, metadata none, server/discover
+    modern off, header other, metadata other, server/discover
+    modern on, header none, metadata none, server/discover
+    modern on, header none, metadata none, initialize 2026-07-28
+    modern on, header none, metadata legacy, server/discover
+    modern on, header none, metadata modern, ping
+    modern on, header none, metadata modern, server/discover
+    modern on, header none, metadata modern, notifications/cancelled
+    modern on, header none, metadata modern, initialize 2026-07-28
+    modern on, header none, metadata other, server/discover
+    modern on, header legacy, metadata none, server/discover
+    modern on, header legacy, metadata legacy, server/discover
+    modern on, header other, metadata none, server/discover
+
+400 | content-type: text/plain; charset=utf-8 | modern requests require matching protocolVersion in params._meta
+    modern off, header modern, metadata none, ping
+    modern off, header modern, metadata none, server/discover
+    modern off, header modern, metadata none, initialize 2026-07-28
+
+400 | content-type: text/plain; charset=utf-8 | unsupported MCP-Protocol-Version: 2026-07-28
+    modern off, header modern, metadata none, notifications/cancelled
+    modern off, header modern, metadata modern, ping
+    modern off, header modern, metadata modern, server/discover
+    modern off, header modern, metadata modern, notifications/cancelled
+    modern off, header modern, metadata modern, initialize 2026-07-28
+
+400 | content-type: text/plain; charset=utf-8 | unsupported MCP-Protocol-Version: 2099-01-01
+    modern off, header other, metadata none, ping
+    modern off, header other, metadata none, notifications/cancelled
+    modern off, header other, metadata other, ping
+    modern off, header other, metadata other, notifications/cancelled
+    modern on, header other, metadata none, ping
+    modern on, header other, metadata none, notifications/cancelled
+    modern on, header other, metadata other, notifications/cancelled
+
+404 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2026-07-28 | {"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"initialize"}}
+    modern on, header modern, metadata modern, initialize 2026-07-28
+
+404 | content-type: application/json | cache-control: no-store | x-content-type-options: nosniff | mcp-protocol-version: 2026-07-28 | {"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"ping"}}
+    modern on, header modern, metadata modern, ping

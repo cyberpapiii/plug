@@ -17,9 +17,6 @@ type BoxedSseStream = BoxStream<'static, Result<sse_stream::Sse, sse_stream::Err
 
 const CHANNEL_CAPACITY: usize = 16;
 
-/// How long a message POST may take unless the server's config says.
-const POST_TIMEOUT: Duration = Duration::from_secs(30);
-
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LegacySseError {
@@ -61,19 +58,13 @@ impl LegacySseError {
 pub struct LegacySseTransportConfig {
     pub uri: Arc<str>,
     pub auth_token: Option<Arc<str>>,
-    pub endpoint_wait_timeout: Duration,
-    /// Bound on each message POST. The server answers on the stream, so the
-    /// POST itself only hands the message over.
-    pub post_timeout: Duration,
-    /// Called when the server re-advertises a *different* POST endpoint after a
-    /// stream reconnect.
-    ///
-    /// The retry loop reconnects on its own and never rebuilds anything above
-    /// it, so without this the layers that hold per-session state — resource
-    /// subscriptions above all — have no way to learn the session they
-    /// registered against is gone. An unchanged endpoint is left silent on
-    /// purpose: `last-event-id` is sent on every redial, and a server that
-    /// answers with the same endpoint is resuming, not minting a new session.
+    /// Bound on the wait for the server's endpoint and on each message POST.
+    /// The server answers on the stream, so the POST itself only hands the
+    /// message over.
+    pub timeout: Duration,
+    /// Called when the server names a different POST endpoint after a redial:
+    /// the session, and every subscription in it, is gone. The same endpoint
+    /// means a resumed session, since every redial carries `last-event-id`.
     pub session_observer: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -85,19 +76,17 @@ impl std::fmt::Debug for LegacySseTransportConfig {
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
-            .field("endpoint_wait_timeout", &self.endpoint_wait_timeout)
-            .field("post_timeout", &self.post_timeout)
+            .field("timeout", &self.timeout)
             .finish()
     }
 }
 
 impl LegacySseTransportConfig {
-    pub fn with_uri(uri: impl Into<Arc<str>>) -> Self {
+    pub fn with_uri(uri: impl Into<Arc<str>>, timeout: Duration) -> Self {
         Self {
             uri: uri.into(),
             auth_token: None,
-            endpoint_wait_timeout: Duration::from_secs(5),
-            post_timeout: POST_TIMEOUT,
+            timeout,
             session_observer: None,
         }
     }
@@ -109,16 +98,6 @@ impl LegacySseTransportConfig {
 
     pub fn auth_token(mut self, token: impl Into<Arc<str>>) -> Self {
         self.auth_token = Some(token.into());
-        self
-    }
-
-    pub fn endpoint_wait_timeout(mut self, timeout: Duration) -> Self {
-        self.endpoint_wait_timeout = timeout;
-        self
-    }
-
-    pub fn post_timeout(mut self, timeout: Duration) -> Self {
-        self.post_timeout = timeout;
         self
     }
 }
@@ -213,7 +192,7 @@ impl Worker for LegacySseWorker {
         ));
 
         let mut endpoint_rx = endpoint_rx;
-        let endpoint = wait_for_endpoint(&mut endpoint_rx, self.config.endpoint_wait_timeout)
+        let endpoint = wait_for_endpoint(&mut endpoint_rx, self.config.timeout)
             .await
             .map_err(WorkerQuitReason::fatal_context(
                 "wait for legacy SSE endpoint",
@@ -239,7 +218,7 @@ impl Worker for LegacySseWorker {
         let _ = initialize.responder.send(Ok(()));
 
         // Legacy SSE servers can send notifications before the initialize
-        // response arrives; buffer them so startup stays lossless.
+        // response.
         let mut buffered_preinitialize_messages = VecDeque::new();
         let initialize_response = loop {
             tokio::select! {
@@ -338,15 +317,8 @@ fn deliver_notification_best_effort(
     }
 }
 
-/// Publish a newly advertised POST endpoint, notifying the session observer if
-/// it replaced a different one.
-///
-/// A changed endpoint is the only evidence this transport gets that a reconnect
-/// produced a new server session rather than a resumed one. The first endpoint
-/// of a connection replaces nothing and is therefore never a replacement, and a
-/// redial answered with the same endpoint is treated as a resume — the redial
-/// carries `last-event-id`, so a server that meant to start over would have to
-/// say so by moving the endpoint.
+/// Take a newly advertised POST endpoint. Tells the session observer when it
+/// replaced a different one.
 fn publish_endpoint(
     endpoint_tx: &tokio::sync::watch::Sender<Option<Arc<str>>>,
     endpoint: Arc<str>,
@@ -389,10 +361,59 @@ async fn run_sse_loop(
                 .await
             }
         };
-        let mut stream = match opened {
-            Ok(stream) => {
+        match opened {
+            Ok(mut stream) => {
                 retry_count = 0;
-                stream
+                loop {
+                    tokio::select! {
+                        _ = ct.cancelled() => return Err(WorkerQuitReason::Cancelled),
+                        event = stream.next() => {
+                            match event {
+                                Some(Ok(event)) => {
+                                    if let Some(ref id) = event.id {
+                                        last_event_id = Some(id.clone());
+                                    }
+                                    if event.event.as_deref() == Some("endpoint") {
+                                        let Some(data) = event.data.as_deref() else {
+                                            return Err(WorkerQuitReason::fatal(LegacySseError::MissingEndpoint, "process endpoint event"));
+                                        };
+                                        let endpoint = resolve_endpoint(config.uri.as_ref(), data)
+                                            .map_err(WorkerQuitReason::fatal_context("resolve endpoint event"))?;
+                                        publish_endpoint(&endpoint_tx, endpoint, config.session_observer.as_ref());
+                                        continue;
+                                    }
+                                    let is_message_event = matches!(event.event.as_deref(), None | Some("") | Some("message"));
+                                    if !is_message_event {
+                                        continue;
+                                    }
+                                    let Some(data) = event.data else {
+                                        continue;
+                                    };
+                                    let message = match serde_json::from_str::<ServerJsonRpcMessage>(&data) {
+                                        Ok(message) => message,
+                                        Err(error) => {
+                                            tracing::debug!(error = %error, "failed to deserialize legacy SSE server message");
+                                            continue;
+                                        }
+                                    };
+                                    if is_response_message(&message) {
+                                        response_tx
+                                            .send(message)
+                                            .await
+                                            .map_err(|_| WorkerQuitReason::HandlerTerminated)?;
+                                    } else if notification_tx.try_send(message).is_err() {
+                                        tracing::warn!("dropping legacy SSE notification due to worker backpressure");
+                                    }
+                                }
+                                Some(Err(error)) => {
+                                    tracing::debug!(error = %error, "legacy SSE stream failed; redialing");
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
             }
             // Redialing with credentials the server refuses never succeeds.
             // Ending the session lets recovery reconnect, and that first open
@@ -402,76 +423,14 @@ async fn run_sse_loop(
             }
             Err(error) => {
                 tracing::debug!(error = %error, "could not open legacy SSE stream; redialing");
-                let delay = Backoff::STREAM.delay(retry_count);
-                retry_count = retry_count.saturating_add(1);
-                tokio::select! {
-                    _ = ct.cancelled() => return Err(WorkerQuitReason::Cancelled),
-                    _ = tokio::time::sleep(delay) => continue,
-                }
             }
-        };
+        }
 
-        loop {
-            tokio::select! {
-                _ = ct.cancelled() => return Err(WorkerQuitReason::Cancelled),
-                event = stream.next() => {
-                    match event {
-                        Some(Ok(event)) => {
-                            if let Some(ref id) = event.id {
-                                last_event_id = Some(id.clone());
-                            }
-                            if event.event.as_deref() == Some("endpoint") {
-                                let Some(data) = event.data.as_deref() else {
-                                    return Err(WorkerQuitReason::fatal(LegacySseError::MissingEndpoint, "process endpoint event"));
-                                };
-                                let endpoint = resolve_endpoint(config.uri.as_ref(), data)
-                                    .map_err(WorkerQuitReason::fatal_context("resolve endpoint event"))?;
-                                publish_endpoint(&endpoint_tx, endpoint, config.session_observer.as_ref());
-                                continue;
-                            }
-                            let is_message_event = matches!(event.event.as_deref(), None | Some("") | Some("message"));
-                            if !is_message_event {
-                                continue;
-                            }
-                            let Some(data) = event.data else {
-                                continue;
-                            };
-                            let message = match serde_json::from_str::<ServerJsonRpcMessage>(&data) {
-                                Ok(message) => message,
-                                Err(error) => {
-                                    tracing::debug!(error = %error, "failed to deserialize legacy SSE server message");
-                                    continue;
-                                }
-                            };
-                            if is_response_message(&message) {
-                                response_tx
-                                    .send(message)
-                                    .await
-                                    .map_err(|_| WorkerQuitReason::HandlerTerminated)?;
-                            } else if notification_tx.try_send(message).is_err() {
-                                tracing::warn!("dropping legacy SSE notification due to worker backpressure");
-                            }
-                        }
-                        Some(Err(error)) => {
-                            tracing::debug!(error = %error, "legacy SSE stream failed; redialing");
-                            let delay = Backoff::STREAM.delay(retry_count);
-                            retry_count = retry_count.saturating_add(1);
-                            tokio::select! {
-                                _ = ct.cancelled() => return Err(WorkerQuitReason::Cancelled),
-                                _ = tokio::time::sleep(delay) => break,
-                            }
-                        }
-                        None => {
-                            let delay = Backoff::STREAM.delay(retry_count);
-                            retry_count = retry_count.saturating_add(1);
-                            tokio::select! {
-                                _ = ct.cancelled() => return Err(WorkerQuitReason::Cancelled),
-                                _ = tokio::time::sleep(delay) => break,
-                            }
-                        }
-                    }
-                }
-            }
+        let delay = Backoff::STREAM.delay(retry_count);
+        retry_count = retry_count.saturating_add(1);
+        tokio::select! {
+            _ = ct.cancelled() => return Err(WorkerQuitReason::Cancelled),
+            _ = tokio::time::sleep(delay) => {}
         }
     }
 }
@@ -544,7 +503,7 @@ async fn post_message(
 ) -> Result<(), LegacySseError> {
     let mut request = client
         .request(reqwest::Method::POST, &endpoint)?
-        .timeout(config.post_timeout)
+        .timeout(config.timeout)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json, text/event-stream");
     if let Some(token) = &config.auth_token {
@@ -831,8 +790,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// A server that never answers a POST holds a message for the server's
-    /// own timeout, not a fixed one.
     #[tokio::test]
     async fn a_post_gives_up_after_the_configured_timeout() {
         let app = axum::Router::new().route(
@@ -843,8 +800,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, app).await });
 
-        let config = LegacySseTransportConfig::with_uri(format!("http://127.0.0.1:{port}/mcp"))
-            .post_timeout(Duration::from_millis(200));
+        let config = LegacySseTransportConfig::with_uri(
+            format!("http://127.0.0.1:{port}/mcp"),
+            Duration::from_millis(200),
+        );
         let client = crate::upstream_http::client(crate::upstream_http::Redirects::Never).unwrap();
         let message = ClientJsonRpcMessage::notification(
             rmcp::model::ClientNotification::InitializedNotification(Default::default()),
@@ -863,8 +822,9 @@ mod tests {
 
     #[test]
     fn debug_redacts_auth_token() {
-        let config = LegacySseTransportConfig::with_uri("http://localhost:8080/mcp")
-            .auth_token("super-secret-token");
+        let config =
+            LegacySseTransportConfig::with_uri("http://localhost:8080/mcp", Duration::from_secs(1))
+                .auth_token("super-secret-token");
         let debug_output = format!("{config:?}");
         assert!(
             !debug_output.contains("super-secret"),
@@ -912,10 +872,10 @@ mod tests {
             notification_delay: Duration::ZERO,
         });
 
-        let transport = LegacySseClientTransport::connect(
-            LegacySseTransportConfig::with_uri(server_url)
-                .endpoint_wait_timeout(Duration::from_secs(1)),
-        )
+        let transport = LegacySseClientTransport::connect(LegacySseTransportConfig::with_uri(
+            server_url,
+            Duration::from_secs(1),
+        ))
         .await
         .expect("open the stream");
 
@@ -941,10 +901,10 @@ mod tests {
             payloads: Arc::new(Mutex::new(Vec::new())),
             notification_delay: Duration::from_millis(50),
         });
-        let transport = LegacySseClientTransport::connect(
-            LegacySseTransportConfig::with_uri(server_url)
-                .endpoint_wait_timeout(Duration::from_secs(1)),
-        )
+        let transport = LegacySseClientTransport::connect(LegacySseTransportConfig::with_uri(
+            server_url,
+            Duration::from_secs(1),
+        ))
         .await
         .expect("open the stream");
         let client = handler
@@ -1165,7 +1125,7 @@ mod tests {
         let (endpoint_tx, _endpoint_rx) = tokio::sync::watch::channel(None);
         let (response_tx, _response_rx) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
         let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
-        let mut config = LegacySseTransportConfig::with_uri(uri);
+        let mut config = LegacySseTransportConfig::with_uri(uri, Duration::from_secs(5));
         config.auth_token = token;
         let quit = tokio::time::timeout(
             Duration::from_secs(10),

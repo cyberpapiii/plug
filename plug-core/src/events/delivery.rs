@@ -1,5 +1,5 @@
 //! Webhook delivery: Standard Webhooks signing and the HTTPS sender.
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use axum::http::HeaderMap;
@@ -9,6 +9,7 @@ use sha2::Sha256;
 use url::Url;
 
 use super::{EventError, invalid};
+use crate::public_address::is_public_address;
 
 pub struct DeliveryResponse {
     pub status: u16,
@@ -48,38 +49,11 @@ pub(crate) fn validate_url(value: &str) -> Result<Url, &'static str> {
     }
     if let Some(host) = url.host_str()
         && let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
-        && !public_address(ip)
+        && !is_public_address(ip)
     {
         return Err("invalid_url");
     }
     Ok(url)
-}
-
-// Conservative public-unicast policy. Reject all transition/mapped IPv6 forms,
-// documentation, shared, reserved, benchmark and special-purpose IPv4 ranges.
-fn public_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => public_v4(ip),
-        IpAddr::V6(ip) => public_v6(ip),
-    }
-}
-fn public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(matches!(a, 0 | 10 | 127)
-        || a >= 224
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && (b == 168 || (b == 0 && matches!(c, 0 | 2)) || (b == 88 && c == 99)))
-        || (a == 198 && (matches!(b, 18 | 19) || (b == 51 && c == 100)))
-        || (a == 203 && b == 0 && c == 113))
-}
-fn public_v6(ip: Ipv6Addr) -> bool {
-    let s = ip.segments();
-    (s[0] & 0xe000) == 0x2000
-        && s[0] != 0x2002
-        && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
-        && !(s[0] == 0x3fff && s[1] < 0x1000)
 }
 
 #[async_trait::async_trait]
@@ -90,7 +64,6 @@ impl EventDelivery for HttpsDelivery {
         headers: HeaderMap,
         body: Vec<u8>,
     ) -> Result<DeliveryResponse, &'static str> {
-        // Overall deadline includes DNS, TLS, send, and bounded response collection.
         tokio::time::timeout(Duration::from_secs(10), async {
             let url = validate_url(value)?;
             let host = url
@@ -101,12 +74,13 @@ impl EventDelivery for HttpsDelivery {
                 .await
                 .map_err(|_| "dns_failed")?
                 .collect();
-            if addresses.is_empty() || addresses.iter().any(|a| !public_address(a.ip())) {
+            if addresses.is_empty() || addresses.iter().any(|a| !is_public_address(a.ip())) {
                 return Err("invalid_url");
             }
-            // A new non-pooled client pins this connection's resolution. Keep the
-            // URL hostname for SNI/certificate validation. Never use system proxies
-            // (which could perform an unvalidated second DNS lookup) or redirects.
+            // A new client per send, so a pooled connection cannot outlive the
+            // address check. The URL keeps its hostname for TLS. A system proxy
+            // would look the host up again, past the check, and a redirect
+            // would leave it behind.
             let client = crate::tls::http_client_builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -216,8 +190,8 @@ mod tests {
             assert!(validate_url(url).is_err(), "{url}");
         }
         assert!(validate_url("https://example.com/callback").is_ok());
-        assert!(public_address("8.8.8.8".parse().unwrap()));
-        assert!(!public_address("192.0.2.1".parse().unwrap()));
+        assert!(is_public_address("8.8.8.8".parse().unwrap()));
+        assert!(!is_public_address("192.0.2.1".parse().unwrap()));
     }
 
     #[test]

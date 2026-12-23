@@ -40,6 +40,44 @@ pub(crate) enum EventCommands {
     },
 }
 
+pub(crate) async fn cmd_events(
+    config_path: Option<&PathBuf>,
+    command: Option<EventCommands>,
+    output: &OutputFormat,
+) -> anyhow::Result<()> {
+    match command {
+        None => cmd_event_list(config_path, output).await,
+        Some(EventCommands::Watch {
+            server,
+            tool,
+            name,
+            every,
+            args,
+            allow_writes,
+        }) => {
+            let watch = WatchConfig {
+                name: name.unwrap_or_else(|| event_name_from(&tool)),
+                server,
+                tool,
+                arguments: parse_arguments(&args)?,
+                every_secs: every,
+                allow_writes,
+            };
+            cmd_event_watch(config_path, watch).await
+        }
+        Some(EventCommands::Expiration { event, setting }) => {
+            crate::commands::apply_operator_mutation(
+                config_path,
+                plug_core::operator::OperatorMutation::SetEventExpiration { event, setting },
+            )
+            .await?;
+            print_success_line("Expiration saved for new subscriptions and renewals.");
+            Ok(())
+        }
+        Some(EventCommands::Unwatch { event }) => cmd_event_unwatch(config_path, event).await,
+    }
+}
+
 /// Turn a tool name into something an event may be called.
 fn event_name_from(tool: &str) -> String {
     let name: String = tool
@@ -73,23 +111,7 @@ fn parse_arguments(args: &[String]) -> anyhow::Result<serde_json::Map<String, se
     Ok(arguments)
 }
 
-pub(crate) async fn cmd_event_watch(
-    config_path: Option<&PathBuf>,
-    server: String,
-    tool: String,
-    name: Option<String>,
-    every: u64,
-    args: Vec<String>,
-    allow_writes: bool,
-) -> anyhow::Result<()> {
-    let watch = WatchConfig {
-        name: name.unwrap_or_else(|| event_name_from(&tool)),
-        server,
-        tool,
-        arguments: parse_arguments(&args)?,
-        every_secs: every,
-        allow_writes,
-    };
+async fn cmd_event_watch(config_path: Option<&PathBuf>, watch: WatchConfig) -> anyhow::Result<()> {
     let event = watch.event_name();
     let every = watch.every_secs;
     crate::commands::apply_operator_mutation(
@@ -105,10 +127,7 @@ pub(crate) async fn cmd_event_watch(
     Ok(())
 }
 
-pub(crate) async fn cmd_event_unwatch(
-    config_path: Option<&PathBuf>,
-    event: String,
-) -> anyhow::Result<()> {
+async fn cmd_event_unwatch(config_path: Option<&PathBuf>, event: String) -> anyhow::Result<()> {
     crate::commands::apply_operator_mutation(
         config_path,
         plug_core::operator::OperatorMutation::RemoveWatch {
@@ -133,9 +152,8 @@ async fn event_statuses(
                 return Ok((snapshot.events, None));
             }
             Err(crate::ipc_client::IpcClientError::NotRunning) => {}
-            Ok(plug_core::ipc::IpcResponse::Error { message, .. }) => note = Some(message),
             Ok(_) => note = Some("unexpected reply".to_string()),
-            Err(error) => note = Some(error.to_string()),
+            Err(error) => note = Some(error.without_code().to_string()),
         }
     }
     let note = note.map(|why| {
@@ -177,7 +195,7 @@ pub(crate) fn health_line(status: &EventStatus) -> String {
     }
 }
 
-pub(crate) async fn cmd_event_list(
+async fn cmd_event_list(
     config_path: Option<&PathBuf>,
     output: &OutputFormat,
 ) -> anyhow::Result<()> {

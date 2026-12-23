@@ -2,7 +2,6 @@
 //! router, the issuer's metadata, the pages and their scripts (through the
 //! data attributes each page carries) all read these.
 
-/// The protected resource.
 pub const MCP: &str = "/mcp";
 pub const AUTHORIZATION_SERVER_METADATA: &str = "/.well-known/oauth-authorization-server";
 pub const PROTECTED_RESOURCE_METADATA: &str = "/.well-known/oauth-protected-resource";

@@ -3,17 +3,12 @@ import Observation
 import PlugIPC
 import UniformTypeIdentifiers
 
-/// One server as the search for its icon sees it.
 struct IconSource: Equatable, Sendable {
     let name: String
-    /// Where a remote server is reached.
     var address: String?
-    /// What starts a local server.
     var command: String?
     var args: [String] = []
-    /// The web page the server gave for itself.
     var website: String?
-    /// The icons the server gave for itself.
     var icons: [ServerIcon] = []
 }
 
@@ -49,22 +44,19 @@ final class IconStore {
 
     /// A found icon is kept this long before its site is asked again.
     private static let keepFound: TimeInterval = 30 * 24 * 3600
-    /// A site with no icon is asked again after this long.
     private static let keepMissing: TimeInterval = 24 * 3600
 
     init(chosenDirectory: URL? = nil, cacheDirectory: URL? = nil) {
         self.chosenDirectory = chosenDirectory
             ?? PlugPaths.directoryURL.appending(path: "icons")
-        // Beside the chosen icons, not under Caches: a disk cleaner empties
-        // Caches, and every icon was then looked for again the next day.
+        // Beside the chosen icons, not under Caches: a disk cleaner empties Caches,
+        // and every icon would be looked for again.
         self.cacheDirectory = cacheDirectory ?? self.chosenDirectory.appending(path: "found")
         let files = (try? FileManager.default.contentsOfDirectory(atPath: self.chosenDirectory.path)) ?? []
         for file in files where file.hasSuffix(".png") {
             chosen[String(file.dropLast(4))] = NSImage(contentsOf: self.chosenDirectory.appending(path: file))
         }
     }
-
-    // MARK: Reading
 
     func image(forServer name: String) -> NSImage? {
         chosen[Self.key(server: name)]
@@ -104,8 +96,6 @@ final class IconStore {
     nonisolated static func key(server name: String) -> String { "server-\(AppIcons.lookupKey(name))" }
     nonisolated static func key(client target: String) -> String { "client-\(AppIcons.lookupKey(target))" }
 
-    // MARK: Choosing
-
     /// Ask for a picture and use it as the icon kept under `key`.
     func chooseIcon(for key: String) {
         let panel = NSOpenPanel()
@@ -118,7 +108,6 @@ final class IconStore {
         setChosenIcon(data, for: key)
     }
 
-    /// False when the data is not a picture.
     @discardableResult
     func setChosenIcon(_ data: Data, for key: String) -> Bool {
         guard let png = IconTile.png(from: data), let image = NSImage(data: png) else { return false }
@@ -149,8 +138,6 @@ final class IconStore {
             chosen[newKey] = image
         }
     }
-
-    // MARK: Finding
 
     /// Look for icons whenever the set of servers, or their health, changes.
     /// `origins` reads what every server said about itself, and the configs
@@ -217,7 +204,6 @@ final class IconStore {
                 wanted.append((source.name, "package-\(AppIcons.lookupKey(package.name))", hosts, package))
             }
         }
-        // Sites answer at their own pace; ask them side by side.
         var asking: [(name: String, key: String, hosts: [String], package: SiteIcon.Package?)] = []
         for want in wanted {
             switch kept(want.key) {
@@ -257,7 +243,6 @@ final class IconStore {
 
     private enum Kept {
         case found(NSImage)
-        /// Looked for not long ago, and not there.
         case missing
         case unknown
     }
@@ -275,7 +260,6 @@ final class IconStore {
         return searched.insert(key).inserted ? .unknown : .missing
     }
 
-    /// Remember what a search for `key` came back with.
     private func keep(_ data: Data?, as key: String) -> NSImage? {
         let file = cacheDirectory.appending(path: "\(key).png")
         let missing = cacheDirectory.appending(path: "\(key).none")

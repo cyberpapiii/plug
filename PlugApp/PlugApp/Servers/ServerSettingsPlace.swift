@@ -5,13 +5,9 @@ import PlugIPC
 /// already holds: the command and arguments that start the server, and the
 /// page the server gave for itself. Nothing is searched for.
 enum ServerSettingsPlace: Equatable {
-    /// The app the server's command runs from.
     case app(path: String)
-    /// A file or folder named in the server's arguments.
     case file(path: String)
-    /// The page the server gave for itself.
     case page(URL)
-    /// Nowhere but Plug's own form.
     case plug
 
     static func find(
@@ -41,7 +37,6 @@ enum ServerSettingsPlace: Equatable {
         return path.hasPrefix("/") && path.count > 1 ? [path] : []
     }
 
-    /// Where, in a few words.
     func label(home: String = NSHomeDirectory()) -> String {
         switch self {
         case let .app(path): "In \(Self.appName(path))"
@@ -51,7 +46,6 @@ enum ServerSettingsPlace: Equatable {
         }
     }
 
-    /// What the button that goes there says.
     var actionTitle: String {
         switch self {
         case let .app(path): "Open \(Self.appName(path))"

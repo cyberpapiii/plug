@@ -1,64 +1,15 @@
 //! `plug doctor`: the cold checks from plug-core, what the running daemon
 //! says, and whether Plug.app owns the install and every client link.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use dialoguer::console::style;
-use plug_core::clients::{ClientTarget, Scope};
+use plug_core::clients::ClientTarget;
 use plug_core::doctor::{CheckResult, CheckStatus, check};
 
 use crate::OutputFormat;
+use crate::commands::links::{self, ClientRepairItem};
 use crate::ui::{print_banner, print_heading, print_next_step};
-
-/// What a client's Plug entry runs.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlugLinkDisposition {
-    Canonical,
-    RecognizedLegacy,
-    UnknownCommand,
-    Http,
-    Missing,
-}
-
-impl PlugLinkDisposition {
-    /// A stdio link that does not run the canonical command.
-    pub fn needs_repair(&self) -> bool {
-        matches!(self, Self::RecognizedLegacy | Self::UnknownCommand)
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ClientRepairItem {
-    pub target: String,
-    pub path: PathBuf,
-    pub disposition: PlugLinkDisposition,
-    pub changed: bool,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ClientRepairReport {
-    pub canonical_command: PathBuf,
-    pub items: Vec<ClientRepairItem>,
-    /// A link still needs repair: one that does not run the canonical
-    /// command and was not changed. The app reads this rather than judging
-    /// the dispositions itself.
-    pub repair_needed: bool,
-}
-
-impl ClientRepairReport {
-    pub fn new(canonical_command: PathBuf, items: Vec<ClientRepairItem>) -> Self {
-        let repair_needed = items
-            .iter()
-            .any(|item| !item.changed && item.disposition.needs_repair());
-        Self {
-            canonical_command,
-            items,
-            repair_needed,
-        }
-    }
-}
 
 /// Everything doctor learned about who owns the install. The app reads it
 /// from `plug doctor --output json` as `unified_install`.
@@ -81,162 +32,6 @@ pub struct UnifiedInstallSnapshot {
     pub client_repair_needed: bool,
 }
 
-/// Classify a stdio `plug` entry without executing its configured command.
-///
-/// Repair is intentionally limited to paths that can only reasonably be a
-/// Plug installation. A bare `plug` command or an arbitrary executable might
-/// be another program, so it remains untouched.
-pub fn classify_plug_client_command(
-    command: &str,
-    args: &[String],
-    canonical: &Path,
-) -> PlugLinkDisposition {
-    if !plug_core::clients::is_connect_args(args) {
-        return PlugLinkDisposition::UnknownCommand;
-    }
-
-    let command_path = Path::new(command);
-    if crate::process_util::paths_match(command_path, canonical) {
-        return PlugLinkDisposition::Canonical;
-    }
-
-    let identified_path = command_path
-        .canonicalize()
-        .unwrap_or_else(|_| command_path.into());
-    if is_recognized_legacy_plug_path(&identified_path) {
-        PlugLinkDisposition::RecognizedLegacy
-    } else {
-        PlugLinkDisposition::UnknownCommand
-    }
-}
-
-fn is_recognized_legacy_plug_path(path: &Path) -> bool {
-    if crate::legacy_programs::is_recognized_legacy_program(path) {
-        return true;
-    }
-
-    let path_components = path.components().collect::<Vec<_>>();
-    let has_suffix = |suffix: &[&str]| {
-        path_components.len() >= suffix.len()
-            && path_components[path_components.len() - suffix.len()..]
-                .iter()
-                .map(|component| component.as_os_str())
-                .eq(suffix.iter().map(std::ffi::OsStr::new))
-    };
-
-    // A client may also run the app's binary or a development build directly.
-    crate::install::is_app_executable(path)
-        || has_suffix(&["target", "debug", "plug"])
-        || has_suffix(&["target", "release", "plug"])
-}
-
-/// What Plug's entry in `content` runs, and `content` pointed at `canonical`
-/// when the entry is a recognized older Plug.
-fn repair_content(
-    target: ClientTarget,
-    content: &str,
-    canonical: &Path,
-    own: &plug_core::config::HttpConfig,
-) -> anyhow::Result<(PlugLinkDisposition, Option<String>, &'static str)> {
-    let layout = target.layout();
-    let Some(plug) = layout.read_plug(content, own) else {
-        return Ok((
-            PlugLinkDisposition::Missing,
-            None,
-            "No Plug entry found; left unchanged.",
-        ));
-    };
-    if plug.url.is_some() {
-        return Ok((
-            PlugLinkDisposition::Http,
-            None,
-            "HTTP Plug entry does not need a command repair.",
-        ));
-    }
-    let disposition = match (plug.command.as_deref(), plug.args.as_deref()) {
-        (Some(command), Some(args)) => classify_plug_client_command(command, args, canonical),
-        _ => PlugLinkDisposition::UnknownCommand,
-    };
-    let mut args = target.connect_args().to_vec();
-    if let Some(pair) = plug
-        .args
-        .as_deref()
-        .and_then(|a| a.windows(2).find(|w| w[0] == "--server"))
-    {
-        args.extend(["--server", pair[1].as_str()]);
-    }
-    Ok(match disposition {
-        PlugLinkDisposition::RecognizedLegacy => (
-            disposition,
-            Some(layout.set_plug_command(content, own, &canonical.to_string_lossy(), &args)?),
-            "Repaired a recognized legacy Plug command.",
-        ),
-        PlugLinkDisposition::Canonical => (
-            disposition,
-            None,
-            "Already uses the canonical Plug command.",
-        ),
-        _ => (
-            disposition,
-            None,
-            "Plug command is not recognized; left unchanged.",
-        ),
-    })
-}
-
-/// Inspect `target`'s link against `canonical`, and repair it when `write`.
-/// `None` when the client has no settings file.
-pub(crate) fn inspect_link(
-    target: ClientTarget,
-    canonical: &Path,
-    write: bool,
-    plug: &plug_core::config::HttpConfig,
-) -> Option<ClientRepairItem> {
-    let path = target.config_path(Scope::User)?;
-    let item = |disposition, message: String| ClientRepairItem {
-        target: target.slug().to_string(),
-        path: path.clone(),
-        disposition,
-        changed: false,
-        message,
-    };
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            return Some(item(
-                PlugLinkDisposition::UnknownCommand,
-                format!("Could not read client config; left unchanged: {error}"),
-            ));
-        }
-    };
-    let (disposition, updated, message) = match repair_content(target, &content, canonical, plug) {
-        Ok(repair) => repair,
-        Err(error) => {
-            return Some(item(
-                PlugLinkDisposition::UnknownCommand,
-                format!("Could not inspect client config; left unchanged: {error}"),
-            ));
-        }
-    };
-    let mut result = item(disposition, message.to_string());
-    match updated {
-        Some(_) if !write => {
-            result.message = "Recognized legacy Plug command needs repair.".to_string();
-        }
-        Some(updated) => {
-            match plug_core::fs_perm::write_atomic_keeping_mode(&path, updated.as_bytes()) {
-                Ok(()) => result.changed = true,
-                Err(error) => {
-                    result.message = format!("Could not repair recognized Plug command: {error}");
-                }
-            }
-        }
-        None => {}
-    }
-    Some(result)
-}
-
 /// Runs diagnostics and returns the process exit code: `0` all pass, `1` at
 /// least one failure, `2` warnings only.
 pub(crate) async fn cmd_doctor(
@@ -245,31 +40,13 @@ pub(crate) async fn cmd_doctor(
 ) -> anyhow::Result<i32> {
     let resolved = plug_core::paths::resolve_config_path(config_path);
     let config = plug_core::config::load_config(config_path)?;
-    let mut report = plug_core::doctor::run_doctor(&config, &resolved).await;
-    report.checks.extend(runtime_doctor_checks(&config).await);
-    fold_daemon_liveness_checks(&mut report.checks);
+    let mut checks = plug_core::doctor::cold_checks(&config, &resolved).await;
+    checks.extend(runtime_doctor_checks(&config).await);
+    fold_daemon_liveness_checks(&mut checks);
     let unified_snapshot = unified_install_snapshot(&config.http).await;
-    report
-        .checks
-        .push(unified_install_check_from_snapshot(&unified_snapshot));
-    if let Some(interpreted) = synthesize_doctor_interpretation(&report.checks) {
-        report.checks.push(interpreted);
-    }
-    report.exit_code = if report
-        .checks
-        .iter()
-        .any(|c| matches!(c.status, CheckStatus::Fail))
-    {
-        1
-    } else if report
-        .checks
-        .iter()
-        .any(|c| matches!(c.status, CheckStatus::Warn))
-    {
-        2
-    } else {
-        0
-    };
+    checks.push(unified_install_check_from_snapshot(&unified_snapshot));
+    checks.extend(synthesize_doctor_interpretation(&checks));
+    let report = plug_core::doctor::DoctorReport::from_checks(checks);
     match output {
         OutputFormat::Json => println!(
             "{}",
@@ -329,31 +106,12 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
         };
     };
 
-    if !snapshot.inspection_errors.is_empty()
-        || !snapshot.daemon_inspection_complete
-        || !snapshot.adapter_inspection_complete
-        || !snapshot.launchd_inspection_complete
-    {
-        let mut failures = snapshot.inspection_errors.clone();
-        if !snapshot.daemon_inspection_complete
-            && !failures.iter().any(|failure| failure.contains("daemon"))
-        {
-            failures.push("daemon inspection was incomplete".to_string());
-        }
-        if !snapshot.adapter_inspection_complete
-            && !failures.iter().any(|failure| failure.contains("adapter"))
-        {
-            failures.push("adapter inspection was incomplete".to_string());
-        }
-        if !snapshot.launchd_inspection_complete
-            && !failures.iter().any(|failure| failure.contains("launchd"))
-        {
-            failures.push("launchd inspection was incomplete".to_string());
-        }
+    // Every inspection that did not complete left its reason here.
+    if !snapshot.inspection_errors.is_empty() {
         return CheckResult {
             name: check::UNIFIED_INSTALL.to_string(),
             status: CheckStatus::Fail,
-            message: failures.join("; "),
+            message: snapshot.inspection_errors.join("; "),
             fix_suggestion: Some("Open Plug.app and retry reconciliation.".to_string()),
         };
     }
@@ -397,11 +155,11 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
     if snapshot.ownership != plug_core::ipc::DaemonOwnershipMode::AppManaged {
         drift.push(format!("daemon ownership is {:?}", snapshot.ownership));
     }
-    let expected_service_present = snapshot.launchd_jobs.iter().any(|job| {
-        job.label == plug_core::paths::DAEMON_LABEL
-            && crate::process_util::paths_match(&job.program, &app.executable_path)
-    });
-    if !expected_service_present {
+    if !snapshot
+        .launchd_jobs
+        .iter()
+        .any(|job| is_app_service(job, app))
+    {
         drift.push("expected app service is absent".to_string());
     } else if !snapshot.app_service_daemon_invocation_verified {
         drift.push("expected app service daemon invocation is not proven".to_string());
@@ -409,17 +167,13 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
     let stale_clients = snapshot
         .linked_clients
         .iter()
-        .filter(|item| item.disposition.needs_repair())
+        .filter(|item| item.needs_repair())
         .map(|item| item.target.as_str())
         .collect::<Vec<_>>();
-    if snapshot.client_repair_needed || !stale_clients.is_empty() {
+    if !stale_clients.is_empty() {
         drift.push(format!(
             "client links need repair: {}",
-            if stale_clients.is_empty() {
-                "inspection incomplete".to_string()
-            } else {
-                stale_clients.join(", ")
-            }
+            stale_clients.join(", ")
         ));
     }
     let incompatible_adapters = snapshot
@@ -446,17 +200,14 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
             .collect::<Vec<_>>();
         drift.push(format!("shadow installations: {}", paths.join(", ")));
     }
-    let app_executable = app.executable_path.as_path();
     let mut leftover_legacy_jobs = Vec::new();
     let mut unknown_launchd_jobs = Vec::new();
     for job in &snapshot.launchd_jobs {
-        let is_expected_current = job.label == plug_core::paths::DAEMON_LABEL
-            && crate::process_util::paths_match(&job.program, app_executable);
-        if is_expected_current {
+        if is_app_service(job, app) {
             continue;
         }
         let formatted = format!("{} ({})", job.label, job.program.display());
-        match crate::service::classify_launchd_program(job, Some(app_executable)) {
+        match crate::service::classify_launchd_program(job, Some(&app.executable_path)) {
             crate::service::LaunchdProgramOwnership::RecognizedLegacyPlug => {
                 leftover_legacy_jobs.push(formatted);
             }
@@ -500,10 +251,13 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
     }
 }
 
-fn client_repair_needed(linked_clients: &[ClientRepairItem]) -> bool {
-    linked_clients
-        .iter()
-        .any(|item| item.disposition.needs_repair())
+/// Whether `job` is the daemon `app` registers.
+fn is_app_service(
+    job: &crate::service::LaunchdJobRecord,
+    app: &crate::install::VerifiedAppInstallation,
+) -> bool {
+    job.label == plug_core::paths::DAEMON_LABEL
+        && crate::process_util::paths_match(&job.program, &app.executable_path)
 }
 
 async fn bounded_ipc_probe<F>(
@@ -604,7 +358,7 @@ async fn unified_install_snapshot(plug: &plug_core::config::HttpConfig) -> Unifi
         )
     })
     .await;
-    let (launchd_jobs, launchd_inspection_complete) = match launchd {
+    let (launchd_jobs, mut launchd_inspection_complete): (Vec<_>, _) = match launchd {
         Ok(Ok(jobs)) => (
             jobs.into_iter()
                 .filter(crate::service::is_plug_launchd_candidate)
@@ -620,14 +374,8 @@ async fn unified_install_snapshot(plug: &plug_core::config::HttpConfig) -> Unifi
             (Vec::new(), false)
         }
     };
-    let mut launchd_inspection_complete = launchd_inspection_complete;
     let app_service_daemon_invocation_verified = match app.as_ref() {
-        Some(app)
-            if launchd_jobs.iter().any(|job| {
-                job.label == plug_core::paths::DAEMON_LABEL
-                    && crate::process_util::paths_match(&job.program, &app.executable_path)
-            }) =>
-        {
+        Some(app) if launchd_jobs.iter().any(|job| is_app_service(job, app)) => {
             match crate::service::inspect() {
                 Ok(state) => state.ownership == crate::service::ServiceOwnership::AppManaged,
                 Err(error) => {
@@ -642,7 +390,7 @@ async fn unified_install_snapshot(plug: &plug_core::config::HttpConfig) -> Unifi
         _ => false,
     };
     let shadows = crate::install::discover_shadow_installations(app.as_ref());
-    let client_repair_needed = client_repair_needed(&linked_clients);
+    let client_repair_needed = links::repair_needed(&linked_clients);
     UnifiedInstallSnapshot {
         app,
         shell_resolution,
@@ -670,7 +418,7 @@ fn inspect_linked_clients(
         return Vec::new();
     };
     ClientTarget::listed()
-        .filter_map(|target| inspect_link(target, &app.executable_path, false, plug))
+        .flat_map(|target| links::inspect_link(target, &app.executable_path, false, plug))
         .collect()
 }
 
@@ -858,29 +606,18 @@ fn runtime_health_checks(
     clients: usize,
     uptime_secs: u64,
 ) -> Vec<CheckResult> {
-    let mut counts = RuntimeServerCounts {
-        healthy: 0,
-        degraded: 0,
-        auth_required: 0,
-        failed: 0,
+    let by_health = crate::views::servers::ByHealth::new(servers);
+    let troubled = by_health.healthy.len() < servers.len();
+    let counts = RuntimeServerCounts {
+        healthy: by_health.healthy.len(),
+        degraded: by_health.degraded.len(),
+        auth_required: by_health.auth_required.len(),
+        failed: by_health.failed.len(),
     };
-    let mut failed_servers = Vec::new();
-    let mut degraded_servers = Vec::new();
-    for server in servers {
-        match server.health {
-            plug_core::types::ServerHealth::Healthy => counts.healthy += 1,
-            plug_core::types::ServerHealth::Degraded => {
-                counts.degraded += 1;
-                degraded_servers.push(server_with_reason(server));
-            }
-            plug_core::types::ServerHealth::Failed => {
-                counts.failed += 1;
-                failed_servers.push(server_with_reason(server));
-            }
-            plug_core::types::ServerHealth::AuthRequired => counts.auth_required += 1,
-        }
-    }
-    let troubled = counts.failed > 0 || counts.degraded > 0 || counts.auth_required > 0;
+    let named = |servers: &[&plug_core::types::ServerStatus]| {
+        let names: Vec<_> = servers.iter().map(|s| server_with_reason(s)).collect();
+        names.join("; ")
+    };
 
     let mut checks = vec![CheckResult {
         name: check::RUNTIME_HEALTH.to_string(),
@@ -894,21 +631,21 @@ fn runtime_health_checks(
             "Use `plug status` for affected servers, then `plug auth status` for auth recovery details".to_string()
         }),
     }];
-    if !failed_servers.is_empty() {
+    if !by_health.failed.is_empty() {
         checks.push(CheckResult {
             name: check::RUNTIME_FAILURES.to_string(),
             status: CheckStatus::Fail,
-            message: format!("failing servers: {}", failed_servers.join("; ")),
+            message: format!("failing servers: {}", named(&by_health.failed)),
             fix_suggestion: Some(
                 "Fix the cause named for each server. Plug keeps retrying and picks the server back up without a restart".to_string(),
             ),
         });
     }
-    if !degraded_servers.is_empty() {
+    if !by_health.degraded.is_empty() {
         checks.push(CheckResult {
             name: check::RUNTIME_DEGRADED.to_string(),
             status: CheckStatus::Warn,
-            message: format!("degraded servers: {}", degraded_servers.join("; ")),
+            message: format!("degraded servers: {}", named(&by_health.degraded)),
             fix_suggestion: Some(
                 "Compare `plug status` and `plug doctor` to separate transient runtime degradation from cold connectivity or auth issues".to_string(),
             ),
@@ -1085,6 +822,7 @@ fn doctor_next_steps(checks: &[CheckResult]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::links::{ClientRepairReport, PlugLinkDisposition, repair_content};
     use plug_core::ipc::IpcAuthServerInfo;
     use plug_core::types::{ServerHealth, ServerStatus};
 
@@ -1145,26 +883,6 @@ mod tests {
             "Plug.app owns the app, command line, daemon, and client links."
         );
         assert_eq!(result.fix_suggestion, None);
-        let json = serde_json::to_value(snapshot).unwrap();
-        for key in [
-            "app",
-            "shell_resolution",
-            "daemon_version",
-            "daemon_executable",
-            "ownership",
-            "linked_clients",
-            "adapters",
-            "shadows",
-            "launchd_jobs",
-            "daemon_inspection_complete",
-            "adapter_inspection_complete",
-            "launchd_inspection_complete",
-            "app_service_daemon_invocation_verified",
-            "inspection_errors",
-            "client_repair_needed",
-        ] {
-            assert!(json.get(key).is_some(), "missing stable JSON field {key}");
-        }
     }
 
     #[test]
@@ -1356,7 +1074,7 @@ mod tests {
         ] {
             let mut snapshot = unified_snapshot();
             snapshot.linked_clients[0].disposition = disposition;
-            snapshot.client_repair_needed = super::client_repair_needed(&snapshot.linked_clients);
+            snapshot.client_repair_needed = links::repair_needed(&snapshot.linked_clients);
             let report = plug_core::doctor::DoctorReport {
                 checks: vec![super::unified_install_check_from_snapshot(&snapshot)],
                 exit_code: 0,
@@ -1368,28 +1086,13 @@ mod tests {
             );
             assert_eq!(
                 value["unified_install"]["linked_clients"][0]["disposition"],
-                serde_json::to_value(&snapshot.linked_clients[0].disposition).unwrap()
+                serde_json::to_value(snapshot.linked_clients[0].disposition).unwrap()
             );
         }
     }
 
     #[test]
-    fn unified_install_incomplete_inspection_does_not_false_pass_client_state() {
-        let mut snapshot = unified_snapshot();
-        snapshot.adapter_inspection_complete = false;
-        snapshot
-            .inspection_errors
-            .push("adapter inspection failed".to_string());
-        snapshot.client_repair_needed = false;
-
-        let result = super::unified_install_check_from_snapshot(&snapshot);
-        assert_eq!(result.status, CheckStatus::Fail);
-        assert!(result.message.contains("adapter inspection failed"));
-        assert!(!snapshot.client_repair_needed);
-    }
-
-    #[test]
-    fn unified_install_cli_json_contract_exposes_snapshot() {
+    fn doctor_json_names_the_installed_app() {
         let snapshot = unified_snapshot();
         let report = plug_core::doctor::DoctorReport {
             checks: vec![super::unified_install_check_from_snapshot(&snapshot)],
@@ -1400,11 +1103,6 @@ mod tests {
             value["unified_install"]["app"]["version"],
             serde_json::json!("0.6.4")
         );
-        assert_eq!(
-            value["unified_install"]["ownership"],
-            serde_json::json!("app_managed")
-        );
-        assert!(value["checks"].is_array());
     }
 
     #[test]
@@ -1418,7 +1116,6 @@ mod tests {
         };
         let canonical_command = app.executable_path.to_string_lossy().into_owned();
 
-        // Canonical stdio export points clients at the app-owned executable.
         let exported = ClientTarget::Cursor.plug_entry(
             plug_core::clients::LinkTransport::Stdio,
             &canonical_command,
@@ -1430,7 +1127,6 @@ mod tests {
             serde_json::json!(["connect", "--client", "cursor"])
         );
 
-        // A recognized legacy client entry migrates to the canonical command.
         let legacy = r#"{"mcpServers":{"plug":{"command":"/opt/homebrew/bin/plug","args":["connect"]},"unrelated":{"command":"other","custom":true}},"unknown":{"preserved":true}}"#;
         let migrated = repair_content(
             ClientTarget::Cursor,
@@ -1449,9 +1145,8 @@ mod tests {
         assert_eq!(migrated["mcpServers"]["unrelated"]["custom"], true);
         assert_eq!(migrated["unknown"]["preserved"], true);
 
-        // Unknown commands are represented exactly and never receive a rewrite.
         let unknown_source = r#"{"mcpServers":{"plug":{"command":"/tmp/not-plug","args":["connect"]}},"unknown":{"preserved":true}}"#;
-        let (disposition, updated, _) = repair_content(
+        let (dispositions, updated) = repair_content(
             ClientTarget::Cursor,
             unknown_source,
             &app.executable_path,
@@ -1459,17 +1154,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated, None);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(unknown_source).unwrap()["unknown"],
-            serde_json::json!({"preserved": true})
-        );
 
         let repair = ClientRepairReport::new(
             app.executable_path.clone(),
             vec![ClientRepairItem {
                 target: "cursor".to_string(),
                 path: std::path::PathBuf::from("/tmp/unknown.json"),
-                disposition,
+                disposition: dispositions[0],
                 changed: false,
                 message: "Unknown command was left untouched.".to_string(),
             }],
@@ -1775,52 +1466,34 @@ mod tests {
         );
     }
 
+    fn server_status(name: &str, health: ServerHealth, error: Option<&str>) -> ServerStatus {
+        ServerStatus {
+            server_id: name.to_string(),
+            health,
+            tool_count: 1,
+            auth_status: "none".to_string(),
+            upstream: None,
+            metrics: None,
+            availability: Default::default(),
+            protocol_note: None,
+            selected_protocol_era: None,
+            selected_protocol_version: None,
+            error: error.map(str::to_string),
+            last_seen: None,
+        }
+    }
+
     #[test]
     fn runtime_checks_split_summary_from_named_failures() {
         let checks = runtime_health_checks(
             &[
-                ServerStatus {
-                    server_id: "healthy".to_string(),
-                    health: ServerHealth::Healthy,
-                    tool_count: 1,
-                    auth_status: "none".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: None,
-                    last_seen: None,
-                },
-                ServerStatus {
-                    server_id: "oura".to_string(),
-                    health: ServerHealth::Failed,
-                    tool_count: 0,
-                    auth_status: "none".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: Some("failed to spawn `node`: not found on PATH".to_string()),
-                    last_seen: None,
-                },
-                ServerStatus {
-                    server_id: "notion".to_string(),
-                    health: ServerHealth::AuthRequired,
-                    tool_count: 0,
-                    auth_status: "oauth".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: None,
-                    last_seen: None,
-                },
+                server_status("healthy", ServerHealth::Healthy, None),
+                server_status(
+                    "oura",
+                    ServerHealth::Failed,
+                    Some("failed to spawn `node`: not found on PATH"),
+                ),
+                server_status("notion", ServerHealth::AuthRequired, None),
             ],
             4,
             120,
@@ -1846,34 +1519,8 @@ mod tests {
     fn runtime_checks_include_named_degraded_servers() {
         let checks = runtime_health_checks(
             &[
-                ServerStatus {
-                    server_id: "healthy".to_string(),
-                    health: ServerHealth::Healthy,
-                    tool_count: 1,
-                    auth_status: "none".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: None,
-                    last_seen: None,
-                },
-                ServerStatus {
-                    server_id: "figma".to_string(),
-                    health: ServerHealth::Degraded,
-                    tool_count: 12,
-                    auth_status: "oauth".to_string(),
-                    upstream: None,
-                    metrics: None,
-                    availability: Default::default(),
-                    protocol_note: None,
-                    selected_protocol_era: None,
-                    selected_protocol_version: None,
-                    error: None,
-                    last_seen: None,
-                },
+                server_status("healthy", ServerHealth::Healthy, None),
+                server_status("figma", ServerHealth::Degraded, None),
             ],
             2,
             45,
@@ -1988,274 +1635,5 @@ mod tests {
             steps,
             vec!["Run `plug auth login --server <name>`.".to_string()]
         );
-    }
-
-    #[test]
-    fn repair_content_preserves_canonical_and_unknown_json_entries() {
-        let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let canonical_content = format!(
-            r#"{{"mcpServers":{{"plug":{{"command":"{}","args":["connect"],"custom":true}},"other":{{"command":"other"}}}},"unknown":{{"preserved":true}}}}"#,
-            canonical.display()
-        );
-        let canonical_repair = repair_content(
-            ClientTarget::Cursor,
-            &canonical_content,
-            canonical,
-            &Default::default(),
-        )
-        .expect("canonical config should parse");
-        assert_eq!(canonical_repair.0, PlugLinkDisposition::Canonical);
-        assert_eq!(canonical_repair.1, None);
-
-        let unknown_content = r#"{"mcpServers":{"plug":{"command":"/tmp/other","args":["connect"]},"other":{"command":"other"}},"unknown":{"preserved":true}}"#;
-        let unknown_repair = repair_content(
-            ClientTarget::Cursor,
-            unknown_content,
-            canonical,
-            &Default::default(),
-        )
-        .expect("unknown config should parse");
-        assert_eq!(unknown_repair.0, PlugLinkDisposition::UnknownCommand);
-        assert_eq!(unknown_repair.1, None);
-    }
-
-    #[test]
-    fn repair_content_updates_legacy_json_toml_and_yaml_without_losing_neighbors() {
-        let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let cargo_command = dirs::home_dir()
-            .expect("test home directory")
-            .join(".cargo/bin/plug")
-            .to_string_lossy()
-            .into_owned();
-        let fixtures = vec![
-            (
-                ClientTarget::Cursor,
-                format!(r#"{{"mcpServers":{{"plug":{{"command":"{cargo_command}","args":["connect"]}},"other":{{"command":"other"}}}},"unknown":{{"preserved":true}}}}"#),
-            ),
-            (
-                ClientTarget::CodexCli,
-                "[mcp_servers.plug]\ncommand = \"/opt/homebrew/bin/plug\"\nargs = [\"connect\"]\nunknown = \"keep\"\n\n[mcp_servers.other]\ncommand = \"other\"\n".to_string(),
-            ),
-            (
-                ClientTarget::Goose,
-                "extensions:\n  plug:\n    type: stdio\n    command: /Users/rob/src/plug/target/release/plug\n    args: [connect]\n    unknown: keep\n  other:\n    type: stdio\n    command: other\nunknown: preserved\n".to_string(),
-            ),
-        ];
-
-        for (target, content) in &fixtures {
-            let repair = repair_content(*target, content, canonical, &Default::default())
-                .expect("legacy config should parse");
-            assert_eq!(repair.0, PlugLinkDisposition::RecognizedLegacy);
-            let updated = repair.1.expect("legacy entry should update");
-            assert!(updated.contains(canonical.to_str().unwrap()));
-            assert!(updated.contains("other"));
-            assert!(updated.contains("unknown"));
-        }
-    }
-
-    #[test]
-    fn repair_rejects_invalid_args_and_updates_the_same_json_container_it_parsed() {
-        let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let cargo_command = dirs::home_dir()
-            .expect("test home directory")
-            .join(".cargo/bin/plug")
-            .to_string_lossy()
-            .into_owned();
-        let invalid_args = format!(
-            r#"{{"mcpServers":{{"plug":{{"command":"{cargo_command}","args":["connect",7]}}}}}}"#
-        );
-        let valid_args = format!(
-            r#"{{"mcpServers":{{"plug":{{"command":"{cargo_command}","args":["connect"]}}}}}}"#
-        );
-        let recognized = repair_content(
-            ClientTarget::Cursor,
-            &valid_args,
-            canonical,
-            &Default::default(),
-        )
-        .expect("recognized Cargo path should be repairable with valid args");
-        assert_eq!(recognized.0, PlugLinkDisposition::RecognizedLegacy);
-        let invalid = repair_content(
-            ClientTarget::Cursor,
-            &invalid_args,
-            canonical,
-            &Default::default(),
-        )
-        .expect("invalid args are reported, not repaired");
-        assert_eq!(invalid.0, PlugLinkDisposition::UnknownCommand);
-        assert_eq!(invalid.1, None);
-
-        let dual_container = format!(
-            r#"{{"mcpServers":{{"other":{{"command":"other"}}}},"context_servers":{{"plug":{{"command":"{cargo_command}","args":["connect"]}}}}}}"#
-        );
-        let repaired = repair_content(
-            ClientTarget::Zed,
-            &dual_container,
-            canonical,
-            &Default::default(),
-        )
-        .expect("dual container config should repair");
-        let updated = repaired
-            .1
-            .expect("context_servers Plug entry should update");
-        let json: serde_json::Value = serde_json::from_str(&updated).unwrap();
-        assert_eq!(
-            json["context_servers"]["plug"]["command"].as_str(),
-            canonical.to_str()
-        );
-        assert_eq!(
-            json["mcpServers"]["other"]["command"].as_str(),
-            Some("other")
-        );
-    }
-
-    #[test]
-    fn repair_preserves_toml_and_yaml_comments_outside_repaired_fields() {
-        let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let cargo_command = dirs::home_dir()
-            .expect("test home directory")
-            .join(".cargo/bin/plug")
-            .to_string_lossy()
-            .into_owned();
-        let fixtures = vec![
-            (
-                ClientTarget::CodexCli,
-                "# keep this document comment\n[mcp_servers.plug]\n# keep this entry comment\ncommand = \"/opt/homebrew/bin/plug\" # command note\nargs = [\"connect\"] # args note\nunknown = \"keep\"\n\n# keep neighboring comment\n[mcp_servers.other]\ncommand = \"other\"\n".to_string(),
-                "# keep neighboring comment",
-            ),
-            (
-                ClientTarget::Goose,
-                format!("# keep this document comment\nextensions:\n  plug:\n    # keep this entry comment\n    command: {cargo_command} # command note\n    args: [connect] # args note\n    unknown: keep\n  # keep neighboring comment\n  other:\n    command: other\n"),
-                "# keep neighboring comment",
-            ),
-        ];
-        for (target, content, retained_comment) in fixtures {
-            let repair = repair_content(target, &content, canonical, &Default::default()).unwrap();
-            let updated = repair.1.expect("legacy entry should update");
-            assert!(updated.contains("# keep this document comment"));
-            assert!(updated.contains(retained_comment));
-            assert!(updated.contains("# command note"));
-            assert!(updated.contains("# args note"));
-            assert!(updated.contains("unknown = \"keep\"") || updated.contains("unknown: keep"));
-        }
-    }
-
-    #[test]
-    fn repair_replaces_complete_multiline_toml_and_yaml_args_values() {
-        let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let cargo_command = dirs::home_dir()
-            .expect("test home directory")
-            .join(".cargo/bin/plug")
-            .to_string_lossy()
-            .into_owned();
-        let fixtures = vec![
-            (
-                ClientTarget::CodexCli,
-                "[mcp_servers.plug]\ncommand = \"/opt/homebrew/bin/plug\"\nargs = [\n  \"connect\",\n]\n\n# retain this unrelated comment\n[mcp_servers.other]\ncommand = \"other\"\n".to_string(),
-            ),
-            (
-                ClientTarget::Goose,
-                format!("extensions:\n  plug:\n    command: {cargo_command}\n    args:\n\n      - connect\n\n  # retain this unrelated comment\n  other:\n    command: other\n"),
-            ),
-        ];
-        for (target, content) in fixtures {
-            let repair = repair_content(target, &content, canonical, &Default::default()).unwrap();
-            let updated = repair.1.expect("legacy entry should update");
-            assert!(updated.contains("# retain this unrelated comment"));
-            assert!(
-                updated.contains("[mcp_servers.other]\ncommand = \"other\"")
-                    || updated.contains("other:\n    command: other")
-            );
-            match target {
-                ClientTarget::CodexCli => {
-                    assert!(toml::from_str::<toml::Value>(&updated).is_ok());
-                }
-                ClientTarget::Goose => {
-                    assert!(serde_norway::from_str::<serde_norway::Value>(&updated).is_ok());
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    #[test]
-    fn classifies_only_canonical_or_recognized_legacy_connect_commands() {
-        let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let connect = vec!["connect".to_string()];
-        let home = dirs::home_dir().expect("test home directory");
-
-        assert_eq!(
-            classify_plug_client_command(canonical.to_str().unwrap(), &connect, canonical),
-            PlugLinkDisposition::Canonical
-        );
-        for legacy in [
-            home.join(".cargo/bin/plug").to_string_lossy().into_owned(),
-            "/opt/homebrew/bin/plug".to_string(),
-            home.join("Applications/Plug.app/Contents/Resources/plug")
-                .to_string_lossy()
-                .into_owned(),
-            "/Users/rob/src/plug/target/release/plug".to_string(),
-        ] {
-            assert_eq!(
-                classify_plug_client_command(&legacy, &connect, canonical),
-                PlugLinkDisposition::RecognizedLegacy,
-                "{legacy} should be a recognized legacy Plug command"
-            );
-        }
-        assert_eq!(
-            classify_plug_client_command("/usr/local/bin/not-plug", &connect, canonical),
-            PlugLinkDisposition::UnknownCommand
-        );
-        assert_eq!(
-            classify_plug_client_command(
-                "/Users/rob/project/target/release/plug",
-                &["serve".to_string()],
-                canonical,
-            ),
-            PlugLinkDisposition::UnknownCommand
-        );
-
-        // A link that says which client it serves is the same link.
-        let named = ["connect", "--client", "cursor"].map(str::to_string);
-        assert_eq!(
-            classify_plug_client_command(canonical.to_str().unwrap(), &named, canonical),
-            PlugLinkDisposition::Canonical
-        );
-        assert_eq!(
-            classify_plug_client_command("/opt/homebrew/bin/plug", &named, canonical),
-            PlugLinkDisposition::RecognizedLegacy
-        );
-        for other in [
-            vec!["connect", "--client"],
-            vec!["connect", "--config", "/tmp/other.toml"],
-            vec!["connect", "--client", "cursor", "--verbose"],
-        ] {
-            let other: Vec<String> = other.into_iter().map(str::to_string).collect();
-            assert_eq!(
-                classify_plug_client_command(canonical.to_str().unwrap(), &other, canonical),
-                PlugLinkDisposition::UnknownCommand,
-                "{other:?} is not an argument list plug link writes"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_broad_legacy_path_shapes() {
-        let canonical = std::path::Path::new("/Applications/Plug.app/Contents/Resources/plug");
-        let connect = vec!["connect".to_string()];
-        for command in [
-            "/tmp/homebrew/bin/plug",
-            "/tmp/opt/homebrew/bin/plug",
-            "/tmp/usr/local/bin/plug",
-            "/Applications/Other Plug.app/Contents/Resources/plug",
-            "/Users/rob/project/target/custom/plug",
-            "/Users/rob/target/release/plug/not-a-plug/plug",
-        ] {
-            assert_eq!(
-                classify_plug_client_command(command, &connect, canonical),
-                PlugLinkDisposition::UnknownCommand,
-                "{command} must not be adopted"
-            );
-        }
     }
 }

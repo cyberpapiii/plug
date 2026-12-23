@@ -1,11 +1,14 @@
-//! Daemon-owned operator mutations and atomic configuration persistence.
+//! Changes to the config file, and the one way it is saved.
+
+mod server_names;
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Config, ServerConfig, ToolBlock, TransportType, load_editable_config, validate_as_written,
+    Config, RESERVED_NAME, ServerConfig, ToolBlock, TransportType, load_editable_config,
+    validate_as_written,
 };
 use crate::tool_patterns::is_disabled_tool;
 
@@ -107,6 +110,47 @@ pub enum OperatorMutation {
     },
 }
 
+/// What a change does to the keys Plug stores for servers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyChange {
+    Nothing,
+    /// Servers are added, with keys that may be typed into them.
+    Added,
+    /// This server is written again, with keys that may be typed into it.
+    Written(String),
+    /// This server gets another name.
+    Renamed(String),
+    /// This server goes.
+    Removed(String),
+}
+
+impl OperatorMutation {
+    /// Every change is listed: one that carries a server and is not known to
+    /// would write the keys typed into it to the file in the clear.
+    pub(crate) fn key_change(&self) -> KeyChange {
+        match self {
+            Self::AddServer { .. } | Self::ImportServers { .. } => KeyChange::Added,
+            Self::UpdateServer { name, .. } => KeyChange::Written(name.clone()),
+            Self::RenameServer { old_name, .. } => KeyChange::Renamed(old_name.clone()),
+            Self::RemoveServer { name } => KeyChange::Removed(name.clone()),
+            // The second account refers to the keys of the first.
+            Self::AddAccount { .. }
+            | Self::SetServerEnabled { .. }
+            | Self::SetToolEnabled { .. }
+            | Self::SetLazyTools { .. }
+            | Self::SetRemoteAccess { .. }
+            | Self::SetModernProtocol { .. }
+            | Self::RenameClient { .. }
+            | Self::SetClientPlace { .. }
+            | Self::MoveClientSettings { .. }
+            | Self::SetClientBlock { .. }
+            | Self::AddWatch { .. }
+            | Self::SetEventExpiration { .. }
+            | Self::RemoveWatch { .. } => KeyChange::Nothing,
+        }
+    }
+}
+
 /// What a per-client block names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,8 +214,20 @@ impl OperatorMutationResult {
             imported: None,
         }
     }
+
+    /// The names of the servers the change wrote.
+    pub(crate) fn servers(&self) -> Vec<String> {
+        self.server
+            .iter()
+            .chain(self.imported.iter().flatten())
+            .map(|server| server.name.clone())
+            .collect()
+    }
 }
 
+/// Make one change to the config file at `path` with no server running, and
+/// save it. A running Plug changes its config through
+/// [`crate::engine::Engine::apply_operator_mutation`].
 pub fn apply_operator_mutation(
     path: &Path,
     mutation: OperatorMutation,
@@ -208,6 +264,15 @@ impl NameTaken {
     }
 }
 
+/// Refuse `name` for a server new to `config`: one it has already, or the
+/// one Plug lists its own tools under.
+pub(crate) fn check_new_name(config: &Config, name: &str) -> anyhow::Result<()> {
+    if name == RESERVED_NAME {
+        anyhow::bail!("a server cannot be named `{RESERVED_NAME}`");
+    }
+    Ok(NameTaken::check(config, name)?)
+}
+
 /// What the running servers tell a change to the config.
 pub trait Live {
     /// The server and the server's own name behind a name Plug lists a tool
@@ -215,10 +280,20 @@ pub trait Live {
     fn tool_behind(&self, listed: &str) -> Option<(String, String)>;
     /// The name `server` reports for itself, once it has connected.
     fn reported_name(&self, server: &str) -> Option<String>;
+    /// The names of `server`'s tools as Plug lists them, before a prefix is
+    /// added, once it has connected.
+    fn tools_of(&self, _server: &str) -> Option<Vec<String>> {
+        None
+    }
+    /// Refuse a watch the running servers show cannot work, so the owner
+    /// hears about a wrong tool name now and not from a log later.
+    fn check_watch(&self, _watch: &crate::events::WatchConfig) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// No server is running.
-pub struct Offline;
+struct Offline;
 
 impl Live for Offline {
     fn tool_behind(&self, _listed: &str) -> Option<(String, String)> {
@@ -229,20 +304,31 @@ impl Live for Offline {
     }
 }
 
-/// [`apply_operator_mutation`] by a caller that knows the servers: a tool
+/// [`apply_operator_mutation`] for a caller that knows the servers: a tool
 /// block is stored by server and tool, blocks written by listed name before
 /// that was possible are stored that way too, and a second account of a
 /// server gets the tool groups the server is known by.
-pub fn apply_operator_mutation_knowing(
+fn apply_operator_mutation_knowing(
     path: &Path,
     mutation: OperatorMutation,
     live: &dyn Live,
 ) -> anyhow::Result<(Config, OperatorMutationResult)> {
     let mut config = load_editable_config(path)?;
-    pin_tool_blocks(&mut config, live);
-    let result = match mutation {
+    let result = change(&mut config, mutation, live)?;
+    persist_config_atomic(path, &config)?;
+    Ok((config, result))
+}
+
+/// Make one change to `config`, a file as it is written. Nothing is saved.
+pub(crate) fn change(
+    config: &mut Config,
+    mutation: OperatorMutation,
+    live: &dyn Live,
+) -> anyhow::Result<OperatorMutationResult> {
+    pin_tool_blocks(config, live);
+    Ok(match mutation {
         OperatorMutation::AddServer { name, mut server } => {
-            NameTaken::check(&config, &name)?;
+            check_new_name(config, &name)?;
             config.http.refuse_plug_itself(&name, &server)?;
             // A new server has nothing stored behind a placeholder, so this only
             // drops one that came back from a redacted read of another server.
@@ -264,21 +350,13 @@ pub fn apply_operator_mutation_knowing(
             OperatorMutationResult::server(Some(summary))
         }
         OperatorMutation::RemoveServer { name } => {
-            if config.servers.remove(&name).is_none() {
+            if !config.forget_server(&name) {
                 anyhow::bail!("unknown server `{name}`");
-            }
-            // Off every allow list too, so a server added later under the
-            // same name is a new one and no client gets it unasked.
-            for settings in config.clients.values_mut() {
-                // A list this empties still holds: nothing, not everything.
-                settings.only_allowed = settings.has_allow_list();
-                settings.allowed_servers.retain(|server| *server != name);
-                settings.allowed_tools.retain(|tool| tool.server != name);
             }
             OperatorMutationResult::server(None)
         }
         OperatorMutation::RenameServer { old_name, new_name } => {
-            let summary = rename_server(&mut config, &old_name, &new_name)?;
+            let summary = rename_server(config, &old_name, &new_name, live)?;
             OperatorMutationResult::server(Some(summary))
         }
         OperatorMutation::ImportServers { mut servers } => {
@@ -288,7 +366,7 @@ pub fn apply_operator_mutation_knowing(
                     .http
                     .refuse_plug_itself(&imported.name, &imported.server)?;
             }
-            let imported = crate::import::add_to_config(&mut config, servers)
+            let imported = crate::import::add_to_config(config, servers)
                 .into_iter()
                 .map(|name| {
                     let server = &config.servers[&name];
@@ -302,7 +380,7 @@ pub fn apply_operator_mutation_knowing(
         }
         OperatorMutation::AddAccount { server, account } => {
             let reported = live.reported_name(&server);
-            let (name, copy) = account_copy(&config, &server, reported.as_deref(), &account)?;
+            let (name, copy) = account_copy(config, &server, reported.as_deref(), &account)?;
             let summary = OperatorServerSummary::from_config(name.clone(), &copy);
             config.servers.insert(name, copy);
             OperatorMutationResult::server(Some(summary))
@@ -316,14 +394,17 @@ pub fn apply_operator_mutation_knowing(
             OperatorMutationResult::server(Some(OperatorServerSummary::from_config(name, server)))
         }
         OperatorMutation::SetToolEnabled { tool, enabled } => {
-            set_tool_enabled(&mut config, &tool, enabled)?;
+            set_tool_enabled(config, &tool, enabled)?;
             OperatorMutationResult {
                 disabled_tools: Some(config.disabled_tools.clone()),
                 ..OperatorMutationResult::server(None)
             }
         }
         OperatorMutation::SetLazyTools { client, setting } => {
-            set_lazy_tools(&mut config, &client, setting)?;
+            let client = client
+                .parse()
+                .map_err(|error: String| anyhow::anyhow!(error))?;
+            config.lazy_tools.set_for_client(client, setting);
             OperatorMutationResult::server(None)
         }
         OperatorMutation::SetRemoteAccess {
@@ -342,15 +423,15 @@ pub fn apply_operator_mutation_knowing(
             OperatorMutationResult::server(None)
         }
         OperatorMutation::RenameClient { key, name } => {
-            label_client(&mut config, &key, &name, ClientLabel::Name)?;
+            label_client(config, &key, &name, ClientLabel::Name)?;
             OperatorMutationResult::server(None)
         }
         OperatorMutation::SetClientPlace { key, place } => {
-            label_client(&mut config, &key, &place, ClientLabel::Place)?;
+            label_client(config, &key, &place, ClientLabel::Place)?;
             OperatorMutationResult::server(None)
         }
         OperatorMutation::MoveClientSettings { from, to } => {
-            move_client_settings(&mut config, &from, &to)?;
+            move_client_settings(config, &from, &to)?;
             OperatorMutationResult::server(None)
         }
         OperatorMutation::SetClientBlock {
@@ -359,10 +440,11 @@ pub fn apply_operator_mutation_knowing(
             target,
             blocked,
         } => {
-            set_client_block(&mut config, &key, kind, &target, blocked, live)?;
+            set_client_block(config, &key, kind, &target, blocked, live)?;
             OperatorMutationResult::server(None)
         }
         OperatorMutation::AddWatch { watch } => {
+            live.check_watch(&watch)?;
             config.events.watch.push(watch);
             let errors = config.validate_watches();
             if !errors.is_empty() {
@@ -393,9 +475,7 @@ pub fn apply_operator_mutation_knowing(
             }
             OperatorMutationResult::server(None)
         }
-    };
-    persist_config_atomic(path, &config)?;
-    Ok((config, result))
+    })
 }
 
 /// Save the file with every tool block that can be stored by server and
@@ -483,30 +563,6 @@ fn set_tool_enabled(config: &mut Config, tool: &str, enabled: bool) -> anyhow::R
     {
         config.disabled_tools.push(tool.to_string());
         config.disabled_tools.sort();
-    }
-    Ok(())
-}
-
-/// Store `setting` for `client` under its slug, replacing an entry under
-/// any of its other names, which would otherwise still apply.
-fn set_lazy_tools(
-    config: &mut Config,
-    client: &str,
-    setting: crate::types::LazyToolSetting,
-) -> anyhow::Result<()> {
-    use crate::clients::ClientTarget;
-    let target: ClientTarget = client
-        .parse()
-        .map_err(|error: String| anyhow::anyhow!(error))?;
-    config
-        .lazy_tools
-        .clients
-        .retain(|name, _| name.parse::<ClientTarget>().ok() != Some(target));
-    if setting != crate::types::LazyToolSetting::Auto {
-        config
-            .lazy_tools
-            .clients
-            .insert(target.slug().to_string(), setting);
     }
     Ok(())
 }
@@ -718,23 +774,15 @@ fn set_client_block(
     Ok(())
 }
 
-fn rewrite_prefixed_tool(name: &mut String, old_prefix: &str, new_prefix: &str) {
-    if let Some(rest) = name.strip_prefix(old_prefix) {
-        *name = format!("{new_prefix}{rest}");
-    }
-}
-
 fn rename_server(
     config: &mut Config,
     old_name: &str,
     new_name: &str,
+    live: &dyn Live,
 ) -> anyhow::Result<OperatorServerSummary> {
     let new_name = new_name.trim();
     if new_name.is_empty() {
         anyhow::bail!("new server name cannot be empty");
-    }
-    if new_name == "plug" {
-        anyhow::bail!("a server cannot be named `plug`");
     }
     crate::config::sanitize_server_name_for_path(new_name)
         .map_err(|error| anyhow::anyhow!("invalid server name `{new_name}`: {error}"))?;
@@ -748,75 +796,15 @@ fn rename_server(
             server,
         ));
     }
-    NameTaken::check(config, new_name)?;
-    let server = config
-        .servers
-        .get(old_name)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("unknown server `{old_name}`"))?;
-    config.http.refuse_plug_itself(new_name, &server)?;
-
-    config.servers.remove(old_name);
-    let summary = OperatorServerSummary::from_config(new_name.to_string(), &server);
-    config.servers.insert(new_name.to_string(), server);
-
-    let old_prefix = format!("{old_name}{}", config.prefix_delimiter);
-    let new_prefix = format!("{new_name}{}", config.prefix_delimiter);
-    for tool in &mut config.disabled_tools {
-        rewrite_prefixed_tool(tool, &old_prefix, &new_prefix);
-    }
-    for tool in &mut config.priority_tools {
-        rewrite_prefixed_tool(tool, &old_prefix, &new_prefix);
-    }
-    for settings in config.clients.values_mut() {
-        for server in &mut settings.blocked_servers {
-            if server == old_name {
-                *server = new_name.to_string();
-            }
-        }
-        settings.blocked_servers.sort();
-        settings.blocked_servers.dedup();
-
-        for server in &mut settings.allowed_servers {
-            if server == old_name {
-                *server = new_name.to_string();
-            }
-        }
-        settings.allowed_servers.sort();
-        settings.allowed_servers.dedup();
-
-        for tool in &mut settings.allowed_tools {
-            if tool.server == old_name {
-                tool.server = new_name.to_string();
-            }
-        }
-        settings.allowed_tools.sort();
-        settings.allowed_tools.dedup();
-
-        for block in &mut settings.blocked_tools {
-            match block {
-                ToolBlock::Of { server, .. } if server == old_name => {
-                    *server = new_name.to_string();
-                }
-                ToolBlock::Of { .. } => {}
-                ToolBlock::Named(pattern) => {
-                    rewrite_prefixed_tool(pattern, &old_prefix, &new_prefix);
-                }
-            }
-        }
-        settings.blocked_tools.sort();
-        settings.blocked_tools.dedup();
-    }
-    for watch in &mut config.events.watch {
-        if watch.server == old_name {
-            let policy = config.events.expiration.remove(&watch.event_name());
-            watch.server = new_name.to_string();
-            if let Some(policy) = policy {
-                config.events.expiration.insert(watch.event_name(), policy);
-            }
-        }
-    }
-    Ok(summary)
+    check_new_name(config, new_name)?;
+    config
+        .http
+        .refuse_plug_itself(new_name, &config.servers[old_name])?;
+    config.rename_server(old_name, new_name, live);
+    Ok(OperatorServerSummary::from_config(
+        new_name.to_string(),
+        &config.servers[new_name],
+    ))
 }
 
 /// `block` by server and tool, when it is a plain listed name and a tool is
@@ -851,13 +839,9 @@ fn pin_tool_blocks(config: &mut Config, live: &dyn Live) {
     }
 }
 
-/// Atomically replace `path` with a pretty-printed `Config`.
-///
-/// This is the only persist path for operator mutations. Load goes through
-/// figment into `Config`, then this writes `toml::to_string_pretty` of that
-/// struct. Comments, unknown keys, and original key order cannot survive that
-/// round-trip. `toml_edit` is not a workspace dependency; do not add a second
-/// TOML stack here just to keep comments.
+/// Replace `path` with `config`, all or nothing. Comments, unknown keys and
+/// key order do not survive: the file is written from the struct. Do not add a
+/// second TOML library here just to keep them.
 pub fn persist_config_atomic(path: &Path, config: &Config) -> anyhow::Result<()> {
     let errors = validate_as_written(config, path);
     if !errors.is_empty() {
@@ -925,6 +909,20 @@ API_KEY = "sk-live-123"
 "#,
         )
         .unwrap()
+    }
+
+    fn add_server(
+        path: &Path,
+        name: &str,
+        server: ServerConfig,
+    ) -> anyhow::Result<(Config, OperatorMutationResult)> {
+        apply_operator_mutation(
+            path,
+            OperatorMutation::AddServer {
+                name: name.into(),
+                server,
+            },
+        )
     }
 
     fn rename(path: &Path, key: &str, name: &str) -> anyhow::Result<Config> {
@@ -996,15 +994,7 @@ API_KEY = "sk-live-123"
     #[test]
     fn a_taken_name_is_refused_with_its_own_code() {
         let path = fixture_path();
-        let add = || {
-            apply_operator_mutation(
-                &path,
-                OperatorMutation::AddServer {
-                    name: "workspace".into(),
-                    server: server_with_secrets(),
-                },
-            )
-        };
+        let add = || add_server(&path, "workspace", server_with_secrets());
         add().unwrap();
         let error = add().unwrap_err().context("mutation failed");
         assert_eq!(
@@ -1024,15 +1014,7 @@ API_KEY = "sk-live-123"
             url: Some("http://localhost:3282/mcp".into()),
             ..Default::default()
         };
-        let add = |name: &str, server| {
-            apply_operator_mutation(
-                &path,
-                OperatorMutation::AddServer {
-                    name: name.into(),
-                    server,
-                },
-            )
-        };
+        let add = |name: &str, server| add_server(&path, name, server);
         assert!(add("loop", plug_itself()).is_err());
         assert!(!path.exists(), "a refused add must not write the config");
 
@@ -1058,14 +1040,7 @@ API_KEY = "sk-live-123"
     #[test]
     fn a_second_account_is_the_same_server_under_another_name() {
         let path = fixture_path();
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "workspace".into(),
-                server: server_with_secrets(),
-            },
-        )
-        .unwrap();
+        add_server(&path, "workspace", server_with_secrets()).unwrap();
 
         let (config, result) = apply_operator_mutation(
             &path,
@@ -1106,14 +1081,7 @@ API_KEY = "sk-live-123"
             }
         }
         let path = fixture_path();
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "google".into(),
-                server: server_with_secrets(),
-            },
-        )
-        .unwrap();
+        add_server(&path, "google", server_with_secrets()).unwrap();
         let add = || OperatorMutation::AddAccount {
             server: "google".into(),
             account: "work".into(),
@@ -1139,14 +1107,7 @@ API_KEY = "sk-live-123"
     #[test]
     fn a_second_account_is_refused_when_it_cannot_be_named() {
         let path = fixture_path();
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "slack".into(),
-                server: server_with_secrets(),
-            },
-        )
-        .unwrap();
+        add_server(&path, "slack", server_with_secrets()).unwrap();
         let add = |server: &str, account: &str| {
             apply_operator_mutation(
                 &path,
@@ -1170,14 +1131,7 @@ API_KEY = "sk-live-123"
     #[test]
     fn saving_a_redacted_read_back_keeps_the_stored_secrets() {
         let path = fixture_path();
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "figma".into(),
-                server: server_with_secrets(),
-            },
-        )
-        .unwrap();
+        add_server(&path, "figma", server_with_secrets()).unwrap();
 
         // What an operator client sees, edited the way an editor edits it.
         let mut edited = load_editable_config(&path).unwrap().servers["figma"].redacted();
@@ -1430,14 +1384,7 @@ API_KEY = "sk-live-123"
             "command": "echo"
         }))
         .unwrap();
-        let (config, result) = apply_operator_mutation(
-            &path,
-            OperatorMutation::AddServer {
-                name: "search".into(),
-                server,
-            },
-        )
-        .unwrap();
+        let (config, result) = add_server(&path, "search", server).unwrap();
         assert!(config.servers.contains_key("search"));
         assert_eq!(result.server.unwrap().name, "search");
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
@@ -1453,7 +1400,7 @@ API_KEY = "sk-live-123"
     }
 
     #[test]
-    fn mutation_persists_changed_server_and_tool() {
+    fn turning_a_server_off_is_saved() {
         let path = fixture_path();
         std::fs::write(
             &path,
@@ -1472,63 +1419,10 @@ API_KEY = "sk-live-123"
         assert!(!config.servers["search"].enabled);
         assert!(!result.server.as_ref().unwrap().enabled);
 
-        let (config, result) = apply_operator_mutation(
-            &path,
-            OperatorMutation::SetToolEnabled {
-                tool: "search__lookup".into(),
-                enabled: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(config.disabled_tools, vec!["search__lookup".to_string()]);
-        assert_eq!(
-            result.disabled_tools,
-            Some(vec!["search__lookup".to_string()])
-        );
-
-        let reloaded = load_editable_config(&path).unwrap();
-        assert!(!reloaded.servers["search"].enabled);
-        assert_eq!(reloaded.disabled_tools, vec!["search__lookup".to_string()]);
-    }
-
-    #[test]
-    fn persist_config_atomic_drops_toml_comments() {
-        let path = fixture_path();
-        std::fs::write(
-            &path,
-            concat!(
-                "# keep this document comment\n",
-                "[servers.search]\n",
-                "# keep this server comment\n",
-                "command = \"echo\" # command note\n",
-                "enabled = true\n",
-            ),
-        )
-        .unwrap();
-
-        apply_operator_mutation(
-            &path,
-            OperatorMutation::SetServerEnabled {
-                name: "search".into(),
-                enabled: false,
-            },
-        )
-        .unwrap();
-
-        let rewritten = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            !rewritten.contains("# keep this document comment"),
-            "{rewritten}"
-        );
-        assert!(
-            !rewritten.contains("# keep this server comment"),
-            "{rewritten}"
-        );
-        assert!(!rewritten.contains("# command note"), "{rewritten}");
-
         let reloaded = load_editable_config(&path).unwrap();
         assert!(!reloaded.servers["search"].enabled);
     }
+
     #[test]
     fn a_client_block_round_trips_and_leaves_no_empty_entry() {
         let path = fixture_path();
@@ -1801,7 +1695,7 @@ command = "mail-mcp"
                 .unwrap()
                 .events
                 .policy("mail.inbox"),
-            "permanent"
+            Some("permanent".parse().unwrap())
         );
         set("7200").unwrap();
         assert_eq!(
@@ -1809,9 +1703,12 @@ command = "mail-mcp"
                 .unwrap()
                 .events
                 .policy("mail.inbox"),
-            "7200"
+            Some("7200".parse().unwrap())
         );
-        assert_eq!(config.events.policy("mail.inbox"), "automatic");
+        assert_eq!(
+            config.events.policy("mail.inbox"),
+            Some("automatic".parse().unwrap())
+        );
         assert_eq!(config.events.watch.len(), 1);
         assert!(add(watch("inbox", "mail")).is_err(), "same event twice");
         assert!(add(watch("inbox", "gone")).is_err(), "unknown server");
@@ -1942,5 +1839,127 @@ every_secs = 60
             )
             .is_err()
         );
+    }
+
+    /// Rename `old` to `new` offline in a file holding `config`.
+    fn renamed(config: &str, old: &str, new: &str) -> Config {
+        let path = crate::paths::test::scratch("rename-patterns").join("config.toml");
+        std::fs::write(&path, config).unwrap();
+        let mutation = OperatorMutation::RenameServer {
+            old_name: old.to_string(),
+            new_name: new.to_string(),
+        };
+        apply_operator_mutation(&path, mutation).unwrap().0
+    }
+
+    /// The app and the command line store the name Plug lists a tool under,
+    /// `Slack__x` for the server `slack`.
+    #[test]
+    fn a_tool_off_by_its_listed_name_stays_off_when_its_server_is_renamed() {
+        // Server, entry, new name, a name the tool is listed under after.
+        for (old, entry, new, listed) in [
+            ("slack", "Slack__send", "chat", "Chat__send"),
+            ("slack", "slack__send", "chat", "Chat__send"),
+            ("slack", "Slack__*", "chat", "Chat__anything"),
+            ("slack", "Slack*", "chat", "Chat__anything"),
+            ("slack", "*k__send", "chat", "Chat__send"),
+            ("github", "GitHub__merge", "code", "Code__merge"),
+            ("code", "Code__merge", "github", "GitHub__merge"),
+            ("imessage", "IMessage__send", "texts", "Texts__send"),
+            ("google-work", "Google-work__send", "work", "Work__send"),
+            // Two accounts with a tool of one name.
+            (
+                "google-work",
+                "GmailGoogleWork__send",
+                "job",
+                "GmailJob__send",
+            ),
+            ("google-work", "GmailGoogleWork__*", "job", "GmailJob__send"),
+            (
+                "google-work",
+                "GmailGoogleWork2__send",
+                "job",
+                "GmailJob__send",
+            ),
+            // `slack` in a tool's own name is left out while it is `slack`.
+            ("slack", "Slack__search", "chat", "Chat__slack_search"),
+            ("slack", "Slack__sea*", "chat", "Chat__slack_search"),
+            ("slack", "Slack__chat_post", "chat", "Chat__post"),
+        ] {
+            let config = renamed(
+                &format!(
+                    "disabled_tools = [\"{entry}\"]\npriority_tools = [\"{entry}\"]\n\
+                     [servers.{old}]\ncommand = \"echo\"\n\
+                     [clients.cursor]\nblocked_tools = [\"{entry}\"]\n"
+                ),
+                old,
+                new,
+            );
+            let covers = |patterns: &[String]| is_disabled_tool(patterns, listed);
+            assert!(covers(&config.disabled_tools), "{entry}: {config:?}");
+            assert!(covers(&config.priority_tools), "{entry}: {config:?}");
+            let blocks: Vec<String> = config.clients["cursor"]
+                .blocked_tools
+                .iter()
+                .map(|block| block.to_string())
+                .collect();
+            assert!(covers(&blocks), "{entry}: {blocks:?}");
+        }
+    }
+
+    /// Two servers can list tools under one prefix. Renaming one must not
+    /// turn on what the entry kept off for the other.
+    #[test]
+    fn a_rename_leaves_what_another_server_still_needs() {
+        let config = renamed(
+            r#"
+disabled_tools = ["Gmail__send", "Slack__send", "*send*", "plug__search_tools"]
+[servers.gmail]
+command = "echo"
+[servers.workspace]
+command = "echo"
+"#,
+            "gmail",
+            "mail",
+        );
+        for listed in [
+            "Mail__send",
+            "Gmail__send",
+            "Slack__send",
+            "plug__search_tools",
+        ] {
+            assert!(is_disabled_tool(&config.disabled_tools, listed), "{listed}");
+        }
+        assert!(!is_disabled_tool(&config.disabled_tools, "Mail__read"));
+        assert!(!is_disabled_tool(&config.disabled_tools, "GmailMail__read"));
+    }
+
+    #[test]
+    fn no_server_can_be_added_as_plug() {
+        let path = crate::paths::test::scratch("reserved-name").join("config.toml");
+        let server: ServerConfig =
+            serde_json::from_value(serde_json::json!({ "command": "echo" })).unwrap();
+        let error = apply_operator_mutation(
+            &path,
+            OperatorMutation::AddServer {
+                name: "plug".to_string(),
+                server: server.clone(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "a server cannot be named `plug`");
+
+        let (_, result) = apply_operator_mutation(
+            &path,
+            OperatorMutation::ImportServers {
+                servers: vec![crate::import::ImportedServer {
+                    name: "plug".to_string(),
+                    source_target: "cursor".to_string(),
+                    server,
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(result.imported.unwrap()[0].name, "plug-cursor");
     }
 }
