@@ -1043,7 +1043,8 @@ pub(crate) async fn cmd_server_list(
                 print_configured_servers(
                     &config,
                     availability,
-                    !availability.daemon_reachable() && crate::ipc_client::daemon_starting(),
+                    crate::ipc_client::daemon_state().await
+                        == crate::ipc_client::DaemonState::Starting,
                 );
             } else {
                 println!(

@@ -975,12 +975,13 @@ pub(crate) async fn cmd_client_list(
                     (None, snapshot.live_sessions, snapshot.downstream_clients)
                 }
                 _ => {
-                    let err = if crate::ipc_client::daemon_starting() {
-                        "daemon is starting".to_string()
-                    } else {
-                        "daemon not running".to_string()
+                    use crate::ipc_client::DaemonState;
+                    let err = match crate::ipc_client::daemon_state().await {
+                        DaemonState::Running => "daemon did not answer",
+                        DaemonState::Starting => "daemon is starting",
+                        DaemonState::Stopped => "daemon not running",
                     };
-                    (Some(err), Vec::new(), Vec::new())
+                    (Some(err.to_string()), Vec::new(), Vec::new())
                 }
             };
         let inventory = crate::views::live::inventory(&live);

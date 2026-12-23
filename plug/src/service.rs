@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::ipc_client::{DaemonState, daemon_running, daemon_state};
 use crate::legacy_programs::is_recognized_legacy_program;
 use plug_core::paths::{
     APP_BUNDLE_ID, BUNDLED_BINARY, DAEMON_ARGS, DAEMON_LABEL, SERVICE_DISABLED_MARKER,
@@ -409,37 +410,54 @@ fn install_cli_plist(path: &Path, config_path: Option<&Path>) -> anyhow::Result<
     Ok(())
 }
 
-/// Wait for the daemon's IPC socket, distinguishing a slow start from a dead one.
+/// Wait out a daemon that is neither up nor gone, and say which it became.
 ///
-/// `already_starting` says the caller has already seen the runtime lock held, so
-/// a subsequent disappearance of that lock is conclusive rather than the gap
-/// before a freshly kickstarted daemon claims it.
-async fn wait_for_daemon_socket(started: bool, already_starting: bool) -> anyhow::Result<bool> {
+/// Kickstarting a daemon that is still binding would SIGKILL a healthy cold
+/// start and begin it again, and a second client arriving would do it once
+/// more. Plug.app stopped force-kickstarting inside its verification loop for
+/// this reason; the CLI drives the same daemon and needs the same restraint.
+/// One that is stopping has to be gone before launchd will start the next.
+async fn settled_daemon_state() -> DaemonState {
     let deadline = std::time::Instant::now() + STARTUP_BUDGET;
-    let mut saw_lock = already_starting;
+    loop {
+        let state = daemon_state().await;
+        if state != DaemonState::Starting || std::time::Instant::now() >= deadline {
+            return state;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait for the socket of a daemon this process asked launchd to start,
+/// distinguishing a slow start from a dead one.
+async fn wait_for_daemon_socket() -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + STARTUP_BUDGET;
+    let mut saw_lock = false;
     let mut delay = Duration::from_millis(100);
     loop {
-        if crate::ipc_client::daemon_running().await {
-            return Ok(started);
-        }
-        if crate::ipc_client::daemon_starting() {
-            saw_lock = true;
-        } else if saw_lock {
+        match daemon_state().await {
+            DaemonState::Running => return Ok(()),
+            DaemonState::Starting => saw_lock = true,
             // The lock was held and is now gone with no socket to show for it.
             // The daemon exited during startup, so waiting out the rest of the
             // budget would only delay the report.
-            anyhow::bail!(
+            DaemonState::Stopped if saw_lock => anyhow::bail!(
                 "daemon exited during startup; see {}",
                 plug_core::paths::log_dir().display()
-            );
+            ),
+            // Before a freshly kickstarted daemon claims the lock.
+            DaemonState::Stopped => {}
         }
         if std::time::Instant::now() >= deadline {
-            break;
+            return Err(startup_timeout());
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_millis(500));
     }
-    anyhow::bail!(
+}
+
+fn startup_timeout() -> anyhow::Error {
+    anyhow::anyhow!(
         "daemon did not start within {}s; open Plug.app to finish setup, then view {}",
         STARTUP_BUDGET.as_secs(),
         plug_core::paths::log_dir().display()
@@ -448,20 +466,16 @@ async fn wait_for_daemon_socket(started: bool, already_starting: bool) -> anyhow
 
 pub async fn ensure_started(config_path: Option<&Path>) -> anyhow::Result<bool> {
     ensure_service_enabled(&plug_core::paths::marker(SERVICE_DISABLED_MARKER))?;
-    if crate::ipc_client::daemon_running().await {
+    if daemon_running().await {
         return Ok(false);
     }
     if cfg!(test) {
         anyhow::bail!("test daemon unavailable; refusing to mutate launchd");
     }
-    // A held runtime lock with no socket means a daemon claimed the singleton
-    // and has not finished binding yet. Kickstarting now would SIGKILL that
-    // healthy cold start and begin it again, and a second client arriving would
-    // do it once more. Plug.app stopped force-kickstarting inside its
-    // verification loop for this reason; the CLI drives the same daemon and
-    // needs the same restraint.
-    if crate::ipc_client::daemon_starting() {
-        return wait_for_daemon_socket(false, true).await;
+    match settled_daemon_state().await {
+        DaemonState::Running => return Ok(false),
+        DaemonState::Starting => return Err(startup_timeout()),
+        DaemonState::Stopped => {}
     }
     let uid = login_user_id()?;
     let job = format!("gui/{uid}/{DAEMON_LABEL}");
@@ -500,7 +514,8 @@ pub async fn ensure_started(config_path: Option<&Path>) -> anyhow::Result<bool> 
             }
         }
     }
-    wait_for_daemon_socket(true, false).await
+    wait_for_daemon_socket().await?;
+    Ok(true)
 }
 
 fn ensure_service_enabled(marker: &Path) -> anyhow::Result<()> {
@@ -980,7 +995,12 @@ arguments = {
     #[tokio::test]
     async fn wait_reports_a_daemon_that_died_during_startup() {
         let started = std::time::Instant::now();
-        let error = wait_for_daemon_socket(false, true)
+        let lock = crate::daemon::RuntimeLock::acquire().expect("claim the lock");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(lock);
+        });
+        let error = wait_for_daemon_socket()
             .await
             .expect_err("a vanished startup lock must not be reported as success");
 
@@ -1003,11 +1023,24 @@ arguments = {
             .expect("create runtime dir");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind daemon socket");
 
-        let started = wait_for_daemon_socket(true, false).await;
+        let started = wait_for_daemon_socket().await;
 
         drop(listener);
 
-        assert!(started.expect("socket present means started"));
+        started.expect("socket present means started");
+    }
+
+    /// A stopping daemon keeps the lock after its socket is gone. A client
+    /// arriving then waits for it to finish and starts the next one, instead
+    /// of reporting that the daemon died while starting.
+    #[tokio::test]
+    async fn a_stopping_daemon_settles_as_stopped() {
+        let lock = crate::daemon::RuntimeLock::acquire().expect("claim the lock");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(lock);
+        });
+        assert_eq!(settled_daemon_state().await, DaemonState::Stopped);
     }
 
     #[test]

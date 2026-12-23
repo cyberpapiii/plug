@@ -20,7 +20,7 @@ fn set_file_permissions_0600(path: &Path) -> anyhow::Result<()> {
 /// How long to keep retrying a contended PID-file lock before concluding that
 /// another daemon owns it.
 ///
-/// `ipc_client::daemon_starting` probes the same lock by taking it and letting it go
+/// `ipc_client::daemon_state` probes the same lock by taking it and letting it go
 /// again, and every status surface calls that probe. A real daemon holds the
 /// lock for its whole life, so retrying cannot mistake one for a probe; without
 /// the retry, a `plug status` that happened to land in the same microsecond as
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn pid_lock_survives_the_momentary_hold_a_status_probe_takes() {
-        // `ipc_client::daemon_starting` takes the lock and lets it go again, and every
+        // `ipc_client::daemon_state` takes the lock and lets it go again, and every
         // status surface calls it. A start that collided with one used to fail
         // outright. The window is passed explicitly so the assertion is about
         // retrying at all, not about how a loaded machine schedules threads.

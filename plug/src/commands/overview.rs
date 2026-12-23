@@ -79,15 +79,15 @@ pub(crate) async fn cmd_overview(
     }
 
     let config = plug_core::config::load_config(Some(&config_path))?;
-    let daemon_running = ipc_client::daemon_running().await;
+    let daemon = ipc_client::daemon_state().await;
     let owner_approval = owner_approval_state(&config);
     print_overview(
         &config_path,
         &config,
         &linked,
         &inventory,
-        daemon_running,
-        !daemon_running && ipc_client::daemon_starting(),
+        daemon == ipc_client::DaemonState::Running,
+        daemon == ipc_client::DaemonState::Starting,
         owner_approval,
     );
     Ok(())
