@@ -409,9 +409,7 @@ async fn route(
             legacy_only(era, method)?;
             call.authorize(MethodFamily::ResourcesSubscribe)?;
             let request: UnsubscribeRequestParams = required_params(params, method)?;
-            router
-                .unsubscribe_resource(&request.uri, &call.notification_target())
-                .await?;
+            router.unsubscribe_resource(&request.uri, &call.notification_target())?;
             Ok(serde_json::json!({}))
         }
         "prompts/list" => {

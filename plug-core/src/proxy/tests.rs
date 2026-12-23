@@ -3734,7 +3734,6 @@ async fn templated_and_skill_uris_subscribe_and_complete_where_they_read() {
     let unsubscribed = state.unsubscribe_entered.notified();
     router
         .unsubscribe_resource("memory://notes/7", &sub_target("a"))
-        .await
         .unwrap();
     unsubscribed.await;
     assert_eq!(state.unsubscribe_count("memory://notes/7"), 1);
@@ -3819,7 +3818,6 @@ async fn refresh_rebind_with_racing_last_unsubscribe_leaves_no_orphan() {
     let entered_x = old_state.unsubscribe_entered.notified();
     router
         .unsubscribe_resource("memory://x", &sub_target("a"))
-        .await
         .unwrap();
 
     gate_y.open();
@@ -3942,7 +3940,6 @@ async fn racing_subscriber_unsubscribes_cleanly_after_route_vanishes() {
 
     router
         .unsubscribe_resource("memory://x", &sub_target("b"))
-        .await
         .expect("unsubscribe of a tracked routeless entry must succeed");
 
     for _ in 0..50 {
@@ -3961,7 +3958,6 @@ async fn racing_subscriber_unsubscribes_cleanly_after_route_vanishes() {
     // With neither an entry nor a route left, it is an error.
     let err = router
         .unsubscribe_resource("memory://x", &sub_target("b"))
-        .await
         .expect_err("no entry and no route must still be an error");
     assert!(err.message.contains("resource not found"));
 }
@@ -4422,7 +4418,7 @@ async fn failed_heal_migration_propagates_error_to_subscriber() {
         "the failed migration attempt was made"
     );
     assert!(
-        !router.resource_subscriptions.has_entry("memory://x"),
+        router.resource_subscriptions.is_empty(),
         "the failed migration must prune the entry"
     );
 
