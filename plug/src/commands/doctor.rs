@@ -106,31 +106,12 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
         };
     };
 
-    if !snapshot.inspection_errors.is_empty()
-        || !snapshot.daemon_inspection_complete
-        || !snapshot.adapter_inspection_complete
-        || !snapshot.launchd_inspection_complete
-    {
-        let mut failures = snapshot.inspection_errors.clone();
-        if !snapshot.daemon_inspection_complete
-            && !failures.iter().any(|failure| failure.contains("daemon"))
-        {
-            failures.push("daemon inspection was incomplete".to_string());
-        }
-        if !snapshot.adapter_inspection_complete
-            && !failures.iter().any(|failure| failure.contains("adapter"))
-        {
-            failures.push("adapter inspection was incomplete".to_string());
-        }
-        if !snapshot.launchd_inspection_complete
-            && !failures.iter().any(|failure| failure.contains("launchd"))
-        {
-            failures.push("launchd inspection was incomplete".to_string());
-        }
+    // Every inspection that did not complete left its reason here.
+    if !snapshot.inspection_errors.is_empty() {
         return CheckResult {
             name: check::UNIFIED_INSTALL.to_string(),
             status: CheckStatus::Fail,
-            message: failures.join("; "),
+            message: snapshot.inspection_errors.join("; "),
             fix_suggestion: Some("Open Plug.app and retry reconciliation.".to_string()),
         };
     }
@@ -174,11 +155,11 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
     if snapshot.ownership != plug_core::ipc::DaemonOwnershipMode::AppManaged {
         drift.push(format!("daemon ownership is {:?}", snapshot.ownership));
     }
-    let expected_service_present = snapshot.launchd_jobs.iter().any(|job| {
-        job.label == plug_core::paths::DAEMON_LABEL
-            && crate::process_util::paths_match(&job.program, &app.executable_path)
-    });
-    if !expected_service_present {
+    if !snapshot
+        .launchd_jobs
+        .iter()
+        .any(|job| is_app_service(job, app))
+    {
         drift.push("expected app service is absent".to_string());
     } else if !snapshot.app_service_daemon_invocation_verified {
         drift.push("expected app service daemon invocation is not proven".to_string());
@@ -219,17 +200,14 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
             .collect::<Vec<_>>();
         drift.push(format!("shadow installations: {}", paths.join(", ")));
     }
-    let app_executable = app.executable_path.as_path();
     let mut leftover_legacy_jobs = Vec::new();
     let mut unknown_launchd_jobs = Vec::new();
     for job in &snapshot.launchd_jobs {
-        let is_expected_current = job.label == plug_core::paths::DAEMON_LABEL
-            && crate::process_util::paths_match(&job.program, app_executable);
-        if is_expected_current {
+        if is_app_service(job, app) {
             continue;
         }
         let formatted = format!("{} ({})", job.label, job.program.display());
-        match crate::service::classify_launchd_program(job, Some(app_executable)) {
+        match crate::service::classify_launchd_program(job, Some(&app.executable_path)) {
             crate::service::LaunchdProgramOwnership::RecognizedLegacyPlug => {
                 leftover_legacy_jobs.push(formatted);
             }
@@ -271,6 +249,15 @@ fn unified_install_check_from_snapshot(snapshot: &UnifiedInstallSnapshot) -> Che
             }),
         }
     }
+}
+
+/// Whether `job` is the daemon `app` registers.
+fn is_app_service(
+    job: &crate::service::LaunchdJobRecord,
+    app: &crate::install::VerifiedAppInstallation,
+) -> bool {
+    job.label == plug_core::paths::DAEMON_LABEL
+        && crate::process_util::paths_match(&job.program, &app.executable_path)
 }
 
 async fn bounded_ipc_probe<F>(
@@ -371,7 +358,7 @@ async fn unified_install_snapshot(plug: &plug_core::config::HttpConfig) -> Unifi
         )
     })
     .await;
-    let (launchd_jobs, launchd_inspection_complete) = match launchd {
+    let (launchd_jobs, mut launchd_inspection_complete): (Vec<_>, _) = match launchd {
         Ok(Ok(jobs)) => (
             jobs.into_iter()
                 .filter(crate::service::is_plug_launchd_candidate)
@@ -387,14 +374,8 @@ async fn unified_install_snapshot(plug: &plug_core::config::HttpConfig) -> Unifi
             (Vec::new(), false)
         }
     };
-    let mut launchd_inspection_complete = launchd_inspection_complete;
     let app_service_daemon_invocation_verified = match app.as_ref() {
-        Some(app)
-            if launchd_jobs.iter().any(|job| {
-                job.label == plug_core::paths::DAEMON_LABEL
-                    && crate::process_util::paths_match(&job.program, &app.executable_path)
-            }) =>
-        {
+        Some(app) if launchd_jobs.iter().any(|job| is_app_service(job, app)) => {
             match crate::service::inspect() {
                 Ok(state) => state.ownership == crate::service::ServiceOwnership::AppManaged,
                 Err(error) => {
