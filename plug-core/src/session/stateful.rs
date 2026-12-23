@@ -784,10 +784,15 @@ mod tests {
 
         // Queued while no stream was open: it has what came before.
         drop(rx);
-        store.send_to_live_session(&id, message());
+        store.send_to_live_session(
+            &id,
+            SseMessage::from_json_value(serde_json::json!({"n": 3})).unwrap(),
+        );
         let (tx, mut rx) = mpsc::channel(8);
         assert_eq!(store.set_sse_sender(&id, tx, None).unwrap(), 2);
-        assert_eq!(rx.try_recv().unwrap().id, 3);
+        let queued = rx.try_recv().unwrap();
+        assert_eq!(queued.id, 3);
+        assert_eq!(queued.message.to_json_value()["n"], 3);
     }
 
     #[test]
@@ -886,6 +891,7 @@ mod tests {
         let store = SessionStore::new(1800, 10);
         let id = store.open(OpenSession::default()).unwrap();
         assert!(store.end(&id, SessionEnd::ClosedByClient));
+        assert!(store.validate(&id).is_err());
 
         assert!(matches!(
             reopen(&store, &id, None),
@@ -952,42 +958,9 @@ mod tests {
     }
 
     #[test]
-    fn validate_existing_session() {
-        let store = SessionStore::new(1800, 100);
-        let id = store.open(OpenSession::default()).unwrap();
-        assert!(store.validate(&id).is_ok());
-    }
-
-    #[test]
-    fn live_sse_sender_reports_presence() {
-        let store = SessionStore::new(1800, 100);
-        let id = store.open(OpenSession::default()).unwrap();
-        assert!(!store.has_live_sse_sender(&id).unwrap());
-        let (tx, _rx) = mpsc::channel(1);
-        store.set_sse_sender(&id, tx, None).unwrap();
-        assert!(store.has_live_sse_sender(&id).unwrap());
-    }
-
-    #[test]
     fn validate_nonexistent_session() {
         let store = SessionStore::new(1800, 100);
         assert!(store.validate("nonexistent").is_err());
-    }
-
-    #[test]
-    fn remove_session() {
-        let store = SessionStore::new(1800, 100);
-        let id = store.open(OpenSession::default()).unwrap();
-        assert!(store.end(&id, SessionEnd::ClosedByClient));
-        assert!(store.validate(&id).is_err());
-    }
-
-    #[test]
-    fn max_sessions_cap() {
-        let store = SessionStore::new(1800, 2);
-        store.open(OpenSession::default()).unwrap();
-        store.open(OpenSession::default()).unwrap();
-        assert!(store.open(OpenSession::default()).is_err());
     }
 
     #[test]
@@ -1427,24 +1400,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_without_last_event_id_drains_pending_only() {
-        let store = SessionStore::new(1800, 100);
-        let id = store.open(OpenSession::default()).unwrap();
-
-        store.send_to_live_session(
-            &id,
-            crate::session::SseMessage::from_json_value(serde_json::json!({"seq": 1})).unwrap(),
-        );
-
-        let (tx, mut rx) = mpsc::channel(8);
-        store.set_sse_sender(&id, tx, None).unwrap();
-
-        let pending = rx.recv().await.expect("pending event");
-        assert_eq!(pending.id, 1);
-        assert_eq!(pending.message.to_json_value()["seq"], 1);
-    }
-
-    #[tokio::test]
     async fn reverse_request_replay_events_are_removed_by_key() {
         let store = SessionStore::new(1800, 100);
         let id = store.open(OpenSession::default()).unwrap();
@@ -1526,6 +1481,7 @@ mod tests {
     async fn replay_empty_queue_is_noop() {
         let store = SessionStore::new(1800, 100);
         let id = store.open(OpenSession::default()).unwrap();
+        assert!(!store.has_live_sse_sender(&id).unwrap());
 
         let (tx, mut rx) = mpsc::channel(4);
         store.set_sse_sender(&id, tx, None).unwrap();

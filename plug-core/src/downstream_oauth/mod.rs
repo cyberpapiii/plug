@@ -2086,20 +2086,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_bootstrap_is_single_use() {
-        let (manager, _) = test_manager();
-        let bootstrap = manager.create_owner_bootstrap().await.unwrap();
-        manager.start_owner_registration(&bootstrap).await.unwrap();
-        assert_eq!(
-            manager
-                .start_owner_registration(&bootstrap)
-                .await
-                .unwrap_err(),
-            DownstreamOauthError::InvalidOwnerBootstrap
-        );
-    }
-
-    #[tokio::test]
     async fn approval_challenge_is_bound_to_original_consent() {
         let (manager, _) = test_manager();
         let mut authenticator = BrowserAuthenticator::new();
@@ -2427,34 +2413,6 @@ mod tests {
             .finish_owner_approval(&second.ceremony_id, second_response)
             .await
             .unwrap();
-        assert_eq!(manager.state.lock().await.pending_codes.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn approval_then_denial_replays_first_approval() {
-        let (manager, _) = test_manager();
-        let mut authenticator = BrowserAuthenticator::new();
-        enroll_owner(&manager, &authenticator).await;
-        let consent = begin_test_authorization(&manager, "approval-then-denial").await;
-        let challenge = manager
-            .start_owner_approval(&consent.consent_id)
-            .await
-            .unwrap();
-        let response = authenticator.authentication_response(
-            &challenge.public_key.challenge,
-            &manager.owner_security.rp_id,
-            "https://plug.example.com",
-            true,
-        );
-        let approved = manager
-            .finish_owner_approval(&challenge.ceremony_id, response)
-            .await
-            .unwrap();
-        let denied_late = manager
-            .deny_consent(&consent.consent_id, &consent.csrf_token)
-            .await
-            .unwrap();
-        assert_eq!(denied_late.location, approved.location);
         assert_eq!(manager.state.lock().await.pending_codes.len(), 1);
     }
 

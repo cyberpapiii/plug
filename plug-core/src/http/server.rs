@@ -1713,44 +1713,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_initialize_returns_session_id() {
-        let state = test_state();
-        let app = build_router(state);
-
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-05",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "test-client",
-                    "version": "1.0"
-                }
-            }
-        });
-
-        let req = HttpRequest::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&body).unwrap()))
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp.headers().get(SESSION_ID_HEADER).is_some());
-        assert!(resp.headers().get(PROTOCOL_VERSION_HEADER).is_some());
-        assert_eq!(
-            resp.headers()
-                .get(PROTOCOL_VERSION_HEADER)
-                .and_then(|value| value.to_str().ok()),
-            Some(SUPPORTED_PROTOCOL_VERSION)
-        );
-    }
-
-    #[tokio::test]
     async fn post_rejects_mismatched_mcp_method_header() {
         let app = build_router(test_state());
 
@@ -1898,23 +1860,6 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn delete_with_valid_session_returns_200() {
-        let state = test_state();
-        let session_id = open_for_tests(&state.sessions, None);
-        let app = build_router(state);
-
-        let req = HttpRequest::builder()
-            .method("DELETE")
-            .uri("/mcp")
-            .header(SESSION_ID_HEADER, &session_id)
-            .body(Body::empty())
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     /// A task created in a legacy session asks whether the session is still

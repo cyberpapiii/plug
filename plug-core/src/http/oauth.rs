@@ -916,40 +916,6 @@ mod tests {
             value["token_endpoint_auth_methods_supported"],
             json!(["none"])
         );
-    }
-
-    #[tokio::test]
-    async fn oauth_mode_metadata_advertises_public_clients_only() {
-        let sm = Arc::new(crate::server::ServerManager::new());
-        let router = Arc::new(ToolRouter::new(sm, crate::proxy::RouterConfig::default()));
-        let state = Arc::new(
-            HttpState::new(
-                router,
-                Arc::new(crate::session::SessionStore::new(1800, 100)),
-                CancellationToken::new(),
-            )
-            .with_auth(crate::http::server::HttpAuth::Oauth(
-                isolated_oauth_manager(vec!["tools:read".to_string()]),
-            )),
-        );
-        let app = build_router(state);
-
-        let req = HttpRequest::builder()
-            .method("GET")
-            .uri("/.well-known/oauth-authorization-server")
-            .body(Body::empty())
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 10_000)
-            .await
-            .expect("body bytes");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid json");
-        assert_eq!(
-            value["token_endpoint_auth_methods_supported"],
-            json!(["none"])
-        );
         assert_eq!(
             value["grant_types_supported"],
             json!(["authorization_code", "refresh_token"])
