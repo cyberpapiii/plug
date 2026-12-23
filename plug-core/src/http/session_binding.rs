@@ -143,12 +143,14 @@ pub(super) async fn reopen_lost_session(
     Ok(())
 }
 
-pub(super) fn validate_session_header(
+/// The session the request names, which must be open.
+pub(super) fn open_session(
     headers: &HeaderMap,
     sessions: &SessionStore,
-) -> Result<(), HttpError> {
+) -> Result<String, HttpError> {
     let session_id = extract_session_id(headers)?;
-    Ok(sessions.validate(&session_id)?)
+    sessions.validate(&session_id)?;
+    Ok(session_id)
 }
 
 #[cfg(test)]

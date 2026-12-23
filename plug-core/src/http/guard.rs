@@ -1,6 +1,7 @@
 use super::error::HttpError;
 use super::identity::Caller;
 use super::server::{HttpAuth, HttpState};
+use super::session_binding::{extract_session_id, session_is_the_callers};
 use crate::downstream_oauth::Resource;
 use axum::extract::Request;
 use axum::extract::State;
@@ -20,8 +21,9 @@ pub(super) fn check_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
     bearer_token(headers).is_some_and(|token| crate::auth::verify_auth_token(token, expected))
 }
 
-/// Settle who the caller is under the listener's [`HttpAuth`] and record it
-/// on the request as a [`Caller`], or refuse the request.
+/// Settle who the caller is under the listener's [`HttpAuth`], and that the
+/// session it names, if any, is its own and belongs to this address. Record
+/// the [`Caller`] and the [`Resource`] on the request, or refuse it.
 pub(super) async fn validate_bearer_auth(
     State(state): State<Arc<HttpState>>,
     mut req: Request,
@@ -55,11 +57,12 @@ pub(super) async fn validate_bearer_auth(
             Caller::grant(manager, claims)
         }
     };
-    if let Ok(id) = super::session_binding::extract_session_id(req.headers())
+    if let Ok(id) = extract_session_id(req.headers())
         && !state.sessions.matches_server(&id, resource.server())
     {
         return Err(HttpError::SessionNotFound);
     }
+    session_is_the_callers(req.headers(), &state.sessions, &caller)?;
     req.extensions_mut().insert(resource);
     req.extensions_mut().insert(caller);
     Ok(next.run(req).await)

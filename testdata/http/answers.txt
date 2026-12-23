@@ -15,7 +15,7 @@ foreign session, GET
 foreign session, DELETE
     404 | content-type: text/plain; charset=utf-8 | session not found
 foreign session, not JSON
-    415 | content-type: text/plain; charset=utf-8 | content type must be application/json
+    404 | content-type: text/plain; charset=utf-8 | session not found
 repeated session header
     400 | content-type: text/plain; charset=utf-8 | duplicate Mcp-Session-Id header
 malformed JSON

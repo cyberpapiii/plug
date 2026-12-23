@@ -10,8 +10,7 @@ use super::response::{
 };
 use super::reverse::{handle_client_response, maybe_request_http_roots};
 use super::session_binding::{
-    extract_session_id, reopen_lost_session, session_caller, session_is_the_callers,
-    validate_session_header, wire_session,
+    extract_session_id, open_session, reopen_lost_session, session_caller, wire_session,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -319,7 +318,6 @@ pub(super) async fn post_mcp(
     if !content_type.starts_with("application/json") {
         return Err(HttpError::InvalidContentType);
     }
-    session_is_the_callers(&headers, state.sessions.as_ref(), &caller)?;
 
     let mut raw_message: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
         tracing::debug!(error = %e, "invalid JSON-RPC message from client");
@@ -449,8 +447,7 @@ pub(super) async fn post_mcp(
             .await
         }
         JsonRpcMessage::Response(response) if era == crate::protocol::ProtocolEra::Legacy => {
-            let session_id = extract_session_id(&headers)?;
-            validate_session_header(&headers, state.sessions.as_ref())?;
+            let session_id = open_session(&headers, &state.sessions)?;
             handle_client_response(response, &session_id, &state).await?;
             Ok(StatusCode::ACCEPTED.into_response())
         }
@@ -479,8 +476,7 @@ pub(super) async fn post_mcp(
         JsonRpcMessage::Notification(notification)
             if era == crate::protocol::ProtocolEra::Legacy =>
         {
-            let session_id = extract_session_id(&headers)?;
-            validate_session_header(&headers, state.sessions.as_ref())?;
+            let session_id = open_session(&headers, &state.sessions)?;
             match notification.notification {
                 ClientNotification::CancelledNotification(cancelled) => {
                     if let Some(request_id) = cancelled.params.request_id.clone() {
@@ -580,9 +576,8 @@ pub(super) async fn get_mcp(
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     validate_routing_headers(&headers)?;
-    let session_id = extract_session_id(&headers)?;
     reopen_lost_session(&state, &headers, resource.server(), &caller).await?;
-    state.sessions.validate(&session_id)?;
+    let session_id = open_session(&headers, &state.sessions)?;
 
     let accept = headers
         .get(header::ACCEPT)
@@ -613,12 +608,10 @@ pub(super) async fn get_mcp(
 
 pub(super) async fn delete_mcp(
     State(state): State<Arc<HttpState>>,
-    axum::Extension(caller): axum::Extension<Caller>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     validate_routing_headers(&headers)?;
     let session_id = extract_session_id(&headers)?;
-    session_is_the_callers(&headers, state.sessions.as_ref(), &caller)?;
 
     if state
         .end_session(&session_id, SessionEnd::ClosedByClient)
@@ -803,11 +796,7 @@ pub(super) async fn handle_request(
             );
             Some(session_id)
         }
-        _ => {
-            let session_id = extract_session_id(headers)?;
-            state.sessions.validate(&session_id)?;
-            Some(session_id)
-        }
+        _ => Some(open_session(headers, &state.sessions)?),
     };
     let ctx = HttpDownstreamContext::new(
         state,
