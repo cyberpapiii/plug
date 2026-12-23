@@ -20,11 +20,11 @@ struct ActivityView: View {
         // Filtered and sorted once for each time the page is drawn; the
         // list, its groups and the selection all read the same result.
         let visible = self.visible
-        let selected = visible.first { $0.sequence == router.selectedCall }
+        let selected = visible.first { $0.sequence == router.place.call }
         return SectionPage(
             model: model,
             loading: "Loading activity",
-            isEmpty: model.activities.isEmpty,
+            isEmpty: AppSection.activity.isEmpty(in: model),
             hasNoMatches: visible.isEmpty,
             run: run
         ) {
@@ -44,7 +44,7 @@ struct ActivityView: View {
             }
         } content: {
             ListDetail {
-                List(selection: $router.selectedCall) {
+                List(selection: $router.place.call) {
                     ForEach(Self.groups(of: visible), id: \.title) { group in
                         ListGroupHeader(group.title)
                         ForEach(group.events) { event in
@@ -80,16 +80,16 @@ struct ActivityView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .disabled(model.activities.isEmpty)
+                    .disabled(AppSection.activity.isEmpty(in: model))
                     .help("Show every call, or only the ones that failed")
                 }
             }
         }
-        .keepSelectionVisible(in: visible.map(\.sequence), selection: $router.selectedCall)
+        .keepSelectionVisible(in: visible.map(\.sequence), selection: $router.place.call)
     }
 
     private var selected: ActivityEvent? {
-        visible.first { $0.sequence == router.selectedCall }
+        visible.first { $0.sequence == router.place.call }
     }
 
     private var serverNames: Set<String> { Set(model.situation.servers.map(\.name)) }

@@ -38,8 +38,8 @@ struct SettingsView: View {
     var body: some View {
         ListDetail {
             List(selection: Binding(
-                get: { router.settingsPage },
-                set: { if let page = $0 { router.settingsPage = page } }
+                get: { router.place.settingsPage },
+                set: { if let page = $0 { router.place.settingsPage = page } }
             )) {
                 ForEach(SettingsPage.allCases) { page in
                     SettingsPageRow(page: page, mark: mark(for: page))
@@ -49,7 +49,7 @@ struct SettingsView: View {
             }
         } detail: {
             Group {
-                switch router.settingsPage {
+                switch router.place.settingsPage {
                 case .general:
                     GeneralPage(model: model, settings: settings, run: run)
                 case .permissions:
@@ -60,7 +60,7 @@ struct SettingsView: View {
                     AdvancedPage(model: model, run: run)
                 }
             }
-            .id(router.settingsPage)
+            .id(router.place.settingsPage)
         }
         .pageSubtitle(nil)
         // Read when the section is opened or comes back on screen, when Plug

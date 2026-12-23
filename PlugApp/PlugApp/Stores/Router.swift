@@ -5,16 +5,12 @@ import SwiftUI
 /// mixes with runtime state.
 @MainActor @Observable
 final class Router {
-    var section: AppSection = .servers
-    var selectedServer: String?
+    /// The section and the row selected in each.
+    var place = Place()
     /// The tool whose details are open, by its merged name.
     var selectedTool: String?
     /// The one sheet the window is showing, if any.
     var sheet: Sheet?
-    /// The selected row in each of the other sections.
-    var selectedClient: ClientRoster.Client.ID?
-    var selectedEvent: String?
-    var selectedCall: UInt64?
     /// Whether Activity shows every call or only the failed ones.
     var activityScope: ActivityScope = .everything
 
@@ -23,8 +19,6 @@ final class Router {
         case problems = "Problems"
         var id: Self { self }
     }
-    /// The page of Settings that is open.
-    var settingsPage: SettingsPage = .general
 
     /// Every sheet the window can show. The window shows one at a time, so
     /// asking for another replaces the one that is up.
@@ -63,8 +57,8 @@ final class Router {
     }
 
     func present(_ sheet: Sheet) {
-        if let section = sheet.section { self.section = section }
-        if let server = sheet.server { selectedServer = server }
+        if let section = sheet.section { place.section = section }
+        if let server = sheet.server { place.server = server }
         self.sheet = sheet
     }
 
@@ -74,12 +68,12 @@ final class Router {
     /// the Settings page. Back and Forward move between these, as they do in
     /// Rex and in a browser.
     struct Place: Equatable {
-        var section: AppSection
+        var section: AppSection = .servers
         var server: String?
         var client: ClientRoster.Client.ID?
         var event: String?
         var call: UInt64?
-        var settingsPage: SettingsPage
+        var settingsPage: SettingsPage = .general
 
         /// The selection that matters in this place's section.
         fileprivate var selection: AnyHashable? {
@@ -90,23 +84,6 @@ final class Router {
             case .activity: call
             case .settings: settingsPage
             }
-        }
-    }
-
-    var place: Place {
-        get {
-            Place(
-                section: section, server: selectedServer, client: selectedClient,
-                event: selectedEvent, call: selectedCall, settingsPage: settingsPage
-            )
-        }
-        set {
-            section = newValue.section
-            selectedServer = newValue.server
-            selectedClient = newValue.client
-            selectedEvent = newValue.event
-            selectedCall = newValue.call
-            settingsPage = newValue.settingsPage
         }
     }
 
@@ -152,12 +129,12 @@ final class Router {
     }
 
     func reveal(server: String) {
-        section = .servers
-        selectedServer = server
+        place.section = .servers
+        place.server = server
     }
 
     func reveal(clientID: String) {
-        section = .clients
-        selectedClient = .grant(clientID)
+        place.section = .clients
+        place.client = .grant(clientID)
     }
 }

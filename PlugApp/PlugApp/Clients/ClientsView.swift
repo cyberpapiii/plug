@@ -120,7 +120,7 @@ struct ClientsView: View {
             }
         } content: {
             ListDetail {
-                List(selection: $router.selectedClient) {
+                List(selection: $router.place.client) {
                     if let error = model.actions.connectableAppsError {
                         ProblemNote(title: "Plug could not look for clients on this Mac", reason: error, failed: true)
                             .selectionDisabled()
@@ -130,7 +130,7 @@ struct ClientsView: View {
                     }
                 }
             } detail: {
-                if let selected = entries.first(where: { $0.id == router.selectedClient }) {
+                if let selected = entries.first(where: { $0.id == router.place.client }) {
                     let app = linkedApp(of: selected)
                     ClientDetail(
                         entry: selected,
@@ -152,20 +152,8 @@ struct ClientsView: View {
         }
         .sheet(item: $editing) { app in AddClientView(model: model, editing: app) }
         .pageSubtitle(connectionSummary)
-        .toolbar {
-            // The window draws a section once per column; the button sits
-            // beside search. Above the list it did not fit once the sidebar
-            // was hidden, and the bar moved it about.
-            if pane != .list {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { run(.present(.addClient)) } label: {
-                        Label("Add Client", icon: .add)
-                    }
-                    .help("Add a client")
-                }
-            }
-        }
-        .keepSelectionVisible(in: entries.map(\.id), selection: $router.selectedClient)
+        .sectionAddButton("Add Client", help: "Add a client") { run(.present(.addClient)) }
+        .keepSelectionVisible(in: entries.map(\.id), selection: $router.place.client)
         .confirmationDialog(
             "Remove \(revoking?.name ?? "")'s access?",
             isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }),

@@ -9,7 +9,6 @@ struct ServersView: View {
     @Binding var search: String
     let run: (PlugIntent) -> Void
     /// The server being removed, while the app asks first.
-    @Environment(\.splitPane) private var pane
     @State private var removing: String?
     /// Its name, kept so the question still reads right while it closes.
     @State private var removingName = ""
@@ -18,7 +17,7 @@ struct ServersView: View {
         SectionPage(
             model: model,
             loading: "Loading servers",
-            isEmpty: model.situation.servers.isEmpty,
+            isEmpty: AppSection.servers.isEmpty(in: model),
             hasNoMatches: visibleNames.isEmpty,
             search: search,
             run: run
@@ -36,21 +35,10 @@ struct ServersView: View {
             list
         }
         .pageSubtitle(serverSummary)
-        .toolbar {
-            // The window draws a section once per column; the button sits
-            // beside search. Above the list it did not fit once the sidebar
-            // was hidden, and the bar moved it about.
-            if pane != .list {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { run(.present(.addServer)) } label: {
-                        Label("Add Server", icon: .add)
-                    }
-                    .help("Add a server")
-                    .disabled(!model.canMutate)
-                }
-            }
+        .sectionAddButton("Add Server", help: "Add a server", disabled: !model.canMutate) {
+            run(.present(.addServer))
         }
-        .keepSelectionVisible(in: visibleNames, selection: $router.selectedServer)
+        .keepSelectionVisible(in: visibleNames, selection: $router.place.server)
         .confirmationDialog(
             "Remove \(removingName)?",
             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -58,7 +46,7 @@ struct ServersView: View {
             presenting: removing
         ) { name in
             Button("Remove", role: .destructive) {
-                if router.selectedServer == name { router.selectedServer = nil }
+                if router.place.server == name { router.place.server = nil }
                 run(.removeServer(name))
             }
             Button("Cancel", role: .cancel) {}
@@ -73,21 +61,21 @@ struct ServersView: View {
     }
 
     private var selected: ServerFacts? {
-        model.situation.servers.first { $0.name == router.selectedServer }
+        model.situation.servers.first { $0.name == router.place.server }
     }
 
     /// Servers on the left, the selected one in full on the right. A server is
     /// always selected, so the right side is never an empty placeholder.
     private var list: some View {
         ListDetail {
-            List(selection: $router.selectedServer) {
+            List(selection: $router.place.server) {
                 group("Needs Attention", servers: matching(model.situation.troubledServers))
                 group("Starting", servers: matching(startingServers))
                 group("Running", servers: matching(runningServers))
                 group("Off", servers: matching(offServers))
             }
             .onDeleteCommand {
-                if model.canMutate, let name = router.selectedServer { askToRemove(name) }
+                if model.canMutate, let name = router.place.server { askToRemove(name) }
             }
         } detail: {
             if let selected {

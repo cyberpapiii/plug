@@ -182,7 +182,7 @@ struct PlugIntentRunner {
         case let .present(sheet):
             router.present(sheet)
         case let .openWindow(section):
-            router.section = section
+            router.place.section = section
         case .openCurrentWindow:
             break
         case let .reveal(server):
@@ -190,8 +190,8 @@ struct PlugIntentRunner {
         case let .revealClient(id):
             router.reveal(clientID: id)
         case .checkup:
-            router.section = .settings
-            router.settingsPage = .checkup
+            router.place.section = .settings
+            router.place.settingsPage = .checkup
             startCheckup()
         case .allowBackgroundRunning:
             Task { await model.adopt() }

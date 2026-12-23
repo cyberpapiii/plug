@@ -8,7 +8,6 @@ struct EventsView: View {
     @Bindable var router: Router
     @Binding var search: String
     let run: (PlugIntent) -> Void
-    @Environment(\.splitPane) private var pane
     @State private var stopping: EventFacts?
     /// Kept apart from `stopping` so the title still names the event while
     /// the dialog closes.
@@ -37,11 +36,11 @@ struct EventsView: View {
         // and the count line all use the same result.
         let all = self.all
         let events = matching(in: all)
-        let selected = events.first { $0.name == router.selectedEvent }
+        let selected = events.first { $0.name == router.place.event }
         return SectionPage(
             model: model,
             loading: "Loading events",
-            isEmpty: all.isEmpty,
+            isEmpty: AppSection.events.isEmpty(in: model),
             hasNoMatches: events.isEmpty,
             search: search,
             run: run
@@ -59,7 +58,7 @@ struct EventsView: View {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 let now = UInt64(max(0, context.date.timeIntervalSince1970))
                 ListDetail {
-                    List(selection: $router.selectedEvent) {
+                    List(selection: $router.place.event) {
                         ForEach(events) { event in
                             EventRow(event: event)
                                 .equatable()
@@ -97,21 +96,12 @@ struct EventsView: View {
             }
         }
         .pageSubtitle(Self.summary(of: all))
-        .toolbar {
-            // The window draws a section once per column; the button sits
-            // beside search. Above the list it did not fit once the sidebar
-            // was hidden, and the bar moved it about.
-            if pane != .list {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { run(.present(.addWatch)) } label: {
-                        Label("Watch a Tool", icon: .add)
-                    }
-                    .help("Send an event when a tool's result changes")
-                    .disabled(!model.canMutate)
-                }
-            }
+        .sectionAddButton(
+            "Watch a Tool", help: "Send an event when a tool's result changes", disabled: !model.canMutate
+        ) {
+            run(.present(.addWatch))
         }
-        .keepSelectionVisible(in: events.map(\.name), selection: $router.selectedEvent)
+        .keepSelectionVisible(in: events.map(\.name), selection: $router.place.event)
         .confirmationDialog(
             "Stop watching \(stoppingName)?",
             isPresented: Binding(get: { stopping != nil }, set: { if !$0 { stopping = nil } }),

@@ -114,32 +114,32 @@ final class AppModelTests: XCTestCase {
     /// or Command-comma brings the window forward on that section.
     @MainActor func testSettingsOpensAsASectionOfTheWindow() {
         let router = Router()
-        router.section = .clients
+        router.place.section = .clients
         var windows = 0
         let runner = PlugIntentRunner(
             model: AppModel(home: makeTestHome()), router: router, showWindow: { windows += 1 }
         )
         runner.run(.openWindow(.settings))
         XCTAssertEqual(windows, 1)
-        XCTAssertEqual(router.section, .settings)
+        XCTAssertEqual(router.place.section, .settings)
     }
 
     /// A sheet asked for from the panel opens over its own section, with the
     /// server it is about selected, and brings the window forward.
     @MainActor func testASheetOpensOverWhatItIsAbout() {
         let router = Router()
-        router.section = .activity
+        router.place.section = .activity
         var windows = 0
         let runner = PlugIntentRunner(
             model: AppModel(home: makeTestHome()), router: router, showWindow: { windows += 1 }
         )
         runner.run(.present(.guide))
-        XCTAssertEqual(router.section, .activity)
+        XCTAssertEqual(router.place.section, .activity)
         runner.run(.present(.addWatch))
-        XCTAssertEqual(router.section, .events)
+        XCTAssertEqual(router.place.section, .events)
         runner.run(.present(.addAccount("notion")))
-        XCTAssertEqual(router.section, .servers)
-        XCTAssertEqual(router.selectedServer, "notion")
+        XCTAssertEqual(router.place.section, .servers)
+        XCTAssertEqual(router.place.server, "notion")
         XCTAssertEqual(router.sheet, .addAccount("notion"))
         XCTAssertEqual(windows, 3)
     }
@@ -153,25 +153,25 @@ final class AppModelTests: XCTestCase {
             change()
             router.didMove(from: old, to: router.place)
         }
-        move { router.selectedServer = "notion" }
-        move { router.section = .clients }
-        move { router.selectedClient = .app("claude") }
+        move { router.place.server = "notion" }
+        move { router.place.section = .clients }
+        move { router.place.client = .app("claude") }
         XCTAssertTrue(router.canGoBack)
 
         let back = router.place
         router.goBack()
         router.didMove(from: back, to: router.place)
-        XCTAssertEqual(router.section, .servers)
-        XCTAssertEqual(router.selectedServer, "notion")
+        XCTAssertEqual(router.place.section, .servers)
+        XCTAssertEqual(router.place.server, "notion")
         XCTAssertTrue(router.canGoForward)
 
         let forward = router.place
         router.goForward()
         router.didMove(from: forward, to: router.place)
-        XCTAssertEqual(router.section, .clients)
-        XCTAssertEqual(router.selectedClient, .app("claude"))
+        XCTAssertEqual(router.place.section, .clients)
+        XCTAssertEqual(router.place.client, .app("claude"))
 
-        move { router.section = .events }
+        move { router.place.section = .events }
         XCTAssertFalse(router.canGoForward, "A new move drops what was ahead")
     }
 
@@ -187,8 +187,8 @@ final class AppModelTests: XCTestCase {
         runner.run(.checkup)
         XCTAssertEqual(windows, 1)
         XCTAssertEqual(checkups, 1)
-        XCTAssertEqual(router.section, .settings)
-        XCTAssertEqual(router.settingsPage, .checkup)
+        XCTAssertEqual(router.place.section, .settings)
+        XCTAssertEqual(router.place.settingsPage, .checkup)
     }
 
     @MainActor
