@@ -1,6 +1,6 @@
 use super::error::HttpError;
 use super::fanout::notification_to_sse_message;
-use super::identity::{AuthStatus, apply_http_auth};
+use super::identity::Caller;
 use super::reverse::{HttpBridge, maybe_request_http_roots};
 use super::server::{HttpState, SESSION_ID_HEADER};
 use crate::notifications::{ListsChanged, NotificationTarget};
@@ -13,22 +13,13 @@ use std::sync::Arc;
 /// Which broadcast notifications this caller may observe on a legacy session
 /// for `server`: what the caller's own requests on it would be allowed to
 /// list.
-pub(super) fn broadcast_audience_for(
-    state: &HttpState,
-    server: Option<&str>,
-    auth_status: &AuthStatus,
-) -> BroadcastAudience {
+pub(super) fn broadcast_audience_for(server: Option<&str>, caller: &Caller) -> BroadcastAudience {
     use crate::admission::MethodFamily;
-    let issuer = state.downstream_oauth().map(|manager| manager.base_url());
-    let context = apply_http_auth(
-        crate::proxy::DownstreamCallContext::http(
-            "",
-            rmcp::model::RequestId::Number(0),
-            crate::types::ClientType::Unknown,
-        ),
-        auth_status,
-        issuer,
-    );
+    let context = caller.attach_to(crate::proxy::DownstreamCallContext::http(
+        "",
+        rmcp::model::RequestId::Number(0),
+        crate::types::ClientType::Unknown,
+    ));
     let allows = |family| context.policy_decision(family).is_allowed();
     let combined = server.is_none();
     BroadcastAudience {
@@ -53,7 +44,7 @@ pub(super) fn extract_session_id(headers: &HeaderMap) -> Result<String, HttpErro
 pub(super) fn session_is_the_callers(
     headers: &HeaderMap,
     sessions: &SessionStore,
-    auth_status: &AuthStatus,
+    caller: &Caller,
 ) -> Result<(), HttpError> {
     let Ok(session_id) = extract_session_id(headers) else {
         return Ok(());
@@ -61,8 +52,8 @@ pub(super) fn session_is_the_callers(
     let Some(owner) = sessions.grant_of(&session_id) else {
         return Ok(());
     };
-    match auth_status {
-        AuthStatus::Authenticated(Some(claims)) if claims.client_id == owner => Ok(()),
+    match caller.claims() {
+        Some(claims) if claims.client_id == owner => Ok(()),
         _ => Err(HttpError::SessionNotFound),
     }
 }
@@ -70,24 +61,16 @@ pub(super) fn session_is_the_callers(
 /// Who a session opened by this request answers to. The grant is what Plug
 /// verified; the name a client gives is only what it said, so settings for a
 /// remote client hang on the grant.
-pub(super) fn session_caller(
-    state: &HttpState,
-    server: Option<&str>,
-    auth_status: &AuthStatus,
-) -> SessionCaller {
-    let grant = match auth_status {
-        AuthStatus::Authenticated(Some(claims)) => {
+pub(super) fn session_caller(server: Option<&str>, caller: &Caller) -> SessionCaller {
+    SessionCaller {
+        grant: caller.claims().map(|claims| {
             let lifecycle = claims.principal_lifecycle.clone();
-            Some(GrantBinding {
+            GrantBinding {
                 client_id: claims.client_id.clone(),
                 still_allowed: Arc::new(move || lifecycle.is_active()),
-            })
-        }
-        AuthStatus::Authenticated(None) | AuthStatus::NoAuthRequired => None,
-    };
-    SessionCaller {
-        grant,
-        broadcast_audience: broadcast_audience_for(state, server, auth_status),
+            }
+        }),
+        broadcast_audience: broadcast_audience_for(server, caller),
     }
 }
 
@@ -121,9 +104,9 @@ pub(super) async fn reopen_lost_session(
     state: &Arc<HttpState>,
     headers: &HeaderMap,
     server: Option<&str>,
-    auth_status: &AuthStatus,
+    caller: &Caller,
 ) -> Result<(), HttpError> {
-    session_is_the_callers(headers, state.sessions.as_ref(), auth_status)?;
+    session_is_the_callers(headers, state.sessions.as_ref(), caller)?;
     let Ok(session_id) = extract_session_id(headers) else {
         return Ok(());
     };
@@ -134,7 +117,7 @@ pub(super) async fn reopen_lost_session(
     }) {
         return Ok(());
     }
-    let caller = session_caller(state, server, auth_status);
+    let caller = session_caller(server, caller);
     let audience = caller.broadcast_audience;
     let _turn = state.session_turnover.lock().await;
     match state.sessions.reopen(&session_id, server, caller) {
@@ -198,7 +181,7 @@ mod tests {
             );
             headers
         };
-        let caller = AuthStatus::Authenticated(Some(claims));
+        let caller = Caller::grant(&manager, claims);
 
         assert!(session_is_the_callers(&with(&theirs), &sessions, &caller).is_ok());
         assert!(session_is_the_callers(&with(&unowned), &sessions, &caller).is_ok());
@@ -208,7 +191,7 @@ mod tests {
             Err(HttpError::SessionNotFound)
         ));
         assert!(matches!(
-            session_is_the_callers(&with(&theirs), &sessions, &AuthStatus::NoAuthRequired),
+            session_is_the_callers(&with(&theirs), &sessions, &Caller::Loopback),
             Err(HttpError::SessionNotFound)
         ));
     }
@@ -221,8 +204,7 @@ mod tests {
             .validate_access_token_for(&access_token, &manager.resource())
             .await
             .expect("issued token must validate");
-        let state = test_state();
-        let scoped = broadcast_audience_for(&state, None, &AuthStatus::Authenticated(Some(claims)));
+        let scoped = broadcast_audience_for(None, &Caller::grant(&manager, claims));
 
         assert!(scoped.tools, "tools:read admits tool list notifications");
         assert!(
@@ -248,8 +230,7 @@ mod tests {
                 .validate_access_token_for(&token, &manager.resource())
                 .await
                 .expect("issued token must validate");
-            let audience =
-                broadcast_audience_for(&state, None, &AuthStatus::Authenticated(Some(claims)));
+            let audience = broadcast_audience_for(None, &Caller::grant(&manager, claims));
             assert_eq!(
                 audience.logging,
                 expected,
@@ -260,7 +241,7 @@ mod tests {
 
         // A loopback listener that requires no auth keeps the full audience,
         // so turning auth off does not silence notifications.
-        let loopback = broadcast_audience_for(&state, None, &AuthStatus::NoAuthRequired);
+        let loopback = broadcast_audience_for(None, &Caller::Loopback);
         assert_eq!(
             loopback,
             crate::session::BroadcastAudience::unrestricted(),
@@ -306,26 +287,20 @@ mod tests {
 
         // Every request carries the same key, session or no session, so a
         // stateless request is placed as surely as a legacy one.
-        let context = |auth: &AuthStatus| {
-            apply_http_auth(
-                DownstreamCallContext::http(
-                    "any",
-                    RequestId::Number(1),
-                    crate::types::ClientType::Unknown,
-                ),
-                auth,
-                None,
-            )
+        let context = |caller: &Caller| {
+            caller.attach_to(DownstreamCallContext::http(
+                "any",
+                RequestId::Number(1),
+                crate::types::ClientType::Unknown,
+            ))
         };
         assert_eq!(
-            context(&AuthStatus::Authenticated(Some(claims)))
-                .client_key
-                .as_deref(),
+            context(&Caller::grant(oauth, claims)).client_key.as_deref(),
             Some(format!("oauth:{client_id}").as_str())
         );
         // A shared bearer and an open loopback listener cannot tell their
         // callers apart, so those callers share one key.
-        for auth in [AuthStatus::Authenticated(None), AuthStatus::NoAuthRequired] {
+        for auth in [Caller::SharedBearer, Caller::Loopback] {
             assert_eq!(
                 context(&auth).client_key.as_deref(),
                 Some(crate::downstream_identity::SHARED_REMOTE_CLIENT_KEY)
@@ -479,14 +454,9 @@ mod tests {
         teardowns_ran(&state).await;
         assert!(!state.sessions.is_open(&session_id));
 
-        reopen_lost_session(
-            &state,
-            &holding(&session_id),
-            None,
-            &AuthStatus::NoAuthRequired,
-        )
-        .await
-        .unwrap();
+        reopen_lost_session(&state, &holding(&session_id), None, &Caller::Loopback)
+            .await
+            .unwrap();
         let capabilities = state
             .sessions
             .capabilities(&session_id)
@@ -506,14 +476,9 @@ mod tests {
         // is what finds it expired.
         state.sessions.backdate_for_tests(&session_id);
 
-        reopen_lost_session(
-            &state,
-            &holding(&session_id),
-            None,
-            &AuthStatus::NoAuthRequired,
-        )
-        .await
-        .unwrap();
+        reopen_lost_session(&state, &holding(&session_id), None, &Caller::Loopback)
+            .await
+            .unwrap();
         teardowns_ran(&state).await;
 
         let capabilities = state
@@ -581,7 +546,7 @@ mod tests {
         let lost = uuid::Uuid::new_v4().to_string();
 
         assert!(matches!(
-            reopen_lost_session(&state, &holding(&lost), None, &AuthStatus::NoAuthRequired).await,
+            reopen_lost_session(&state, &holding(&lost), None, &Caller::Loopback).await,
             Err(HttpError::TooManySessions)
         ));
     }

@@ -1,5 +1,5 @@
 use super::error::HttpError;
-use super::identity::AuthStatus;
+use super::identity::Caller;
 use super::server::{HttpAuth, HttpState};
 use crate::downstream_oauth::Resource;
 use axum::extract::Request;
@@ -21,21 +21,21 @@ pub(super) fn check_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
 }
 
 /// Settle who the caller is under the listener's [`HttpAuth`] and record it
-/// on the request as an [`AuthStatus`], or refuse the request.
+/// on the request as a [`Caller`], or refuse the request.
 pub(super) async fn validate_bearer_auth(
     State(state): State<Arc<HttpState>>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, HttpError> {
     let resource = Resource::from_route(req.uri().path()).ok_or(HttpError::SessionNotFound)?;
-    let auth_status = match &state.auth {
-        HttpAuth::Open => AuthStatus::NoAuthRequired,
+    let caller = match &state.auth {
+        HttpAuth::Open => Caller::Loopback,
         HttpAuth::Bearer(expected) => {
             if !check_bearer_token(req.headers(), expected) {
                 tracing::warn!("bearer auth failed from downstream client");
                 return Err(HttpError::Unauthorized);
             }
-            AuthStatus::Authenticated(None)
+            Caller::SharedBearer
         }
         HttpAuth::Oauth(manager) => {
             let claims = match bearer_token(req.headers()) {
@@ -52,7 +52,7 @@ pub(super) async fn validate_bearer_auth(
                     scope: (!advertised_scopes.is_empty()).then(|| advertised_scopes.join(" ")),
                 });
             };
-            AuthStatus::Authenticated(Some(claims))
+            Caller::grant(manager, claims)
         }
     };
     if let Ok(id) = super::session_binding::extract_session_id(req.headers())
@@ -61,7 +61,7 @@ pub(super) async fn validate_bearer_auth(
         return Err(HttpError::SessionNotFound);
     }
     req.extensions_mut().insert(resource);
-    req.extensions_mut().insert(auth_status);
+    req.extensions_mut().insert(caller);
     Ok(next.run(req).await)
 }
 
@@ -74,9 +74,9 @@ pub(super) async fn validate_origin(
     req: Request,
     next: Next,
 ) -> Result<Response, HttpError> {
-    if !matches!(
-        req.extensions().get::<AuthStatus>(),
-        Some(AuthStatus::Authenticated(_))
+    if matches!(
+        req.extensions().get::<Caller>(),
+        None | Some(Caller::Loopback)
     ) {
         check_origin(req.headers(), &state)?;
     }

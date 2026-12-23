@@ -1,5 +1,5 @@
 use super::error::HttpError;
-use super::identity::AuthStatus;
+use super::identity::Caller;
 use super::response::json_response_for_era;
 use super::server::HttpState;
 use crate::downstream_oauth::AccessTokenClaims;
@@ -47,11 +47,9 @@ pub(super) fn ingest_router(sources: &[Arc<dyn EventSource>]) -> Router {
 /// The asking client and the event sources it can see, when there are any.
 pub(super) fn event_sources_for<'a>(
     state: &'a HttpState,
-    auth: &'a AuthStatus,
+    caller: &'a Caller,
 ) -> Option<(&'a AccessTokenClaims, Vec<&'a Arc<dyn EventSource>>)> {
-    let AuthStatus::Authenticated(Some(claims)) = auth else {
-        return None;
-    };
+    let claims = caller.claims()?;
     if !claims.principal_lifecycle.is_active() {
         return None;
     }
@@ -73,15 +71,15 @@ pub(super) fn event_sources_for<'a>(
     (!sources.is_empty()).then_some((claims, sources))
 }
 
-pub(super) fn events_discoverable(state: &HttpState, auth: &AuthStatus) -> bool {
-    event_sources_for(state, auth).is_some()
+pub(super) fn events_discoverable(state: &HttpState, caller: &Caller) -> bool {
+    event_sources_for(state, caller).is_some()
 }
 
 /// MCP Events: an HTTP-only, modern-only surface whose callers are OAuth
 /// grants. See `crate::events`.
 pub(super) async fn event_request(
     state: &Arc<HttpState>,
-    auth_status: &AuthStatus,
+    caller: &Caller,
     custom: &CustomRequest,
     request_id: RequestId,
 ) -> Result<Response, HttpError> {
@@ -93,7 +91,7 @@ pub(super) async fn event_request(
     if let Some(method) = subscription_method {
         tracing::debug!(method, "MCP Events subscription request");
     }
-    let sources = event_sources_for(state, auth_status);
+    let sources = event_sources_for(state, caller);
     let server = sources
         .as_ref()
         .and_then(|(claims, _)| claims.audience.server());
