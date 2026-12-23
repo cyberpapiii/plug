@@ -106,14 +106,11 @@ struct RenameServerView: View {
 
     private var trimmed: String { typed.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private var taken: Bool {
-        !trimmed.isEmpty && trimmed != server
-            && model.situation.servers.contains { $0.name == trimmed }
+    private var refusal: ServerName.Refusal? {
+        ServerName.refusal(renaming: server, to: trimmed, among: model.situation.servers.map(\.name))
     }
 
-    private var canSave: Bool {
-        !trimmed.isEmpty && trimmed != server && trimmed != "plug" && !taken && !saving
-    }
+    private var canSave: Bool { refusal == nil && !saving }
 
     var body: some View {
         SheetFrame(
@@ -130,11 +127,10 @@ struct RenameServerView: View {
                 Section {
                     TextField("Name", text: $typed, prompt: Text(server))
                 } footer: {
-                    if taken {
-                        InlineWarning("\(trimmed) already exists.")
-                    } else if trimmed == "plug" {
-                        InlineWarning("A server cannot be named plug.")
-                    } else {
+                    switch refusal {
+                    case .taken: InlineWarning("\(trimmed) already exists.")
+                    case .reserved: InlineWarning("A server cannot be named plug.")
+                    case .blank, .unchanged, nil:
                         Text("Tools from this server will use the new name as their prefix.")
                     }
                 }

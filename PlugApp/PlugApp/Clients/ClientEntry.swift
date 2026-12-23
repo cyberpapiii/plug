@@ -49,13 +49,9 @@ struct ClientStatus: Equatable, Sendable {
 }
 
 /// One client as the list and the detail show it.
-struct ClientEntry: Identifiable {
-    /// The row id of a client allowed in over the network. A notification
-    /// selects that row by it.
-    static func id(grant clientID: String) -> String { "grant:\(clientID)" }
-
+struct ClientEntry: Identifiable, Equatable, Sendable {
     /// Where a client is. The title is also what a connection row says.
-    enum Group: String {
+    enum Group: String, Sendable {
         case onThisMac = "On This Mac"
         case network = "Over the Network"
         case notUsing = "No Local Plug Configuration"
@@ -78,23 +74,34 @@ struct ClientEntry: Identifiable {
 
     /// A new sign-in that gave a name earlier ones gave, and the question
     /// that settles which client it is.
-    struct Asking {
-        struct Choice: Identifiable {
-            /// The earlier sign-in's client id.
-            let id: String
+    struct Asking: Equatable, Sendable {
+        /// One of the earlier sign-ins.
+        struct Choice: Identifiable, Equatable, Sendable {
+            var id: String { signIn.clientId }
+            let signIn: DownstreamClient
             let name: String
         }
 
         /// The day it signed in, as the row says it.
         let when: String
         let choices: [Choice]
-        /// It is this earlier client, signed in again.
-        let replace: (String) -> Void
-        /// It is a client of its own.
-        let keep: () -> Void
+        /// The new sign-in the question is about.
+        let signIn: DownstreamClient
     }
 
-    let id: String
+    /// What pressing something on a client does. A value, so two entries can
+    /// be compared.
+    enum Press: Equatable, Sendable {
+        case run(PlugIntent)
+        /// Ask first, then remove this sign-in's access.
+        case askToRevoke(id: String, name: String)
+        /// The new sign-in is this earlier client, signed in again.
+        case replace(old: DownstreamClient, new: DownstreamClient)
+        /// The new sign-in is a client of its own.
+        case keep(DownstreamClient)
+    }
+
+    let id: ClientRoster.Client.ID
     let group: Group
     /// Where it runs, which is the section it shows under.
     let place: String
@@ -109,7 +116,8 @@ struct ClientEntry: Identifiable {
     let switchLabel: String
     /// Nil when this client has nothing to switch.
     let isOn: Bool?
-    let setOn: (Bool) -> Void
+    var turnOn: Press?
+    var turnOff: Press?
     let about: String
     /// Nil when there are no server choices to offer for this client.
     let access: ClientAccess?
@@ -134,46 +142,5 @@ struct ClientEntry: Identifiable {
     /// A few words a row says in place of a switch.
     var note: String?
     /// Forgets an unfinished sign-in now.
-    var forget: (() -> Void)?
-
-    /// Everything a row in the list shows, as a value that can be compared.
-    /// An entry's actions are closures and cannot be; each is made from
-    /// what is here, so an equal face means the same actions.
-    struct Face: Equatable, Sendable {
-        let id: String
-        let name: String
-        let status: ClientStatus
-        let isLive: Bool
-        let dimmed: Bool
-        let glyph: Glyph
-        let isBusy: Bool
-        let switchLabel: String
-        let isOn: Bool?
-        let disambiguator: String?
-        let grantID: String?
-        let needsSignIn: Bool
-        let isAsking: Bool
-        let note: String?
-        let canForget: Bool
-    }
-
-    var face: Face {
-        Face(
-            id: id,
-            name: name,
-            status: status,
-            isLive: isLive,
-            dimmed: dimmed,
-            glyph: glyph,
-            isBusy: isBusy,
-            switchLabel: switchLabel,
-            isOn: isOn,
-            disambiguator: disambiguator,
-            grantID: grantID,
-            needsSignIn: needsSignIn,
-            isAsking: asking != nil,
-            note: note,
-            canForget: forget != nil
-        )
-    }
+    var forget: Press?
 }

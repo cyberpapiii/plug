@@ -25,12 +25,11 @@ struct ServerDetailView: View {
         DetailForm {
             Section {
                 header
-                if let base = model.snapshot.clientAddress, let url = URL(string: base)?.appending(path: server.name) {
+                if let address = model.snapshot.clientAddress.flatMap({ ServerName.address(of: server.name, under: $0) }) {
                     LabeledContent("Server address") {
-                        Text(url.absoluteString).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                        Text(address).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
                         Button("Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                            NSPasteboard.copy(address)
                         }
                     }
                 }
@@ -82,14 +81,14 @@ struct ServerDetailView: View {
             )
             .opacity(server.enabled ? 1 : 0.5)
         } controls: {
-            Button("Edit…") { run(.editServer(server.name)) }
+            Button("Edit…") { run(.present(.editServer(server.name))) }
             Menu {
                 if server.enabled {
                     Button("Restart") { run(.restartServer(server.name)) }
                     Divider()
                 }
-                Button("Rename…") { run(.renameServer(server.name)) }
-                Button("Add Another Account…") { run(.addAccount(server: server.name)) }
+                Button("Rename…") { run(.present(.renameServer(server.name))) }
+                Button("Add Another Account…") { run(.present(.addAccount(server.name))) }
                 if server.usesOAuth, server.health != .signInNeeded {
                     Button("Sign Out…") { confirmSignOut = true }
                 }

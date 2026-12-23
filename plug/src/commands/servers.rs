@@ -598,7 +598,7 @@ async fn cmd_server_add(
             server.spec = Some(spec);
             server.operations = operations;
             server.token_in = token_in;
-            server.max_concurrent = 4;
+            server.max_concurrent = plug_core::openapi::CALLS_AT_ONCE;
         }
     }
     fields.apply(&mut server)?;

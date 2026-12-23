@@ -123,8 +123,8 @@ struct GuideView: View {
         switch step {
         case .server:
             VStack(spacing: Metric.rowGap) {
-                action("Import Servers…", .importServers)
-                action("Add Server…", .addServer)
+                action("Import Servers…", .present(.importServers))
+                action("Add Server…", .present(.addServer))
             }
             .disabled(!model.canMutate)
         case .client:
@@ -168,8 +168,7 @@ struct GuideView: View {
 
     private func copyPrompt() {
         guard let prompt = FirstRunGuide.agentPrompt else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(prompt, forType: .string)
+        NSPasteboard.copy(prompt)
         copied = true
     }
 }

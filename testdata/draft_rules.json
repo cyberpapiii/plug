@@ -22,5 +22,59 @@
     "custom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "custom:My-Bot",
     "custom:my_bot"
-  ]
+  ],
+  "server_segments": [
+    { "server": "workspace", "segment": "workspace" },
+    { "server": "my server", "segment": "my%20server" },
+    { "server": "café", "segment": "caf%C3%A9" },
+    { "server": "a[b]|c", "segment": "a[b]|c" },
+    { "server": "50%+you&me=us", "segment": "50%25+you&me=us" },
+    { "server": "a^b~c;d:e@f$g!h*i'j(k),l", "segment": "a%5Eb~c;d:e@f$g!h*i'j(k),l" },
+    { "server": "a\"b#c<d>e?f`g{h}", "segment": "a%22b%23c%3Cd%3Ee%3Ff%60g%7Bh%7D" },
+    { "server": "a/b", "segment": null },
+    { "server": "a\\b", "segment": null },
+    { "server": "a\tb", "segment": null },
+    { "server": ".hidden", "segment": null },
+    { "server": "a..b", "segment": null },
+    { "server": " ", "segment": null }
+  ],
+  "renames": [
+    { "from": "workspace", "to": "office", "accepted": true },
+    { "from": "workspace", "to": "Workspace", "accepted": true },
+    { "from": "workspace", "to": "gmail", "accepted": false },
+    { "from": "workspace", "to": "Gmail", "accepted": true },
+    { "from": "workspace", "to": "plug", "accepted": false },
+    { "from": "workspace", "to": "Plug", "accepted": true },
+    { "from": "workspace", "to": " ", "accepted": false }
+  ],
+  "connect_arguments": [
+    { "client": null, "server": null, "arguments": ["connect"] },
+    { "client": "cursor", "server": null, "arguments": ["connect", "--client", "cursor"] },
+    { "client": null, "server": "gmail", "arguments": ["connect", "--server", "gmail"] },
+    { "client": "cursor", "server": "gmail", "arguments": ["connect", "--client", "cursor", "--server", "gmail"] }
+  ],
+  "watch_names": [
+    { "tool": "search_messages", "name": "search_messages" },
+    { "tool": "List-Open Issues!", "name": "list_open_issues" },
+    { "tool": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+  ],
+  "expirations": [
+    { "setting": "automatic", "accepted": true },
+    { "setting": "never", "accepted": true },
+    { "setting": "permanent", "accepted": true },
+    { "setting": "1", "accepted": true },
+    { "setting": "315360000", "accepted": true },
+    { "setting": "315360001", "accepted": false },
+    { "setting": "0", "accepted": false },
+    { "setting": "soon", "accepted": false },
+    { "setting": "", "accepted": false }
+  ],
+  "words": {
+    "tool_loading": ["auto", "standard", "native", "bridge"],
+    "sign_in": ["auto", "none", "bearer", "oauth"],
+    "server_transport": ["stdio", "http", "sse", "openapi"],
+    "session_transport": ["daemon_proxy", "http"]
+  },
+  "tool_loading_restart_key": "lazy_tools",
+  "api_calls_at_once": 4
 }

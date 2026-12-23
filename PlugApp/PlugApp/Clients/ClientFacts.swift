@@ -63,7 +63,7 @@ struct AppRoster: Equatable {
 
 extension LiveSession {
     /// The session reached Plug over the network rather than from this Mac.
-    var isRemote: Bool { transport == "http" }
+    var isRemote: Bool { transport == .http }
 
     /// The key the daemon keeps this client under: the one its requests
     /// carry, which its calls in Activity carry too. Its name and its place
@@ -208,8 +208,7 @@ struct ClientNames: Equatable {
         )
     }
 
-    /// The client a session is a connection of. Every count of connected
-    /// clients counts these. Over the network a client is its key: a
+    /// The client a session no app or sign-in claimed is a connection of. Over the network a client is its key: a
     /// sign-in's own, or the one every session without a sign-in shares,
     /// since the daemon cannot tell those apart. On this Mac a client Plug
     /// knows is one client however it is keyed, and any other is told apart
@@ -219,20 +218,6 @@ struct ClientNames: Equatable {
         let target = target(of: session)
         if ClientIdentity.displayName(forTarget: target) != nil { return target }
         return session.key ?? session.sessionId
-    }
-
-    /// The distinct clients behind a set of open sessions, first seen first,
-    /// each as the Clients list names and pictures it.
-    func connectedClients(_ sessions: [LiveSession]) -> [ConnectedClient] {
-        var seen = Set<String>()
-        return sessions.compactMap { session in
-            guard seen.insert(client(of: session)).inserted else { return nil }
-            return ConnectedClient(
-                target: target(of: session),
-                name: displayName(session),
-                appPath: session.host?.app
-            )
-        }
     }
 }
 

@@ -10,7 +10,6 @@ final class EventSurfaceTests: XCTestCase {
             name: "gmail.unread", server: "gmail", tool: "search_messages", everySecs: 300,
             state: .watching, lastChecked: 1_000, lastChanged: 400, subscribers: 1
         ))
-        XCTAssertEqual(event.source, "search_messages on gmail, every 5 minutes")
         XCTAssertEqual(event.healthLine(now: 1_030), "Checked just now. Last changed 10 min ago.")
         XCTAssertEqual(event.listenerLine, "1 client")
         XCTAssertFalse(event.health.needsAttention)
@@ -28,7 +27,6 @@ final class EventSurfaceTests: XCTestCase {
     func testAnEventPlugDoesNotWatchCannotBeStoppedHere() {
         let event = EventFacts(EventStatus(name: "slack.ditto_message", server: "slack"))
         XCTAssertFalse(event.canRemove)
-        XCTAssertEqual(event.source, "Sent by slack")
         XCTAssertEqual(event.listenerLine, "Nobody")
         XCTAssertEqual(event.stateWord, "Waiting for a subscriber")
         let revoked = EventFacts(EventStatus(
@@ -37,6 +35,12 @@ final class EventSurfaceTests: XCTestCase {
         XCTAssertEqual(revoked.stateWord, "Needs attention")
         XCTAssertTrue(revoked.needsAttention)
         XCTAssertEqual(revoked.expiration, "never")
+    }
+
+    /// Other events Plug does not watch for are not Slack's.
+    func testOnlyTheSlackEventIsDescribedAsSlack() {
+        XCTAssertNotNil(EventFacts(EventStatus(name: "slack.ditto_message", server: "slack")).note)
+        XCTAssertNil(EventFacts(EventStatus(name: "github.push", server: "github")).note)
     }
 
     func testIntervalsAndAgesReadAsWords() {

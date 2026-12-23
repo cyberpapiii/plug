@@ -102,7 +102,7 @@ struct RootView: View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
             List(selection: sidebarSelection) {
                 ForEach(AppSection.content) { section in
-                    SidebarItem(section: section, selected: router.section == section, needsYou: badge(for: section))
+                    SidebarItem(section: section, selected: router.place.section == section, needsYou: badge(for: section))
                         .tag(section)
                 }
             }
@@ -113,7 +113,7 @@ struct RootView: View {
             section
                 .environment(\.splitPane, .list)
                 .navigationSplitViewColumnWidth(ColumnPin.list)
-                .navigationTitle(router.section.rawValue)
+                .navigationTitle(router.place.section.rawValue)
                 .toolbar { titleItem }
                 // The bar's own title keeps room for a second line it is not
                 // showing. With the sidebar hidden that pushed the divider
@@ -147,7 +147,7 @@ struct RootView: View {
                     }
                     trailingSpace
                     // Settings has four pages and nothing to search.
-                    if router.section != .settings {
+                    if router.place.section != .settings {
                         searchItem
                     }
                 }
@@ -178,7 +178,7 @@ struct RootView: View {
             .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: model.actions.actionError?.id)
         }
         .plainWindowBar()
-        .onChange(of: router.section) {
+        .onChange(of: router.place.section) {
             search = ""
         }
         .onChange(of: router.place) { old, new in router.didMove(from: old, to: new) }
@@ -245,7 +245,7 @@ struct RootView: View {
     }
 
     private var pageTitle: some View {
-        PageTitle(title: router.section.rawValue, subtitle: subtitle)
+        PageTitle(title: router.place.section.rawValue, subtitle: subtitle)
     }
 
     /// The page's title, beside the sidebar button, with no glass behind it.
@@ -284,22 +284,26 @@ struct RootView: View {
 #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             ToolbarItem(placement: .primaryAction) {
-                SearchControl(text: $search, prompt: searchPrompt)
-                    .disabled(nothingToSearch && search.isEmpty)
+                searchControl
             }
             .sharedBackgroundVisibility(.hidden)
         } else {
             ToolbarItem(placement: .primaryAction) {
-                SearchControl(text: $search, prompt: searchPrompt)
-                    .disabled(nothingToSearch && search.isEmpty)
+                searchControl
             }
         }
 #else
         ToolbarItem(placement: .primaryAction) {
-            SearchControl(text: $search, prompt: searchPrompt)
-                .disabled(nothingToSearch && search.isEmpty)
+            searchControl
         }
 #endif
+    }
+
+    /// Dimmed where there is nothing to search, as the section's filter is.
+    private var searchControl: some View {
+        let section = router.place.section
+        return SearchControl(text: $search, prompt: section.searchPrompt)
+            .disabled(section.isEmpty(in: model) && search.isEmpty)
     }
 
     /// Plug itself at the top of the sidebar, as Rex puts its server at the
@@ -309,10 +313,10 @@ struct RootView: View {
     /// page, never a third time in between.
     private var sidebarTop: some View {
         let verdict = model.verdict
-        let selected = router.section == .settings
+        let selected = router.place.section == .settings
         return Button {
-            if !selected { router.settingsPage = .general }
-            router.section = .settings
+            if !selected { router.place.settingsPage = .general }
+            router.place.section = .settings
         } label: {
             HStack(alignment: .center, spacing: Metric.snug) {
                 PlugCharacter(mood: verdict.mood, cheers: cheers, mark: verdict.markColor)
@@ -345,7 +349,7 @@ struct RootView: View {
     /// the middle one and the selected row in the last, and the section's
     /// views pick their half from the environment.
     @ViewBuilder private var section: some View {
-        switch router.section {
+        switch router.place.section {
         case .servers:
             ServersView(model: model, router: router, search: $search, run: run)
         case .clients:
@@ -366,7 +370,7 @@ struct RootView: View {
         if model.isLoadingInitialData || model.initialDataUnavailable { return false }
         let verdict = model.verdict
         if verdict.tone == .good || verdict.tone == .busy { return false }
-        return verdict.primary?.intent != .addServer
+        return verdict.cause != .noServers
     }
 
     /// The sidebar always has one section selected.
@@ -374,20 +378,9 @@ struct RootView: View {
     /// selected while it is open.
     private var sidebarSelection: Binding<AppSection?> {
         Binding(
-            get: { router.section == .settings ? nil : router.section },
-            set: { if let section = $0 { router.section = section } }
+            get: { router.place.section == .settings ? nil : router.place.section },
+            set: { if let section = $0 { router.place.section = section } }
         )
-    }
-
-    /// A section with no rows has nothing to search, so its search is
-    /// dimmed, as its filter is.
-    private var nothingToSearch: Bool {
-        switch router.section {
-        case .servers: model.situation.servers.isEmpty
-        case .events: (model.snapshot.events ?? []).isEmpty
-        case .activity: model.activities.isEmpty
-        case .clients, .settings: false
-        }
     }
 
     /// The one number worth carrying in the sidebar: servers that need the
@@ -420,17 +413,6 @@ struct RootView: View {
         var firsts = FirstMoments(stored: storedFirsts)
         if let step = firsts.observe(guide) { firstMoment = step }
         if firsts.stored != storedFirsts { storedFirsts = firsts.stored }
-    }
-
-    /// Tools are searched from Servers, so its field says so.
-    private var searchPrompt: String {
-        switch router.section {
-        case .servers: "Search servers and tools"
-        case .clients: "Search clients"
-        case .events: "Search events"
-        case .activity: "Search activity"
-        case .settings: "Search"
-        }
     }
 }
 

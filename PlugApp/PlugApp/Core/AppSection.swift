@@ -15,6 +15,28 @@ enum AppSection: String, CaseIterable, Identifiable, Sendable {
     /// The sections that hold what Plug serves, in the sidebar's first group
     /// and on Command-1 to Command-4. Settings sits apart, on Command-comma.
     static let content: [AppSection] = [.servers, .clients, .events, .activity]
+
+    /// Tools are searched from Servers, so its field says so.
+    var searchPrompt: String {
+        switch self {
+        case .servers: "Search servers and tools"
+        case .clients: "Search clients"
+        case .events: "Search events"
+        case .activity: "Search activity"
+        case .settings: "Search"
+        }
+    }
+
+    /// Whether the section has no rows, which leaves nothing to search. An
+    /// empty Clients page is one its search emptied, so that one never says so.
+    @MainActor func isEmpty(in model: AppModel) -> Bool {
+        switch self {
+        case .servers: model.situation.servers.isEmpty
+        case .events: (model.snapshot.events ?? []).isEmpty
+        case .activity: model.activities.isEmpty
+        case .clients, .settings: false
+        }
+    }
 }
 
 /// The pages of Settings, listed beside the one that is open, as every

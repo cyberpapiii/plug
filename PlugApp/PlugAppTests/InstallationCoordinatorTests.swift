@@ -57,7 +57,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(snapshot.app, canonical)
         XCTAssertEqual(snapshot.shellLink, .canonical(canonical.executableURL))
-        XCTAssertEqual(snapshot.daemonVersion, canonical.appVersion)
+        XCTAssertEqual(snapshot.service.daemonVersion, canonical.appVersion)
         XCTAssertFalse(snapshot.clientRepairNeeded)
     }
 
@@ -100,7 +100,7 @@ final class InstallationCoordinatorTests: XCTestCase {
             return XCTFail("Expected healthy state, got \(coordinator.state)")
         }
         XCTAssertEqual(snapshot.service, service)
-        XCTAssertEqual(snapshot.daemonVersion, canonical.appVersion)
+        XCTAssertEqual(snapshot.service.daemonVersion, canonical.appVersion)
         XCTAssertTrue(snapshot.shadowInstalls.isEmpty)
     }
 
@@ -368,7 +368,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         guard case let .blocked(failure) = coordinator.state else {
             return XCTFail("Unknown handshake ownership must block, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.summary, "Plug daemon ownership is unknown")
+        XCTAssertEqual(failure.detail, "Plug could not confirm that the running copy belongs to this app.")
         let eventValues = await events.values
         XCTAssertFalse(eventValues.contains("legacy.removeCargo"))
     }
@@ -387,10 +387,11 @@ final class InstallationCoordinatorTests: XCTestCase {
             clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: daemon
         )
+        let lane = makeLane(coordinator)
 
-        let first = Task { await coordinator.reconcile(trigger: .applicationLaunch) }
+        let first = Task { await lane.reconcile(trigger: .applicationLaunch) }
         await gate.waitUntilEntered()
-        let second = Task { await coordinator.reconcile(trigger: .retry) }
+        let second = Task { await lane.reconcile(trigger: .retry) }
         await Task.yield()
         let callsWhileBlocked = await app.calls
         XCTAssertEqual(callsWhileBlocked, 1)
@@ -419,13 +420,13 @@ final class InstallationCoordinatorTests: XCTestCase {
             clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events, inspections: [service]),
             retryDelay: .zero,
-            transientRetryLimit: 3,
-            sleep: { _ in }
+            transientRetryLimit: 3
         )
+        let lane = makeLane(coordinator)
 
-        await coordinator.reconcile(trigger: .applicationLaunch)
+        await lane.reconcile(trigger: .applicationLaunch)
         phases.append(coordinator.state)
-        while let retry = coordinator.scheduledRetry {
+        while let retry = lane.queuedRetry {
             await retry.value
             phases.append(coordinator.state)
         }
@@ -451,16 +452,15 @@ final class InstallationCoordinatorTests: XCTestCase {
             appInspector: app,
             legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
             clientRepairer: RecordingClientRepairer(events: events, values: [false]),
-            daemonManager: RecordingDaemonManager(events: events, inspections: [service]),
-            laterRetryDelay: .zero,
-            sleep: { _ in }
+            daemonManager: RecordingDaemonManager(events: events, inspections: [service])
         )
+        let lane = makeLane(coordinator)
 
-        await coordinator.reconcile(trigger: .applicationLaunch)
+        await lane.reconcile(trigger: .applicationLaunch)
         guard case .blocked = coordinator.state else {
             return XCTFail("Expected blocked state, got \(coordinator.state)")
         }
-        while let retry = coordinator.scheduledRetry {
+        while let retry = lane.queuedRetry {
             await retry.value
         }
 
@@ -483,12 +483,15 @@ final class InstallationCoordinatorTests: XCTestCase {
             logURL: logURL,
             retryDelay: .zero,
             transientRetryLimit: 2,
-            sleep: { _ in },
             logWriter: ReconciliationLog.append
         )
+        let lane = makeLane(coordinator) { delay in
+            // Only the follow-ups to a timeout are due at once.
+            if delay > .zero { try? await Task.sleep(for: delay) }
+        }
 
-        await coordinator.reconcile(trigger: .applicationLaunch)
-        while let retry = coordinator.scheduledRetry {
+        await lane.reconcile(trigger: .applicationLaunch)
+        while case .reconcilingUpdate = coordinator.state, let retry = lane.queuedRetry {
             await retry.value
         }
 
@@ -506,9 +509,9 @@ final class InstallationCoordinatorTests: XCTestCase {
 
         // Try Again starts the budget over instead of failing on the first
         // timeout because the old count is still standing.
-        await coordinator.reconcile(trigger: .retry)
+        await lane.reconcile(trigger: .retry)
         XCTAssertEqual(coordinator.state, .reconcilingUpdate(.waitingToRetry))
-        while let retry = coordinator.scheduledRetry {
+        while case .reconcilingUpdate = coordinator.state, let retry = lane.queuedRetry {
             await retry.value
         }
     }
@@ -547,20 +550,54 @@ final class InstallationCoordinatorTests: XCTestCase {
             legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
             clientRepairer: RecordingClientRepairer(events: events, values: [false]),
             daemonManager: RecordingDaemonManager(events: events),
-            retryDelay: .seconds(30),
-            sleep: { try? await Task.sleep(for: $0) }
+            retryDelay: .seconds(30)
         )
+        let lane = makeLane(coordinator) { try? await Task.sleep(for: $0) }
 
-        await coordinator.reconcile(trigger: .applicationLaunch)
-        let retry = try XCTUnwrap(coordinator.scheduledRetry, "a timeout queues a retry")
-        try await coordinator.stopService()
+        await lane.reconcile(trigger: .applicationLaunch)
+        let retry = try XCTUnwrap(lane.queuedRetry, "a timeout queues a retry")
+        _ = try await lane.setServiceEnabled(false) {}
         await retry.value
 
-        XCTAssertNil(coordinator.scheduledRetry)
+        XCTAssertNil(lane.queuedRetry)
         let calls = await app.calls
         XCTAssertEqual(calls, 1, "the queued retry ran after the stop")
         let eventValues = await events.values
         XCTAssertEqual(eventValues.last, "daemon.stop")
+    }
+
+    /// Plug's own retry is an installation change like any other, so a
+    /// Restart pressed during one waits for it instead of running alongside.
+    func testRestartWaitsForPlugsOwnRetry() async throws {
+        let events = EventLog()
+        let gate = AsyncGate()
+        let app = FlakyAppInspector(
+            events: events,
+            failures: 1,
+            error: ProcessRunnerError.timedOut,
+            value: canonical,
+            gate: gate
+        )
+        let coordinator = makeCoordinator(
+            appInspector: app,
+            legacyMigrator: RecordingLegacyMigrator(events: events, values: [emptyLegacy()]),
+            clientRepairer: RecordingClientRepairer(events: events, values: [false]),
+            daemonManager: RecordingDaemonManager(events: events, inspections: [healthyService()])
+        )
+        let lane = makeLane(coordinator)
+
+        await lane.reconcile(trigger: .applicationLaunch)
+        await gate.waitUntilEntered()
+        let restart = Task { await lane.restart { _ in } }
+        try await Task.sleep(for: .milliseconds(50))
+        let during = await events.values
+        XCTAssertFalse(during.contains("daemon.restart"), "restarted while the retry was still running")
+        await gate.release()
+        let accepted = await restart.value
+
+        XCTAssertTrue(accepted)
+        let eventValues = await events.values
+        XCTAssertEqual(eventValues.last, "daemon.restart")
     }
 
     func testOperationalFailureDetailUsesTheErrorDescription() async {
@@ -854,7 +891,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         guard case let .blocked(failure) = coordinator.state else {
             return XCTFail("Unknown final ownership must block, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.summary, "Plug daemon ownership is unknown")
+        XCTAssertEqual(failure.detail, "Plug could not confirm that the running copy belongs to this app.")
     }
 
     func testLaunchWithHomebrewDaemonOffersAdoptWithoutStoppingItOrUninstalling() async {
@@ -943,7 +980,7 @@ final class InstallationCoordinatorTests: XCTestCase {
         guard case let .blocked(failure) = coordinator.state else {
             return XCTFail("Unknown leftover must stay blocked, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.summary, "Plug daemon ownership is unknown")
+        XCTAssertEqual(failure.detail, "Plug could not confirm that the running copy belongs to this app.")
         let eventValues = await events.values
         XCTAssertFalse(eventValues.contains("daemon.adopt"))
         XCTAssertFalse(eventValues.contains("daemon.bootOutLegacy"))
@@ -1109,7 +1146,6 @@ final class InstallationCoordinatorTests: XCTestCase {
         guard case let .blocked(failure) = coordinator.state else {
             return XCTFail("Bootout failure must stay blocked, got \(coordinator.state)")
         }
-        XCTAssertEqual(failure.summary, "Plug installation reconciliation failed")
         XCTAssertTrue(failure.detail.contains("bootout denied"), failure.detail)
         let eventValues = await events.values
         XCTAssertTrue(eventValues.contains("daemon.bootOutLegacy"))
@@ -1147,8 +1183,6 @@ final class InstallationCoordinatorTests: XCTestCase {
         openURL: @escaping (URL) -> Void = { _ in },
         retryDelay: Duration = .seconds(5),
         transientRetryLimit: Int = 6,
-        laterRetryDelay: Duration? = nil,
-        sleep: @escaping @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) },
         logWriter: @escaping (URL, String) -> Void = { _, _ in }
     ) -> InstallationCoordinator {
         InstallationCoordinator(
@@ -1161,9 +1195,17 @@ final class InstallationCoordinatorTests: XCTestCase {
             openURL: openURL,
             retryDelay: retryDelay,
             transientRetryLimit: transientRetryLimit,
-            laterRetryDelay: laterRetryDelay,
-            sleep: sleep,
             logWriter: logWriter
+        )
+    }
+
+    /// What runs the coordinator's passes, with its retries due at once.
+    private func makeLane(
+        _ coordinator: InstallationCoordinator,
+        sleep: @escaping @Sendable (Duration) async -> Void = { _ in }
+    ) -> ReconciliationGate {
+        ReconciliationGate(
+            coordinator: coordinator, marker: ServiceDisabledMarker(home: makeTestHome()), sleep: sleep
         )
     }
 
@@ -1303,9 +1345,12 @@ private actor FlakyAppInspector: AppInstallationInspecting {
     private var failures: Int
     private let error: Error
     private let value: VerifiedAppInstallation
+    /// Holds the first inspection that does not fail.
+    private let gate: AsyncGate?
     private(set) var calls = 0
 
-    init(events: EventLog, failures: Int, error: Error, value: VerifiedAppInstallation) {
+    init(events: EventLog, failures: Int, error: Error, value: VerifiedAppInstallation, gate: AsyncGate? = nil) {
+        self.gate = gate
         self.events = events
         self.failures = failures
         self.error = error
@@ -1319,6 +1364,7 @@ private actor FlakyAppInspector: AppInstallationInspecting {
             failures -= 1
             throw error
         }
+        await gate?.enter()
         return value
     }
 }

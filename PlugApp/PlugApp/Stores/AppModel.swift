@@ -85,9 +85,7 @@ final class AppModel {
         // Built here and not as the default argument: Swift 6.1 crashes
         // compiling that call in a default argument.
         gate = ReconciliationGate(
-            coordinator: coordinator ?? InstallationCoordinator(
-                serviceDisabled: serviceDisabled, laterRetryDelay: .seconds(300)
-            ),
+            coordinator: coordinator ?? InstallationCoordinator(serviceDisabled: serviceDisabled),
             marker: serviceDisabled
         )
         self.foregroundPollInterval = foregroundPollInterval
@@ -156,35 +154,36 @@ final class AppModel {
     /// inputs changes.
     var situation: PlugSituation {
         let key = SituationKey(
-            revision: snapshotRevision,
+            clients: ClientsKey(snapshot: snapshot, apps: actions.connectableApps),
             setup: setup,
             runtime: runtime,
             signingIn: actions.signingInServers
         )
-        // Read so a view that only ever sees the kept value still follows
-        // the snapshot.
-        _ = snapshot.runtimeVersion
-        if let kept = keptSituation, kept.key == key { return kept.value }
-        let value = PlugSituation(
-            setup: key.setup,
-            runtime: key.runtime,
-            servers: serverFacts,
-            connectedClients: clientNames.connectedClients(snapshot.liveSessions),
-            version: snapshot.runtimeVersion
-        )
-        keptSituation = (key, value)
-        return value
+        return keptSituation.value(for: key) { key in
+            PlugSituation(
+                setup: key.setup,
+                runtime: key.runtime,
+                servers: serverFacts,
+                connectedClients: clientRoster.connectedClients(names: clientNames)
+            )
+        }
+    }
+
+    private struct ClientsKey: Equatable {
+        let snapshot: OperatorSnapshot
+        let apps: [LinkableApp]
     }
 
     private struct SituationKey: Equatable {
-        let revision: Int
+        let clients: ClientsKey
         let setup: PlugSituation.Setup
         let runtime: PlugSituation.Runtime
         let signingIn: Set<String>
     }
 
-    @ObservationIgnored private var snapshotRevision = 0
-    @ObservationIgnored private var keptSituation: (key: SituationKey, value: PlugSituation)?
+    private let keptSituation = Kept<SituationKey, PlugSituation>()
+    private let keptClientNames = Kept<OperatorSnapshot, ClientNames>()
+    private let keptClientRoster = Kept<ClientsKey, ClientRoster>()
 
     private var setup: PlugSituation.Setup {
         if !serviceEnabled { return .ready }
@@ -209,18 +208,18 @@ final class AppModel {
     }
 
     /// The names and places the owner gave clients. The Clients page asks
-    /// for it for every session of every row, so it is built once a snapshot.
+    /// for it for every session of every row.
     var clientNames: ClientNames {
-        // Read first, so a view that only ever sees the kept value still
-        // follows the snapshot.
-        let snapshot = snapshot
-        if let kept = keptClientNames, kept.revision == snapshotRevision { return kept.value }
-        let value = ClientNames(snapshot: snapshot)
-        keptClientNames = (snapshotRevision, value)
-        return value
+        keptClientNames.value(for: snapshot) { ClientNames(snapshot: $0) }
     }
 
-    @ObservationIgnored private var keptClientNames: (revision: Int, value: ClientNames)?
+    /// Every client, with the connections each has open.
+    var clientRoster: ClientRoster {
+        let names = clientNames
+        return keptClientRoster.value(for: ClientsKey(snapshot: snapshot, apps: actions.connectableApps)) {
+            ClientRoster(snapshot: $0.snapshot, names: names, apps: $0.apps)
+        }
+    }
 
     var verdict: Verdict { PlugVerdict.verdict(for: situation) }
 
@@ -231,7 +230,7 @@ final class AppModel {
         )
         return visibleServers.map { server in
             let account = auth[server.configured.name]
-            var facts = ServerFacts(
+            return ServerFacts(
                 name: server.configured.name,
                 enabled: server.configured.enabled,
                 transport: server.configured.transport,
@@ -241,11 +240,10 @@ final class AppModel {
                 error: server.runtime?.error,
                 isSigningIn: actions.signingInServers.contains(server.configured.name),
                 tokenExpiresInSecs: account?.tokenExpiresInSecs,
-                authWarnings: account?.warnings ?? []
+                authWarnings: account?.warnings ?? [],
+                selectedProtocolVersion: server.runtime?.selectedProtocolVersion,
+                protocolNote: server.runtime?.protocolNote
             )
-            facts.selectedProtocolVersion = server.runtime?.selectedProtocolVersion
-            facts.protocolNote = server.runtime?.protocolNote
-            return facts
         }
     }
 
@@ -510,10 +508,7 @@ final class AppModel {
         // shows a server, a client or Plug's status would be drawn again,
         // every poll, for a clock that ticked.
         let steady = value.steadied(startup: ServerHealth.notLoadedAfterSecs)
-        if steady != snapshot {
-            snapshotRevision += 1
-            snapshot = steady
-        }
+        if steady != snapshot { snapshot = steady }
         if !hasLoadedSnapshot { hasLoadedSnapshot = true }
         snapshotDidLoad?(value)
         if let page = try await daemon.activity(after: cursor, limit: ActivityLog.limit + 1) {

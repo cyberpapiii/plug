@@ -16,7 +16,7 @@ final class PlugVerdictTests: XCTestCase {
         ServerFacts(
             name: name,
             enabled: enabled,
-            transport: "stdio",
+            transport: .stdio,
             usesOAuth: health == .signInNeeded,
             health: health,
             toolCount: tools,
@@ -159,7 +159,35 @@ final class PlugVerdictTests: XCTestCase {
 
     func testNoServersInvitesAddingOne() {
         let verdict = PlugVerdict.verdict(for: PlugSituation(runtime: .running))
-        XCTAssertEqual(verdict.primary?.intent, .addServer)
+        XCTAssertEqual(verdict.primary?.intent, .present(.addServer))
+    }
+
+    /// Turned off is not the same as never added.
+    func testEveryServerTurnedOffIsNotNoServers() {
+        let situation = PlugSituation(
+            runtime: .running, servers: [server("a", health: .off, enabled: false)]
+        )
+        let verdict = PlugVerdict.verdict(for: situation)
+        XCTAssertEqual(verdict.title, "All servers are off")
+        XCTAssertEqual(verdict.detail, "Turn one on to make tools available.")
+        XCTAssertNil(verdict.primary)
+        XCTAssertNil(trouble(situation), "the panel shows the servers themselves")
+    }
+
+    func testTheOtherServersAreOnlyRunningWhenTheyAre() {
+        func detail(_ health: ServerHealth, others: [ServerFacts]) -> String? {
+            PlugVerdict.verdict(
+                for: PlugSituation(runtime: .running, servers: [server("a", health: health)] + others)
+            ).detail
+        }
+        for health in [ServerHealth.signInNeeded, .down] {
+            XCTAssertEqual(detail(health, others: [server("b")]), "All other servers are running.")
+            XCTAssertEqual(
+                detail(health, others: [server("b"), server("c", health: .starting)]),
+                "Other servers are still starting."
+            )
+            XCTAssertNil(detail(health, others: []))
+        }
     }
 
     func testEveryProblemCarriesItsOwnFix() {
@@ -266,7 +294,7 @@ final class PlugVerdictTests: XCTestCase {
 
     func testNoServersInvitesTheFirstOneWithoutAlarm() throws {
         let card = try XCTUnwrap(trouble(PlugSituation(runtime: .running)))
-        XCTAssertEqual(card.primary?.intent, .addServer)
+        XCTAssertEqual(card.primary?.intent, .present(.addServer))
         XCTAssertEqual(card.note, "Add your first one")
         XCTAssertEqual(card.icon, .addServer)
         XCTAssertNil(card.wash)
@@ -437,8 +465,8 @@ final class PlugVerdictTests: XCTestCase {
 
     func testThePanelCountsServersThatAreOff() {
         let situation = PlugSituation(runtime: .running, servers: [
-            ServerFacts(name: "a", enabled: true, transport: "stdio", health: .working, toolCount: 3),
-            ServerFacts(name: "b", enabled: false, transport: "stdio", health: .off, toolCount: 0),
+            ServerFacts(name: "a", enabled: true, transport: .stdio, health: .working, toolCount: 3),
+            ServerFacts(name: "b", enabled: false, transport: .stdio, health: .off, toolCount: 0),
         ])
         XCTAssertEqual(situation.offServers.map(\.name), ["b"])
         XCTAssertEqual(situation.runningSummary(stale: false), "1 running · 3 tools · 1 off")

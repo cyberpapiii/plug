@@ -374,6 +374,46 @@ struct FirstMomentToast: View {
     }
 }
 
+extension NSPasteboard {
+    /// Puts text on the clipboard, in place of what was there.
+    static func copy(_ text: String) {
+        general.clearContents()
+        general.setString(text, forType: .string)
+    }
+}
+
+extension View {
+    /// The section's add button, beside search in the window's bar.
+    func sectionAddButton(
+        _ title: String, help: String, disabled: Bool = false, action: @escaping () -> Void
+    ) -> some View {
+        modifier(SectionAddButton(title: title, help: help, disabled: disabled, action: action))
+    }
+}
+
+private struct SectionAddButton: ViewModifier {
+    let title: String
+    let help: String
+    let disabled: Bool
+    let action: () -> Void
+    @Environment(\.splitPane) private var pane
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            // The window draws a section once per column; the button sits
+            // beside search. Above the list it did not fit once the sidebar
+            // was hidden, and the bar moved it about.
+            if pane != .list {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: action) { Label(title, icon: .add) }
+                        .help(help)
+                        .disabled(disabled)
+                }
+            }
+        }
+    }
+}
+
 /// A page that is still loading: Plug's three parts as three dots, which
 /// come back together into a face that thinks when it takes a while. The
 /// words are for VoiceOver only.

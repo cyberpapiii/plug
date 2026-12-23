@@ -38,6 +38,11 @@ struct PlugPopover: View {
         )
         .onAppear { model.setWatching(true) }
         .onDisappear { model.setWatching(false) }
+        // Which sign-in an app on this Mac uses decides who counts as one
+        // client, so it is read once even when the window never opens.
+        .task {
+            if !model.actions.hasLoadedConnectableApps { await model.actions.loadConnectableApps() }
+        }
     }
 
     /// The newest tool call, which is all the panel shows. One pass over the
@@ -98,7 +103,7 @@ struct PanelView: View {
     /// show.
     private var showsBody: Bool {
         facts.serviceEnabled && situation.setup == .ready && situation.runtime != .stopped
-            && situation.runtime != .off && !situation.activeServers.isEmpty
+            && situation.runtime != .off && !situation.servers.isEmpty
     }
 
     var body: some View {
@@ -149,7 +154,7 @@ struct PanelView: View {
         let more = showsBody || trouble != nil || error != nil
         return VStack(spacing: 0) {
             HStack(spacing: Metric.tight) {
-                Button { send(.openSettings) } label: {
+                Button { send(.openWindow(.settings)) } label: {
                     headerLabel(verdict)
                 }
                 .buttonStyle(QuietRowButtonStyle())
@@ -336,7 +341,7 @@ struct PanelView: View {
                 Label("Open Plug", icon: .show)
             }
             Spacer(minLength: 0)
-            Button { send(.openSettings) } label: {
+            Button { send(.openWindow(.settings)) } label: {
                 Label("Settings…", icon: .settings)
             }
             .labelStyle(.iconOnly)
@@ -380,49 +385,38 @@ struct PanelTrouble: Equatable {
 
     static func trouble(for situation: PlugSituation) -> PanelTrouble? {
         let verdict = PlugVerdict.verdict(for: situation)
-        guard situation.setup == .ready else { return general(verdict) }
-        switch situation.runtime {
-        case .running:
-            return servers(situation, verdict: verdict)
+        switch verdict.cause {
+        case .nothing, .serversOff:
+            return nil
+        case .installation:
+            return plug(verdict, icon: .checkup)
+        case .service:
+            return plug(verdict, icon: .start)
         case .stopped:
             return PanelTrouble(
                 note: "Clients cannot reach servers", icon: .start, primary: verdict.primary, wash: .blocked
             )
-        default:
-            return general(verdict)
-        }
-    }
-
-    private static func servers(_ situation: PlugSituation, verdict: Verdict) -> PanelTrouble? {
-        if situation.activeServers.isEmpty {
+        case .noServers:
             return PanelTrouble(note: "Add your first one", icon: .addServer, primary: verdict.primary)
+        case let .servers(troubled):
+            let stopped = troubled.contains { $0.health == .down }
+            var card = PanelTrouble(
+                servers: Array(troubled.prefix(visibleServers)), wash: stopped ? .blocked : .attention
+            )
+            guard troubled.count > 1 else { return card }
+            let running = situation.runningCount
+            let hidden = troubled.count - card.servers.count
+            card.note = hidden > 0 ? "and \(hidden) more · \(running)" : running
+            card.icon = .checkup
+            card.secondary = verdict.secondary
+            return card
         }
-        let troubled = situation.troubledServers
-        guard !troubled.isEmpty else { return nil }
-        let stopped = troubled.contains { $0.health == .down }
-        var card = PanelTrouble(
-            servers: Array(troubled.prefix(visibleServers)), wash: stopped ? .blocked : .attention
-        )
-        guard troubled.count > 1 else { return card }
-        let running = "\(situation.workingServers.count) of \(situation.activeServers.count) servers running"
-        let hidden = troubled.count - card.servers.count
-        card.note = hidden > 0 ? "and \(hidden) more · \(running)" : running
-        card.icon = .checkup
-        card.secondary = .init("Run Checkup", .checkup)
-        return card
     }
 
     /// Plug itself needs something: permission, repair, a restart.
-    private static func general(_ verdict: Verdict) -> PanelTrouble? {
-        guard let primary = verdict.primary, verdict.tone == .attention || verdict.tone == .blocked else {
-            return nil
-        }
-        return PanelTrouble(
-            note: verdict.detail,
-            icon: primary.intent == .repairInstallation ? .checkup : .start,
-            primary: primary,
-            secondary: verdict.secondary,
-            wash: verdict.tone
+    private static func plug(_ verdict: Verdict, icon: PlugIcon.Kind) -> PanelTrouble {
+        PanelTrouble(
+            note: verdict.detail, icon: icon, primary: verdict.primary, secondary: verdict.secondary, wash: verdict.tone
         )
     }
 }

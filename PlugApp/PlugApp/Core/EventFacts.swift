@@ -40,11 +40,11 @@ struct EventFacts: Identifiable, Equatable, Sendable {
     /// Only a watch can be stopped from here.
     var canRemove: Bool { tool != nil }
 
-    /// Where the event comes from, as one line under its name.
-    var source: String {
-        guard let tool else { return "Sent by \(server)" }
-        guard let everySecs else { return "\(tool) on \(server)" }
-        return "\(tool) on \(server), \(Self.interval(everySecs))"
+    /// What the event holds, for the one Plug makes from Slack
+    /// (`SLACK_EVENT_NAME` in `plug-core/src/config/events.rs`).
+    var note: String? {
+        guard name == "slack.ditto_message" else { return nil }
+        return "Public Slack mentions of your Dot and human replies in tracked threads. Excludes your own messages, bots and DMs."
     }
 
     var listenerLine: String {
@@ -110,6 +110,23 @@ struct EventFacts: Identifiable, Equatable, Sendable {
     }
 }
 
+/// How long an event's subscriptions may last, as the settings file spells it:
+/// one of these words, or a maximum in seconds.
+enum EventExpiration: String {
+    case automatic
+    case never
+    case permanent
+
+    /// The longest maximum the daemon takes, ten years.
+    static let longestSecs: UInt64 = 315_360_000
+
+    /// The setting for a typed maximum, nil when the daemon would refuse it.
+    static func maximum(_ amount: String, unit: UInt64) -> String? {
+        guard let value = UInt64(amount), value > 0, value <= longestSecs / unit else { return nil }
+        return String(value * unit)
+    }
+}
+
 /// What the add-a-watch sheet has gathered so far, and whether it is enough.
 struct WatchDraft: Equatable, Sendable {
     /// How often a watch may check. The daemon refuses anything under 30
@@ -121,7 +138,8 @@ struct WatchDraft: Equatable, Sendable {
     }
 
     /// A name for the event taken from the tool: lower case, with anything
-    /// that is not a letter, digit, or underscore turned into an underscore.
+    /// that is not a letter, digit, or underscore turned into an underscore,
+    /// and no longer than the 64 the daemon takes.
     static func name(fromTool tool: String) -> String {
         var name = ""
         for scalar in tool.lowercased().unicodeScalars {
@@ -132,7 +150,7 @@ struct WatchDraft: Equatable, Sendable {
                 name.append("_")
             }
         }
-        return name.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return String(name.trimmingCharacters(in: CharacterSet(charactersIn: "_")).prefix(64))
     }
 
     /// The arguments typed into the sheet. Empty text means none; anything

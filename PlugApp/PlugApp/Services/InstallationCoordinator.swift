@@ -7,11 +7,20 @@ enum ReconciliationTrigger: Equatable, Sendable {
     case applicationLaunch
     case retry
     case explicitAdoption
-    /// The coordinator's own follow-up after a command timed out.
+    /// Plug's own follow-up after a command timed out.
     case automaticRetry
-    /// The coordinator's own later attempt after a failure it could not get
-    /// past, so nobody has to press Try Again.
+    /// Plug's own later attempt after a failure it could not get past, so
+    /// nobody has to press Try Again.
     case laterRetry
+}
+
+/// How a pass ended, for whoever runs the passes.
+enum ReconciliationOutcome: Equatable, Sendable {
+    /// Nothing ran: the state waits for a person, or for a pass already due.
+    case skipped
+    case finished
+    /// Run another pass, with this trigger, after this long.
+    case again(ReconciliationTrigger, after: Duration)
 }
 
 @MainActor
@@ -41,6 +50,8 @@ protocol DaemonServiceManaging: AnyObject {
 @MainActor
 extension DaemonServiceManager: DaemonServiceManaging {}
 
+/// One pass over the installation at a time. `ReconciliationGate` runs the
+/// passes and keeps them from overlapping.
 @MainActor @Observable
 final class InstallationCoordinator {
     private(set) var state: InstallationState
@@ -53,16 +64,10 @@ final class InstallationCoordinator {
     private let openURL: (URL) -> Void
     private let retryDelay: Duration
     private let transientRetryLimit: Int
-    private let laterRetryDelay: Duration?
-    private let sleep: @Sendable (Duration) async -> Void
+    private let laterRetryDelay: Duration
     private let logWriter: (URL, String) -> Void
     private let serviceDisabled: ServiceDisabledMarker
-    private var inFlight: Task<Void, Never>?
     private var transientFailures = 0
-    private var retryGeneration = 0
-
-    /// The follow-up scheduled after a timeout or a failure.
-    private(set) var scheduledRetry: Task<Void, Never>?
 
     static let defaultLogURL = PlugPaths.logs.appending(path: "installation-reconciliation.log")
 
@@ -77,8 +82,7 @@ final class InstallationCoordinator {
         openURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
         retryDelay: Duration = .seconds(5),
         transientRetryLimit: Int = 6,
-        laterRetryDelay: Duration? = nil,
-        sleep: @escaping @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) },
+        laterRetryDelay: Duration = .seconds(300),
         logWriter: @escaping (URL, String) -> Void = ReconciliationLog.append
     ) {
         self.serviceDisabled = serviceDisabled
@@ -92,38 +96,17 @@ final class InstallationCoordinator {
         self.retryDelay = retryDelay
         self.transientRetryLimit = max(0, transientRetryLimit)
         self.laterRetryDelay = laterRetryDelay
-        self.sleep = sleep
         self.logWriter = logWriter
     }
 
-    func reconcile(trigger: ReconciliationTrigger) async {
-        guard !serviceDisabled.isSet else { return }
-        guard shouldStart(trigger: trigger) else { return }
-        if trigger == .retry || trigger == .explicitAdoption {
-            // A person asked. Start the timeout budget over and drop any
-            // follow-up the coordinator had queued for itself.
-            transientFailures = 0
-            scheduledRetry?.cancel()
-            scheduledRetry = nil
-        } else if trigger == .laterRetry {
+    @discardableResult
+    func reconcile(trigger: ReconciliationTrigger) async -> ReconciliationOutcome {
+        guard !serviceDisabled.isSet, shouldStart(trigger: trigger) else { return .skipped }
+        // Only a follow-up to a timeout counts against the timeout budget.
+        if trigger == .retry || trigger == .explicitAdoption || trigger == .laterRetry {
             transientFailures = 0
         }
-
-        if let inFlight {
-            await inFlight.value
-            return
-        }
-
-        // The task clears its own slot. Clearing it after `await task.value`
-        // left a window where the automatic retry saw a finished task, awaited
-        // it, and returned having done nothing.
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.performReconciliation(trigger: trigger)
-            self.inFlight = nil
-        }
-        inFlight = task
-        await task.value
+        return await performReconciliation(trigger: trigger)
     }
 
     /// Swaps this app's own daemon for a fresh one. The daemon manager refuses
@@ -133,12 +116,6 @@ final class InstallationCoordinator {
     }
 
     func stopService() async throws {
-        scheduledRetry?.cancel()
-        scheduledRetry = nil
-        if let inFlight { await inFlight.value }
-        scheduledRetry?.cancel()
-        scheduledRetry = nil
-        retryGeneration += 1
         try await daemonManager.stop()
     }
 
@@ -160,7 +137,7 @@ final class InstallationCoordinator {
         }
     }
 
-    private func performReconciliation(trigger: ReconciliationTrigger) async {
+    private func performReconciliation(trigger: ReconciliationTrigger) async -> ReconciliationOutcome {
         log("reconcile start trigger=\(trigger)")
         do {
             let canonical = try await appInspector.inspectCurrentApp()
@@ -281,26 +258,28 @@ final class InstallationCoordinator {
             state = final
             transientFailures = 0
             log("reconcile finished healthy")
+            return .finished
         } catch ProcessRunnerError.timedOut {
-            handleTimeout()
+            return handleTimeout()
         } catch let error as CoordinatorError {
             log("reconcile stopped: \(error.detail)")
             publish(error)
+            return .finished
         } catch let error as DaemonServiceError {
-            publishOperationalFailure(error)
+            return publishOperationalFailure(error)
         } catch let error as LegacyInstallError {
             if case .unrelatedShellCommand = error {
                 state = .repairableDrift(
                     InstallationDrift(
-                        summary: "A local Plug command conflict needs repair",
                         detail: error.localizedDescription
                     )
                 )
+                return .finished
             } else {
-                publishOperationalFailure(error)
+                return publishOperationalFailure(error)
             }
         } catch {
-            publishOperationalFailure(error)
+            return publishOperationalFailure(error)
         }
     }
 
@@ -441,11 +420,6 @@ final class InstallationCoordinator {
         if snapshot.app != canonical {
             failures.append("The app bundle changed during reconciliation.")
         }
-        if snapshot.daemonVersion != canonical.appVersion {
-            failures.append(
-                "The daemon reports version \(snapshot.daemonVersion ?? "unknown"), expected \(canonical.appVersion)."
-            )
-        }
         if snapshot.clientRepairNeeded {
             failures.append("A linked client still needs repair.")
         }
@@ -454,7 +428,7 @@ final class InstallationCoordinator {
         }
         if snapshot.service.daemonVersion != canonical.appVersion {
             failures.append(
-                "The login service reports version \(snapshot.service.daemonVersion ?? "unknown"), expected \(canonical.appVersion)."
+                "The daemon reports version \(snapshot.service.daemonVersion ?? "unknown"), expected \(canonical.appVersion)."
             )
         }
         if snapshot.service.daemonExecutable.map(canonical.isExecutable) != true {
@@ -482,7 +456,6 @@ final class InstallationCoordinator {
             app: app,
             shellLink: legacy.shellLink,
             service: service,
-            daemonVersion: service.daemonVersion,
             clientRepairNeeded: clientRepairNeeded,
             shadowInstalls: shadowInstalls(
                 legacy: legacy,
@@ -612,56 +585,33 @@ final class InstallationCoordinator {
 
     /// A timed-out command is the one failure that fixes itself: right after
     /// login every process is slow, and the same command finishes fine a few
-    /// seconds later. So the coordinator waits and tries again instead of
+    /// seconds later. So Plug waits and tries again instead of
     /// asking the person to, and only reports a block when the budget is
     /// spent.
-    private func handleTimeout() {
+    private func handleTimeout() -> ReconciliationOutcome {
         transientFailures += 1
         let attempt = transientFailures
         guard attempt <= transientRetryLimit else {
             log("timed out \(attempt) times; giving up until Try Again")
             state = .blocked(
                 InstallationFailure(
-                    summary: "Plug installation reconciliation failed",
                     detail: "Plug is taking too long to check itself. Try again in a minute.",
                     logURL: logURL
                 )
             )
-            scheduleLaterRetry()
-            return
+            return tryLater()
         }
         log("timed out (attempt \(attempt) of \(transientRetryLimit)); retrying in \(retryDelay)")
         publish(.waitingToRetry)
-        retryGeneration += 1
-        let generation = retryGeneration
-        scheduledRetry = Task { @MainActor [weak self, sleep, retryDelay] in
-            await sleep(retryDelay)
-            guard !Task.isCancelled, let self else { return }
-            await self.reconcile(trigger: .automaticRetry)
-            // The slot stays occupied until the retry has actually finished,
-            // and a newer retry scheduled from inside it keeps the slot.
-            if self.retryGeneration == generation {
-                self.scheduledRetry = nil
-            }
-        }
+        return .again(.automaticRetry, after: retryDelay)
     }
 
     /// A failure that stopped the check is tried again later without being
     /// asked: most are a slow login or a command that failed once. States
     /// that wait on a person's decision never come through here.
-    private func scheduleLaterRetry() {
-        guard let laterRetryDelay else { return }
+    private func tryLater() -> ReconciliationOutcome {
         log("trying again in \(laterRetryDelay)")
-        retryGeneration += 1
-        let generation = retryGeneration
-        scheduledRetry = Task { @MainActor [weak self, sleep] in
-            await sleep(laterRetryDelay)
-            guard !Task.isCancelled, let self else { return }
-            await self.reconcile(trigger: .laterRetry)
-            if self.retryGeneration == generation {
-                self.scheduledRetry = nil
-            }
-        }
+        return .again(.laterRetry, after: laterRetryDelay)
     }
 
     private func log(_ message: String) {
@@ -673,14 +623,12 @@ final class InstallationCoordinator {
         case let .unrelatedShellCommand(path):
             state = .repairableDrift(
                 InstallationDrift(
-                    summary: "A local Plug command conflict needs repair",
                     detail: LegacyInstallError.unrelatedShellCommand(path).localizedDescription
                 )
             )
         case let .unknownLocalState(paths):
             state = .repairableDrift(
                 InstallationDrift(
-                    summary: "Unknown local Plug state needs review",
                     detail: "Plug found copies of itself it does not recognize: \(paths)."
                 )
             )
@@ -688,7 +636,6 @@ final class InstallationCoordinator {
             if case .adoptionRequired = state { return }
             state = .blocked(
                 InstallationFailure(
-                    summary: "Plug adoption is required",
                     detail: "An older copy of Plug is still running and has to be replaced.",
                     logURL: logURL
                 )
@@ -696,7 +643,6 @@ final class InstallationCoordinator {
         case .unknownOwnership:
             state = .blocked(
                 InstallationFailure(
-                    summary: "Plug daemon ownership is unknown",
                     detail: "Plug could not confirm that the running copy belongs to this app.",
                     logURL: logURL
                 )
@@ -704,24 +650,22 @@ final class InstallationCoordinator {
         case .proofDisagreement, .finalDisagreement:
             state = .repairableDrift(
                 InstallationDrift(
-                    summary: "Plug installation did not converge",
                     detail: "Plug's parts are out of step with each other. Repair puts them back in line."
                 )
             )
         }
     }
 
-    private func publishOperationalFailure(_ error: Error) {
+    private func publishOperationalFailure(_ error: Error) -> ReconciliationOutcome {
         let detail = Self.describe(error)
         log("reconcile failed: \(detail)")
         state = .blocked(
             InstallationFailure(
-                summary: "Plug installation reconciliation failed",
                 detail: detail,
                 logURL: logURL
             )
         )
-        scheduleLaterRetry()
+        return tryLater()
     }
 
     /// The detail lands in the menu bar panel, so it has to read as a
