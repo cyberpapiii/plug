@@ -355,17 +355,24 @@ impl Engine {
         }
     }
 
+    /// Whether the config still has `server_id`, to be started as it was with
+    /// `started_with`. This is the test a reload restarts servers by, so a
+    /// start is out of date exactly when a reload has already acted on the
+    /// server. Hold `reload_lock` across it and what follows from it.
+    fn still_starts_as(&self, server_id: &str, started_with: &ServerConfig) -> bool {
+        self.config
+            .load()
+            .servers
+            .get(server_id)
+            .is_some_and(|now| server_change(started_with, now) != ServerChange::Restart)
+    }
+
     /// Install a freshly connected upstream, unless the server was removed or
     /// reconfigured since `connected_with` was read.
     ///
     /// Holds `reload_lock`, so a reload is wholly before or after the commit,
     /// and must not be called with it held (tokio's `Mutex` is not
-    /// reentrant). Staleness is judged by `server_change`, the
-    /// predicate reload uses to decide which servers to restart: reload has
-    /// already acted on exactly those, and only those, so a change it ignores
-    /// must still commit, or a working reconnection would be thrown away.
-    /// The reverse order is benign: a commit that wins the lock is then
-    /// diffed by the reload like any running server.
+    /// reentrant).
     async fn commit_replacement(
         &self,
         server_id: &str,
@@ -378,10 +385,7 @@ impl Engine {
             == crate::config::UpstreamProtocolMode::Legacy
             || upstream.protocol_gate == self.server_manager.protocol_gate();
         match current.servers.get(server_id) {
-            Some(cfg)
-                if server_change(connected_with, cfg) != ServerChange::Restart
-                    && gate_is_current =>
-            {
+            Some(cfg) if self.still_starts_as(server_id, connected_with) && gate_is_current => {
                 // Settings a reload applies live may have moved meanwhile.
                 upstream.config = cfg.clone();
                 self.server_manager
@@ -420,8 +424,11 @@ impl Engine {
         {
             Ok(upstream) => upstream,
             Err(error) => {
-                self.server_manager
-                    .start_failed(server_id, server_config, &error);
+                let _guard = self.reload_lock.lock().await;
+                if self.still_starts_as(server_id, server_config) {
+                    self.server_manager
+                        .start_failed(server_id, server_config, &error);
+                }
                 return Err(error);
             }
         };
@@ -1468,8 +1475,11 @@ mod tests {
         };
         assert!(listed(), "a running server's tools are listed");
 
-        let mut broken = engine.config().servers["foo"].clone();
+        let mut config = Config::clone(&engine.config());
+        let broken = config.servers.get_mut("foo").unwrap();
         broken.command = Some("/nonexistent/plug-reconnect-test-binary".to_string());
+        let broken = broken.clone();
+        engine.config.store(Arc::new(config));
         engine
             .start_and_commit("foo", &broken)
             .await
@@ -2019,6 +2029,34 @@ mod tests {
             .await
             .unwrap();
         assert!(keychain.get("keeper.API_TOKEN").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_after_its_server_is_removed_leaves_no_trace() {
+        let mut config = Config::default();
+        config.servers.insert(
+            "leaving".into(),
+            ServerConfig {
+                command: Some("sh".into()),
+                args: vec!["-c".into(), "sleep 1; exit 1".into()],
+                ..Default::default()
+            },
+        );
+        let engine = Engine::new(config);
+        let starting = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.reconnect_server("leaving").await }
+        });
+        while engine.supervision.starting.claim("leaving").is_some() {
+            tokio::task::yield_now().await;
+        }
+        engine.reload_config(Config::default()).await;
+        assert!(!matches!(
+            starting.await.unwrap(),
+            Ok(Reconnect::Reconnected)
+        ));
+        assert!(engine.server_statuses().is_empty());
+        engine.shutdown().await;
     }
 
     /// A renamed server's keys go by its new name, so removing it later
