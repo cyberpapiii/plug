@@ -32,6 +32,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use super::error::HttpError;
 use super::sse::sse_stream_with_heartbeat;
+use crate::dispatch::DownstreamContext as _;
 use crate::downstream_oauth::Resource;
 use crate::events::EventSource;
 use crate::mcp_http_headers::{
@@ -46,7 +47,9 @@ pub(super) const SESSION_ID_HEADER: &str = "Mcp-Session-Id";
 pub(super) const PROTOCOL_VERSION_HEADER: &str = "MCP-Protocol-Version";
 pub(super) const PLUG_TRACE_ID_HEADER: &str = "x-plug-trace-id";
 
-use crate::protocol::SUPPORTED_PROTOCOL_VERSION;
+use crate::protocol::{
+    EraRefusal, ProtocolEra, SUPPORTED_PROTOCOL_VERSION, classify_http_request_era,
+};
 
 /// How callers of `/mcp` prove who they are.
 pub enum HttpAuth {
@@ -329,51 +332,26 @@ pub(super) async fn post_mcp(
     let header_version = headers
         .get(PROTOCOL_VERSION_HEADER)
         .and_then(|value| value.to_str().ok());
-    let modern_error = |error: McpError| {
-        let id = raw_message
-            .get("id")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok());
-        json_response_for_era(
-            &ServerJsonRpcMessage::error(error, id),
-            crate::protocol::ProtocolEra::Modern,
-        )
+    let era = match classify_http_request_era(
+        &raw_message,
+        header_version,
+        state.router.modern_downstream_enabled(),
+    ) {
+        Ok(era) => era,
+        Err(EraRefusal::Text(reason)) => return Err(HttpError::BadRequest(reason)),
+        Err(EraRefusal::Rpc(error)) => {
+            let id = raw_message
+                .get("id")
+                .and_then(|id| serde_json::from_value(id.clone()).ok());
+            return json_response_for_era(
+                &ServerJsonRpcMessage::error(error, id),
+                ProtocolEra::Modern,
+            );
+        }
     };
-    if state.router.modern_downstream_enabled() && raw_message.get("id").is_some() {
-        let version = crate::protocol::DeclaredVersions::of(&raw_message).meta;
-        if let (Some(header), Some(body)) = (header_version, version) {
-            if header != body {
-                return modern_error(McpError::new(
-                    ErrorCode::HEADER_MISMATCH,
-                    "MCP protocol version header and body metadata disagree",
-                    None,
-                ));
-            }
-            if header != SUPPORTED_PROTOCOL_VERSION
-                && header != crate::protocol::MODERN_PROTOCOL_VERSION
-            {
-                let requested = serde_json::from_value(serde_json::json!(header))
-                    .map_err(|_| HttpError::BadRequest("invalid protocol version".into()))?;
-                return modern_error(McpError::unsupported_protocol_version(
-                    requested,
-                    &crate::protocol::supported_downstream_protocol_versions(true),
-                ));
-            }
-        }
-        if header_version == Some(crate::protocol::MODERN_PROTOCOL_VERSION)
-            && (version.is_none() || validate_modern_request_metadata(&raw_message).is_err())
-        {
-            return modern_error(McpError::invalid_params(
-                "missing or invalid modern request metadata",
-                None,
-            ));
-        }
-    }
-    let era = crate::protocol::classify_http_request_era(&raw_message, header_version)
-        .map_err(HttpError::BadRequest)?;
     inject_trace_context(&headers, &mut raw_message)
         .map_err(|error| HttpError::BadRequest(error.message))?;
-    if era == crate::protocol::ProtocolEra::Modern {
+    if era == ProtocolEra::Modern {
         if !state.router.modern_downstream_enabled() {
             return Err(HttpError::UnsupportedProtocolVersion(
                 crate::protocol::MODERN_PROTOCOL_VERSION.to_string(),
@@ -405,7 +383,7 @@ pub(super) async fn post_mcp(
         }
     })?;
 
-    let mirrored = if era == crate::protocol::ProtocolEra::Modern {
+    let mirrored = if era == ProtocolEra::Modern {
         validate_required_mirrored_headers(&headers, &message)
     } else {
         validate_legacy_protocol_version(&headers)?;
@@ -414,7 +392,7 @@ pub(super) async fn post_mcp(
     if let Err(err) = mirrored {
         return Ok(header_mismatch_response(&message, err, era));
     }
-    if era == crate::protocol::ProtocolEra::Modern
+    if era == ProtocolEra::Modern
         && let Some(call) = params
             .as_ref()
             .filter(|_| method.as_deref() == Some("tools/call"))
@@ -440,32 +418,28 @@ pub(super) async fn post_mcp(
 
     match message {
         JsonRpcMessage::Request(req) => {
-            let method = method.unwrap_or_default();
-            handle_request(
-                server, req, method, params, &headers, &state, trace_id, caller, era,
-            )
-            .await
+            let request = McpRequest {
+                server,
+                request: req.request,
+                id: req.id,
+                method: method.unwrap_or_default(),
+                params,
+                headers: &headers,
+                trace_id,
+                caller,
+                era,
+            };
+            handle_request(&state, request).await
         }
-        JsonRpcMessage::Response(response) if era == crate::protocol::ProtocolEra::Legacy => {
+        JsonRpcMessage::Response(response) if era == ProtocolEra::Legacy => {
             let session_id = open_session(&headers, &state.sessions)?;
             handle_client_response(response, &session_id, &state).await?;
             Ok(StatusCode::ACCEPTED.into_response())
         }
-        JsonRpcMessage::Notification(notification)
-            if era == crate::protocol::ProtocolEra::Modern =>
-        {
+        JsonRpcMessage::Notification(notification) if era == ProtocolEra::Modern => {
             match notification.notification {
                 ClientNotification::CancelledNotification(cancelled) => {
-                    if let Some(request_id) = cancelled.params.request_id.clone() {
-                        let context = crate::dispatch::DownstreamContext::downstream_call_context(
-                            &HttpDownstreamContext::new(
-                                &state, caller, None, request_id, trace_id, None,
-                            ),
-                        );
-                        state
-                            .router
-                            .cancel_downstream_request(&context, cancelled.params.reason);
-                    }
+                    cancel_call(&state, caller, None, trace_id, cancelled.params);
                     Ok(StatusCode::ACCEPTED.into_response())
                 }
                 _ => Err(HttpError::BadRequest(
@@ -473,29 +447,12 @@ pub(super) async fn post_mcp(
                 )),
             }
         }
-        JsonRpcMessage::Notification(notification)
-            if era == crate::protocol::ProtocolEra::Legacy =>
-        {
+        JsonRpcMessage::Notification(notification) if era == ProtocolEra::Legacy => {
             let session_id = open_session(&headers, &state.sessions)?;
             match notification.notification {
                 ClientNotification::CancelledNotification(cancelled) => {
-                    if let Some(request_id) = cancelled.params.request_id.clone() {
-                        // Built as the call it cancels was, so both name the
-                        // same downstream call.
-                        let context = crate::dispatch::DownstreamContext::downstream_call_context(
-                            &HttpDownstreamContext::new(
-                                &state,
-                                caller,
-                                Some(&session_id),
-                                request_id,
-                                trace_id,
-                                None,
-                            ),
-                        );
-                        state
-                            .router
-                            .cancel_downstream_request(&context, cancelled.params.reason);
-                    }
+                    let session = Some(session_id.as_str());
+                    cancel_call(&state, caller, session, trace_id, cancelled.params);
                 }
                 ClientNotification::InitializedNotification(_) => {
                     wire_session(&state, &session_id);
@@ -516,6 +473,23 @@ pub(super) async fn post_mcp(
     }
 }
 
+/// Cancel the call a notification names. The context is built as that call's
+/// was, so both name the same downstream call.
+fn cancel_call(
+    state: &HttpState,
+    caller: Caller,
+    session: Option<&str>,
+    trace_id: Arc<str>,
+    cancelled: CancelledNotificationParam,
+) {
+    if let Some(request_id) = cancelled.request_id {
+        let call = HttpDownstreamContext::new(state, caller, session, request_id, trace_id, None);
+        state
+            .router
+            .cancel_downstream_request(&call.downstream_call_context(), cancelled.reason);
+    }
+}
+
 fn validate_legacy_protocol_version(headers: &HeaderMap) -> Result<(), HttpError> {
     match headers.get(PROTOCOL_VERSION_HEADER) {
         Some(value) => {
@@ -531,24 +505,6 @@ fn validate_legacy_protocol_version(headers: &HeaderMap) -> Result<(), HttpError
         // settled at `initialize`. Some clients never send it.
         None => Ok(()),
     }
-}
-
-pub(super) fn validate_modern_request_metadata(value: &serde_json::Value) -> Result<(), HttpError> {
-    let meta = value
-        .get("params")
-        .and_then(|params| params.get("_meta"))
-        .cloned()
-        .ok_or_else(|| HttpError::BadRequest("modern request metadata is required".into()))?;
-    let meta: RequestMetaObject = serde_json::from_value(meta)
-        .map_err(|_| HttpError::BadRequest("modern request metadata is malformed".into()))?;
-    let missing = meta.missing_required_keys(&crate::protocol::ProtocolEra::Modern.version());
-    if !missing.is_empty() {
-        return Err(HttpError::BadRequest(format!(
-            "modern request metadata is missing: {}",
-            missing.join(", ")
-        )));
-    }
-    Ok(())
 }
 
 /// The trace a request belongs to: the W3C `traceparent` it carries, else
@@ -601,11 +557,7 @@ pub(super) async fn get_mcp(
     let sse = sse_stream_with_heartbeat(rx, seen_through, state.cancel.clone(), move || {
         let _ = session_store.validate(&keepalive_session_id);
     });
-    Ok(finish(
-        sse.into_response(),
-        crate::protocol::ProtocolEra::Legacy,
-        true,
-    ))
+    Ok(finish(sse.into_response(), ProtocolEra::Legacy, true))
 }
 
 pub(super) async fn delete_mcp(
@@ -633,7 +585,6 @@ fn listen_response(
     ctx: &HttpDownstreamContext,
     requested: &SubscriptionFilter,
 ) -> Result<Response, HttpError> {
-    use crate::dispatch::DownstreamContext;
     use crate::notifications::{ListsChanged, ProtocolNotification};
     use axum::response::sse::{Event, KeepAlive, Sse};
     use tokio::sync::broadcast::error::RecvError;
@@ -644,7 +595,7 @@ fn listen_response(
         Err(error) => {
             return json_response_for_era(
                 &ServerJsonRpcMessage::error(error, Some(ctx.request_id.clone())),
-                crate::protocol::ProtocolEra::Modern,
+                ProtocolEra::Modern,
             );
         }
     };
@@ -697,23 +648,39 @@ fn listen_response(
     let response = Sse::new(stream)
         .keep_alive(KeepAlive::new())
         .into_response();
-    Ok(finish(response, crate::protocol::ProtocolEra::Modern, true))
+    Ok(finish(response, ProtocolEra::Modern, true))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_request(
+/// A JSON-RPC request that passed every check `post_mcp` makes.
+struct McpRequest<'a> {
+    /// The one server its address is for.
     server: Option<String>,
-    req: JsonRpcRequest<ClientRequest>,
+    request: ClientRequest,
+    id: RequestId,
     method: String,
     params: Option<serde_json::Value>,
-    headers: &HeaderMap,
-    state: &Arc<HttpState>,
+    headers: &'a HeaderMap,
     trace_id: Arc<str>,
     caller: Caller,
-    era: crate::protocol::ProtocolEra,
+    era: ProtocolEra,
+}
+
+async fn handle_request(
+    state: &Arc<HttpState>,
+    request: McpRequest<'_>,
 ) -> Result<Response, HttpError> {
-    let request_id = req.id.clone();
-    let modern = era == crate::protocol::ProtocolEra::Modern;
+    let McpRequest {
+        server,
+        request,
+        id: request_id,
+        method,
+        params,
+        headers,
+        trace_id,
+        caller,
+        era,
+    } = request;
+    let modern = era == ProtocolEra::Modern;
     if let Some(name) = &server {
         let key = caller.credential().client_key();
         if !state.router.client_may_use_server(Some(&key), name) {
@@ -721,7 +688,7 @@ pub(super) async fn handle_request(
         }
     }
     // Fixed protocol metadata only: never log credentials, identifiers or parameters.
-    let discovery_method = match &req.request {
+    let discovery_method = match &request {
         ClientRequest::InitializeRequest(_) => Some("initialize"),
         ClientRequest::DiscoverRequest(_) => Some("server/discover"),
         ClientRequest::CustomRequest(custom) => EventMethod::parse(&custom.method)
@@ -737,9 +704,9 @@ pub(super) async fn handle_request(
             "MCP Events discovery request"
         );
     }
-    let request_meta = modern.then(|| rmcp::model::GetMeta::get_meta(&req.request).clone());
+    let request_meta = modern.then(|| rmcp::model::GetMeta::get_meta(&request).clone());
 
-    if let ClientRequest::CustomRequest(custom) = &req.request
+    if let ClientRequest::CustomRequest(custom) = &request
         && modern
         && let Some(method) = EventMethod::parse(&custom.method)
     {
@@ -751,9 +718,10 @@ pub(super) async fn handle_request(
             Arc::clone(&trace_id),
             request_meta.as_ref(),
         );
-        let _modern_request_lease = match state.router.admit_modern_request(
-            &crate::dispatch::DownstreamContext::downstream_call_context(&policy_context),
-        ) {
+        let _modern_request_lease = match state
+            .router
+            .admit_modern_request(&policy_context.downstream_call_context())
+        {
             Ok(lease) => lease,
             Err(error) => {
                 return json_response_for_era(
@@ -766,7 +734,7 @@ pub(super) async fn handle_request(
     }
 
     // A legacy request belongs to a session, which only `initialize` opens.
-    let session_id = match &req.request {
+    let session_id = match &request {
         _ if modern => None,
         ClientRequest::InitializeRequest(init_req) => {
             if let Some(name) = &server
@@ -805,7 +773,7 @@ pub(super) async fn handle_request(
     )
     .in_own_exchange();
 
-    if modern && let ClientRequest::SubscriptionsListenRequest(listen) = &req.request {
+    if modern && let ClientRequest::SubscriptionsListenRequest(listen) = &request {
         let mut filter = listen.params.notifications.clone();
         if server.is_some() {
             filter.prompts_list_changed = None;
@@ -815,7 +783,7 @@ pub(super) async fn handle_request(
         return listen_response(state, &ctx, &filter);
     }
 
-    if matches!(req.request, ClientRequest::CallToolRequest(_)) {
+    if matches!(request, ClientRequest::CallToolRequest(_)) {
         let accepts_stream = headers.get_all(header::ACCEPT).iter().any(|value| {
             value
                 .to_str()
@@ -832,7 +800,7 @@ pub(super) async fn handle_request(
         } else {
             ctx
         };
-        let downstream = crate::dispatch::DownstreamContext::downstream_call_context(&ctx);
+        let downstream = ctx.downstream_call_context();
         let target = downstream.progress_target();
         let router = Arc::clone(&state.router);
         let call = async move {
@@ -866,7 +834,7 @@ pub(super) async fn handle_request(
         crate::dispatch::handle_selected(&state.router, &ctx, &method, params, server.as_deref())
             .await;
     let message = dispatch_message(outcome, request_id);
-    match (&req.request, session_id) {
+    match (&request, session_id) {
         (ClientRequest::InitializeRequest(_), Some(session_id)) => {
             json_response_with_session(&session_id, &message)
         }
