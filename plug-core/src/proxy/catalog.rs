@@ -344,20 +344,6 @@ impl ToolSearchIndex {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn score_tool_match(
-    tool: &Tool,
-    server_id: &str,
-    query_phrase: &str,
-    tokens: &[String],
-) -> Option<i64> {
-    score_normalized_match(
-        &NormalizedToolText::new(tool, server_id),
-        query_phrase,
-        tokens,
-    )
-}
-
 pub(crate) fn score_normalized_match(
     text: &NormalizedToolText,
     query_phrase: &str,

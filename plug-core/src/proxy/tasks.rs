@@ -760,6 +760,17 @@ mod tests {
         }
     }
 
+    /// A task that never ends by itself, and a flag set once it is dropped.
+    fn spawn_until_aborted() -> (Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let observer = AbortObserver(Arc::clone(&dropped));
+        let handle = tokio::spawn(async move {
+            let _observer = observer;
+            std::future::pending::<()>().await;
+        });
+        (dropped, handle)
+    }
+
     /// `JoinHandle::abort()` only asks: the future is dropped when the runtime
     /// next polls it.
     async fn assert_flag_eventually(flag: &Arc<AtomicBool>, what: &str) {
@@ -776,12 +787,7 @@ mod tests {
         let sm = Arc::new(ServerManager::new());
         let router = ToolRouter::new(sm, RouterConfig::default());
 
-        let dropped = Arc::new(AtomicBool::new(false));
-        let observer = AbortObserver(Arc::clone(&dropped));
-        let handle = tokio::spawn(async move {
-            let _observer = observer;
-            std::future::pending::<()>().await;
-        });
+        let (dropped, handle) = spawn_until_aborted();
 
         {
             let mut store = router.task_store.lock().await;
@@ -811,17 +817,15 @@ mod tests {
         assert_flag_eventually(&dropped, "aborted local task future").await;
     }
 
+    /// An IPC disconnect and an HTTP teardown differ only in the owner key.
     #[tokio::test]
-    async fn cleanup_tasks_for_owner_aborts_long_running_local_task_for_http_session() {
-        let owner = crate::downstream_identity::http_session_task_owner("session-abort-http");
-        assert_owner_teardown_aborts_long_running_local_task(owner).await;
-    }
-
-    #[tokio::test]
-    async fn cleanup_tasks_for_owner_aborts_long_running_local_task_for_ipc_client() {
-        // An IPC disconnect and an HTTP teardown differ only in the owner key.
-        let owner = crate::downstream_identity::ipc_task_owner("client-abort-ipc");
-        assert_owner_teardown_aborts_long_running_local_task(owner).await;
+    async fn cleanup_tasks_for_owner_aborts_long_running_local_task() {
+        for owner in [
+            crate::downstream_identity::http_session_task_owner("session-abort-http"),
+            crate::downstream_identity::ipc_task_owner("client-abort-ipc"),
+        ] {
+            assert_owner_teardown_aborts_long_running_local_task(owner).await;
+        }
     }
 
     #[tokio::test]
@@ -831,12 +835,7 @@ mod tests {
         let owner_a = crate::downstream_identity::http_session_task_owner("session-a");
         let owner_b = crate::downstream_identity::http_session_task_owner("session-b");
 
-        let dropped = Arc::new(AtomicBool::new(false));
-        let observer = AbortObserver(Arc::clone(&dropped));
-        let handle = tokio::spawn(async move {
-            let _observer = observer;
-            std::future::pending::<()>().await;
-        });
+        let (dropped, handle) = spawn_until_aborted();
 
         {
             let mut store = router.task_store.lock().await;
@@ -874,6 +873,7 @@ mod tests {
         /// request's `context.ct` and never aborts the handler, so the handler
         /// has to look.
         enqueue_cancelled: AtomicBool,
+        enqueue_cancel_reason: std::sync::Mutex<Option<String>>,
         enqueue_cancel_notify: tokio::sync::Notify,
         hang_task_requests: bool,
         cancel_log: std::sync::Mutex<Vec<String>>,
@@ -885,6 +885,7 @@ mod tests {
                 enqueue_gate: TestGate::new(enqueue_gate_open),
                 enqueue_entered: AtomicBool::new(false),
                 enqueue_cancelled: AtomicBool::new(false),
+                enqueue_cancel_reason: std::sync::Mutex::new(None),
                 enqueue_cancel_notify: tokio::sync::Notify::new(),
                 hang_task_requests,
                 cancel_log: std::sync::Mutex::new(Vec::new()),
@@ -955,6 +956,8 @@ mod tests {
             let method = request["method"].as_str().unwrap_or_default();
             let Some(id) = request.get("id").cloned() else {
                 if method == "notifications/cancelled" {
+                    *state.enqueue_cancel_reason.lock().unwrap() =
+                        request["params"]["reason"].as_str().map(str::to_string);
                     state.enqueue_cancelled.store(true, Ordering::SeqCst);
                     state.enqueue_cancel_notify.notify_waiters();
                 }
@@ -1091,19 +1094,41 @@ mod tests {
     /// The parked runtime of `connect_frozen_task_upstream`, released even when
     /// an assertion panics.
     struct FrozenUpstreamRuntime {
-        release: Option<std::sync::mpsc::Sender<()>>,
+        thaw: Option<std::sync::mpsc::Sender<()>>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FrozenUpstreamRuntime {
+        /// Poll the service loops again, until this is dropped.
+        fn thaw(&self) {
+            let _ = self.thaw.as_ref().map(|thaw| thaw.send(()));
+        }
     }
 
     impl Drop for FrozenUpstreamRuntime {
         fn drop(&mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
+            self.thaw.take();
+            self.stop.take();
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// A router with `server` connected to a gated task upstream.
+    async fn gated_task_router(
+        server: &str,
+        state: &Arc<GatedTaskUpstreamState>,
+        call_timeout_secs: u64,
+    ) -> Arc<ToolRouter> {
+        let sm = Arc::new(ServerManager::new());
+        sm.replace_server(
+            server,
+            connect_gated_task_upstream(server, Arc::clone(state), call_timeout_secs).await,
+        )
+        .await;
+        Arc::new(ToolRouter::new(sm, RouterConfig::default()))
     }
 
     /// Connect a real rmcp client and server, then stop polling the runtime
@@ -1115,7 +1140,8 @@ mod tests {
         call_timeout_secs: u64,
     ) -> (UpstreamServer, FrozenUpstreamRuntime) {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (thaw_tx, thaw_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let name = name.to_string();
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1125,13 +1151,16 @@ mod tests {
             let upstream =
                 runtime.block_on(connect_gated_task_upstream(&name, state, call_timeout_secs));
             ready_tx.send(upstream).expect("publish frozen upstream");
-            let _ = release_rx.recv();
+            if thaw_rx.recv().is_ok() {
+                let _ = runtime.block_on(stop_rx);
+            }
         });
         let upstream = ready_rx.recv().expect("receive frozen upstream");
         (
             upstream,
             FrozenUpstreamRuntime {
-                release: Some(release_tx),
+                thaw: Some(thaw_tx),
+                stop: Some(stop_tx),
                 thread: Some(thread),
             },
         )
@@ -1163,22 +1192,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cleanup_is_bounded_and_aborts_local_tasks_before_hung_upstream_cancel() {
         let state = GatedTaskUpstreamState::new(true, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "hung",
-            connect_gated_task_upstream("hung", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("hung", &state, 5).await;
 
         let owner = crate::downstream_identity::http_session_task_owner("session-hung-teardown");
 
-        let dropped = Arc::new(AtomicBool::new(false));
-        let observer = AbortObserver(Arc::clone(&dropped));
-        let handle = tokio::spawn(async move {
-            let _observer = observer;
-            std::future::pending::<()>().await;
-        });
+        let (dropped, handle) = spawn_until_aborted();
         {
             let mut store = router.task_store.lock().await;
             store
@@ -1236,13 +1254,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stale_live_task_expiry_sends_bounded_upstream_cancellation() {
         let state = GatedTaskUpstreamState::new(true, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
-        sm.replace_server(
-            "expiry-upstream",
-            connect_gated_task_upstream("expiry-upstream", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("expiry-upstream", &state, 5).await;
 
         let owner = crate::downstream_identity::http_session_task_owner("session-expired-upstream");
         {
@@ -1280,13 +1292,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancel_task_for_owner_is_bounded_when_upstream_cancel_hangs() {
         let state = GatedTaskUpstreamState::new(true, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "hung",
-            connect_gated_task_upstream("hung", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("hung", &state, 5).await;
 
         let owner = crate::downstream_identity::http_session_task_owner("session-hung-cancel");
         let task = router
@@ -1323,13 +1329,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn task_status_and_result_are_bounded_when_upstream_hangs() {
         let state = GatedTaskUpstreamState::new(true, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
-        sm.replace_server(
-            "hung",
-            connect_gated_task_upstream("hung", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("hung", &state, 5).await;
 
         let owner = crate::downstream_identity::http_session_task_owner("session-hung-get");
         let task = router
@@ -1371,13 +1371,7 @@ mod tests {
     #[tokio::test]
     async fn native_enqueue_racing_teardown_cancels_upstream_and_returns_error() {
         let state = GatedTaskUpstreamState::new(false, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("mock", &state, 5).await;
 
         let mut routes = HashMap::new();
         routes.insert(
@@ -1431,20 +1425,9 @@ mod tests {
         assert_eq!(router.task_count_for_owner(&owner).await, 1);
     }
 
-    /// rmcp's bounded peer channel can hold a request back before it has an id
-    /// to cancel, so the call timeout must cover sending too.
-    #[tokio::test(start_paused = true)]
-    async fn native_enqueue_bounds_request_handle_acquisition() {
-        let state = GatedTaskUpstreamState::new(false, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        let (upstream, _frozen_runtime) =
-            connect_frozen_task_upstream("mock", Arc::clone(&state), 2);
-        let peer = upstream.client.peer().clone();
-        sm.replace_server("mock", upstream).await;
-
-        // Nothing drains the peer channel, so filling its 1,024 slots makes the
-        // next send wait.
+    /// Fill the 1,024 slots of a frozen upstream's peer channel, so the next
+    /// send waits.
+    async fn fill_peer_queue(peer: &rmcp::service::Peer<rmcp::RoleClient>) {
         for index in 0..1024 {
             tokio::time::timeout(
                 Duration::from_secs(1),
@@ -1457,6 +1440,21 @@ mod tests {
             .unwrap_or_else(|_| panic!("peer queue filled before slot {index}"))
             .expect("queue ping request");
         }
+    }
+
+    /// rmcp's bounded peer channel can hold a request back before it has an id
+    /// to cancel, so the call timeout must cover sending too.
+    #[tokio::test(start_paused = true)]
+    async fn native_enqueue_bounds_request_handle_acquisition() {
+        let state = GatedTaskUpstreamState::new(false, true);
+        let sm = Arc::new(ServerManager::new());
+        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
+        let (upstream, _frozen_runtime) =
+            connect_frozen_task_upstream("mock", Arc::clone(&state), 2);
+        let peer = upstream.client.peer().clone();
+        sm.replace_server("mock", upstream).await;
+
+        fill_peer_queue(&peer).await;
 
         let mut routes = HashMap::new();
         routes.insert(
@@ -1515,16 +1513,48 @@ mod tests {
         )
     }
 
+    /// The call is still waiting for a slot in rmcp's queue when the client
+    /// cancels it, so there is no request id to cancel yet.
+    #[tokio::test]
+    async fn a_cancel_before_the_request_has_an_id_reaches_the_server_with_its_reason() {
+        let state = GatedTaskUpstreamState::new(false, false);
+        let sm = Arc::new(ServerManager::new());
+        let router = ToolRouter::new(Arc::clone(&sm), RouterConfig::default());
+        let (upstream, frozen_runtime) =
+            connect_frozen_task_upstream("mock", Arc::clone(&state), 30);
+        fill_peer_queue(upstream.client.peer()).await;
+        sm.replace_server("mock", upstream).await;
+        install_single_route(&router, "Mock__hang", "mock", "hang");
+
+        let context =
+            DownstreamCallContext::ipc("client", RequestId::Number(1), ClientType::Unknown, None);
+        let mut call = Box::pin(router.call_tool_with_context(
+            "Mock__hang",
+            None,
+            None,
+            Some(context.clone()),
+        ));
+        assert!(futures::poll!(&mut call).is_pending());
+        router.cancel_downstream_request(&context, Some("user stopped it".to_string()));
+
+        frozen_runtime.thaw();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(call, state.wait_for_enqueue_cancel())
+        })
+        .await
+        .expect("the server hears of the cancel")
+        .0
+        .expect_err("a cancelled call has no result");
+        assert_eq!(
+            state.enqueue_cancel_reason.lock().unwrap().as_deref(),
+            Some("user stopped it")
+        );
+    }
+
     #[tokio::test]
     async fn modern_downstream_forces_local_wrapper_around_legacy_native_upstream() {
         let state = GatedTaskUpstreamState::new(false, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("mock", &state, 5).await;
         install_single_route(&router, "Mock__echo", "mock", "echo");
 
         let principal = crate::types::PrincipalId::downstream_oauth(
@@ -1567,10 +1597,7 @@ mod tests {
     #[tokio::test]
     async fn modern_get_inlines_result_for_legacy_passthrough_completed_in_same_process() {
         let state = GatedTaskUpstreamState::new(false, true);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server("mock", connect_gated_task_upstream("mock", state, 5).await)
-            .await;
+        let router = gated_task_router("mock", &state, 5).await;
         let owner = TaskOwner::new(Arc::<str>::from("shared-durable-principal"));
         let local = router
             .task_store
@@ -1745,13 +1772,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn hung_native_create_is_bounded_and_cancels_upstream_request() {
         let state = GatedTaskUpstreamState::new(false, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 2).await,
-        )
-        .await;
+        let router = gated_task_router("mock", &state, 2).await;
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
         let owner =
@@ -1842,13 +1863,7 @@ mod tests {
     #[tokio::test]
     async fn dropped_enqueue_caller_does_not_orphan_native_create() {
         let state = GatedTaskUpstreamState::new(false, false);
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_task_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_task_router("mock", &state, 5).await;
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
         let owner = crate::downstream_identity::http_session_task_owner("session-caller-drop");
@@ -1962,6 +1977,17 @@ mod tests {
         connect_call_upstream(name, GatedCallUpstreamHandler { state }, call_timeout_secs).await
     }
 
+    /// A router with `mock` connected to a gated call upstream.
+    async fn gated_call_router(state: &Arc<GatedCallUpstreamState>) -> Arc<ToolRouter> {
+        let sm = Arc::new(ServerManager::new());
+        sm.replace_server(
+            "mock",
+            connect_gated_call_upstream("mock", Arc::clone(state), 5).await,
+        )
+        .await;
+        Arc::new(ToolRouter::new(sm, RouterConfig::default()))
+    }
+
     async fn connect_call_upstream(
         name: &str,
         upstream: impl ServerHandler,
@@ -1999,13 +2025,8 @@ mod tests {
     #[tokio::test]
     async fn record_vanishing_between_send_and_record_cancels_upstream_request() {
         let state = GatedCallUpstreamState::new();
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_call_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_call_router(&state).await;
+        let sm = router.server_manager();
         sm.apply_live_settings("mock", &one_call_at_a_time());
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
@@ -2068,13 +2089,8 @@ mod tests {
     #[tokio::test]
     async fn abort_between_send_and_record_fires_cancel_guard() {
         let state = GatedCallUpstreamState::new();
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_call_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_call_router(&state).await;
+        let sm = router.server_manager();
         sm.apply_live_settings("mock", &one_call_at_a_time());
         install_single_route(&router, "Mock__hang", "mock", "hang");
 
@@ -2159,13 +2175,8 @@ mod tests {
     #[tokio::test]
     async fn a_task_on_a_server_waiting_for_sign_in_fails_without_calling_it() {
         let state = GatedCallUpstreamState::new();
-        let sm = Arc::new(ServerManager::new());
-        let router = Arc::new(ToolRouter::new(Arc::clone(&sm), RouterConfig::default()));
-        sm.replace_server(
-            "mock",
-            connect_gated_call_upstream("mock", Arc::clone(&state), 5).await,
-        )
-        .await;
+        let router = gated_call_router(&state).await;
+        let sm = router.server_manager();
         sm.mark_auth_required("mock");
         install_single_route(&router, "Mock__hang", "mock", "hang");
 

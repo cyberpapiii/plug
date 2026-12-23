@@ -195,10 +195,6 @@ pub struct ToolRouter {
     /// One refresh runs at a time. Requests arriving during it share one
     /// trailing refresh, so each still sees work started after it asked.
     refresh_coordinator: RefreshCoordinator,
-    #[cfg(test)]
-    refresh_request_count: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    refresh_pass_count: std::sync::atomic::AtomicUsize,
     /// The state modern servers ask a client to send back. The server's own
     /// token stays here; the client gets a one-time token bound to the route.
     continuation_registry: continuations::ContinuationRegistry<NativeContinuation>,
@@ -763,10 +759,6 @@ impl ToolRouter {
             admission_quotas,
             modern_downstream_watch: tokio::sync::watch::Sender::new(false),
             refresh_coordinator: RefreshCoordinator::default(),
-            #[cfg(test)]
-            refresh_request_count: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            refresh_pass_count: std::sync::atomic::AtomicUsize::new(0),
             continuation_registry,
             #[cfg(test)]
             continuation_insert_gate: std::sync::Mutex::new(None),
@@ -1462,8 +1454,6 @@ impl ToolRouter {
                 }
             }
         };
-        #[cfg(test)]
-        self.refresh_request_count.fetch_add(1, Ordering::SeqCst);
 
         loop {
             if let Some(generation) = leader_generation.take() {
@@ -1536,8 +1526,6 @@ impl ToolRouter {
     }
 
     async fn refresh_tools_once(&self) {
-        #[cfg(test)]
-        self.refresh_pass_count.fetch_add(1, Ordering::SeqCst);
         let tools = self.server_manager.get_tools();
         let (resources_result, resource_templates_result, prompts_result) = tokio::join!(
             self.server_manager.get_resources(),

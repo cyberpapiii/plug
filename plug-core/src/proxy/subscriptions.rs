@@ -759,7 +759,7 @@ impl super::ToolRouter {
 
 #[cfg(test)]
 mod tests {
-    use crate::proxy::tests::TestGate;
+    use crate::proxy::tests::{TestGate, soon};
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use tokio::sync::Notify;
@@ -825,6 +825,10 @@ mod tests {
 
         fn set_subscribe_result(&self, result: Result<(), McpError>) {
             *self.subscribe_result.lock().unwrap() = result;
+        }
+
+        fn set_unsubscribe_result(&self, result: Result<(), McpError>) {
+            *self.unsubscribe_result.lock().unwrap() = result;
         }
 
         fn log(&self) -> Vec<&'static str> {
@@ -914,6 +918,25 @@ mod tests {
         }
     }
 
+    fn spawn_subscribe(
+        registry: &Arc<SubscriptionRegistry>,
+        id: &'static str,
+        server_id: &'static str,
+    ) -> tokio::task::JoinHandle<Result<bool, McpError>> {
+        let registry = Arc::clone(registry);
+        tokio::spawn(async move { registry.subscribe("file:///x", client(id), server_id).await })
+    }
+
+    async fn wait_until_empty(registry: &SubscriptionRegistry) {
+        for _ in 0..200 {
+            if registry.is_empty() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the registry still holds an entry");
+    }
+
     fn some_error() -> McpError {
         McpError::internal_error("mock upstream failure".to_string(), None)
     }
@@ -926,12 +949,10 @@ mod tests {
         mock.set_subscribe_result(Err(some_error()));
 
         let entered = mock.subscribe_entered.notified();
-        let reg_a = Arc::clone(&registry);
-        let a = tokio::spawn(async move { reg_a.subscribe("file:///x", client("a"), "srv").await });
-        entered.await;
+        let a = spawn_subscribe(&registry, "a", "srv");
+        soon(entered).await;
 
-        let reg_b = Arc::clone(&registry);
-        let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
+        let b = spawn_subscribe(&registry, "b", "srv");
         tokio::task::yield_now().await;
 
         mock.subscribe_gate.open();
@@ -952,12 +973,10 @@ mod tests {
         owners.serve("srv", &mock);
 
         let entered = mock.subscribe_entered.notified();
-        let reg_a = Arc::clone(&registry);
-        let a = tokio::spawn(async move { reg_a.subscribe("file:///x", client("a"), "srv").await });
-        entered.await;
+        let a = spawn_subscribe(&registry, "a", "srv");
+        soon(entered).await;
 
-        let reg_b = Arc::clone(&registry);
-        let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
+        let b = spawn_subscribe(&registry, "b", "srv");
         tokio::task::yield_now().await;
 
         mock.subscribe_gate.open();
@@ -986,10 +1005,9 @@ mod tests {
         let entered_unsub = mock.unsubscribe_entered.notified();
         let reg_a = Arc::clone(&registry);
         reg_a.unsubscribe("file:///x", &client("a"));
-        entered_unsub.await;
+        soon(entered_unsub).await;
 
-        let reg_b = Arc::clone(&registry);
-        let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
+        let b = spawn_subscribe(&registry, "b", "srv");
 
         for _ in 0..5 {
             tokio::task::yield_now().await;
@@ -1025,16 +1043,9 @@ mod tests {
 
         let entered = mock.unsubscribe_entered.notified();
         registry.unsubscribe("file:///x", &client("a"));
-        entered.await;
+        soon(entered).await;
 
-        for _ in 0..50 {
-            if registry.is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-
-        assert!(registry.is_empty());
+        wait_until_empty(&registry).await;
         assert_eq!(mock.unsubscribe_call_count(), 1);
     }
 
@@ -1053,10 +1064,9 @@ mod tests {
         let entered_unsub = mock.unsubscribe_entered.notified();
         let target = client("a");
         registry.cleanup_target(&target);
-        entered_unsub.await;
+        soon(entered_unsub).await;
 
-        let reg_b = Arc::clone(&registry);
-        let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
+        let b = spawn_subscribe(&registry, "b", "srv");
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
@@ -1093,9 +1103,8 @@ mod tests {
         owners.serve("srv", &mock);
 
         let entered = mock.subscribe_entered.notified();
-        let reg_a = Arc::clone(&registry);
-        let a = tokio::spawn(async move { reg_a.subscribe("file:///x", client("a"), "srv").await });
-        entered.await;
+        let a = spawn_subscribe(&registry, "a", "srv");
+        soon(entered).await;
 
         let target = client("a");
         registry.cleanup_target(&target);
@@ -1105,17 +1114,7 @@ mod tests {
         mock.subscribe_gate.open();
         let _ = a.await.unwrap();
 
-        for _ in 0..50 {
-            if registry.is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-
-        assert!(
-            registry.is_empty(),
-            "an emptied Pending entry must be drained once its subscribe lands"
-        );
+        wait_until_empty(&registry).await;
         assert_eq!(mock.log(), vec!["subscribe", "unsubscribe"]);
         assert_eq!(mock.unsubscribe_call_count(), 1);
     }
@@ -1127,9 +1126,8 @@ mod tests {
         owners.serve("srv", &mock);
 
         let entered_sub = mock.subscribe_entered.notified();
-        let reg_a = Arc::clone(&registry);
-        let a = tokio::spawn(async move { reg_a.subscribe("file:///x", client("a"), "srv").await });
-        entered_sub.await;
+        let a = spawn_subscribe(&registry, "a", "srv");
+        soon(entered_sub).await;
 
         let reg_prune = Arc::clone(&registry);
         let prune = tokio::spawn(async move {
@@ -1140,12 +1138,11 @@ mod tests {
         let entered_unsub = mock.unsubscribe_entered.notified();
         mock.subscribe_gate.open();
         let _ = a.await.unwrap();
-        entered_unsub.await;
+        soon(entered_unsub).await;
 
         // The finished subscribe must not have made the draining entry active
         // again.
-        let reg_b = Arc::clone(&registry);
-        let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
+        let b = spawn_subscribe(&registry, "b", "srv");
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
@@ -1176,15 +1173,13 @@ mod tests {
         owners.serve("srv", &mock);
 
         let entered = mock.subscribe_entered.notified();
-        let reg_a = Arc::clone(&registry);
-        let a = tokio::spawn(async move { reg_a.subscribe("file:///x", client("a"), "srv").await });
-        entered.await;
+        let a = spawn_subscribe(&registry, "a", "srv");
+        soon(entered).await;
 
         a.abort();
         let _ = a.await;
 
-        let reg_b = Arc::clone(&registry);
-        let b = tokio::spawn(async move { reg_b.subscribe("file:///x", client("b"), "srv").await });
+        let b = spawn_subscribe(&registry, "b", "srv");
         tokio::task::yield_now().await;
 
         mock.subscribe_gate.open();
@@ -1221,12 +1216,7 @@ mod tests {
         }
         assert_eq!(old_mock.unsubscribe_call_count(), 1);
 
-        let reg_c = Arc::clone(&registry);
-        let c = tokio::spawn(async move {
-            reg_c
-                .subscribe("file:///x", client("c"), "new-server")
-                .await
-        });
+        let c = spawn_subscribe(&registry, "c", "new-server");
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
@@ -1355,13 +1345,7 @@ mod tests {
         owners.publish_route("new-server");
         registry.unsubscribe("file:///x", &client("a"));
 
-        for _ in 0..50 {
-            if registry.is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(registry.is_empty());
+        wait_until_empty(&registry).await;
         assert_eq!(
             old_mock.unsubscribe_call_count(),
             1,
@@ -1398,14 +1382,9 @@ mod tests {
         let prune = tokio::spawn(async move {
             reg_prune.prune_unrouted(&HashMap::new()).await;
         });
-        entered_unsub.await;
+        soon(entered_unsub).await;
 
-        let reg_b = Arc::clone(&registry);
-        let b = tokio::spawn(async move {
-            reg_b
-                .subscribe("file:///x", client("b"), "old-server")
-                .await
-        });
+        let b = spawn_subscribe(&registry, "b", "old-server");
         tokio::task::yield_now().await;
 
         mock.unsubscribe_gate.open();
@@ -1419,13 +1398,7 @@ mod tests {
         );
 
         registry.unsubscribe("file:///x", &client("b"));
-        for _ in 0..50 {
-            if registry.is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(registry.is_empty());
+        wait_until_empty(&registry).await;
         assert_eq!(
             mock.unsubscribe_call_count(),
             2,
@@ -1523,14 +1496,7 @@ mod tests {
             t.await.unwrap();
         }
 
-        for _ in 0..200 {
-            if registry.is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-
-        assert!(registry.is_empty());
+        wait_until_empty(&registry).await;
     }
 
     /// One confirmed subscription on `server-a`, with `server-b` beside it.
@@ -1673,6 +1639,62 @@ mod tests {
         assert!(registry.is_empty());
     }
 
+    /// Subscribing anyway could leave two servers holding the resource.
+    #[tokio::test]
+    async fn a_move_whose_release_fails_drops_the_subscription() {
+        let (registry, owners, a, b) = subscribed_on_a().await;
+        a.set_unsubscribe_result(Err(McpError::internal_error("refused", None)));
+        owners.publish_route("server-b");
+
+        registry.reconcile_all().await;
+
+        assert_eq!(b.subscribe_call_count(), 0);
+        assert!(registry.is_empty());
+    }
+
+    /// The tasks may run in any order, so a drain can start after a new
+    /// subscriber has taken its entry over.
+    #[tokio::test]
+    async fn a_drain_that_runs_late_leaves_the_new_subscription_alone() {
+        let (registry, _owners, a, _) = subscribed_on_a().await;
+        let drained = registry.entries.get("file:///x").unwrap().generation;
+        registry.unsubscribe("file:///x", &client("a"));
+        registry
+            .subscribe("file:///x", client("b"), "server-a")
+            .await
+            .unwrap();
+
+        registry
+            .spawn_drain("file:///x".to_string(), drained)
+            .await
+            .unwrap();
+
+        assert_eq!(a.unsubscribe_call_count(), 0);
+        assert_eq!(registry.len(), 1);
+    }
+
+    /// The move a subscriber waits for is replaced before it starts, by a
+    /// subscribe that fails.
+    #[tokio::test]
+    async fn a_subscriber_whose_move_was_replaced_is_not_told_it_is_subscribed() {
+        let (registry, owners, _, b) = subscribed_on_a().await;
+        owners.publish_route("server-b");
+        b.set_subscribe_result(Err(McpError::internal_error("refused", None)));
+
+        let mut waiting = Box::pin(registry.subscribe("file:///x", client("a"), "server-a"));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        registry.unsubscribe("file:///x", &client("a"));
+        assert!(
+            registry
+                .subscribe("file:///x", client("b"), "server-b")
+                .await
+                .is_err()
+        );
+
+        assert!(!matches!(waiting.await, Ok(true)));
+        assert!(registry.is_empty());
+    }
+
     /// The first member leaves while its subscribe is in flight, and another
     /// client subscribes on a different server before it lands. Nothing
     /// records the first server, so the late subscribe undoes itself.
@@ -1691,7 +1713,7 @@ mod tests {
             let registry = Arc::clone(&registry);
             async move { registry.subscribe("file:///x", client("a"), "s1").await }
         });
-        entered.await;
+        soon(entered).await;
         registry.unsubscribe("file:///x", &client("a"));
         let second = tokio::spawn({
             let registry = Arc::clone(&registry);
