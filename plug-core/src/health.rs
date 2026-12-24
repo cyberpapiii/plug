@@ -423,10 +423,14 @@ async fn health_check_server(
         None => return None,
     };
 
-    // The first page of tools is a light liveness probe.
+    // The first page of tools is a light liveness probe, and shows whether the
+    // server changed its tools.
     let result = tokio::time::timeout(PROBE_TIMEOUT, upstream.client.peer().list_tools(None)).await;
 
-    let success = matches!(result, Ok(Ok(_)));
+    let page = match &result {
+        Ok(Ok(page)) => Some(page),
+        _ => None,
+    };
 
     // A server whose call slots are all taken may not answer the ping until
     // a call is done. Silence then is not a fault, and counting it would
@@ -436,7 +440,12 @@ async fn health_check_server(
         return None;
     }
 
+    let success = page.is_some();
     let (old_health, new_health) = mgr.record_check(name, success);
+    if let Some(page) = page {
+        mgr.take_up_changed_tools(&upstream, page, PROBE_TIMEOUT)
+            .await;
+    }
     let changed = old_health != new_health;
     if changed {
         if success {
@@ -637,5 +646,59 @@ mod tests {
             "one failed attempt, then success: {}",
             recovered[0]
         );
+    }
+
+    /// A server that updated itself keeps its connection and sends no
+    /// `tools/list_changed`, and may have allowed its old list to be reused.
+    #[tokio::test]
+    async fn a_check_reaches_the_server_and_takes_up_the_tools_it_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tools_file = dir.path().join("tools");
+        std::fs::write(&tools_file, "echo").expect("write tools");
+        let mut config = Config {
+            modern_upstream_enabled: true,
+            ..Default::default()
+        };
+        config.servers.insert(
+            "updated".to_string(),
+            ServerConfig {
+                command: Some(plug_test_harness::mock_server_bin().display().to_string()),
+                args: vec!["--tools-file".into(), tools_file.display().to_string()],
+                protocol_mode: crate::config::UpstreamProtocolMode::Modern,
+                ..Default::default()
+            },
+        );
+        let engine = Engine::new(config);
+        engine.start().await;
+        let router = engine.tool_router();
+        let listed = || -> Vec<String> {
+            let tools = router.list_all_tools_with_risk();
+            tools.iter().map(|tool| tool.listed().to_string()).collect()
+        };
+        assert_eq!(listed(), ["Updated__echo"]);
+        let mut notifications = router.subscribe_notifications();
+
+        std::fs::write(&tools_file, "echo,greet").expect("change tools");
+        engine.health().check_once("updated").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while notifications.recv().await
+                != Ok(crate::notifications::ProtocolNotification::ToolListChanged)
+            {}
+        })
+        .await
+        .expect("clients should hear that the tools changed");
+        assert_eq!(listed(), ["Updated__echo", "Updated__greet"]);
+
+        // Unchanged tools are no news.
+        engine.health().check_once("updated").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(notifications.try_recv().is_err());
+
+        // A server that stops answering is not vouched for by its last answer.
+        std::fs::remove_file(&tools_file).expect("break the listing");
+        engine.health().check_once("updated").await;
+        assert_eq!(engine.server_manager().health_streak("updated").1, 1);
+        assert_eq!(listed().len(), 2);
+        engine.shutdown().await;
     }
 }

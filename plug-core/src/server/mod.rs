@@ -537,6 +537,30 @@ impl ToolRelist {
     }
 }
 
+/// Every tool `peer` lists, or `None`, with a warning, when it does not answer
+/// within `bound`.
+async fn list_changed_tools(
+    server: &str,
+    peer: &rmcp::service::Peer<rmcp::RoleClient>,
+    bound: Duration,
+) -> Option<Vec<Tool>> {
+    match tokio::time::timeout(bound, peer.list_all_tools()).await {
+        Ok(Ok(tools)) => Some(tools),
+        Ok(Err(error)) => {
+            tracing::warn!(server = %server, error = %error, "failed to list changed tools");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                server = %server,
+                timeout_secs = bound.as_secs(),
+                "timed out listing changed tools"
+            );
+            None
+        }
+    }
+}
+
 pub(crate) struct UpstreamClientHandler {
     relist: ToolRelist,
     server_id: Arc<str>,
@@ -689,31 +713,15 @@ impl ClientHandler for UpstreamClientHandler {
         let list_timeout = self.list_timeout;
 
         self.relist.run(async move {
-            match tokio::time::timeout(list_timeout, peer.list_all_tools()).await {
-                Ok(Ok(fresh_tools)) => {
-                    if **tools.load() == fresh_tools {
-                        return;
-                    }
-                    tools.store(Arc::new(fresh_tools));
-
-                    if let Some(events) = events.upgrade() {
-                        events.catalog_changed();
-                    }
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        server = %server_id,
-                        error = %error,
-                        "failed to refresh tools after tools/list_changed"
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        server = %server_id,
-                        timeout_secs = list_timeout.as_secs(),
-                        "timed out refreshing tools after tools/list_changed"
-                    );
-                }
+            let Some(fresh) = list_changed_tools(&server_id, &peer, list_timeout).await else {
+                return;
+            };
+            if **tools.load() == fresh {
+                return;
+            }
+            tools.store(Arc::new(fresh));
+            if let Some(events) = events.upgrade() {
+                events.catalog_changed();
             }
         })
     }
@@ -1158,6 +1166,33 @@ impl ServerManager {
             events: self.events.clone(),
             check_now: Arc::clone(&self.check_now),
         }
+    }
+
+    /// Take up tools `upstream` changed without sending `tools/list_changed`,
+    /// as a server does that updated itself behind the same address. `page` is
+    /// the first page it just listed.
+    pub(crate) async fn take_up_changed_tools(
+        &self,
+        upstream: &UpstreamServer,
+        page: &rmcp::model::ListToolsResult,
+        bound: Duration,
+    ) {
+        if page.next_cursor.is_none() && page.tools == **upstream.tools.load() {
+            return;
+        }
+        let Some(fresh) = list_changed_tools(&upstream.name, upstream.client.peer(), bound).await
+        else {
+            return;
+        };
+        // A list that differs each time it is asked for, such as one with the
+        // time in a description, would otherwise tell every client of a change
+        // at every check.
+        if !fresh.starts_with(&page.tools) || fresh == **upstream.tools.load() {
+            return;
+        }
+        tracing::info!(server = %upstream.name, tools = fresh.len(), "server changed its tools");
+        upstream.tools.store(Arc::new(fresh));
+        self.catalog_changed();
     }
 
     /// Tell the downstream side the merged catalog may have changed.
@@ -3409,6 +3444,34 @@ mod tests {
         .expect("tool call succeeds");
         assert!(!result.content.is_empty());
         assert_eq!(router.active_call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn tools_that_differ_at_every_listing_are_left_alone() {
+        let router = crate::proxy::ToolRouter::linked(RouterConfig::default());
+        let (upstream, server) = connect_mutable_tool_upstream(
+            "upstream",
+            vec![make_tool_with_description("clock", "10:00")],
+            Arc::downgrade(&router) as Weak<dyn UpstreamEvents>,
+        )
+        .await;
+        let clock = |time| {
+            let tools = vec![make_tool_with_description("clock", time)];
+            server.tools_tx.send(tools).expect("update tool list");
+        };
+        let held = || upstream.tools.load()[0].description.clone().unwrap();
+        let manager = router.server_manager();
+        let bound = Duration::from_secs(5);
+
+        clock("10:01");
+        let page = upstream.client.peer().list_tools(None).await.unwrap();
+        clock("10:02");
+        manager.take_up_changed_tools(&upstream, &page, bound).await;
+        assert_eq!(held(), "10:00");
+
+        let page = upstream.client.peer().list_tools(None).await.unwrap();
+        manager.take_up_changed_tools(&upstream, &page, bound).await;
+        assert_eq!(held(), "10:02");
     }
 
     #[tokio::test]

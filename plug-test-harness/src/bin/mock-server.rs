@@ -24,6 +24,12 @@ struct Args {
     #[arg(long, default_value = "echo,greet")]
     tools: String,
 
+    /// Read the tool names from this file at every listing instead, and allow
+    /// each answer to be reused for an hour. A server that updated itself
+    /// looks like this. Without the file, a listing fails.
+    #[arg(long)]
+    tools_file: Option<String>,
+
     /// Simulated response delay in milliseconds
     #[arg(long, default_value = "0")]
     delay_ms: u64,
@@ -243,6 +249,7 @@ async fn serve_legacy_tasks_stdio() -> anyhow::Result<()> {
 }
 
 struct MockServer {
+    tools_file: Option<String>,
     tool_names: Vec<String>,
     delay: std::time::Duration,
     fail_mode: String,
@@ -327,8 +334,15 @@ impl ServerHandler for MockServer {
                     .as_ref()
                     .is_some_and(|extensions| extensions.contains_key(APPS_EXTENSION_ID))
             });
-            let tools: Vec<Tool> = self
-                .tool_names
+            let tool_names = match &self.tools_file {
+                Some(path) => std::fs::read_to_string(path)
+                    .map_err(|error| McpError::internal_error(error.to_string(), None))?
+                    .split(',')
+                    .map(str::to_string)
+                    .collect(),
+                None => self.tool_names.clone(),
+            };
+            let tools: Vec<Tool> = tool_names
                 .iter()
                 .map(|name| {
                     let tool = Self::build_tool(name);
@@ -343,7 +357,12 @@ impl ServerHandler for MockServer {
                 })
                 .collect();
 
-            Ok(ListToolsResult::with_all_items(tools))
+            let mut listed = ListToolsResult::with_all_items(tools);
+            if self.tools_file.is_some() {
+                listed.ttl_ms = Some(60 * 60 * 1000);
+                listed.cache_scope = Some(CacheScope::Public);
+            }
+            Ok(listed)
         }
     }
 
@@ -726,6 +745,7 @@ async fn main() -> anyhow::Result<()> {
         completions: args.completions,
         list_fail_flag_file: args.list_fail_flag_file,
         list_empty_flag_file: args.list_empty_flag_file,
+        tools_file: args.tools_file,
         request_log_file: args.request_log_file,
     };
 

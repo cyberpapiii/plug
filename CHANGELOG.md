@@ -44,6 +44,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- A server that updates itself while connected gets its new tools listed within about a minute, without a restart. Health checks also reach the server every time. Plug could take a server's earlier answer as a sign it was up, for as long as that server allowed the answer to be reused.
+
 - Coalesced concurrent catalog refreshes, rejected stale tool pages, and isolated progress by request. Updated MCP, HTTP, passkey and OAuth handling and kept event callback verification time-limited across renewals.
 
 - Plug now checks that its HTTP port is available for restart even when a child process was launching during shutdown, and no server it starts can end up holding that port.
