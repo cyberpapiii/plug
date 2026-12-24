@@ -352,6 +352,7 @@ impl<'a> Connecting<'a> {
             transport: config.transport.clone(),
             client,
             tools,
+            unconfirmed_tools: Default::default(),
             capabilities,
             upstream,
             protocol_era,

@@ -537,28 +537,15 @@ impl ToolRelist {
     }
 }
 
-/// Every tool `peer` lists, or `None`, with a warning, when it does not answer
-/// within `bound`.
-async fn list_changed_tools(
-    server: &str,
-    peer: &rmcp::service::Peer<rmcp::RoleClient>,
-    bound: Duration,
-) -> Option<Vec<Tool>> {
-    match tokio::time::timeout(bound, peer.list_all_tools()).await {
-        Ok(Ok(tools)) => Some(tools),
-        Ok(Err(error)) => {
-            tracing::warn!(server = %server, error = %error, "failed to list changed tools");
-            None
-        }
-        Err(_) => {
-            tracing::warn!(
-                server = %server,
-                timeout_secs = bound.as_secs(),
-                "timed out listing changed tools"
-            );
-            None
-        }
+/// Whether two listings hold the same tools, whatever their order. Some
+/// servers list theirs in a different order each time.
+fn same_tools(a: &[Tool], b: &[Tool]) -> bool {
+    fn by_name(tools: &[Tool]) -> Vec<&Tool> {
+        let mut tools: Vec<_> = tools.iter().collect();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
     }
+    a == b || (a.len() == b.len() && by_name(a) == by_name(b))
 }
 
 pub(crate) struct UpstreamClientHandler {
@@ -713,15 +700,31 @@ impl ClientHandler for UpstreamClientHandler {
         let list_timeout = self.list_timeout;
 
         self.relist.run(async move {
-            let Some(fresh) = list_changed_tools(&server_id, &peer, list_timeout).await else {
-                return;
-            };
-            if **tools.load() == fresh {
-                return;
-            }
-            tools.store(Arc::new(fresh));
-            if let Some(events) = events.upgrade() {
-                events.catalog_changed();
+            match tokio::time::timeout(list_timeout, peer.list_all_tools()).await {
+                Ok(Ok(fresh_tools)) => {
+                    if same_tools(&tools.load(), &fresh_tools) {
+                        return;
+                    }
+                    tools.store(Arc::new(fresh_tools));
+
+                    if let Some(events) = events.upgrade() {
+                        events.catalog_changed();
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        server = %server_id,
+                        error = %error,
+                        "failed to refresh tools after tools/list_changed"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        server = %server_id,
+                        timeout_secs = list_timeout.as_secs(),
+                        "timed out refreshing tools after tools/list_changed"
+                    );
+                }
             }
         })
     }
@@ -813,6 +816,8 @@ pub struct UpstreamServer {
     pub(crate) transport: TransportType,
     pub(crate) client: McpClient,
     pub(crate) tools: Arc<ArcSwap<Vec<rmcp::model::Tool>>>,
+    /// Tools the last health check listed that differ from `tools`.
+    pub(crate) unconfirmed_tools: std::sync::Mutex<Option<Vec<rmcp::model::Tool>>>,
     pub capabilities: ServerCapabilities,
     pub upstream: Option<UpstreamServerMetadata>,
     /// Protocol era and version selected by this live connection.
@@ -876,6 +881,7 @@ impl UpstreamServer {
             transport: TransportType::Stdio,
             client,
             tools,
+            unconfirmed_tools: Default::default(),
             capabilities: ServerCapabilities::default(),
             upstream: None,
             protocol_era: crate::protocol::ProtocolEra::Legacy,
@@ -1169,30 +1175,39 @@ impl ServerManager {
     }
 
     /// Take up tools `upstream` changed without sending `tools/list_changed`,
-    /// as a server does that updated itself behind the same address. `page` is
-    /// the first page it just listed.
-    pub(crate) async fn take_up_changed_tools(
+    /// as a server does that updated itself behind the same address. `held` is
+    /// `upstream.tools` from before a health check `listed` its tools.
+    ///
+    /// A change counts once two checks in a row list it. That leaves alone a
+    /// list that differs every time, such as one with the time in a
+    /// description, and a server that lists nothing while it starts.
+    pub(crate) fn take_up_changed_tools(
         &self,
         upstream: &UpstreamServer,
-        page: &rmcp::model::ListToolsResult,
-        bound: Duration,
+        held: &Arc<Vec<Tool>>,
+        listed: Vec<Tool>,
     ) {
-        if page.next_cursor.is_none() && page.tools == **upstream.tools.load() {
-            return;
-        }
-        let Some(fresh) = list_changed_tools(&upstream.name, upstream.client.peer(), bound).await
-        else {
-            return;
+        let last = {
+            let mut unconfirmed = upstream
+                .unconfirmed_tools
+                .lock()
+                .expect("unconfirmed tools mutex poisoned");
+            if same_tools(held, &listed) {
+                *unconfirmed = None;
+                return;
+            }
+            unconfirmed.replace(listed.clone())
         };
-        // A list that differs each time it is asked for, such as one with the
-        // time in a description, would otherwise tell every client of a change
-        // at every check.
-        if !fresh.starts_with(&page.tools) || fresh == **upstream.tools.load() {
+        if !last.is_some_and(|last| same_tools(&last, &listed)) {
             return;
         }
-        tracing::info!(server = %upstream.name, tools = fresh.len(), "server changed its tools");
-        upstream.tools.store(Arc::new(fresh));
-        self.catalog_changed();
+        let count = listed.len();
+        // A `tools/list_changed` handled since `held` was read is newer.
+        let previous = upstream.tools.compare_and_swap(held, Arc::new(listed));
+        if Arc::ptr_eq(&previous, held) {
+            tracing::info!(server = %upstream.name, tools = count, "server changed its tools");
+            self.catalog_changed();
+        }
     }
 
     /// Tell the downstream side the merged catalog may have changed.
@@ -3446,32 +3461,58 @@ mod tests {
         assert_eq!(router.active_call_count(), 0);
     }
 
+    /// What a server lists at each health check, and what Plug then holds.
     #[tokio::test]
-    async fn tools_that_differ_at_every_listing_are_left_alone() {
+    async fn a_change_counts_once_two_checks_in_a_row_list_it() {
         let router = crate::proxy::ToolRouter::linked(RouterConfig::default());
-        let (upstream, server) = connect_mutable_tool_upstream(
+        let manager = router.server_manager();
+        let old = vec![make_tool("echo"), make_tool("greet")];
+        let (upstream, _server) = connect_mutable_tool_upstream(
             "upstream",
-            vec![make_tool_with_description("clock", "10:00")],
+            old.clone(),
             Arc::downgrade(&router) as Weak<dyn UpstreamEvents>,
         )
         .await;
-        let clock = |time| {
-            let tools = vec![make_tool_with_description("clock", time)];
-            server.tools_tx.send(tools).expect("update tool list");
+        let held = || upstream.tools.load_full();
+        let check = |listed: &[Tool]| {
+            manager.take_up_changed_tools(&upstream, &held(), listed.to_vec());
         };
-        let held = || upstream.tools.load()[0].description.clone().unwrap();
-        let manager = router.server_manager();
-        let bound = Duration::from_secs(5);
 
-        clock("10:01");
-        let page = upstream.client.peer().list_tools(None).await.unwrap();
-        clock("10:02");
-        manager.take_up_changed_tools(&upstream, &page, bound).await;
-        assert_eq!(held(), "10:00");
+        // Nothing is listed while the server starts, then its tools are back.
+        check(&[]);
+        check(&old);
+        check(&[]);
+        assert_eq!(*held(), old);
+        check(&old);
 
-        let page = upstream.client.peer().list_tools(None).await.unwrap();
-        manager.take_up_changed_tools(&upstream, &page, bound).await;
-        assert_eq!(held(), "10:02");
+        // A description that tells the time.
+        for time in ["10:01", "10:02", "10:03"] {
+            check(&[make_tool_with_description("clock", time)]);
+            assert_eq!(*held(), old);
+        }
+
+        // The same tools with one new input schema, in another order each time.
+        let mut echo = make_tool("echo");
+        let schema = serde_json::json!({"type": "object", "properties": {"loud": {}}});
+        echo.input_schema = Arc::new(schema.as_object().unwrap().clone());
+        check(&[echo.clone(), make_tool("greet")]);
+        assert_eq!(*held(), old);
+        check(&[make_tool("greet"), echo.clone()]);
+        assert!(same_tools(&held(), &[echo.clone(), make_tool("greet")]));
+
+        // Another order alone changes nothing.
+        let before = held();
+        check(&[echo.clone(), make_tool("greet")]);
+        check(&[echo, make_tool("greet")]);
+        assert!(Arc::ptr_eq(&before, &held()));
+
+        // `tools/list_changed` brought newer tools while a check was listing.
+        let stale = vec![make_tool("stale")];
+        check(&stale);
+        let newer = Arc::new(vec![make_tool("newer")]);
+        upstream.tools.store(Arc::clone(&newer));
+        manager.take_up_changed_tools(&upstream, &before, stale);
+        assert!(Arc::ptr_eq(&newer, &held()));
     }
 
     #[tokio::test]

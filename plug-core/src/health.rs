@@ -423,14 +423,11 @@ async fn health_check_server(
         None => return None,
     };
 
-    // The first page of tools is a light liveness probe, and shows whether the
-    // server changed its tools.
+    // The first page of tools is a light liveness probe.
+    let held = upstream.tools.load_full();
     let result = tokio::time::timeout(PROBE_TIMEOUT, upstream.client.peer().list_tools(None)).await;
 
-    let page = match &result {
-        Ok(Ok(page)) => Some(page),
-        _ => None,
-    };
+    let success = matches!(result, Ok(Ok(_)));
 
     // A server whose call slots are all taken may not answer the ping until
     // a call is done. Silence then is not a fault, and counting it would
@@ -440,11 +437,18 @@ async fn health_check_server(
         return None;
     }
 
-    let success = page.is_some();
     let (old_health, new_health) = mgr.record_check(name, success);
-    if let Some(page) = page {
-        mgr.take_up_changed_tools(&upstream, page, PROBE_TIMEOUT)
-            .await;
+    if let Ok(Ok(page)) = result {
+        let listed = if page.next_cursor.is_none() {
+            Some(page.tools)
+        } else {
+            let all = upstream.client.peer().list_all_tools();
+            let all = tokio::time::timeout(PROBE_TIMEOUT, all).await;
+            all.ok().and_then(Result::ok)
+        };
+        if let Some(listed) = listed {
+            mgr.take_up_changed_tools(&upstream, &held, listed);
+        }
     }
     let changed = old_health != new_health;
     if changed {
@@ -679,6 +683,7 @@ mod tests {
         let mut notifications = router.subscribe_notifications();
 
         std::fs::write(&tools_file, "echo,greet").expect("change tools");
+        engine.health().check_once("updated").await;
         engine.health().check_once("updated").await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while notifications.recv().await
