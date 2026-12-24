@@ -287,6 +287,14 @@ impl<'a> Connecting<'a> {
             .await
             .context(failed)?;
 
+        // rmcp answers a repeated request from memory for as long as the
+        // server allows, and longer once the server stops answering. A health
+        // check would then never reach the server, or see that it changed.
+        client
+            .peer()
+            .set_response_cache_config(rmcp::service::ClientCacheConfig::disabled())
+            .await;
+
         let server_info = client.peer().peer_info();
         let selected_protocol_version = server_info
             .as_ref()
@@ -344,6 +352,7 @@ impl<'a> Connecting<'a> {
             transport: config.transport.clone(),
             client,
             tools,
+            unconfirmed_tools: Default::default(),
             capabilities,
             upstream,
             protocol_era,
