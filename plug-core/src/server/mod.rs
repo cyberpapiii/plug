@@ -816,8 +816,8 @@ pub struct UpstreamServer {
     pub(crate) transport: TransportType,
     pub(crate) client: McpClient,
     pub(crate) tools: Arc<ArcSwap<Vec<rmcp::model::Tool>>>,
-    /// Tools the last health check listed that differ from `tools`.
-    pub(crate) unconfirmed_tools: std::sync::Mutex<Option<Vec<rmcp::model::Tool>>>,
+    /// What the last health check listed, if that was not `tools`.
+    pub(crate) unconfirmed_tools: std::sync::Mutex<Option<UnconfirmedTools>>,
     pub capabilities: ServerCapabilities,
     pub upstream: Option<UpstreamServerMetadata>,
     /// Protocol era and version selected by this live connection.
@@ -836,6 +836,39 @@ pub struct UpstreamServer {
     pub(crate) child_pid: Option<u32>,
     /// What a stdio server has written to stderr recently.
     pub(crate) stderr_tail: Option<Arc<StderrTail>>,
+}
+
+/// Tools a health check listed, and the tools held then that they differ from.
+pub(crate) struct UnconfirmedTools {
+    held: Arc<Vec<Tool>>,
+    listed: Vec<Tool>,
+}
+
+/// A server's tools as a health check found them before it listed them again.
+pub(crate) struct ToolCheck {
+    held: Arc<Vec<Tool>>,
+    /// What the check before this one listed, if that was not `held`.
+    unconfirmed: Option<Vec<Tool>>,
+}
+
+impl UpstreamServer {
+    /// Begin a check of the listed tools. Forgets what the last check listed,
+    /// so a check that fails leaves nothing for the next one to confirm.
+    pub(crate) fn begin_tool_check(&self) -> ToolCheck {
+        let held = self.tools.load_full();
+        let unconfirmed = self
+            .lock_unconfirmed_tools()
+            .take()
+            .filter(|last| Arc::ptr_eq(&last.held, &held))
+            .map(|last| last.listed);
+        ToolCheck { held, unconfirmed }
+    }
+
+    fn lock_unconfirmed_tools(&self) -> std::sync::MutexGuard<'_, Option<UnconfirmedTools>> {
+        self.unconfirmed_tools
+            .lock()
+            .expect("unconfirmed tools mutex poisoned")
+    }
 }
 
 /// The modern-upstream gate as one connection saw it: whether it was on, and
@@ -1175,8 +1208,8 @@ impl ServerManager {
     }
 
     /// Take up tools `upstream` changed without sending `tools/list_changed`,
-    /// as a server does that updated itself behind the same address. `held` is
-    /// `upstream.tools` from before a health check `listed` its tools.
+    /// as a server does that updated itself behind the same address. `check` is
+    /// from before a health check `listed` its tools.
     ///
     /// A change counts once two checks in a row list it. That leaves alone a
     /// list that differs every time, such as one with the time in a
@@ -1184,27 +1217,21 @@ impl ServerManager {
     pub(crate) fn take_up_changed_tools(
         &self,
         upstream: &UpstreamServer,
-        held: &Arc<Vec<Tool>>,
+        check: ToolCheck,
         listed: Vec<Tool>,
     ) {
-        let last = {
-            let mut unconfirmed = upstream
-                .unconfirmed_tools
-                .lock()
-                .expect("unconfirmed tools mutex poisoned");
-            if same_tools(held, &listed) {
-                *unconfirmed = None;
-                return;
-            }
-            unconfirmed.replace(listed.clone())
-        };
-        if !last.is_some_and(|last| same_tools(&last, &listed)) {
+        let ToolCheck { held, unconfirmed } = check;
+        if same_tools(&held, &listed) {
+            return;
+        }
+        if !unconfirmed.is_some_and(|last| same_tools(&last, &listed)) {
+            *upstream.lock_unconfirmed_tools() = Some(UnconfirmedTools { held, listed });
             return;
         }
         let count = listed.len();
-        // A `tools/list_changed` handled since `held` was read is newer.
-        let previous = upstream.tools.compare_and_swap(held, Arc::new(listed));
-        if Arc::ptr_eq(&previous, held) {
+        // A `tools/list_changed` handled since the check began is newer.
+        let previous = upstream.tools.compare_and_swap(&held, Arc::new(listed));
+        if Arc::ptr_eq(&previous, &held) {
             tracing::info!(server = %upstream.name, tools = count, "server changed its tools");
             self.catalog_changed();
         }
@@ -3475,7 +3502,8 @@ mod tests {
         .await;
         let held = || upstream.tools.load_full();
         let check = |listed: &[Tool]| {
-            manager.take_up_changed_tools(&upstream, &held(), listed.to_vec());
+            let check = upstream.begin_tool_check();
+            manager.take_up_changed_tools(&upstream, check, listed.to_vec());
         };
 
         // Nothing is listed while the server starts, then its tools are back.
@@ -3506,13 +3534,24 @@ mod tests {
         check(&[echo, make_tool("greet")]);
         assert!(Arc::ptr_eq(&before, &held()));
 
-        // `tools/list_changed` brought newer tools while a check was listing.
-        let stale = vec![make_tool("stale")];
-        check(&stale);
+        // A failed check comes between two that list nothing.
+        check(&[]);
+        drop(upstream.begin_tool_check());
+        check(&[]);
+        assert!(Arc::ptr_eq(&before, &held()));
+
+        // `tools/list_changed` brings newer tools while the confirming check is
+        // listing. What was seen before it confirms nothing after it.
+        let confirming = upstream.begin_tool_check();
         let newer = Arc::new(vec![make_tool("newer")]);
         upstream.tools.store(Arc::clone(&newer));
-        manager.take_up_changed_tools(&upstream, &before, stale);
+        manager.take_up_changed_tools(&upstream, confirming, vec![]);
         assert!(Arc::ptr_eq(&newer, &held()));
+        check(&[]);
+        assert!(Arc::ptr_eq(&newer, &held()));
+        upstream.tools.store(Arc::clone(&before));
+        check(&[]);
+        assert!(Arc::ptr_eq(&before, &held()));
     }
 
     #[tokio::test]

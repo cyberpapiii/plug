@@ -424,7 +424,7 @@ async fn health_check_server(
     };
 
     // The first page of tools is a light liveness probe.
-    let held = upstream.tools.load_full();
+    let tool_check = upstream.begin_tool_check();
     let result = tokio::time::timeout(PROBE_TIMEOUT, upstream.client.peer().list_tools(None)).await;
 
     let success = matches!(result, Ok(Ok(_)));
@@ -447,7 +447,7 @@ async fn health_check_server(
             all.ok().and_then(Result::ok)
         };
         if let Some(listed) = listed {
-            mgr.take_up_changed_tools(&upstream, &held, listed);
+            mgr.take_up_changed_tools(&upstream, tool_check, listed);
         }
     }
     let changed = old_health != new_health;
